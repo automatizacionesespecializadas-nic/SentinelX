@@ -63,7 +63,6 @@ export default function TenantAccess() {
       >
         <View style={styles.header}>
           <Image source={{ uri: media.logo }} style={{ width: 80, height: 80 }} resizeMode="contain" />
-          <Text style={styles.brand}>SENTINEL X</Text>
         </View>
 
         <View style={styles.body}>
@@ -137,7 +136,7 @@ const styles = StyleSheet.create({
   header: { alignItems: "center", paddingTop: spacing.xl, gap: spacing.sm },
   brand: { ...typography.h2, color: colors.text.primary, letterSpacing: 4 },
   body: { flex: 1, padding: spacing.lg, justifyContent: "center", maxWidth: 480, width: "100%", alignSelf: "center" },
-  title: { ...typography.h1, color: colors.text.primary, marginBottom: spacing.xl },
+  title: { fontSize: 22, fontWeight: "700", color: colors.text.primary, marginBottom: spacing.xl, letterSpacing: -0.2 },
   qrButton: {
     flexDirection: "row",
     alignItems: "center",
