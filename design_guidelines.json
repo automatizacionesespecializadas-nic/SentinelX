@@ -1,0 +1,123 @@
+{
+  "design_system": {
+    "identity": {
+      "brand_name": "Sentinel X",
+      "theme": "dark",
+      "archetype": "Archetype 2: Performance Pro (Tactical Security Variant)",
+      "vibe": "Serious, authoritative, command-center focus, mission-critical"
+    },
+    "typography": {
+      "fonts": {
+        "headings": "IBM Plex Sans (Web) / Roboto (Android) / San Francisco (iOS)",
+        "body": "Inter (Web) / System Default (Mobile)",
+        "mono": "IBM Plex Mono (Web) / Platform Mono (Mobile)"
+      },
+      "rules": {
+        "headings": "tracking-tight, leading-none, bold (700+). Do NOT use generic sans for main web headings.",
+        "data_display": "Use monospace for coordinates, employee IDs, and timestamps.",
+        "mobile_readability": "Increase body text weight slightly (font-medium) for outdoor sunlight legibility."
+      }
+    },
+    "colors": {
+      "background": {
+        "obsidian": "#050505",
+        "charcoal": "#0F0F13",
+        "slate": "#1A1A24"
+      },
+      "surfaces": {
+        "card": "#121215",
+        "border": "#272730"
+      },
+      "text": {
+        "primary": "#FFFFFF",
+        "secondary": "#A1A1AA",
+        "muted": "#71717A"
+      },
+      "tactical_accents": {
+        "panic": "#FF3B30",
+        "warning": "#FF9F0A",
+        "safe": "#34C759",
+        "telemetry": "#00E5FF"
+      },
+      "tenant_system": {
+        "css_variable": "--tenant-primary",
+        "fallback": "#007AFF",
+        "usage_rules": "Apply to primary CTAs, active tab borders, and subtle glowing indicators. Do not flood large surfaces with the tenant color."
+      }
+    },
+    "spacing_and_layout": {
+      "mobile_guard": {
+        "touch_targets": "Minimum 48x48px.",
+        "spacing": "Generous (p-6, p-8) between main actions to prevent accidental taps.",
+        "alignment": "Center critical actions (like Panic), left-align data and forms."
+      },
+      "web_admin": {
+        "grid": "Control Room Grid. Base: grid-cols-1 md:grid-cols-3 lg:grid-cols-4. Tight gaps (gap-4).",
+        "density": "High density. Utilize 100% of the screen width. Every pixel serves a tactical purpose.",
+        "borders": "Expose the skeleton. 1px solid borders (border-border) on all cards and tables."
+      }
+    },
+    "components": {
+      "cards": "Flat surfaces, sharp or max 8px radius. No soft shadows. 1px inner border.",
+      "buttons_mobile": "Massive touch targets. High contrast text.",
+      "inputs_mobile": "Large numeric keypads for PIN. Avoid tiny native keyboards when possible.",
+      "modals_web": "Crystal Glassmorphism: bg-black/60, backdrop-blur-xl, border-white/10."
+    }
+  },
+  "media": {
+    "images": [
+      {
+        "category": "mobile_splash_background",
+        "url": "https://static.prod-images.emergentagent.com/jobs/b27046cc-0089-4887-9072-f968b60c1a5d/images/623b31826b9bdba069013f0c83417a2093e0d3033fb4ecb840ea32d2e09f9edd.png",
+        "description": "Abstract tactical texture for Sentinel X splash screen."
+      },
+      {
+        "category": "web_login_background",
+        "url": "https://static.prod-images.emergentagent.com/jobs/b27046cc-0089-4887-9072-f968b60c1a5d/images/84ffc5f9cb7e5f323573dab5d0b2af2d789447e114eea36cb16cd1cb1395767a.png",
+        "description": "Cinematic command center background for Web Admin login."
+      }
+    ],
+    "icons": {
+      "library": "lucide-react (Web) and lucide-react-native (Mobile)",
+      "rules": "Use technical, sharp pictograms. NO EMOJIS allowed."
+    }
+  },
+  "fase_1_screens": {
+    "mobile_splash": {
+      "layout": "Full screen image background (mobile_splash_background) with dark overlay (bg-black/60). Centered logo 'Sentinel X' in strong condensed font (text-white).",
+      "data_testid": "splash-screen"
+    },
+    "tenant_access": {
+      "layout": "Obsidian background. Two primary paths: 1) Large 'Scan QR Code' button. 2) Manual text input for domain with 'Continue' button. High contrast.",
+      "data_testid": "tenant-access-screen"
+    },
+    "mobile_login_pin": {
+      "layout": "Employee ID display at top. 4-6 visual PIN dots in center. Massive numeric keypad (3x4 grid) covering bottom 50%. Tactile and thumb-friendly.",
+      "data_testid": "mobile-pin-login"
+    },
+    "web_login_desktop": {
+      "layout": "Split layout or floating glass card over web_login_background. Form contains: Tenant Code, Email, Password. Professional command center vibe.",
+      "data_testid": "web-institutional-login"
+    },
+    "mobile_guard_home": {
+      "layout": "High-contrast outdoors UI. Prominent Tenant Logo top left. Center: Massive circular 'PANIC' button (bg-panic_red, 60% width). Bottom: Grid placeholders for actions.",
+      "data_testid": "mobile-guard-dashboard"
+    },
+    "web_dashboards": {
+      "layout": "Control Room Grid. Sidebar navigation. Top header with Tenant Branding. Main grid: Placeholders for active guards, alerts, and system status.",
+      "data_testid": "web-admin-dashboard"
+    }
+  },
+  "testing": {
+    "rules": "All interactive and key informational elements MUST include a data-testid attribute in kebab-case."
+  },
+  "instructions_to_main_agent": [
+    "Strictly follow the dark tactical palette. No playful colors. Avoid teal/purple completely.",
+    "Implement the tenant branding system via variables/props so the accent color changes dynamically without breaking the UI.",
+    "For React Native (.js) mobile screens, ensure touch targets are large (min 48px) and text contrast is extreme for outdoor readability.",
+    "Use lucide-react and lucide-react-native for all icons. Never use emojis.",
+    "Use .js files for all React/React Native components, no TypeScript (.tsx).",
+    "Ensure the web admin dashboard feels like a dense, professional SOC (Security Operations Center).",
+    "Make the mobile guard panic button massive and unmistakably red."
+  ]
+}
