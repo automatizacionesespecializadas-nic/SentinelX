@@ -1,0 +1,232 @@
+"""Sentinel X — Executive analytics (Fase 6).
+Time-series, top-N rankings, and heat-map matrices for the executive dashboard.
+All endpoints are tenant-isolated except for super_admin.
+"""
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+
+from auth import CurrentUser, get_current_user
+
+
+exec_router = APIRouter(prefix="/api/v1/exec")
+
+
+VALID_METRICS = {
+    "bitacora": ("bitacora", "fecha_operativa"),
+    "rondines": ("rondines", "fecha_operativa"),
+    "alertas": ("alertas_panico", "created_at"),
+    "asignaciones": ("asignaciones", "fecha"),
+    "produccion": ("produccion", "fecha_operativa"),
+    "mortandad": ("mortandad", "fecha_operativa"),
+    "traslados": ("traslados", "fecha"),
+}
+
+
+def _scope(user: CurrentUser, base: Dict[str, Any] | None = None) -> Dict[str, Any]:
+    q = dict(base or {})
+    q.setdefault("deleted_at", None)
+    if user.role != "super_admin":
+        q["empresa_id"] = user.empresa_id
+    return q
+
+
+def _date_iso(d: datetime) -> str:
+    return d.date().isoformat()
+
+
+@exec_router.get("/timeseries")
+async def timeseries(
+    request: Request,
+    metric: str = Query("bitacora"),
+    days: int = Query(14, ge=1, le=90),
+    user: CurrentUser = Depends(get_current_user),
+) -> Dict[str, Any]:
+    if metric not in VALID_METRICS:
+        raise HTTPException(status_code=400, detail=f"métrica inválida: {metric}")
+    col, date_field = VALID_METRICS[metric]
+    db = request.app.state.db
+
+    today = datetime.now(timezone.utc).date()
+    labels: List[str] = [(today - timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
+
+    # Pre-fill
+    values_map: Dict[str, int] = {d: 0 for d in labels}
+
+    if date_field == "created_at":
+        # datetime field
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        match = _scope(user, {date_field: {"$gte": cutoff}})
+        pipeline = [
+            {"$match": match},
+            {"$group": {
+                "_id": {
+                    "$dateToString": {"format": "%Y-%m-%d", "date": f"${date_field}"},
+                },
+                "count": {"$sum": 1},
+            }},
+        ]
+    else:
+        # ISO string field (YYYY-MM-DD)
+        match = _scope(user, {date_field: {"$gte": labels[0], "$lte": labels[-1]}})
+        pipeline = [
+            {"$match": match},
+            {"$group": {"_id": f"${date_field}", "count": {"$sum": 1}}},
+        ]
+
+    async for doc in db[col].aggregate(pipeline):
+        key = doc.get("_id")
+        if key in values_map:
+            values_map[key] = doc["count"]
+
+    values = [values_map[d] for d in labels]
+    total = sum(values)
+    return {"metric": metric, "days": days, "labels": labels, "values": values, "total": total}
+
+
+@exec_router.get("/top")
+async def top_n(
+    request: Request,
+    metric: str = Query("bitacora"),
+    dim: str = Query("objetivo", pattern="^(objetivo|oficial|cliente)$"),
+    days: int = Query(30, ge=1, le=180),
+    limit: int = Query(5, ge=1, le=50),
+    user: CurrentUser = Depends(get_current_user),
+) -> Dict[str, Any]:
+    if metric not in VALID_METRICS:
+        raise HTTPException(status_code=400, detail="métrica inválida")
+    col, date_field = VALID_METRICS[metric]
+    db = request.app.state.db
+
+    today = datetime.now(timezone.utc).date()
+    start_iso = (today - timedelta(days=days - 1)).isoformat()
+
+    group_field = {
+        "objetivo": "$objetivo_id",
+        "oficial": "$oficial_id",
+        "cliente": "$cliente_id",
+    }[dim]
+
+    if date_field == "created_at":
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        match = _scope(user, {date_field: {"$gte": cutoff}})
+    else:
+        match = _scope(user, {date_field: {"$gte": start_iso}})
+
+    pipeline = [
+        {"$match": match},
+        {"$group": {"_id": group_field, "count": {"$sum": 1}}},
+        {"$sort": {"count": -1}},
+        {"$limit": limit},
+    ]
+    raw = [doc async for doc in db[col].aggregate(pipeline)]
+
+    # Enrich names
+    items = []
+    target_col = {"objetivo": "objetivos", "oficial": "usuarios", "cliente": "clientes"}[dim]
+    for r in raw:
+        if not r["_id"]:
+            continue
+        ref = await db[target_col].find_one({"id": r["_id"]}, {"_id": 0, "nombre": 1})
+        items.append({
+            "id": r["_id"],
+            "nombre": (ref or {}).get("nombre", "(sin nombre)"),
+            "count": r["count"],
+        })
+    return {"metric": metric, "dim": dim, "days": days, "items": items}
+
+
+@exec_router.get("/heatmap")
+async def heatmap(
+    request: Request,
+    metric: str = Query("alertas"),
+    days: int = Query(14, ge=1, le=60),
+    user: CurrentUser = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Returns 7x24 matrix (day-of-week x hour). 0=Mon..6=Sun."""
+    if metric not in VALID_METRICS:
+        raise HTTPException(status_code=400, detail="métrica inválida")
+    col, date_field = VALID_METRICS[metric]
+    db = request.app.state.db
+
+    matrix = [[0 for _ in range(24)] for _ in range(7)]
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+
+    if date_field == "created_at":
+        match = _scope(user, {date_field: {"$gte": cutoff}})
+        cursor = db[col].find(match, {"_id": 0, date_field: 1})
+        async for doc in cursor:
+            dt: datetime = doc[date_field]
+            if isinstance(dt, str):
+                try:
+                    dt = datetime.fromisoformat(dt)
+                except Exception:
+                    continue
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            matrix[dt.weekday()][dt.hour] += 1
+    else:
+        # Use created_at as the time source even though date_field is ISO date
+        match = _scope(user, {"created_at": {"$gte": cutoff}})
+        cursor = db[col].find(match, {"_id": 0, "created_at": 1})
+        async for doc in cursor:
+            dt: datetime = doc.get("created_at")
+            if not dt:
+                continue
+            if isinstance(dt, str):
+                try:
+                    dt = datetime.fromisoformat(dt)
+                except Exception:
+                    continue
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            matrix[dt.weekday()][dt.hour] += 1
+
+    days_labels = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
+    return {"metric": metric, "days": days, "days_labels": days_labels, "matrix": matrix}
+
+
+@exec_router.get("/kpi-trend")
+async def kpi_trend(
+    request: Request,
+    days: int = Query(7, ge=2, le=60),
+    user: CurrentUser = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Compares this period vs previous period for key KPIs. Returns deltas."""
+    db = request.app.state.db
+    today = datetime.now(timezone.utc).date()
+    period_start = (today - timedelta(days=days - 1)).isoformat()
+    prev_start = (today - timedelta(days=2 * days - 1)).isoformat()
+    prev_end = (today - timedelta(days=days)).isoformat()
+
+    async def cnt(col: str, field: str, lo: str, hi: str | None = None):
+        q = _scope(user, {field: {"$gte": lo, "$lte": hi}} if hi else {field: {"$gte": lo}})
+        return await db[col].count_documents(q)
+
+    async def cnt_dt(col: str, lo: datetime, hi: datetime | None = None):
+        q = _scope(user, {"created_at": {"$gte": lo, "$lte": hi}} if hi else {"created_at": {"$gte": lo}})
+        return await db[col].count_documents(q)
+
+    now = datetime.now(timezone.utc)
+    p_lo = now - timedelta(days=days)
+    p_hi = now
+    prev_lo = now - timedelta(days=2 * days)
+    prev_hi = now - timedelta(days=days)
+
+    kpis = {}
+    for label, col, field in [
+        ("bitacora", "bitacora", "fecha_operativa"),
+        ("rondines", "rondines", "fecha_operativa"),
+        ("asignaciones", "asignaciones", "fecha"),
+    ]:
+        curr = await cnt(col, field, period_start)
+        prev = await cnt(col, field, prev_start, prev_end)
+        kpis[label] = {"current": curr, "previous": prev,
+                      "delta_pct": round(((curr - prev) / prev) * 100, 1) if prev else None}
+
+    curr_a = await cnt_dt("alertas_panico", p_lo, p_hi)
+    prev_a = await cnt_dt("alertas_panico", prev_lo, prev_hi)
+    kpis["alertas"] = {"current": curr_a, "previous": prev_a,
+                       "delta_pct": round(((curr_a - prev_a) / prev_a) * 100, 1) if prev_a else None}
+    return {"days": days, "kpis": kpis}

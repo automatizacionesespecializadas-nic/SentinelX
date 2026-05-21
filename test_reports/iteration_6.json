@@ -1,0 +1,83 @@
+{
+  "iteration": 6,
+  "phase": "Fase 6 — Executive Analytics + Audit Log + Excel/PDF Exports",
+  "summary": "Ran 40 backend tests covering Audit (RBAC, filters, multi-tenant isolation, auto-write), Executive analytics (timeseries, top, heatmap, kpi-trend), Exports (xlsx/pdf for bitacora, asignaciones, audit, incidencias) and regression smoke for Fases 1-5. 39/40 passed. One critical functional gap: /api/v1/auth/field-login does NOT emit an audit_log row (missing audit() call in server.py field_login function).",
+  "success_rate": "39/40 = 97.5%",
+  "totals": {
+    "passed": 39,
+    "failed": 1,
+    "skipped": 0,
+    "total": 40
+  },
+  "backend_issues": {
+    "critical": [
+      {
+        "id": "FASE6-AUDIT-FIELD-LOGIN",
+        "title": "field-login no escribe en audit_log",
+        "endpoint": "POST /api/v1/auth/field-login",
+        "file": "/app/backend/server.py",
+        "location": "function field_login() at lines 145-187",
+        "expected": "Tras un field-login exitoso, debe insertarse en audit_log un evento {action:'login', resource:'auth', extra:{channel:'field'}, user_id:<id>, empresa_id:<id>, ip:<client_ip>, user_nombre:<nombre>}.",
+        "observed": "No se inserta ningún row en audit_log para field-login. La función admin_login (línea 132) sí llama a audit() con channel='admin', pero field_login no tiene la llamada equivalente.",
+        "evidence": "Test test_field_login_creates_audit_row falla con: 'no field-channel login event found' tras realizar POST /auth/field-login y consultar /api/v1/audit?action=login&resource=auth&days=1.",
+        "severity": "high",
+        "suggested_fix": "Antes del 'return TokenResponse(...)' en field_login (línea ~183), añadir:\n```python\nawait audit(db, type(\"U\", (), {\"user_id\": user[\"id\"], \"empresa_id\": user[\"empresa_id\"], \"role\": user[\"role\"]})(),\n            action=\"login\", resource=\"auth\",\n            user_nombre=user.get(\"nombre\"),\n            ip=request.client.host if request.client else None,\n            extra={\"channel\": \"field\"})\n```"
+      }
+    ],
+    "minor": []
+  },
+  "test_breakdown": {
+    "TestAuditRBAC": {
+      "passed": ["test_audit_requires_auth (401)", "test_audit_forbids_agente (403)", "test_audit_admin_ok (200)", "test_audit_supervisor_ok (200)", "test_audit_superadmin_ok (200)", "test_audit_item_shape", "test_audit_filter_action_login", "test_audit_filter_resource_auth", "test_audit_filter_user_id", "test_audit_summary"]
+    },
+    "TestAuditTenantIsolation": {
+      "passed": ["admin_empresa NO ve eventos de otros tenants", "super_admin VE eventos cross-tenant (multiples empresas)"]
+    },
+    "TestAuditAutoWrite": {
+      "passed": ["admin-login crea audit row con extra.channel='admin'", "CRUD clientes (create/update/toggle/delete) crea filas en audit_log con action y resource_id correctos"],
+      "failed": ["field-login NO crea audit row (channel='field' missing)"]
+    },
+    "TestExecutive": {
+      "passed": ["timeseries 14d (labels=14, values=14, sum==total)", "timeseries metric inválida → 400", "timeseries para los 7 metrics válidos (bitacora, rondines, alertas, asignaciones, produccion, mortandad, traslados)", "top con dim=objetivo/oficial/cliente (200, items con id/nombre/count)", "top con dim inválida → 422 (pattern regex)", "heatmap 7x24 matrix shape OK", "kpi-trend devuelve bitacora/rondines/asignaciones/alertas con current/previous/delta_pct (null cuando previous=0)"]
+    },
+    "TestExports": {
+      "passed": ["bitacora.xlsx → 200, content-type spreadsheetml, PK\\x03\\x04 magic", "bitacora.xlsx con agente_seguridad → 403", "bitacora.pdf → 200, application/pdf, %PDF magic", "incidencias.pdf → 200, %PDF magic", "asignaciones.xlsx?fecha=hoy → 200, PK\\x03\\x04", "audit.xlsx?days=30 → 200, PK\\x03\\x04"]
+    },
+    "TestRegression": {
+      "passed": ["POST /auth/admin-login", "GET /clientes", "GET /panico", "GET /gps/active"]
+    }
+  },
+  "action_items": [
+    "Agregar llamada a audit() en /api/v1/auth/field-login (server.py linea ~183) con extra={'channel':'field'} para cumplir el requisito de Fase 6 de instrumentar TODOS los logins."
+  ],
+  "critical_code_review_comments": [
+    "field-login skip de audit es un fallo de consistencia: la documentación del feature y los tests esperan que ambos canales (admin + field) sean auditados, pero solo admin lo está. Esto deja un hueco grave en la trazabilidad de accesos de oficiales (los agentes de seguridad) — justamente el grupo más numeroso y operativo.",
+    "Patrón positivo: audit() es best-effort (try/except, nunca bloquea). Bien.",
+    "RBAC en /audit funciona correctamente: 401 sin token, 403 para agente_seguridad, 200 para admin/supervisor/super_admin.",
+    "Multi-tenant isolation funciona impecable: admin_empresa solo ve su empresa_id, super_admin ve cross-tenant.",
+    "Exports todos producen archivos con magic bytes correctos (PK\\x03\\x04 para xlsx, %PDF para pdf) y headers Content-Type correctos.",
+    "Validación de dim en /exec/top usa regex (pattern='^(objetivo|oficial|cliente)$') que devuelve 422 — comportamiento estándar de FastAPI, no 400. El review request indica '422 (regex pattern)', coincide."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_fase6_executive.py (new — 40 tests)",
+    "/app/test_reports/iteration_6.json (this file)",
+    "/app/test_result.md (updated with testing results)"
+  ],
+  "seed_data_creation": "No new seed data created. Tests use existing seed credentials (agsprotect/admin@agsprotect.com, agsprotect/supervisor@agsprotect.com, sentinelx/hnavarro@sentinelx.com, agsprotect codigo=269 pin=12345). Tests create one temporary 'Cliente Test Fase6 <timestamp>' which is soft-deleted at the end of the audit auto-write test.",
+  "retest_needed": true,
+  "retest_scope": "Solo re-correr TestAuditAutoWrite::test_field_login_creates_audit_row después de añadir audit() en field-login.",
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Fase 6 backend está 97.5% verde. Único pendiente: agregar audit() en field-login (server.py linea ~183). Tras el fix, solo re-correr backend/tests/test_fase6_executive.py — no se necesitan cambios en frontend ni en otros endpoints. Credenciales en /app/memory/test_credentials.md. Mantener uso de 'http://localhost:8001' como BASE en los tests (la URL preview también funciona pero localhost es más rápido).",
+  "rca_of_issue": {
+    "issue": "field-login no escribe audit_log",
+    "root_cause": "Cuando se implementó audit en server.py, solo se agregó la llamada audit() en admin_login (línea 132) pero se olvidó replicarla en field_login. Ambas funciones de login deberían tener la misma instrumentación. Es un error de omisión, no de diseño — la función audit() funciona correctamente como demuestra que admin-login y todo el CRUD de clientes (create/update/delete/toggle) sí escriben filas correctamente.",
+    "why_not_caught_earlier": "El smoke manual previo probablemente solo verificó admin-login. Los tests automatizados de Fase 6 son los primeros que cubren ambos canales explícitamente.",
+    "fix_complexity": "trivial — 6 líneas de código (copia exacta del bloque de admin_login)",
+    "blast_radius_if_not_fixed": "Brecha en trazabilidad: los logins de agentes de campo (el caso de uso más frecuente) quedan sin auditar. Compliance/forensics imposible para esa cohorte. Reportes de auditoría (xlsx) y dashboards ejecutivos quedarán sub-contando eventos."
+  },
+  "test_credentials": {
+    "verified_file": "/app/memory/test_credentials.md",
+    "all_credentials_working": true,
+    "used": ["agsprotect/admin@agsprotect.com/Admin123 (admin_empresa)", "agsprotect/supervisor@agsprotect.com/Super123 (supervisor)", "sentinelx/hnavarro@sentinelx.com/Admin123 (super_admin)", "agsprotect codigo=269 pin=12345 (agente_seguridad)"]
+  }
+}

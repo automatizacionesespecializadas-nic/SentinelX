@@ -99,7 +99,6 @@ export default function TenantAccess() {
               autoCorrect={false}
               testID="tenant-domain-input"
             />
-            <Text style={styles.suffix}>.sentinelx.app</Text>
           </View>
           {error ? (
             <Text style={styles.error} testID="tenant-error">

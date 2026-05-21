@@ -28,6 +28,7 @@ from auth import (  # noqa: E402
     CurrentUser,
 )
 from seed import ensure_seed  # noqa: E402
+from audit import audit, audit_anonymous  # noqa: E402
 
 
 # ---------------- App setup ----------------
@@ -128,6 +129,11 @@ async def admin_login(payload: AdminLoginRequest, request: Request):
         raise HTTPException(status_code=403, detail="Use el acceso móvil para oficiales")
 
     token = create_access_token(user["id"], user["empresa_id"], user["role"])
+    await audit(db, type("U", (), {"user_id": user["id"], "empresa_id": user["empresa_id"], "role": user["role"]})(),
+                action="login", resource="auth",
+                user_nombre=user.get("nombre"),
+                ip=request.client.host if request.client else None,
+                extra={"channel": "admin"})
     return TokenResponse(
         access_token=token,
         user=_user_public(user),
@@ -215,6 +221,15 @@ app.include_router(rt_router)
 
 from stats_routes import stats_router  # noqa: E402
 app.include_router(stats_router)
+
+from audit import audit_router  # noqa: E402
+app.include_router(audit_router)
+
+from executive_routes import exec_router  # noqa: E402
+app.include_router(exec_router)
+
+from exports_routes import exports_router  # noqa: E402
+app.include_router(exports_router)
 
 app.add_middleware(
     CORSMiddleware,

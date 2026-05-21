@@ -128,6 +128,58 @@ export const api = {
     request<{ ok: boolean }>("PATCH", `/panico/${id}/cerrar`, undefined, true),
   pushRegister: (expo_token: string, platform: string) =>
     request<{ ok: boolean }>("POST", "/push/register", { expo_token, platform }, true),
+
+  // FASE 6 — Executive analytics
+  execTimeseries: (metric: string, days = 14) =>
+    request<{ metric: string; days: number; labels: string[]; values: number[]; total: number }>(
+      "GET",
+      `/exec/timeseries?metric=${metric}&days=${days}`,
+      undefined,
+      true,
+    ),
+  execTop: (metric: string, dim: "objetivo" | "oficial" | "cliente", days = 30, limit = 5) =>
+    request<{ metric: string; dim: string; days: number; items: { id: string; nombre: string; count: number }[] }>(
+      "GET",
+      `/exec/top?metric=${metric}&dim=${dim}&days=${days}&limit=${limit}`,
+      undefined,
+      true,
+    ),
+  execHeatmap: (metric: string, days = 14) =>
+    request<{ metric: string; days: number; days_labels: string[]; matrix: number[][] }>(
+      "GET",
+      `/exec/heatmap?metric=${metric}&days=${days}`,
+      undefined,
+      true,
+    ),
+  execKpiTrend: (days = 7) =>
+    request<{ days: number; kpis: Record<string, { current: number; previous: number; delta_pct: number | null }> }>(
+      "GET",
+      `/exec/kpi-trend?days=${days}`,
+      undefined,
+      true,
+    ),
+
+  // FASE 6 — Audit
+  audit: (params: { days?: number; action?: string; resource?: string; user_id?: string; limit?: number } = {}) => {
+    const qs = Object.entries(params)
+      .filter(([, v]) => v !== undefined && v !== "")
+      .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`)
+      .join("&");
+    return request<{ count: number; items: any[] }>("GET", `/audit${qs ? "?" + qs : ""}`, undefined, true);
+  },
+  auditSummary: (days = 7) =>
+    request<{ total: number; days: number; breakdown: { action: string; resource: string; count: number }[] }>(
+      "GET",
+      `/audit/summary?days=${days}`,
+      undefined,
+      true,
+    ),
+
+  // FASE 6 — Exports (returns URL with token for window.open)
+  exportUrl: async (path: string): Promise<string> => {
+    const token = await storage.secureGet<string>(TOKEN_KEY, "");
+    return `${BASE_URL}${API_PREFIX}${path}${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
+  },
 };
 
 // ---------------- Types ----------------

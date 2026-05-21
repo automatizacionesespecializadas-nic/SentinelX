@@ -43,6 +43,9 @@ import {
   Crosshair,
   Package,
   Truck,
+  BarChart3,
+  ScrollText,
+  FileDown,
 } from "lucide-react-native";
 import { useAuth } from "@/src/context/AuthContext";
 import { colors, spacing, typography, radius, media } from "@/src/theme";
@@ -52,6 +55,7 @@ import CrudPanel from "@/src/components/CrudPanel";
 import { RESOURCES } from "@/src/resources";
 import GuardScreen from "@/src/components/GuardScreen";
 import { GpsMapPanel, PanicAlertsPanel } from "@/src/components/RealtimePanels";
+import { ExecutivePanel, AuditPanel, ReportsPanel } from "@/src/components/ExecutivePanels";
 
 const isWeb = Platform.OS === "web";
 
@@ -124,6 +128,9 @@ const ADMIN_TABS = [
   { key: "traslados", label: "Traslados", icon: Truck },
   { key: "gps-map", label: "Mapa GPS", icon: MapPin },
   { key: "panico", label: "Pánico", icon: Siren },
+  { key: "ejecutivo", label: "Ejecutivo", icon: BarChart3 },
+  { key: "auditoria", label: "Auditoría", icon: ScrollText },
+  { key: "reportes", label: "Reportes", icon: FileDown },
 ];
 
 function AdminTabsView({ role }: { role: string }) {
@@ -174,8 +181,16 @@ function AdminTabsView({ role }: { role: string }) {
           <GpsMapPanel />
         ) : tab === "panico" ? (
           <PanicAlertsPanel />
-        ) : (
+        ) : tab === "ejecutivo" ? (
+          <ExecutivePanel />
+        ) : tab === "auditoria" ? (
+          <AuditPanel />
+        ) : tab === "reportes" ? (
+          <ReportsPanel />
+        ) : RESOURCES[tab] ? (
           <CrudPanel resource={RESOURCES[tab]} />
+        ) : (
+          <View />
         )}
       </View>
     </View>

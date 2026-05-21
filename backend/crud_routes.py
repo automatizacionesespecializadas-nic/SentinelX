@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, Query
 
 from auth import CurrentUser, get_current_user, require_roles
+from audit import audit
 from models import (
     Cargo,
     Vendedor,
@@ -61,6 +62,7 @@ async def _create(db, col: str, model_cls, payload: dict, user: CurrentUser) -> 
     payload["empresa_id"] = user.empresa_id
     obj = model_cls(**payload).model_dump()
     await db[col].insert_one(obj)
+    await audit(db, user, action="create", resource=col, resource_id=obj.get("id"), after={k: obj.get(k) for k in ("nombre", "habilitado") if k in obj})
     return _strip(obj)
 
 
@@ -69,13 +71,18 @@ async def _update(db, col: str, item_id: str, payload: dict, user: CurrentUser) 
     payload.pop("empresa_id", None)
     payload.pop("created_at", None)
     payload.pop("deleted_at", None)
+    before = await db[col].find_one(_tenant_query(user, {"id": item_id}), {"_id": 0})
     result = await db[col].update_one(
         _tenant_query(user, {"id": item_id}),
         {"$set": payload},
     )
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="No encontrado")
-    return await _get(db, col, item_id, user)
+    after = await _get(db, col, item_id, user)
+    await audit(db, user, action="update", resource=col, resource_id=item_id,
+                before={k: (before or {}).get(k) for k in payload.keys()},
+                after={k: after.get(k) for k in payload.keys()})
+    return after
 
 
 async def _delete(db, col: str, item_id: str, user: CurrentUser) -> dict:
@@ -85,6 +92,7 @@ async def _delete(db, col: str, item_id: str, user: CurrentUser) -> dict:
     )
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="No encontrado")
+    await audit(db, user, action="delete", resource=col, resource_id=item_id)
     return {"ok": True}
 
 
@@ -95,6 +103,8 @@ async def _toggle(db, col: str, item_id: str, user: CurrentUser) -> dict:
         _tenant_query(user, {"id": item_id}),
         {"$set": {"habilitado": new_val}},
     )
+    await audit(db, user, action="toggle", resource=col, resource_id=item_id,
+                before={"habilitado": doc.get("habilitado")}, after={"habilitado": new_val})
     return await _get(db, col, item_id, user)
 
 
