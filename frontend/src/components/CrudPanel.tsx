@@ -104,6 +104,18 @@ export default function CrudPanel({ resource }: Props) {
 
   const listFields = resource.fields.filter((f) => !f.formOnly);
 
+  // Column width logic: booleans are narrow/centered, refs/selects get a bit more,
+  // text columns flex. Actions column is fixed.
+  const colStyle = (f: FieldDef) => {
+    if (f.type === "boolean") return { width: 110, alignItems: "center" as const };
+    if (f.type === "select") return { width: 140 };
+    if (f.type === "ref") return { width: 180 };
+    // text default: long names need more space
+    if (f.key === "nombre" || f.key === "descripcion") return { width: 200 };
+    return { width: 150 };
+  };
+  const ACTIONS_WIDTH = 140;
+
   const renderCell = (item: any, field: FieldDef): string => {
     const v = item[field.key];
     if (v === null || v === undefined || v === "") return "—";
@@ -145,26 +157,47 @@ export default function CrudPanel({ resource }: Props) {
       ) : items.length === 0 ? (
         <Text style={styles.empty}>Sin registros. Cree el primero con &quot;Nuevo&quot;.</Text>
       ) : (
-        <ScrollView horizontal style={{ flex: 1 }}>
+        <ScrollView style={{ flex: 1 }} horizontal showsHorizontalScrollIndicator>
           <View>
             {/* header */}
             <View style={[styles.row, styles.headerRow]}>
               {listFields.map((f) => (
-                <Text key={f.key} style={[styles.cell, styles.headerCell]}>
-                  {f.label}
-                </Text>
+                <View key={f.key} style={[styles.cellWrap, colStyle(f)]}>
+                  <Text style={styles.headerCell} numberOfLines={1}>
+                    {f.label}
+                  </Text>
+                </View>
               ))}
-              <Text style={[styles.cell, styles.headerCell, { minWidth: 140 }]}>Acciones</Text>
+              <View style={[styles.cellWrap, { width: ACTIONS_WIDTH, alignItems: "flex-end" }]}>
+                <Text style={styles.headerCell}>Acciones</Text>
+              </View>
             </View>
             <ScrollView>
-              {items.map((item) => (
-                <View key={item.id} style={styles.row}>
+              {items.map((item, idx) => (
+                <View key={item.id} style={[styles.row, idx % 2 === 1 && styles.rowAlt]}>
                   {listFields.map((f) => (
-                    <Text key={f.key} style={styles.cell} numberOfLines={1}>
-                      {renderCell(item, f)}
-                    </Text>
+                    <View key={f.key} style={[styles.cellWrap, colStyle(f)]}>
+                      <Text
+                        style={[
+                          styles.cell,
+                          f.type === "boolean" && styles.cellBool,
+                          (f.key === "habilitado" && item.habilitado === false) ||
+                          (f.key === "is_active" && item.is_active === false)
+                            ? styles.cellDim
+                            : null,
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {renderCell(item, f)}
+                      </Text>
+                    </View>
                   ))}
-                  <View style={[styles.cell, { minWidth: 140, flexDirection: "row", gap: spacing.xs }]}>
+                  <View
+                    style={[
+                      styles.cellWrap,
+                      { width: ACTIONS_WIDTH, flexDirection: "row", justifyContent: "flex-end", gap: spacing.xs },
+                    ]}
+                  >
                     <TouchableOpacity
                       onPress={() => {
                         setEditing(item);
@@ -377,9 +410,13 @@ const styles = StyleSheet.create({
   error: { color: colors.tactical.panic, padding: spacing.sm },
   empty: { color: colors.text.muted, textAlign: "center", marginTop: spacing.xl },
   headerRow: { backgroundColor: colors.bg.charcoal, borderBottomWidth: 1, borderBottomColor: colors.surface.border },
-  headerCell: { fontWeight: "700", color: colors.text.secondary, fontSize: 11, letterSpacing: 1 },
-  row: { flexDirection: "row", borderBottomWidth: 1, borderBottomColor: colors.surface.border, paddingVertical: spacing.sm },
-  cell: { color: colors.text.primary, paddingHorizontal: spacing.sm, minWidth: 130, fontSize: 13 },
+  headerCell: { fontWeight: "700", color: colors.text.secondary, fontSize: 11, letterSpacing: 1, textTransform: "uppercase" },
+  row: { flexDirection: "row", borderBottomWidth: 1, borderBottomColor: colors.surface.border, paddingVertical: spacing.sm, alignItems: "center" },
+  rowAlt: { backgroundColor: "rgba(255,255,255,0.015)" },
+  cellWrap: { paddingHorizontal: spacing.md, justifyContent: "center" },
+  cell: { color: colors.text.primary, fontSize: 13 },
+  cellBool: { textAlign: "center", fontSize: 16, fontWeight: "700" },
+  cellDim: { color: colors.text.muted },
   actionBtn: { padding: spacing.xs },
   modalOverlay: {
     flex: 1,
