@@ -62,7 +62,7 @@ export default function TenantAccess() {
         style={{ flex: 1 }}
       >
         <View style={styles.header}>
-          <Image source={{ uri: media.logo }} style={{ width: 140, height: 140 }} resizeMode="contain" />
+          <Image source={{ uri: media.logo }} style={{ width: 190, height: 190 }} resizeMode="contain" />
         </View>
 
         <View style={styles.body}>
@@ -136,7 +136,7 @@ const styles = StyleSheet.create({
   header: { alignItems: "center", paddingTop: spacing.xl, gap: spacing.sm },
   brand: { ...typography.h2, color: colors.text.primary, letterSpacing: 4 },
   body: { flex: 1, padding: spacing.lg, justifyContent: "center", maxWidth: 480, width: "100%", alignSelf: "center" },
-  title: { fontSize: 22, fontWeight: "700", color: colors.text.primary, marginBottom: spacing.xl, letterSpacing: -0.2 },
+  title: { fontSize: 18, fontWeight: "700", color: colors.text.primary, marginBottom: spacing.xl, letterSpacing: 0.2, textAlign: "center" },
   qrButton: {
     flexDirection: "row",
     alignItems: "center",
