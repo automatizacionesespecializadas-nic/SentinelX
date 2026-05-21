@@ -62,7 +62,7 @@ export default function TenantAccess() {
         style={{ flex: 1 }}
       >
         <View style={styles.header}>
-          <Image source={{ uri: media.logo }} style={{ width: 80, height: 80 }} resizeMode="contain" />
+          <Image source={{ uri: media.logo }} style={{ width: 140, height: 140 }} resizeMode="contain" />
         </View>
 
         <View style={styles.body}>
