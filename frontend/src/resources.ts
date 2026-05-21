@@ -203,4 +203,29 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "habilitado", label: "Habilitado", type: "boolean" },
     ],
   },
+  empresas: {
+    name: "empresas",
+    label: "Empresas",
+    fields: [
+      { key: "nombre", label: "Nombre", type: "text", required: true, placeholder: "Mi Empresa S.A." },
+      { key: "dominio_empresa", label: "Dominio", type: "text", required: true, placeholder: "miempresa" },
+      { key: "email", label: "Email", type: "text", placeholder: "admin@miempresa.com" },
+      { key: "telefono", label: "Teléfono", type: "text" },
+      { key: "direccion", label: "Dirección", type: "text", formOnly: true },
+      { key: "color_primario", label: "Color primario", type: "text", placeholder: "#00E5FF", formOnly: true },
+      { key: "logo_url", label: "Logo URL", type: "text", placeholder: "https://...", formOnly: true },
+      { key: "hora_inicio_turno", label: "Hora inicio turno", type: "text", placeholder: "06:00", formOnly: true },
+      { key: "hora_fin_turno", label: "Hora fin turno", type: "text", placeholder: "06:00", formOnly: true },
+      { key: "usuarios_count", label: "Usuarios", type: "text", listOnly: true },
+      {
+        key: "estado",
+        label: "Estado",
+        type: "select",
+        options: [
+          { label: "Activo", value: "activo" },
+          { label: "Suspendido", value: "suspendido" },
+        ],
+      },
+    ],
+  },
 };

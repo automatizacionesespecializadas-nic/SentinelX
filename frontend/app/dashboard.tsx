@@ -113,19 +113,22 @@ export default function Dashboard() {
 }
 
 // ---------------- Admin tabs (Web + Mobile) ----------------
-const ADMIN_TABS = [
+type TabDef = { key: string; label: string; icon: any; roles?: string[] };
+
+const ADMIN_TABS: TabDef[] = [
   { key: "overview", label: "Dashboard", icon: LayoutGrid },
-  { key: "clientes", label: "Clientes", icon: Building2 },
-  { key: "objetivos", label: "Objetivos", icon: MapPin },
-  { key: "empleados", label: "Empleados", icon: UserCircle2 },
-  { key: "cargos", label: "Cargos", icon: Briefcase },
-  { key: "vendedores", label: "Vendedores", icon: Users },
-  { key: "tipos-incidencia", label: "Tipos Incidencia", icon: Tag },
-  { key: "turnos", label: "Turnos", icon: Calendar },
-  { key: "asignaciones", label: "Asignaciones", icon: ListTodo },
-  { key: "armas", label: "Armas", icon: Crosshair },
-  { key: "nylon", label: "Nylon", icon: Package },
-  { key: "traslados", label: "Traslados", icon: Truck },
+  { key: "empresas", label: "Empresas", icon: Building2, roles: ["super_admin"] },
+  { key: "clientes", label: "Clientes", icon: Building2, roles: ["super_admin", "admin_empresa"] },
+  { key: "objetivos", label: "Objetivos", icon: MapPin, roles: ["super_admin", "admin_empresa"] },
+  { key: "empleados", label: "Empleados", icon: UserCircle2, roles: ["super_admin", "admin_empresa"] },
+  { key: "cargos", label: "Cargos", icon: Briefcase, roles: ["super_admin", "admin_empresa"] },
+  { key: "vendedores", label: "Vendedores", icon: Users, roles: ["super_admin", "admin_empresa"] },
+  { key: "tipos-incidencia", label: "Tipos Incidencia", icon: Tag, roles: ["super_admin", "admin_empresa"] },
+  { key: "turnos", label: "Turnos", icon: Calendar, roles: ["super_admin", "admin_empresa"] },
+  { key: "asignaciones", label: "Asignaciones", icon: ListTodo, roles: ["super_admin", "admin_empresa", "supervisor"] },
+  { key: "armas", label: "Armas", icon: Crosshair, roles: ["super_admin", "admin_empresa"] },
+  { key: "nylon", label: "Nylon", icon: Package, roles: ["super_admin", "admin_empresa"] },
+  { key: "traslados", label: "Traslados", icon: Truck, roles: ["super_admin", "admin_empresa", "supervisor"] },
   { key: "gps-map", label: "Mapa GPS", icon: MapPin },
   { key: "panico", label: "Pánico", icon: Siren },
   { key: "ejecutivo", label: "Ejecutivo", icon: BarChart3 },
@@ -134,6 +137,7 @@ const ADMIN_TABS = [
 ];
 
 function AdminTabsView({ role }: { role: string }) {
+  const visibleTabs = ADMIN_TABS.filter((t) => !t.roles || t.roles.includes(role));
   const [tab, setTab] = useState("overview");
   const [stats, setStats] = useState<Record<string, number>>({});
   useEffect(() => {
@@ -154,7 +158,7 @@ function AdminTabsView({ role }: { role: string }) {
         style={styles.tabsBar}
         contentContainerStyle={styles.tabsContent}
       >
-        {ADMIN_TABS.map((t) => {
+        {visibleTabs.map((t) => {
           const Icon = t.icon;
           const active = tab === t.key;
           return (
@@ -200,11 +204,12 @@ function AdminTabsView({ role }: { role: string }) {
 // ---------------- Header ----------------
 function Header({ empresa, user, onLogout }: any) {
   const tenantColor = empresa.color_primario || colors.tactical.telemetry;
+  const logoUri = empresa.logo_url || media.logo;
   return (
     <View style={[styles.header, { borderBottomColor: colors.surface.border }]}>
       <View style={styles.headerLeft}>
         <View style={[styles.tenantBadge, { backgroundColor: tenantColor + "20", borderColor: tenantColor }]}>
-          <Image source={{ uri: media.logo }} style={{ width: 32, height: 32, borderRadius: 6 }} resizeMode="contain" />
+          <Image source={{ uri: logoUri }} style={{ width: 32, height: 32, borderRadius: 6 }} resizeMode="contain" />
         </View>
         <View>
           <Text style={styles.headerTenant} numberOfLines={1}>

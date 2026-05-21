@@ -15,10 +15,13 @@ import {
   KeyboardAvoidingView,
   Platform,
   Alert,
+  Modal,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
-import { QrCode, ChevronRight } from "lucide-react-native";
+import { QrCode, ChevronRight, X } from "lucide-react-native";
+import { CameraView, useCameraPermissions } from "expo-camera";
+import * as Linking from "expo-linking";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 import { colors, spacing, typography, radius, media } from "@/src/theme";
@@ -29,13 +32,10 @@ export default function TenantAccess() {
   const [domain, setDomain] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [scanning, setScanning] = useState(false);
+  const [perm, requestPerm] = useCameraPermissions();
 
-  const onContinue = async () => {
-    const d = domain.trim().toLowerCase();
-    if (!d) {
-      setError("Ingrese el dominio de su empresa");
-      return;
-    }
+  const resolveAndGo = async (d: string) => {
     setLoading(true);
     setError("");
     const res = await api.resolveTenant(d);
@@ -48,11 +48,58 @@ export default function TenantAccess() {
     router.replace("/login");
   };
 
-  const onScanQR = () => {
-    Alert.alert(
-      "Escaneo QR",
-      "El escaneo QR estará disponible en la próxima actualización. Use el dominio manual.",
-    );
+  const onContinue = async () => {
+    const d = domain.trim().toLowerCase();
+    if (!d) {
+      setError("Ingrese el dominio de su empresa");
+      return;
+    }
+    await resolveAndGo(d);
+  };
+
+  const onScanQR = async () => {
+    if (Platform.OS === "web") {
+      Alert.alert(
+        "Escaneo QR",
+        "El escaneo QR está disponible en la app móvil. Use el dominio manual.",
+      );
+      return;
+    }
+    if (!perm) return;
+    if (!perm.granted) {
+      if (!perm.canAskAgain) {
+        Alert.alert(
+          "Permiso de cámara denegado",
+          "Habilítelo en los ajustes del dispositivo para escanear códigos QR.",
+          [
+            { text: "Cancelar", style: "cancel" },
+            { text: "Abrir ajustes", onPress: () => Linking.openSettings() },
+          ],
+        );
+        return;
+      }
+      const r = await requestPerm();
+      if (!r.granted) return;
+    }
+    setScanning(true);
+  };
+
+  const onScanned = ({ data }: { data: string }) => {
+    setScanning(false);
+    if (!data) return;
+    // QR payload may be a JSON like {"dominio":"agsprotect"} or just "agsprotect" or full URL
+    let d = data.trim();
+    try {
+      const parsed = JSON.parse(d);
+      if (parsed?.dominio_empresa) d = parsed.dominio_empresa;
+      else if (parsed?.dominio) d = parsed.dominio;
+    } catch {
+      // not JSON — try parsing as URL e.g. https://miempresa.sentinelx.app
+      const m = d.match(/^https?:\/\/([^./]+)\./);
+      if (m) d = m[1];
+    }
+    d = d.toLowerCase().replace(/\s/g, "");
+    resolveAndGo(d);
   };
 
   return (
@@ -126,6 +173,32 @@ export default function TenantAccess() {
 
         <Text style={styles.footer}>v1.0 · Operaciones de seguridad privada</Text>
       </KeyboardAvoidingView>
+
+      {/* QR scanner modal */}
+      <Modal visible={scanning} animationType="slide" onRequestClose={() => setScanning(false)}>
+        <View style={styles.scannerContainer}>
+          {Platform.OS !== "web" ? (
+            <CameraView
+              style={StyleSheet.absoluteFillObject}
+              facing="back"
+              barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
+              onBarcodeScanned={onScanned}
+            />
+          ) : null}
+          <View style={styles.scannerOverlay} pointerEvents="none">
+            <View style={styles.scannerFrame}>
+              <View style={[styles.scannerCorner, { top: 0, left: 0, borderTopWidth: 4, borderLeftWidth: 4 }]} />
+              <View style={[styles.scannerCorner, { top: 0, right: 0, borderTopWidth: 4, borderRightWidth: 4 }]} />
+              <View style={[styles.scannerCorner, { bottom: 0, left: 0, borderBottomWidth: 4, borderLeftWidth: 4 }]} />
+              <View style={[styles.scannerCorner, { bottom: 0, right: 0, borderBottomWidth: 4, borderRightWidth: 4 }]} />
+            </View>
+            <Text style={styles.scannerHint}>Apunte la cámara al código QR de su empresa</Text>
+          </View>
+          <TouchableOpacity style={styles.scannerClose} onPress={() => setScanning(false)} testID="qr-close">
+            <X size={28} color={colors.text.primary} />
+          </TouchableOpacity>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -179,4 +252,11 @@ const styles = StyleSheet.create({
   continueBtnDisabled: { opacity: 0.4 },
   continueText: { color: colors.bg.obsidian, fontSize: 16, fontWeight: "700", letterSpacing: 0.5 },
   footer: { color: colors.text.muted, fontSize: 11, textAlign: "center", paddingBottom: spacing.md, letterSpacing: 1 },
+  // ---- QR Scanner ----
+  scannerContainer: { flex: 1, backgroundColor: "#000" },
+  scannerOverlay: { ...StyleSheet.absoluteFillObject, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(0,0,0,0.35)" },
+  scannerFrame: { width: 260, height: 260, position: "relative" },
+  scannerCorner: { position: "absolute", width: 38, height: 38, borderColor: colors.tactical.telemetry },
+  scannerHint: { color: colors.text.primary, fontSize: 14, fontWeight: "600", marginTop: spacing.xl, paddingHorizontal: spacing.lg, textAlign: "center" },
+  scannerClose: { position: "absolute", top: 50, right: 20, width: 44, height: 44, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(0,0,0,0.6)", borderRadius: 22 },
 });
