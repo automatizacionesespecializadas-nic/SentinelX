@@ -20,7 +20,11 @@ Multi-tenant SaaS platform for private security operations. Universal codebase (
 ## Phases (Confirmed by user)
 - **Fase 1 ✓** — Foundations: backend + JWT auth + tenant resolution + login differentiated + role-based dashboard placeholders + branding.
 - **Fase 2 ✓** — CRUDs: clients, objectives, employees, cargos, vendedores, tipos-incidencia, turnos, asignaciones (1 active/day rule), fecha_operativa rule.
-- **Fase 3** — Guard operations: logbook (voice→Whisper), QR rounds, production/mortality (conditional), evidence photos, offline.
+- **Fase 3 ✓** — Guard operations: bitácora (text + voice→Whisper), QR rounds, producción/mortandad (conditional by objetivo flags), photo evidence (base64), offline queue (NetInfo + exponential retry).
+- **Fase 4** — Weapons inventory + nylon control + valuables transport + chain of custody + digital signature.
+- **Fase 5** — Real-time GPS (background) + panic button + push notifications + admin web map.
+- **Fase 6** — Executive dashboard + audit log + RBAC granular + exports (Excel/PDF).
+- **Fase 7** — EAS Build for APK/AAB/IPA.
 - **Fase 4** — Weapons inventory + nylon control + valuables transport + chain of custody + digital signature.
 - **Fase 5** — Real-time GPS (background) + panic button + push notifications + admin web map.
 - **Fase 6** — Executive dashboard + audit log + RBAC granular + exports (Excel/PDF).
