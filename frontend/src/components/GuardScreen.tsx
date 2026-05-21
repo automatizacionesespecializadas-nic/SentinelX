@@ -235,11 +235,11 @@ function NetStatusBar({ pending, online }: { pending: number; online: boolean })
 
 // ============== Home Tab ==============
 function HomeTab({ turno, gpsActive, onToggleGps }: { turno: Turno | null; gpsActive: boolean; onToggleGps: () => void }) {
-  const [holding, setHolding] = useState(false);
-  const [progress, setProgress] = useState(0);
-  const holdTimer = useRef<any>(null);
+  const [confirmPanic, setConfirmPanic] = useState(false);
+  const [sendingPanic, setSendingPanic] = useState(false);
 
   const triggerPanic = async () => {
+    setSendingPanic(true);
     try {
       let lat: number | undefined; let lng: number | undefined;
       if (Platform.OS !== "web") {
@@ -249,6 +249,7 @@ function HomeTab({ turno, gpsActive, onToggleGps }: { turno: Turno | null; gpsAc
         } catch {}
       }
       const res = await api.panico(lat, lng);
+      setConfirmPanic(false);
       if (res.ok) {
         Alert.alert("ALERTA ENVIADA", "Su supervisor ha sido notificado. Mantenga la calma.");
       } else if (!offlineQueue.isOnline()) {
@@ -259,28 +260,9 @@ function HomeTab({ turno, gpsActive, onToggleGps }: { turno: Turno | null; gpsAc
       }
     } catch (e: any) {
       Alert.alert("Error", e?.message || "No se pudo enviar la alerta");
+    } finally {
+      setSendingPanic(false);
     }
-  };
-
-  const startHold = () => {
-    setHolding(true);
-    setProgress(0);
-    const start = Date.now();
-    holdTimer.current = setInterval(() => {
-      const p = Math.min(100, (Date.now() - start) / 30);
-      setProgress(p);
-      if (p >= 100) {
-        clearInterval(holdTimer.current);
-        setHolding(false);
-        setProgress(0);
-        triggerPanic();
-      }
-    }, 50);
-  };
-  const cancelHold = () => {
-    if (holdTimer.current) clearInterval(holdTimer.current);
-    setHolding(false);
-    setProgress(0);
   };
 
   if (!turno?.asignacion) {
@@ -321,25 +303,55 @@ function HomeTab({ turno, gpsActive, onToggleGps }: { turno: Turno | null; gpsAc
         </View>
       </TouchableOpacity>
 
-      {/* Panic button — long press 3s */}
+      {/* Panic button — single tap → confirmation modal */}
       <TouchableOpacity
-        style={[styles.panicBtn, holding && { backgroundColor: "#9b0a00" }]}
-        onPressIn={startHold}
-        onPressOut={cancelHold}
-        activeOpacity={0.9}
+        style={styles.panicBtn}
+        onPress={() => setConfirmPanic(true)}
+        activeOpacity={0.85}
         testID="panic-button"
       >
         <Siren size={42} color={colors.text.primary} strokeWidth={2.4} />
         <Text style={styles.panicText}>PÁNICO</Text>
-        <Text style={styles.panicSubtext}>
-          {holding ? `Mantenga… ${Math.round(progress)}%` : "Mantenga presionado 3 segundos"}
-        </Text>
-        {holding ? (
-          <View style={styles.progressBar}>
-            <View style={[styles.progressFill, { width: `${progress}%` }]} />
-          </View>
-        ) : null}
+        <Text style={styles.panicSubtext}>Toque para activar alerta</Text>
       </TouchableOpacity>
+
+      {/* Confirmation Modal */}
+      <Modal visible={confirmPanic} transparent animationType="fade" onRequestClose={() => !sendingPanic && setConfirmPanic(false)}>
+        <View style={styles.confirmOverlay}>
+          <View style={styles.confirmCard}>
+            <View style={styles.confirmIconBox}>
+              <Siren size={36} color={colors.tactical.panic} strokeWidth={2.4} />
+            </View>
+            <Text style={styles.confirmTitle}>¿Activar alerta de pánico?</Text>
+            <Text style={styles.confirmBody}>
+              Se enviará una alerta inmediata a su supervisor con su ubicación GPS.{"\n"}
+              Use sólo en emergencias reales.
+            </Text>
+            <View style={styles.confirmActions}>
+              <TouchableOpacity
+                style={[styles.confirmBtn, styles.confirmCancel]}
+                onPress={() => setConfirmPanic(false)}
+                disabled={sendingPanic}
+                testID="panic-cancel"
+              >
+                <Text style={styles.confirmCancelText}>NO</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.confirmBtn, styles.confirmAccept, sendingPanic && { opacity: 0.7 }]}
+                onPress={triggerPanic}
+                disabled={sendingPanic}
+                testID="panic-confirm"
+              >
+                {sendingPanic ? (
+                  <ActivityIndicator color={colors.text.primary} />
+                ) : (
+                  <Text style={styles.confirmAcceptText}>SÍ, ACTIVAR</Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </ScrollView>
   );
 }
@@ -495,7 +507,7 @@ function BitacoraForm({ onClose }: { onClose: () => void }) {
               ) : (
                 <Mic size={18} color={colors.tactical.telemetry} />
               )}
-              <Text style={styles.actionPillText}>{recording ? "Detener" : transcribing ? "Transcribiendo…" : "Grabar voz"}</Text>
+              <Text style={styles.actionPillText}>{recording ? "Escuchando…" : transcribing ? "Convirtiendo a texto…" : "Dictar (voz → texto)"}</Text>
             </TouchableOpacity>
             <TouchableOpacity style={styles.actionPill} onPress={pickPhoto} testID="bitacora-photo">
               <CameraIcon size={18} color={colors.tactical.telemetry} />
@@ -853,4 +865,79 @@ const styles = StyleSheet.create({
   gpsToggleSub: { color: colors.text.muted, fontSize: 11 },
   progressBar: { width: "80%", height: 4, backgroundColor: "rgba(255,255,255,0.2)", borderRadius: 2, marginTop: spacing.sm },
   progressFill: { height: "100%", backgroundColor: colors.text.primary, borderRadius: 2 },
+  // ---- Panic Confirmation Modal ----
+  confirmOverlay: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.75)",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: spacing.lg,
+  },
+  confirmCard: {
+    width: "100%",
+    maxWidth: 400,
+    backgroundColor: colors.surface.card,
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    borderColor: colors.tactical.panic,
+    padding: spacing.lg,
+    alignItems: "center",
+    gap: spacing.md,
+  },
+  confirmIconBox: {
+    width: 72,
+    height: 72,
+    borderRadius: 36,
+    backgroundColor: colors.tactical.panic + "20",
+    borderWidth: 2,
+    borderColor: colors.tactical.panic,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  confirmTitle: {
+    color: colors.text.primary,
+    fontSize: 20,
+    fontWeight: "800",
+    textAlign: "center",
+    letterSpacing: 0.3,
+  },
+  confirmBody: {
+    color: colors.text.secondary,
+    fontSize: 13,
+    lineHeight: 18,
+    textAlign: "center",
+  },
+  confirmActions: {
+    flexDirection: "row",
+    gap: spacing.sm,
+    width: "100%",
+    marginTop: spacing.sm,
+  },
+  confirmBtn: {
+    flex: 1,
+    minHeight: 52,
+    borderRadius: radius.md,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  confirmCancel: {
+    backgroundColor: "transparent",
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+  },
+  confirmCancelText: {
+    color: colors.text.secondary,
+    fontSize: 15,
+    fontWeight: "700",
+    letterSpacing: 1.5,
+  },
+  confirmAccept: {
+    backgroundColor: colors.tactical.panic,
+  },
+  confirmAcceptText: {
+    color: colors.text.primary,
+    fontSize: 15,
+    fontWeight: "800",
+    letterSpacing: 1.5,
+  },
 });
