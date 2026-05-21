@@ -41,6 +41,7 @@ import { Audio } from "expo-av";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import * as Device from "expo-device";
 import * as Notifications from "expo-notifications";
+import * as Location from "expo-location";
 import Constants from "expo-constants";
 import { api } from "@/src/api/client";
 import { offlineQueue } from "@/src/utils/offlineQueue";
