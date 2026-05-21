@@ -8,7 +8,7 @@
  *
  * Web blocks agente_seguridad from access (mobile-only).
  */
-import React from "react";
+import React, { useEffect } from "react";
 import {
   View,
   Text,
@@ -17,9 +17,10 @@ import {
   TouchableOpacity,
   Platform,
   Alert,
+  ActivityIndicator,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useRouter } from "expo-router";
+import { useRouter, Redirect } from "expo-router";
 import {
   ShieldCheck,
   LogOut,
@@ -41,11 +42,17 @@ const isWeb = Platform.OS === "web";
 
 export default function Dashboard() {
   const router = useRouter();
-  const { user, empresa, logout } = useAuth();
+  const { user, empresa, loading, logout } = useAuth();
 
+  if (loading) {
+    return (
+      <SafeAreaView style={[styles.container, { justifyContent: "center", alignItems: "center" }]}>
+        <ActivityIndicator color={colors.tactical.telemetry} />
+      </SafeAreaView>
+    );
+  }
   if (!user || !empresa) {
-    router.replace("/");
-    return null;
+    return <Redirect href="/" />;
   }
 
   // Web blocks agente_seguridad

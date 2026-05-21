@@ -4,7 +4,7 @@
  * - Mobile (iOS/Android): officer PIN login (codigo_empleado + PIN).
  * On mobile, an "Acceso administrativo" link allows admins to use email/password too.
  */
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   View,
   Text,
@@ -18,7 +18,7 @@ import {
   ScrollView,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useRouter } from "expo-router";
+import { useRouter, Redirect } from "expo-router";
 import { ShieldCheck, Lock, Mail, User, Delete, ArrowLeft, ChevronRight } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
@@ -28,13 +28,18 @@ const isWeb = Platform.OS === "web";
 
 export default function Login() {
   const router = useRouter();
-  const { empresa, setSession } = useAuth();
+  const { empresa, loading, setSession } = useAuth();
   const [mobileAdminMode, setMobileAdminMode] = useState(false);
 
+  if (loading) {
+    return (
+      <SafeAreaView style={[styles.container, { justifyContent: "center", alignItems: "center" }]}>
+        <ActivityIndicator color={colors.tactical.telemetry} />
+      </SafeAreaView>
+    );
+  }
   if (!empresa) {
-    // No tenant resolved → go back
-    router.replace("/tenant-access");
-    return null;
+    return <Redirect href="/tenant-access" />;
   }
 
   // Decide which UI: web shows admin; mobile shows PIN unless toggled

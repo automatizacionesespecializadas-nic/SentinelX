@@ -54,6 +54,11 @@ Multi-tenant SaaS platform for private security operations. Universal codebase (
 - Super admin bypasses tenant filter when applicable (cross-tenant operations).
 - Soft delete via `deleted_at` field — no hard deletes anywhere.
 
+### Bootstrap & Navigation Pattern (anti-doom-loop)
+- `_layout.tsx` keeps the full `<Stack>` mounted **only after** `AuthContext.loading=false`.
+- Until bootstrap completes, a single `BootSplash` renders — no route components mount, no `router.replace` is invoked, eliminating the "Attempted to navigate before mounting the Root Layout" error.
+- After hydration, each protected route uses `<Redirect href="..." />` (declarative) instead of imperative `router.replace` in render.
+
 ### Branding
 - `EmpresaPublic` returns `color_primario` + `logo_url` so frontend can theme accent dynamically.
 - AGSPROTECT demo uses `#00E5FF` (telemetry cyan).

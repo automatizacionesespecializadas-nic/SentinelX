@@ -7,25 +7,19 @@
  */
 import React, { useEffect } from "react";
 import { View, Text, StyleSheet, Image, ActivityIndicator } from "react-native";
-import { useRouter } from "expo-router";
+import { useRouter, Redirect } from "expo-router";
 import { ShieldCheck } from "lucide-react-native";
 import { useAuth } from "@/src/context/AuthContext";
 import { colors, spacing, typography, media } from "@/src/theme";
 
 export default function Index() {
-  const router = useRouter();
   const { user, empresa, loading } = useAuth();
 
-  useEffect(() => {
-    if (loading) return;
-    if (user) {
-      router.replace("/dashboard");
-    } else if (empresa) {
-      router.replace("/login");
-    } else {
-      router.replace("/tenant-access");
-    }
-  }, [loading, user, empresa, router]);
+  if (!loading) {
+    if (user) return <Redirect href="/dashboard" />;
+    if (empresa) return <Redirect href="/login" />;
+    return <Redirect href="/tenant-access" />;
+  }
 
   return (
     <View style={styles.container} testID="splash-screen">
