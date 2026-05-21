@@ -76,6 +76,7 @@ export const api = {
       undefined,
       true,
     ),
+  dashboardStats: () => request<Record<string, number>>("GET", "/dashboard/stats", undefined, true),
 
   // FASE 3 — Guard operations
   turnoActual: () =>

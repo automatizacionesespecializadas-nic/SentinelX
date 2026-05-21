@@ -45,7 +45,9 @@ import {
   Truck,
 } from "lucide-react-native";
 import { useAuth } from "@/src/context/AuthContext";
-import { colors, spacing, typography, radius } from "@/src/theme";
+import { colors, spacing, typography, radius, media } from "@/src/theme";
+import { api } from "@/src/api/client";
+import { Image } from "react-native";
 import CrudPanel from "@/src/components/CrudPanel";
 import { RESOURCES } from "@/src/resources";
 import GuardScreen from "@/src/components/GuardScreen";
@@ -126,6 +128,17 @@ const ADMIN_TABS = [
 
 function AdminTabsView({ role }: { role: string }) {
   const [tab, setTab] = useState("overview");
+  const [stats, setStats] = useState<Record<string, number>>({});
+  useEffect(() => {
+    let active = true;
+    const load = async () => {
+      const r = await api.dashboardStats();
+      if (active && r.ok) setStats(r.data);
+    };
+    load();
+    const id = setInterval(load, 30_000);
+    return () => { active = false; clearInterval(id); };
+  }, []);
   return (
     <View style={{ flex: 1 }}>
       <ScrollView
@@ -153,9 +166,9 @@ function AdminTabsView({ role }: { role: string }) {
       <View style={{ flex: 1 }}>
         {tab === "overview" ? (
           <ScrollView contentContainerStyle={styles.content}>
-            {role === "super_admin" && <SuperAdminPanel />}
-            {role === "admin_empresa" && <AdminPanel />}
-            {role === "supervisor" && <SupervisorPanel />}
+            {role === "super_admin" && <SuperAdminPanel stats={stats} />}
+            {role === "admin_empresa" && <AdminPanel stats={stats} />}
+            {role === "supervisor" && <SupervisorPanel stats={stats} />}
           </ScrollView>
         ) : tab === "gps-map" ? (
           <GpsMapPanel />
@@ -176,7 +189,7 @@ function Header({ empresa, user, onLogout }: any) {
     <View style={[styles.header, { borderBottomColor: colors.surface.border }]}>
       <View style={styles.headerLeft}>
         <View style={[styles.tenantBadge, { backgroundColor: tenantColor + "20", borderColor: tenantColor }]}>
-          <ShieldCheck size={20} color={tenantColor} strokeWidth={2} />
+          <Image source={{ uri: media.logo }} style={{ width: 32, height: 32, borderRadius: 6 }} resizeMode="contain" />
         </View>
         <View>
           <Text style={styles.headerTenant} numberOfLines={1}>
@@ -204,59 +217,54 @@ function roleLabel(r: string) {
 }
 
 // ---------------- Panels ----------------
-function SuperAdminPanel() {
+function SuperAdminPanel({ stats }: { stats: Record<string, number> }) {
+  const v = (k: string) => (stats[k] != null ? String(stats[k]) : "—");
   return (
     <>
       <SectionTitle title="Control Global SaaS" subtitle="Métricas y administración multi-tenant" />
       <View style={styles.grid}>
-        <StatCard icon={Building2} label="Empresas activas" value="—" color={colors.tactical.telemetry} testID="stat-empresas" />
-        <StatCard icon={Users} label="Usuarios totales" value="—" color={colors.tactical.safe} testID="stat-usuarios" />
-        <StatCard icon={Activity} label="GPS activos" value="—" color={colors.tactical.warning} testID="stat-gps" />
-        <StatCard icon={AlertTriangle} label="Alertas hoy" value="—" color={colors.tactical.panic} testID="stat-alertas" />
+        <StatCard icon={Building2} label="Empresas activas" value={v("empresas_activas")} color={colors.tactical.telemetry} testID="stat-empresas" />
+        <StatCard icon={Users} label="Usuarios totales" value={v("usuarios_totales")} color={colors.tactical.safe} testID="stat-usuarios" />
+        <StatCard icon={Activity} label="GPS activos" value={v("gps_activos")} color={colors.tactical.warning} testID="stat-gps" />
+        <StatCard icon={AlertTriangle} label="Alertas activas" value={v("alertas_activas")} color={colors.tactical.panic} testID="stat-alertas" />
       </View>
-      <ComingSoon title="Próximamente (Fase 2-3)" items={["CRUD de empresas", "Gestión de planes SaaS", "Métricas globales", "Auditoría cross-tenant"]} />
+      <ComingSoon title="Próximamente (Fase 6)" items={["Auditoría global cross-tenant", "Facturación SaaS", "Gestión de planes y suscripciones"]} />
     </>
   );
 }
 
-function AdminPanel() {
+function AdminPanel({ stats }: { stats: Record<string, number> }) {
+  const v = (k: string) => (stats[k] != null ? String(stats[k]) : "—");
   return (
     <>
       <SectionTitle title="Panel Administrativo" subtitle="Operaciones de su empresa" />
       <View style={styles.grid}>
-        <StatCard icon={Users} label="Oficiales activos" value="—" color={colors.tactical.safe} testID="stat-oficiales" />
-        <StatCard icon={MapPin} label="GPS conectados" value="—" color={colors.tactical.telemetry} testID="stat-gps" />
-        <StatCard icon={ClipboardList} label="Rondines hoy" value="—" color={colors.tactical.warning} testID="stat-rondines" />
-        <StatCard icon={AlertTriangle} label="Incidencias" value="—" color={colors.tactical.panic} testID="stat-incidencias" />
+        <StatCard icon={Users} label="Oficiales activos" value={v("oficiales_activos")} color={colors.tactical.safe} testID="stat-oficiales" />
+        <StatCard icon={MapPin} label="GPS conectados" value={v("gps_activos")} color={colors.tactical.telemetry} testID="stat-gps" />
+        <StatCard icon={ClipboardList} label="Rondines hoy" value={v("rondines_hoy")} color={colors.tactical.warning} testID="stat-rondines" />
+        <StatCard icon={AlertTriangle} label="Alertas activas" value={v("alertas_activas")} color={colors.tactical.panic} testID="stat-incidencias" />
+        <StatCard icon={Building2} label="Clientes" value={v("clientes")} color={colors.tactical.telemetry} testID="stat-clientes" />
+        <StatCard icon={MapPin} label="Objetivos" value={v("objetivos")} color={colors.tactical.safe} testID="stat-objetivos" />
+        <StatCard icon={Crosshair} label="Armas asignadas" value={v("armas_asignadas")} color={colors.tactical.warning} testID="stat-armas" />
+        <StatCard icon={Truck} label="Traslados activos" value={v("traslados_activos")} color={colors.tactical.telemetry} testID="stat-traslados" />
+        <StatCard icon={ClipboardList} label="Bitácora hoy" value={v("bitacora_hoy")} color={colors.text.secondary} testID="stat-bitacora" />
+        <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.safe} testID="stat-asignaciones" />
       </View>
-      <ComingSoon
-        title="Próximamente (Fase 2-6)"
-        items={[
-          "CRUDs: Clientes, Objetivos, Empleados, Turnos",
-          "Bitácora digital con transcripción de voz",
-          "Inventario de armas y nylon",
-          "Mapa GPS en tiempo real",
-          "Dashboard ejecutivo con gráficos",
-        ]}
-      />
     </>
   );
 }
 
-function SupervisorPanel() {
+function SupervisorPanel({ stats }: { stats: Record<string, number> }) {
+  const v = (k: string) => (stats[k] != null ? String(stats[k]) : "—");
   return (
     <>
       <SectionTitle title="Panel de Supervisión" subtitle="Control de su zona" />
       <View style={styles.grid}>
-        <StatCard icon={Users} label="Oficiales en zona" value="—" color={colors.tactical.safe} testID="stat-oficiales" />
-        <StatCard icon={AlertTriangle} label="Incidencias pendientes" value="—" color={colors.tactical.warning} testID="stat-incidencias" />
-        <StatCard icon={MapPin} label="GPS en línea" value="—" color={colors.tactical.telemetry} testID="stat-gps" />
-        <StatCard icon={ClipboardList} label="Asignaciones" value="—" color={colors.tactical.warning} testID="stat-asignaciones" />
+        <StatCard icon={Users} label="Oficiales en zona" value={v("oficiales_activos")} color={colors.tactical.safe} testID="stat-oficiales" />
+        <StatCard icon={AlertTriangle} label="Alertas activas" value={v("alertas_activas")} color={colors.tactical.warning} testID="stat-incidencias" />
+        <StatCard icon={MapPin} label="GPS en línea" value={v("gps_activos")} color={colors.tactical.telemetry} testID="stat-gps" />
+        <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.warning} testID="stat-asignaciones" />
       </View>
-      <ComingSoon
-        title="Próximamente (Fase 2-5)"
-        items={["Control de asistencia", "Aprobación de incidencias", "Mapa de guardias activos", "Asignación de consignas"]}
-      />
     </>
   );
 }
@@ -470,7 +478,7 @@ const styles = StyleSheet.create({
     borderBottomColor: colors.surface.border,
     backgroundColor: colors.bg.charcoal,
   },
-  tabsContent: { paddingHorizontal: spacing.md, gap: spacing.xs, alignItems: "center" },
+  tabsContent: { paddingHorizontal: spacing.md, paddingRight: spacing.xl, gap: spacing.xs, alignItems: "center" },
   tabBtn: {
     flexDirection: "row",
     alignItems: "center",
@@ -481,10 +489,10 @@ const styles = StyleSheet.create({
     height: 40,
   },
   tabBtnActive: {
-    backgroundColor: colors.surface.card,
+    backgroundColor: colors.tactical.telemetry,
     borderWidth: 1,
     borderColor: colors.tactical.telemetry,
   },
   tabText: { color: colors.text.secondary, fontSize: 13, fontWeight: "600" },
-  tabTextActive: { color: colors.tactical.telemetry, fontWeight: "700" },
+  tabTextActive: { color: colors.bg.obsidian, fontWeight: "800" },
 });

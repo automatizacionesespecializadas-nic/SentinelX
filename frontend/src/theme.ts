@@ -58,4 +58,6 @@ export const media = {
     "https://static.prod-images.emergentagent.com/jobs/b27046cc-0089-4887-9072-f968b60c1a5d/images/623b31826b9bdba069013f0c83417a2093e0d3033fb4ecb840ea32d2e09f9edd.png",
   webLoginBg:
     "https://static.prod-images.emergentagent.com/jobs/b27046cc-0089-4887-9072-f968b60c1a5d/images/84ffc5f9cb7e5f323573dab5d0b2af2d789447e114eea36cb16cd1cb1395767a.png",
+  logo:
+    "https://customer-assets.emergentagent.com/job_sentinel-mobile-1/artifacts/yy8lf80k_Sentinel%20X%20Logo.png",
 };

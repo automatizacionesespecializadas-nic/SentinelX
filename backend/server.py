@@ -213,6 +213,9 @@ app.include_router(assets_router)
 from realtime_routes import rt_router  # noqa: E402
 app.include_router(rt_router)
 
+from stats_routes import stats_router  # noqa: E402
+app.include_router(stats_router)
+
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,

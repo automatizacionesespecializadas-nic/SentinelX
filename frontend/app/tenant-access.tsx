@@ -10,6 +10,7 @@ import {
   TextInput,
   TouchableOpacity,
   StyleSheet,
+  Image,
   ActivityIndicator,
   KeyboardAvoidingView,
   Platform,
@@ -17,10 +18,10 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
-import { QrCode, ShieldCheck, ChevronRight } from "lucide-react-native";
+import { QrCode, ChevronRight } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
-import { colors, spacing, typography, radius } from "@/src/theme";
+import { colors, spacing, typography, radius, media } from "@/src/theme";
 
 export default function TenantAccess() {
   const router = useRouter();
@@ -61,15 +62,12 @@ export default function TenantAccess() {
         style={{ flex: 1 }}
       >
         <View style={styles.header}>
-          <ShieldCheck size={40} color={colors.tactical.telemetry} strokeWidth={1.5} />
+          <Image source={{ uri: media.logo }} style={{ width: 80, height: 80 }} resizeMode="contain" />
           <Text style={styles.brand}>SENTINEL X</Text>
         </View>
 
         <View style={styles.body}>
           <Text style={styles.title}>Acceso a su Empresa</Text>
-          <Text style={styles.subtitle}>
-            Escanee el código QR de su organización o ingrese el dominio asignado.
-          </Text>
 
           <TouchableOpacity
             style={styles.qrButton}
@@ -139,8 +137,7 @@ const styles = StyleSheet.create({
   header: { alignItems: "center", paddingTop: spacing.xl, gap: spacing.sm },
   brand: { ...typography.h2, color: colors.text.primary, letterSpacing: 4 },
   body: { flex: 1, padding: spacing.lg, justifyContent: "center", maxWidth: 480, width: "100%", alignSelf: "center" },
-  title: { ...typography.h1, color: colors.text.primary, marginBottom: spacing.sm },
-  subtitle: { ...typography.body, color: colors.text.secondary, marginBottom: spacing.xl, lineHeight: 22 },
+  title: { ...typography.h1, color: colors.text.primary, marginBottom: spacing.xl },
   qrButton: {
     flexDirection: "row",
     alignItems: "center",
