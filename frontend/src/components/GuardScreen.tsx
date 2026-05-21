@@ -1,0 +1,705 @@
+/**
+ * Sentinel X — Guard operational screen (Fase 3).
+ * Bottom tabs: Inicio, Bitácora, Rondines, Producción, Mortandad.
+ * Producción/Mortandad visible only if objetivo flags require them.
+ * All POSTs go through the offline queue.
+ */
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  View,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  StyleSheet,
+  ScrollView,
+  Modal,
+  ActivityIndicator,
+  Alert,
+  Platform,
+  Image,
+} from "react-native";
+import {
+  ClipboardList,
+  QrCode,
+  Egg,
+  Skull,
+  Home,
+  Mic,
+  MicOff,
+  Camera as CameraIcon,
+  X,
+  Plus,
+  Wifi,
+  WifiOff,
+  Siren,
+  CheckCircle2,
+} from "lucide-react-native";
+import * as ImagePicker from "expo-image-picker";
+import { Audio } from "expo-av";
+import { CameraView, useCameraPermissions } from "expo-camera";
+import { api } from "@/src/api/client";
+import { offlineQueue } from "@/src/utils/offlineQueue";
+import { colors, spacing, radius, typography } from "@/src/theme";
+
+type Turno = {
+  fecha_operativa: string;
+  asignacion: any | null;
+  objetivo: any | null;
+  cliente: any | null;
+};
+
+export default function GuardScreen() {
+  const [tab, setTab] = useState<"home" | "bitacora" | "rondines" | "produccion" | "mortandad">("home");
+  const [turno, setTurno] = useState<Turno | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [pending, setPending] = useState(0);
+  const [online, setOnline] = useState(true);
+
+  const loadTurno = useCallback(async () => {
+    setLoading(true);
+    const res = await api.turnoActual();
+    if (res.ok) setTurno(res.data);
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    loadTurno();
+    const unsub = offlineQueue.subscribe((count, isOnline) => {
+      setPending(count);
+      setOnline(isOnline);
+    });
+    return unsub;
+  }, [loadTurno]);
+
+  const objetivo = turno?.objetivo;
+  const showProduccion = !!objetivo?.requiere_produccion;
+  const showMortandad = !!objetivo?.requiere_mortandad;
+  const showRondinQr = !!objetivo?.requiere_rondin_qr;
+
+  return (
+    <View style={styles.container} testID="guard-screen">
+      <NetStatusBar pending={pending} online={online} />
+
+      <View style={{ flex: 1 }}>
+        {loading ? (
+          <ActivityIndicator color={colors.tactical.telemetry} style={{ marginTop: 60 }} />
+        ) : tab === "home" ? (
+          <HomeTab turno={turno} />
+        ) : tab === "bitacora" ? (
+          <BitacoraTab turno={turno} />
+        ) : tab === "rondines" ? (
+          <RondinesTab turno={turno} enabled={showRondinQr} />
+        ) : tab === "produccion" ? (
+          <ProduccionTab turno={turno} enabled={showProduccion} />
+        ) : (
+          <MortandadTab turno={turno} enabled={showMortandad} />
+        )}
+      </View>
+
+      <BottomTabs
+        tab={tab}
+        setTab={setTab}
+        showProduccion={showProduccion}
+        showMortandad={showMortandad}
+      />
+    </View>
+  );
+}
+
+// ============== Bottom Tabs ==============
+function BottomTabs({ tab, setTab, showProduccion, showMortandad }: any) {
+  const items: any[] = [
+    { key: "home", label: "Inicio", icon: Home },
+    { key: "bitacora", label: "Bitácora", icon: ClipboardList },
+    { key: "rondines", label: "Rondín", icon: QrCode },
+  ];
+  if (showProduccion) items.push({ key: "produccion", label: "Producción", icon: Egg });
+  if (showMortandad) items.push({ key: "mortandad", label: "Mortandad", icon: Skull });
+  return (
+    <View style={styles.bottomBar} testID="guard-bottom-tabs">
+      {items.map((it) => {
+        const Icon = it.icon;
+        const active = tab === it.key;
+        return (
+          <TouchableOpacity
+            key={it.key}
+            onPress={() => setTab(it.key)}
+            style={[styles.bottomItem, active && styles.bottomItemActive]}
+            testID={`guard-tab-${it.key}`}
+          >
+            <Icon size={22} color={active ? colors.tactical.telemetry : colors.text.secondary} />
+            <Text style={[styles.bottomLabel, active && styles.bottomLabelActive]}>{it.label}</Text>
+          </TouchableOpacity>
+        );
+      })}
+    </View>
+  );
+}
+
+// ============== Network status ==============
+function NetStatusBar({ pending, online }: { pending: number; online: boolean }) {
+  if (online && pending === 0) return null;
+  return (
+    <View
+      style={[
+        styles.netBar,
+        online ? { backgroundColor: colors.tactical.warning + "30" } : { backgroundColor: colors.tactical.panic + "30" },
+      ]}
+    >
+      {online ? (
+        <Wifi size={14} color={colors.tactical.warning} />
+      ) : (
+        <WifiOff size={14} color={colors.tactical.panic} />
+      )}
+      <Text style={styles.netBarText}>
+        {online ? `Sincronizando ${pending} registros…` : `Sin conexión · ${pending} pendientes`}
+      </Text>
+    </View>
+  );
+}
+
+// ============== Home Tab ==============
+function HomeTab({ turno }: { turno: Turno | null }) {
+  const onPanic = () => {
+    Alert.alert(
+      "Botón de Pánico",
+      "Esta acción enviará una alerta inmediata al panel de monitoreo. Disponible en Fase 5 (GPS + push).",
+    );
+  };
+  if (!turno?.asignacion) {
+    return (
+      <ScrollView contentContainerStyle={styles.tabContent}>
+        <View style={styles.alertCard}>
+          <Siren size={32} color={colors.tactical.warning} />
+          <Text style={styles.alertTitle}>Sin asignación activa</Text>
+          <Text style={styles.alertText}>
+            No tiene una asignación operativa para hoy ({turno?.fecha_operativa || "—"}).{"\n"}
+            Contacte a su supervisor para asignarle un objetivo.
+          </Text>
+        </View>
+      </ScrollView>
+    );
+  }
+  return (
+    <ScrollView contentContainerStyle={styles.tabContent}>
+      <View style={styles.heroCard}>
+        <Text style={styles.heroLabel}>FECHA OPERATIVA</Text>
+        <Text style={styles.heroValue}>{turno.fecha_operativa}</Text>
+        <View style={styles.divider2} />
+        <Text style={styles.heroLabel}>OBJETIVO</Text>
+        <Text style={styles.heroValue}>{turno.objetivo?.nombre || "—"}</Text>
+        <Text style={styles.heroSmall}>{turno.cliente?.nombre || "—"} · {turno.objetivo?.tipo || ""}</Text>
+      </View>
+
+      <TouchableOpacity style={styles.panicBtn} onPress={onPanic} testID="panic-button" activeOpacity={0.85}>
+        <Siren size={42} color={colors.text.primary} strokeWidth={2.4} />
+        <Text style={styles.panicText}>PÁNICO</Text>
+        <Text style={styles.panicSubtext}>Mantenga 3s para alertar (Fase 5)</Text>
+      </TouchableOpacity>
+    </ScrollView>
+  );
+}
+
+// ============== Bitácora Tab ==============
+function BitacoraTab({ turno }: { turno: Turno | null }) {
+  const [items, setItems] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [showForm, setShowForm] = useState(false);
+
+  const load = useCallback(async () => {
+    const res = await api.list<any>("bitacora");
+    if (res.ok) setItems(res.data);
+    setLoading(false);
+  }, []);
+
+  useEffect(() => { load(); }, [load]);
+
+  return (
+    <View style={{ flex: 1 }}>
+      <SectionHeader title="Bitácora Digital" onAdd={() => setShowForm(true)} disabled={!turno?.asignacion} />
+      {loading ? (
+        <ActivityIndicator color={colors.tactical.telemetry} style={{ marginTop: 30 }} />
+      ) : items.length === 0 ? (
+        <Empty text="Sin registros. Cree el primero con +" />
+      ) : (
+        <ScrollView contentContainerStyle={styles.tabContent}>
+          {items.map((it) => (
+            <View key={it.id} style={styles.entryCard}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.xs, marginBottom: 4 }}>
+                {it.origen === "voz" ? <Mic size={14} color={colors.tactical.telemetry} /> : <ClipboardList size={14} color={colors.text.muted} />}
+                <Text style={styles.entryMeta}>{new Date(it.created_at).toLocaleString("es")}</Text>
+              </View>
+              <Text style={styles.entryText}>{it.descripcion}</Text>
+              {it.evidencia_base64 ? (
+                <Image source={{ uri: `data:image/jpeg;base64,${it.evidencia_base64}` }} style={styles.entryPhoto} />
+              ) : null}
+            </View>
+          ))}
+        </ScrollView>
+      )}
+      <Modal visible={showForm} animationType="slide" transparent onRequestClose={() => setShowForm(false)}>
+        <BitacoraForm onClose={() => { setShowForm(false); load(); }} />
+      </Modal>
+    </View>
+  );
+}
+
+function BitacoraForm({ onClose }: { onClose: () => void }) {
+  const [text, setText] = useState("");
+  const [photoB64, setPhotoB64] = useState<string | null>(null);
+  const [origen, setOrigen] = useState<"texto" | "voz">("texto");
+  const [submitting, setSubmitting] = useState(false);
+  const [recording, setRecording] = useState<Audio.Recording | null>(null);
+  const [transcribing, setTranscribing] = useState(false);
+
+  const pickPhoto = async () => {
+    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!perm.granted) {
+      Alert.alert("Permiso requerido", "Habilite acceso a la galería en Ajustes.");
+      return;
+    }
+    const r = await ImagePicker.launchImageLibraryAsync({ base64: true, quality: 0.6, mediaTypes: ImagePicker.MediaTypeOptions.Images });
+    if (!r.canceled && r.assets?.[0]?.base64) setPhotoB64(r.assets[0].base64);
+  };
+
+  const startRec = async () => {
+    try {
+      const perm = await Audio.requestPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert("Permiso requerido", "Habilite acceso al micrófono en Ajustes.");
+        return;
+      }
+      await Audio.setAudioModeAsync({ allowsRecordingIOS: true, playsInSilentModeIOS: true });
+      const rec = new Audio.Recording();
+      await rec.prepareToRecordAsync(Audio.RecordingOptionsPresets.HIGH_QUALITY);
+      await rec.startAsync();
+      setRecording(rec);
+      setOrigen("voz");
+    } catch (e: any) {
+      Alert.alert("Error", e?.message || "No se pudo iniciar la grabación");
+    }
+  };
+
+  const stopRec = async () => {
+    if (!recording) return;
+    setTranscribing(true);
+    try {
+      await recording.stopAndUnloadAsync();
+      const uri = recording.getURI();
+      setRecording(null);
+      if (!uri) throw new Error("Sin URI");
+      const res = await api.transcribe(uri, "es");
+      if (res.ok) {
+        setText((t) => (t ? t + "\n" : "") + (res.data.text || ""));
+      } else {
+        Alert.alert("Transcripción", `No disponible: ${res.error}`);
+      }
+    } catch (e: any) {
+      Alert.alert("Error", e?.message || "Fallo al transcribir");
+    } finally {
+      setTranscribing(false);
+    }
+  };
+
+  const submit = async () => {
+    if (!text.trim()) {
+      Alert.alert("Validación", "La descripción es obligatoria");
+      return;
+    }
+    setSubmitting(true);
+    if (offlineQueue.isOnline()) {
+      const res = await api.create("bitacora", { descripcion: text.trim(), origen, evidencia_base64: photoB64 });
+      if (!res.ok) {
+        // queue it
+        await offlineQueue.enqueue("/bitacora", { descripcion: text.trim(), origen, evidencia_base64: photoB64 });
+      }
+    } else {
+      await offlineQueue.enqueue("/bitacora", { descripcion: text.trim(), origen, evidencia_base64: photoB64 });
+    }
+    setSubmitting(false);
+    onClose();
+  };
+
+  return (
+    <View style={styles.modalRoot}>
+      <View style={styles.modalSheet}>
+        <View style={styles.modalHeader}>
+          <Text style={styles.modalTitle}>Nueva entrada · Bitácora</Text>
+          <TouchableOpacity onPress={onClose}><X size={22} color={colors.text.secondary} /></TouchableOpacity>
+        </View>
+        <ScrollView contentContainerStyle={{ padding: spacing.md, gap: spacing.md }}>
+          <TextInput
+            multiline
+            style={styles.textArea}
+            placeholder="Describa la novedad…"
+            placeholderTextColor={colors.text.muted}
+            value={text}
+            onChangeText={setText}
+            testID="bitacora-text"
+          />
+          <View style={{ flexDirection: "row", gap: spacing.sm }}>
+            <TouchableOpacity
+              style={[styles.actionPill, recording && { backgroundColor: colors.tactical.panic + "30", borderColor: colors.tactical.panic }]}
+              onPress={recording ? stopRec : startRec}
+              disabled={transcribing}
+              testID="bitacora-voice"
+            >
+              {transcribing ? (
+                <ActivityIndicator color={colors.tactical.telemetry} />
+              ) : recording ? (
+                <MicOff size={18} color={colors.tactical.panic} />
+              ) : (
+                <Mic size={18} color={colors.tactical.telemetry} />
+              )}
+              <Text style={styles.actionPillText}>{recording ? "Detener" : transcribing ? "Transcribiendo…" : "Grabar voz"}</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.actionPill} onPress={pickPhoto} testID="bitacora-photo">
+              <CameraIcon size={18} color={colors.tactical.telemetry} />
+              <Text style={styles.actionPillText}>{photoB64 ? "Foto adjunta" : "Adjuntar foto"}</Text>
+            </TouchableOpacity>
+          </View>
+          {photoB64 ? <Image source={{ uri: `data:image/jpeg;base64,${photoB64}` }} style={styles.previewPhoto} /> : null}
+          <TouchableOpacity
+            style={[styles.submitBtn, (submitting || !text.trim()) && { opacity: 0.5 }]}
+            onPress={submit}
+            disabled={submitting || !text.trim()}
+            testID="bitacora-submit"
+          >
+            {submitting ? <ActivityIndicator color={colors.bg.obsidian} /> : <Text style={styles.submitText}>Guardar entrada</Text>}
+          </TouchableOpacity>
+        </ScrollView>
+      </View>
+    </View>
+  );
+}
+
+// ============== Rondines QR ==============
+function RondinesTab({ turno, enabled }: { turno: Turno | null; enabled: boolean }) {
+  const [items, setItems] = useState<any[]>([]);
+  const [scanning, setScanning] = useState(false);
+  const [perm, requestPerm] = useCameraPermissions();
+
+  const load = useCallback(async () => {
+    const res = await api.list<any>("rondines");
+    if (res.ok) setItems(res.data);
+  }, []);
+  useEffect(() => { load(); }, [load]);
+
+  if (!enabled) return <Disabled text="Este objetivo no requiere rondines QR." />;
+  if (!turno?.asignacion) return <Disabled text="Sin asignación activa." />;
+
+  const onScan = async (data: string) => {
+    setScanning(false);
+    if (offlineQueue.isOnline()) {
+      const res = await api.create("rondines", { qr_contenido: data });
+      if (!res.ok) await offlineQueue.enqueue("/rondines", { qr_contenido: data });
+    } else {
+      await offlineQueue.enqueue("/rondines", { qr_contenido: data });
+    }
+    load();
+  };
+
+  const startScan = async () => {
+    if (Platform.OS === "web") {
+      Alert.alert("Solo móvil", "El escaneo QR está disponible en la app móvil.");
+      return;
+    }
+    if (!perm?.granted) {
+      const p = await requestPerm();
+      if (!p.granted) {
+        Alert.alert("Permiso requerido", "Habilite la cámara en Ajustes.");
+        return;
+      }
+    }
+    setScanning(true);
+  };
+
+  return (
+    <View style={{ flex: 1 }}>
+      <SectionHeader title="Rondines QR" onAdd={startScan} iconAdd={QrCode} addLabel="Escanear" />
+      {items.length === 0 ? (
+        <Empty text="Sin escaneos. Toque Escanear." />
+      ) : (
+        <ScrollView contentContainerStyle={styles.tabContent}>
+          {items.map((it) => (
+            <View key={it.id} style={styles.entryCard}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.xs }}>
+                <CheckCircle2 size={14} color={colors.tactical.safe} />
+                <Text style={styles.entryMeta}>{new Date(it.created_at).toLocaleString("es")}</Text>
+              </View>
+              <Text style={styles.entryText} numberOfLines={2}>{it.qr_contenido}</Text>
+            </View>
+          ))}
+        </ScrollView>
+      )}
+      {scanning && Platform.OS !== "web" ? (
+        <Modal visible animationType="fade" onRequestClose={() => setScanning(false)}>
+          <View style={{ flex: 1, backgroundColor: "#000" }}>
+            <CameraView
+              style={{ flex: 1 }}
+              facing="back"
+              barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
+              onBarcodeScanned={({ data }) => onScan(data)}
+            />
+            <TouchableOpacity
+              style={[styles.submitBtn, { margin: spacing.lg, backgroundColor: colors.tactical.panic }]}
+              onPress={() => setScanning(false)}
+            >
+              <Text style={[styles.submitText, { color: "#fff" }]}>Cancelar</Text>
+            </TouchableOpacity>
+          </View>
+        </Modal>
+      ) : null}
+    </View>
+  );
+}
+
+// ============== Produccion ==============
+function ProduccionTab({ turno, enabled }: { turno: Turno | null; enabled: boolean }) {
+  const [items, setItems] = useState<any[]>([]);
+  const [showForm, setShowForm] = useState(false);
+  const load = useCallback(async () => {
+    const r = await api.list<any>("produccion");
+    if (r.ok) setItems(r.data);
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  if (!enabled) return <Disabled text="Este objetivo no requiere producción." />;
+  if (!turno?.asignacion) return <Disabled text="Sin asignación activa." />;
+
+  return (
+    <View style={{ flex: 1 }}>
+      <SectionHeader title="Producción Avícola" onAdd={() => setShowForm(true)} />
+      {items.length === 0 ? (
+        <Empty text="Sin registros." />
+      ) : (
+        <ScrollView contentContainerStyle={styles.tabContent}>
+          {items.map((it) => (
+            <View key={it.id} style={styles.entryCard}>
+              <Text style={styles.entryMeta}>{new Date(it.created_at).toLocaleString("es")} · Galera {it.galera}</Text>
+              <Text style={styles.entryText}>
+                Blanco: {it.cantidad_huevo_blanco} · Rojo: {it.cantidad_huevo_rojo} · Total: <Text style={{ color: colors.tactical.telemetry, fontWeight: "700" }}>{it.total}</Text>
+              </Text>
+            </View>
+          ))}
+        </ScrollView>
+      )}
+      <Modal visible={showForm} animationType="slide" transparent>
+        <NumericForm
+          title="Producción"
+          fields={[
+            { key: "galera", label: "Galera", placeholder: "G1" },
+            { key: "cantidad_huevo_blanco", label: "Huevos blancos", numeric: true },
+            { key: "cantidad_huevo_rojo", label: "Huevos rojos", numeric: true },
+          ]}
+          onClose={() => { setShowForm(false); load(); }}
+          path="/produccion"
+        />
+      </Modal>
+    </View>
+  );
+}
+
+// ============== Mortandad ==============
+function MortandadTab({ turno, enabled }: { turno: Turno | null; enabled: boolean }) {
+  const [items, setItems] = useState<any[]>([]);
+  const [showForm, setShowForm] = useState(false);
+  const load = useCallback(async () => {
+    const r = await api.list<any>("mortandad");
+    if (r.ok) setItems(r.data);
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  if (!enabled) return <Disabled text="Este objetivo no requiere mortandad." />;
+  if (!turno?.asignacion) return <Disabled text="Sin asignación activa." />;
+
+  return (
+    <View style={{ flex: 1 }}>
+      <SectionHeader title="Mortandad" onAdd={() => setShowForm(true)} />
+      {items.length === 0 ? (
+        <Empty text="Sin registros." />
+      ) : (
+        <ScrollView contentContainerStyle={styles.tabContent}>
+          {items.map((it) => (
+            <View key={it.id} style={styles.entryCard}>
+              <Text style={styles.entryMeta}>{new Date(it.created_at).toLocaleString("es")}</Text>
+              <Text style={styles.entryText}>Aves muertas: <Text style={{ color: colors.tactical.panic, fontWeight: "700" }}>{it.cantidad_aves_muertas}</Text></Text>
+              {it.observaciones ? <Text style={styles.entryMeta}>{it.observaciones}</Text> : null}
+            </View>
+          ))}
+        </ScrollView>
+      )}
+      <Modal visible={showForm} animationType="slide" transparent>
+        <NumericForm
+          title="Mortandad"
+          fields={[
+            { key: "cantidad_aves_muertas", label: "Cantidad de aves muertas", numeric: true },
+            { key: "observaciones", label: "Observaciones", multiline: true },
+          ]}
+          onClose={() => { setShowForm(false); load(); }}
+          path="/mortandad"
+          allowPhoto
+        />
+      </Modal>
+    </View>
+  );
+}
+
+// ============== Generic numeric form ==============
+function NumericForm({
+  title,
+  fields,
+  onClose,
+  path,
+  allowPhoto,
+}: {
+  title: string;
+  fields: { key: string; label: string; numeric?: boolean; multiline?: boolean; placeholder?: string }[];
+  onClose: () => void;
+  path: string;
+  allowPhoto?: boolean;
+}) {
+  const [data, setData] = useState<Record<string, any>>({});
+  const [photoB64, setPhotoB64] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const pickPhoto = async () => {
+    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!perm.granted) return;
+    const r = await ImagePicker.launchImageLibraryAsync({ base64: true, quality: 0.6, mediaTypes: ImagePicker.MediaTypeOptions.Images });
+    if (!r.canceled && r.assets?.[0]?.base64) setPhotoB64(r.assets[0].base64);
+  };
+
+  const submit = async () => {
+    setSubmitting(true);
+    const body: any = { ...data };
+    if (allowPhoto && photoB64) body.evidencia_base64 = photoB64;
+    if (offlineQueue.isOnline()) {
+      const res = await api.create(path.replace(/^\//, ""), body);
+      if (!res.ok) await offlineQueue.enqueue(path, body);
+    } else {
+      await offlineQueue.enqueue(path, body);
+    }
+    setSubmitting(false);
+    onClose();
+  };
+
+  return (
+    <View style={styles.modalRoot}>
+      <View style={styles.modalSheet}>
+        <View style={styles.modalHeader}>
+          <Text style={styles.modalTitle}>Nuevo · {title}</Text>
+          <TouchableOpacity onPress={onClose}><X size={22} color={colors.text.secondary} /></TouchableOpacity>
+        </View>
+        <ScrollView contentContainerStyle={{ padding: spacing.md, gap: spacing.md }}>
+          {fields.map((f) => (
+            <View key={f.key}>
+              <Text style={styles.fieldLabel}>{f.label}</Text>
+              <TextInput
+                style={f.multiline ? styles.textArea : styles.input}
+                multiline={f.multiline}
+                keyboardType={f.numeric ? "number-pad" : "default"}
+                value={data[f.key] != null ? String(data[f.key]) : ""}
+                onChangeText={(v) => setData((d) => ({ ...d, [f.key]: f.numeric ? v.replace(/[^0-9]/g, "") : v }))}
+                placeholder={f.placeholder || ""}
+                placeholderTextColor={colors.text.muted}
+                testID={`form-${f.key}`}
+              />
+            </View>
+          ))}
+          {allowPhoto && (
+            <TouchableOpacity style={styles.actionPill} onPress={pickPhoto}>
+              <CameraIcon size={18} color={colors.tactical.telemetry} />
+              <Text style={styles.actionPillText}>{photoB64 ? "Foto adjunta" : "Adjuntar foto"}</Text>
+            </TouchableOpacity>
+          )}
+          {allowPhoto && photoB64 ? <Image source={{ uri: `data:image/jpeg;base64,${photoB64}` }} style={styles.previewPhoto} /> : null}
+          <TouchableOpacity style={[styles.submitBtn, submitting && { opacity: 0.5 }]} onPress={submit} disabled={submitting} testID="numeric-submit">
+            {submitting ? <ActivityIndicator color={colors.bg.obsidian} /> : <Text style={styles.submitText}>Guardar</Text>}
+          </TouchableOpacity>
+        </ScrollView>
+      </View>
+    </View>
+  );
+}
+
+// ============== Tiny components ==============
+function SectionHeader({ title, onAdd, disabled, iconAdd, addLabel }: any) {
+  const Icon = iconAdd || Plus;
+  return (
+    <View style={styles.sectionHeader}>
+      <Text style={styles.sectionTitle}>{title}</Text>
+      <TouchableOpacity
+        onPress={onAdd}
+        disabled={disabled}
+        style={[styles.addBtn, disabled && { opacity: 0.4 }]}
+        testID="section-add"
+      >
+        <Icon size={18} color={colors.bg.obsidian} />
+        <Text style={styles.addText}>{addLabel || "Nuevo"}</Text>
+      </TouchableOpacity>
+    </View>
+  );
+}
+
+function Empty({ text }: { text: string }) {
+  return <Text style={styles.empty}>{text}</Text>;
+}
+
+function Disabled({ text }: { text: string }) {
+  return (
+    <View style={styles.tabContent}>
+      <View style={styles.alertCard}>
+        <Text style={styles.alertText}>{text}</Text>
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1, backgroundColor: colors.bg.obsidian },
+  tabContent: { padding: spacing.md, gap: spacing.md },
+  netBar: { flexDirection: "row", alignItems: "center", gap: spacing.xs, paddingVertical: 6, paddingHorizontal: spacing.md },
+  netBarText: { color: colors.text.primary, fontSize: 12, fontWeight: "600" },
+  bottomBar: {
+    flexDirection: "row",
+    borderTopWidth: 1,
+    borderTopColor: colors.surface.border,
+    backgroundColor: colors.bg.charcoal,
+    paddingBottom: 4,
+  },
+  bottomItem: { flex: 1, alignItems: "center", paddingVertical: spacing.sm, gap: 4 },
+  bottomItemActive: { borderTopWidth: 2, borderTopColor: colors.tactical.telemetry, paddingTop: spacing.sm - 2 },
+  bottomLabel: { color: colors.text.secondary, fontSize: 11 },
+  bottomLabelActive: { color: colors.tactical.telemetry, fontWeight: "700" },
+  sectionHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", padding: spacing.md, borderBottomWidth: 1, borderBottomColor: colors.surface.border },
+  sectionTitle: { ...typography.h3, color: colors.text.primary },
+  addBtn: { flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: colors.tactical.telemetry, paddingHorizontal: spacing.md, paddingVertical: 8, borderRadius: radius.md },
+  addText: { color: colors.bg.obsidian, fontWeight: "700" },
+  empty: { color: colors.text.muted, textAlign: "center", marginTop: 60 },
+  heroCard: { backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border, borderRadius: radius.lg, padding: spacing.lg, gap: spacing.xs },
+  heroLabel: { color: colors.text.secondary, fontSize: 10, letterSpacing: 1.5, fontWeight: "700" },
+  heroValue: { color: colors.text.primary, fontSize: 22, fontWeight: "800" },
+  heroSmall: { color: colors.text.muted, fontSize: 12 },
+  divider2: { height: 1, backgroundColor: colors.surface.border, marginVertical: spacing.sm },
+  alertCard: { backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border, borderRadius: radius.md, padding: spacing.lg, gap: spacing.sm, alignItems: "center" },
+  alertTitle: { color: colors.text.primary, fontSize: 18, fontWeight: "700" },
+  alertText: { color: colors.text.secondary, textAlign: "center", lineHeight: 22 },
+  panicBtn: { backgroundColor: colors.tactical.panic, borderRadius: radius.lg, paddingVertical: spacing.xl, alignItems: "center", justifyContent: "center", gap: spacing.xs, minHeight: 180 },
+  panicText: { color: colors.text.primary, fontSize: 30, fontWeight: "800", letterSpacing: 4 },
+  panicSubtext: { color: "rgba(255,255,255,0.85)", fontSize: 12, letterSpacing: 1 },
+  entryCard: { backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border, borderRadius: radius.md, padding: spacing.md, gap: 4 },
+  entryMeta: { color: colors.text.muted, fontSize: 11 },
+  entryText: { color: colors.text.primary, fontSize: 14, lineHeight: 20 },
+  entryPhoto: { width: "100%", height: 160, borderRadius: radius.sm, marginTop: spacing.xs },
+  previewPhoto: { width: "100%", height: 180, borderRadius: radius.sm },
+  modalRoot: { flex: 1, backgroundColor: "rgba(0,0,0,0.7)", justifyContent: "flex-end" },
+  modalSheet: { backgroundColor: colors.bg.charcoal, borderTopLeftRadius: 20, borderTopRightRadius: 20, maxHeight: "92%" },
+  modalHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", padding: spacing.md, borderBottomWidth: 1, borderBottomColor: colors.surface.border },
+  modalTitle: { ...typography.h3, color: colors.text.primary },
+  textArea: { backgroundColor: colors.bg.obsidian, borderWidth: 1, borderColor: colors.surface.border, borderRadius: radius.md, padding: spacing.md, color: colors.text.primary, minHeight: 110, textAlignVertical: "top", fontSize: 15 },
+  input: { backgroundColor: colors.bg.obsidian, borderWidth: 1, borderColor: colors.surface.border, borderRadius: radius.md, padding: spacing.md, color: colors.text.primary, fontSize: 15 },
+  fieldLabel: { color: colors.text.secondary, fontSize: 12, marginBottom: 6, fontWeight: "700", letterSpacing: 0.5 },
+  actionPill: { flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border, borderRadius: radius.pill, paddingHorizontal: spacing.md, paddingVertical: 10 },
+  actionPillText: { color: colors.text.primary, fontWeight: "600" },
+  submitBtn: { backgroundColor: colors.tactical.telemetry, paddingVertical: spacing.md, borderRadius: radius.md, alignItems: "center", marginTop: spacing.sm },
+  submitText: { color: colors.bg.obsidian, fontWeight: "800", fontSize: 16 },
+});

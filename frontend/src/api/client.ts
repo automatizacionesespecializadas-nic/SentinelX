@@ -76,6 +76,41 @@ export const api = {
       undefined,
       true,
     ),
+
+  // FASE 3 — Guard operations
+  turnoActual: () =>
+    request<{ fecha_operativa: string; asignacion: any; objetivo: any; cliente: any }>(
+      "GET",
+      "/oficial/turno-actual",
+      undefined,
+      true,
+    ),
+  // Generic ops post for offline-replay
+  postOp: <T = any>(path: string, body: object) =>
+    request<T>("POST", path, body, true),
+
+  // Whisper transcription (multipart). Returns transcript text.
+  transcribe: async (audioUri: string, language = "es"): Promise<ApiResult<{ text: string; language: string }>> => {
+    const token = await storage.secureGet<string>(TOKEN_KEY, "");
+    const fd = new FormData();
+    const parts = audioUri.split(".");
+    const ext = parts[parts.length - 1] || "m4a";
+    // @ts-ignore — RN FormData accepts uri/name/type tuple
+    fd.append("file", { uri: audioUri, name: `voz.${ext}`, type: `audio/${ext}` });
+    fd.append("language", language);
+    try {
+      const res = await fetch(`${BASE_URL}${API_PREFIX}/bitacora/transcribe`, {
+        method: "POST",
+        body: fd,
+        headers: { Authorization: token ? `Bearer ${token}` : "" },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return { ok: false, error: data?.detail || "Error", status: res.status };
+      return { ok: true, data };
+    } catch (e: any) {
+      return { ok: false, error: e?.message || "Error de red", status: 0 };
+    }
+  },
 };
 
 // ---------------- Types ----------------

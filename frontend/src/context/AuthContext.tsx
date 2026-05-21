@@ -4,6 +4,7 @@
 import React, { createContext, useContext, useEffect, useState, ReactNode } from "react";
 import { storage } from "@/src/utils/storage";
 import { api, TOKEN_KEY, TENANT_KEY, EmpresaPublic, UsuarioPublic } from "@/src/api/client";
+import { offlineQueue } from "@/src/utils/offlineQueue";
 
 type AuthState = {
   user: UsuarioPublic | null;
@@ -42,6 +43,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       setLoading(false);
     })();
+    // start offline queue monitor (NetInfo + auto-sync)
+    const unsub = offlineQueue.startMonitor();
+    return () => { unsub(); };
   }, []);
 
   const setSession = async (token: string, u: UsuarioPublic, e: EmpresaPublic) => {

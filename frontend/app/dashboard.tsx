@@ -45,6 +45,7 @@ import { useAuth } from "@/src/context/AuthContext";
 import { colors, spacing, typography, radius } from "@/src/theme";
 import CrudPanel from "@/src/components/CrudPanel";
 import { RESOURCES } from "@/src/resources";
+import GuardScreen from "@/src/components/GuardScreen";
 
 const isWeb = Platform.OS === "web";
 
@@ -95,9 +96,7 @@ export default function Dashboard() {
       {isAdminLike ? (
         <AdminTabsView role={user.role} />
       ) : (
-        <ScrollView contentContainerStyle={styles.content}>
-          <GuardPanel />
-        </ScrollView>
+        <GuardScreen />
       )}
     </SafeAreaView>
   );

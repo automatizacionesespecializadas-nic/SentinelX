@@ -11,7 +11,15 @@
     "platforms": ["ios", "android", "web"],
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.sentinelx.app"
+      "bundleIdentifier": "com.sentinelx.app",
+      "infoPlist": {
+        "NSCameraUsageDescription": "Escanear códigos QR de rondines y capturar evidencias",
+        "NSMicrophoneUsageDescription": "Grabar notas de voz para la bitácora digital",
+        "NSPhotoLibraryUsageDescription": "Adjuntar fotos como evidencia operativa",
+        "NSLocationWhenInUseUsageDescription": "Compartir su ubicación durante el turno activo",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "Compartir ubicación durante turnos y traslados",
+        "UIBackgroundModes": ["audio", "location"]
+      }
     },
     "android": {
       "package": "com.sentinelx.app",
@@ -19,7 +27,17 @@
         "foregroundImage": "./assets/images/adaptive-icon.png",
         "backgroundColor": "#050505"
       },
-      "edgeToEdgeEnabled": true
+      "edgeToEdgeEnabled": true,
+      "permissions": [
+        "CAMERA",
+        "RECORD_AUDIO",
+        "READ_EXTERNAL_STORAGE",
+        "ACCESS_FINE_LOCATION",
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_BACKGROUND_LOCATION",
+        "FOREGROUND_SERVICE",
+        "FOREGROUND_SERVICE_LOCATION"
+      ]
     },
     "web": {
       "bundler": "metro",
@@ -39,6 +57,20 @@
           "imageWidth": 200,
           "resizeMode": "contain",
           "backgroundColor": "#050505"
+        }
+      ],
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Escanear códigos QR de rondines y capturar evidencias",
+          "microphonePermission": "Grabar notas de voz para la bitácora",
+          "recordAudioAndroid": true
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Adjuntar fotos como evidencia operativa"
         }
       ]
     ],
