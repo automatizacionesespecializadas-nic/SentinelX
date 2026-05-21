@@ -1,0 +1,383 @@
+/**
+ * Sentinel X — Role-based dashboard placeholders (Fase 1).
+ * Routes:
+ *  - super_admin     → SuperAdmin panel (web priority)
+ *  - admin_empresa   → Admin Empresa dashboard
+ *  - supervisor      → Supervisor dashboard
+ *  - agente_seguridad → Guard mobile home with prominent Panic button preview
+ *
+ * Web blocks agente_seguridad from access (mobile-only).
+ */
+import React from "react";
+import {
+  View,
+  Text,
+  StyleSheet,
+  ScrollView,
+  TouchableOpacity,
+  Platform,
+  Alert,
+} from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
+import { useRouter } from "expo-router";
+import {
+  ShieldCheck,
+  LogOut,
+  Users,
+  Building2,
+  Activity,
+  AlertTriangle,
+  MapPin,
+  ClipboardList,
+  Siren,
+  Camera,
+  QrCode,
+  Mic,
+} from "lucide-react-native";
+import { useAuth } from "@/src/context/AuthContext";
+import { colors, spacing, typography, radius } from "@/src/theme";
+
+const isWeb = Platform.OS === "web";
+
+export default function Dashboard() {
+  const router = useRouter();
+  const { user, empresa, logout } = useAuth();
+
+  if (!user || !empresa) {
+    router.replace("/");
+    return null;
+  }
+
+  // Web blocks agente_seguridad
+  if (isWeb && user.role === "agente_seguridad") {
+    return (
+      <SafeAreaView style={styles.container}>
+        <View style={styles.blockBox}>
+          <AlertTriangle size={48} color={colors.tactical.warning} />
+          <Text style={styles.blockTitle}>Acceso no permitido</Text>
+          <Text style={styles.blockText}>
+            Los oficiales operan exclusivamente desde la aplicación móvil.
+          </Text>
+          <TouchableOpacity style={styles.logoutBtn} onPress={logout} testID="logout-button">
+            <LogOut size={18} color={colors.text.primary} />
+            <Text style={styles.logoutText}>Cerrar sesión</Text>
+          </TouchableOpacity>
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  const onLogout = async () => {
+    await logout();
+    router.replace("/login");
+  };
+
+  return (
+    <SafeAreaView style={styles.container} testID={`dashboard-${user.role}`}>
+      <Header empresa={empresa} user={user} onLogout={onLogout} />
+      <ScrollView contentContainerStyle={styles.content}>
+        {user.role === "super_admin" && <SuperAdminPanel />}
+        {user.role === "admin_empresa" && <AdminPanel />}
+        {user.role === "supervisor" && <SupervisorPanel />}
+        {user.role === "agente_seguridad" && <GuardPanel />}
+      </ScrollView>
+    </SafeAreaView>
+  );
+}
+
+// ---------------- Header ----------------
+function Header({ empresa, user, onLogout }: any) {
+  const tenantColor = empresa.color_primario || colors.tactical.telemetry;
+  return (
+    <View style={[styles.header, { borderBottomColor: colors.surface.border }]}>
+      <View style={styles.headerLeft}>
+        <View style={[styles.tenantBadge, { backgroundColor: tenantColor + "20", borderColor: tenantColor }]}>
+          <ShieldCheck size={20} color={tenantColor} strokeWidth={2} />
+        </View>
+        <View>
+          <Text style={styles.headerTenant} numberOfLines={1}>
+            {empresa.nombre}
+          </Text>
+          <Text style={styles.headerRole}>
+            {roleLabel(user.role)} · {user.nombre}
+          </Text>
+        </View>
+      </View>
+      <TouchableOpacity onPress={onLogout} style={styles.iconBtn} testID="header-logout">
+        <LogOut size={20} color={colors.text.secondary} />
+      </TouchableOpacity>
+    </View>
+  );
+}
+
+function roleLabel(r: string) {
+  return {
+    super_admin: "SUPER ADMIN",
+    admin_empresa: "ADMIN EMPRESA",
+    supervisor: "SUPERVISOR",
+    agente_seguridad: "OFICIAL",
+  }[r] || r.toUpperCase();
+}
+
+// ---------------- Panels ----------------
+function SuperAdminPanel() {
+  return (
+    <>
+      <SectionTitle title="Control Global SaaS" subtitle="Métricas y administración multi-tenant" />
+      <View style={styles.grid}>
+        <StatCard icon={Building2} label="Empresas activas" value="—" color={colors.tactical.telemetry} testID="stat-empresas" />
+        <StatCard icon={Users} label="Usuarios totales" value="—" color={colors.tactical.safe} testID="stat-usuarios" />
+        <StatCard icon={Activity} label="GPS activos" value="—" color={colors.tactical.warning} testID="stat-gps" />
+        <StatCard icon={AlertTriangle} label="Alertas hoy" value="—" color={colors.tactical.panic} testID="stat-alertas" />
+      </View>
+      <ComingSoon title="Próximamente (Fase 2-3)" items={["CRUD de empresas", "Gestión de planes SaaS", "Métricas globales", "Auditoría cross-tenant"]} />
+    </>
+  );
+}
+
+function AdminPanel() {
+  return (
+    <>
+      <SectionTitle title="Panel Administrativo" subtitle="Operaciones de su empresa" />
+      <View style={styles.grid}>
+        <StatCard icon={Users} label="Oficiales activos" value="—" color={colors.tactical.safe} testID="stat-oficiales" />
+        <StatCard icon={MapPin} label="GPS conectados" value="—" color={colors.tactical.telemetry} testID="stat-gps" />
+        <StatCard icon={ClipboardList} label="Rondines hoy" value="—" color={colors.tactical.warning} testID="stat-rondines" />
+        <StatCard icon={AlertTriangle} label="Incidencias" value="—" color={colors.tactical.panic} testID="stat-incidencias" />
+      </View>
+      <ComingSoon
+        title="Próximamente (Fase 2-6)"
+        items={[
+          "CRUDs: Clientes, Objetivos, Empleados, Turnos",
+          "Bitácora digital con transcripción de voz",
+          "Inventario de armas y nylon",
+          "Mapa GPS en tiempo real",
+          "Dashboard ejecutivo con gráficos",
+        ]}
+      />
+    </>
+  );
+}
+
+function SupervisorPanel() {
+  return (
+    <>
+      <SectionTitle title="Panel de Supervisión" subtitle="Control de su zona" />
+      <View style={styles.grid}>
+        <StatCard icon={Users} label="Oficiales en zona" value="—" color={colors.tactical.safe} testID="stat-oficiales" />
+        <StatCard icon={AlertTriangle} label="Incidencias pendientes" value="—" color={colors.tactical.warning} testID="stat-incidencias" />
+        <StatCard icon={MapPin} label="GPS en línea" value="—" color={colors.tactical.telemetry} testID="stat-gps" />
+        <StatCard icon={ClipboardList} label="Asignaciones" value="—" color={colors.tactical.warning} testID="stat-asignaciones" />
+      </View>
+      <ComingSoon
+        title="Próximamente (Fase 2-5)"
+        items={["Control de asistencia", "Aprobación de incidencias", "Mapa de guardias activos", "Asignación de consignas"]}
+      />
+    </>
+  );
+}
+
+function GuardPanel() {
+  const onPanic = () => {
+    Alert.alert("Botón de Pánico", "Funcionalidad completa disponible en Fase 5 (GPS + alertas push).");
+  };
+  return (
+    <>
+      <SectionTitle title="Centro de Operaciones" subtitle="Bienvenido a su turno" />
+
+      {/* PANIC BUTTON */}
+      <TouchableOpacity
+        style={styles.panicBtn}
+        onPress={onPanic}
+        activeOpacity={0.85}
+        testID="panic-button"
+      >
+        <Siren size={48} color={colors.text.primary} strokeWidth={2} />
+        <Text style={styles.panicText}>PÁNICO</Text>
+        <Text style={styles.panicSubtext}>Mantenga 3 segundos para alertar</Text>
+      </TouchableOpacity>
+
+      <View style={styles.grid}>
+        <ActionCard icon={ClipboardList} label="Bitácora" testID="action-bitacora" />
+        <ActionCard icon={QrCode} label="Rondines QR" testID="action-rondines" />
+        <ActionCard icon={Camera} label="Evidencias" testID="action-evidencias" />
+        <ActionCard icon={Mic} label="Reportar voz" testID="action-voz" />
+      </View>
+
+      <ComingSoon
+        title="Próximamente (Fase 3-5)"
+        items={[
+          "Marcar asistencia / fichaje",
+          "Bitácora con transcripción de voz",
+          "Escaneo QR de rondines",
+          "Botón de pánico con GPS",
+          "Compartir ubicación en segundo plano",
+        ]}
+      />
+    </>
+  );
+}
+
+// ---------------- Sub-components ----------------
+function SectionTitle({ title, subtitle }: { title: string; subtitle: string }) {
+  return (
+    <View style={styles.sectionTitle}>
+      <Text style={styles.sectionTitleText}>{title}</Text>
+      <Text style={styles.sectionSubtitle}>{subtitle}</Text>
+    </View>
+  );
+}
+
+function StatCard({ icon: Icon, label, value, color, testID }: any) {
+  return (
+    <View style={styles.statCard} testID={testID}>
+      <View style={[styles.statIconBox, { backgroundColor: color + "20", borderColor: color }]}>
+        <Icon size={20} color={color} strokeWidth={2} />
+      </View>
+      <Text style={styles.statValue}>{value}</Text>
+      <Text style={styles.statLabel}>{label}</Text>
+    </View>
+  );
+}
+
+function ActionCard({ icon: Icon, label, testID }: any) {
+  return (
+    <TouchableOpacity style={styles.actionCard} testID={testID} activeOpacity={0.7}>
+      <Icon size={28} color={colors.tactical.telemetry} strokeWidth={1.8} />
+      <Text style={styles.actionLabel}>{label}</Text>
+    </TouchableOpacity>
+  );
+}
+
+function ComingSoon({ title, items }: { title: string; items: string[] }) {
+  return (
+    <View style={styles.comingSoon} testID="coming-soon-panel">
+      <Text style={styles.csTitle}>{title}</Text>
+      {items.map((it, i) => (
+        <Text key={i} style={styles.csItem}>
+          · {it}
+        </Text>
+      ))}
+    </View>
+  );
+}
+
+// ---------------- Styles ----------------
+const styles = StyleSheet.create({
+  container: { flex: 1, backgroundColor: colors.bg.obsidian },
+  header: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    borderBottomWidth: 1,
+  },
+  headerLeft: { flexDirection: "row", alignItems: "center", gap: spacing.sm, flex: 1 },
+  tenantBadge: {
+    width: 44,
+    height: 44,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  headerTenant: { ...typography.h3, color: colors.text.primary },
+  headerRole: { ...typography.small, color: colors.text.muted, letterSpacing: 0.5 },
+  iconBtn: { padding: spacing.sm },
+  content: { padding: spacing.lg, gap: spacing.md, maxWidth: 1200, alignSelf: "center", width: "100%" },
+  sectionTitle: { marginBottom: spacing.sm },
+  sectionTitleText: { ...typography.h2, color: colors.text.primary },
+  sectionSubtitle: { ...typography.small, color: colors.text.secondary, marginTop: 2 },
+  grid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: spacing.md,
+    marginVertical: spacing.sm,
+  },
+  statCard: {
+    flexGrow: 1,
+    flexBasis: isWeb ? "23%" : "47%",
+    minWidth: 140,
+    backgroundColor: colors.surface.card,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    gap: spacing.xs,
+  },
+  statIconBox: {
+    width: 36,
+    height: 36,
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  statValue: { color: colors.text.primary, fontSize: 24, fontWeight: "800", marginTop: spacing.xs },
+  statLabel: { ...typography.small, color: colors.text.muted },
+  actionCard: {
+    flexGrow: 1,
+    flexBasis: "47%",
+    minWidth: 140,
+    minHeight: 100,
+    backgroundColor: colors.surface.card,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: spacing.sm,
+  },
+  actionLabel: { color: colors.text.primary, fontSize: 14, fontWeight: "600" },
+  panicBtn: {
+    backgroundColor: colors.tactical.panic,
+    borderRadius: radius.lg,
+    paddingVertical: spacing.xl,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: spacing.xs,
+    marginVertical: spacing.md,
+    shadowColor: colors.tactical.panic,
+    shadowOpacity: 0.4,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 8,
+    minHeight: 160,
+  },
+  panicText: { color: colors.text.primary, fontSize: 28, fontWeight: "800", letterSpacing: 4 },
+  panicSubtext: { color: "rgba(255,255,255,0.85)", fontSize: 12, letterSpacing: 1 },
+  comingSoon: {
+    backgroundColor: colors.surface.card,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    marginTop: spacing.md,
+  },
+  csTitle: { color: colors.text.primary, fontSize: 14, fontWeight: "700", marginBottom: spacing.sm },
+  csItem: { color: colors.text.secondary, fontSize: 13, lineHeight: 22 },
+  blockBox: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    padding: spacing.xl,
+    gap: spacing.md,
+  },
+  blockTitle: { ...typography.h2, color: colors.text.primary, textAlign: "center" },
+  blockText: { ...typography.body, color: colors.text.secondary, textAlign: "center", maxWidth: 400 },
+  logoutBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    backgroundColor: colors.surface.card,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: radius.md,
+    marginTop: spacing.md,
+  },
+  logoutText: { color: colors.text.primary, fontSize: 14, fontWeight: "600" },
+});

@@ -1,0 +1,83 @@
+/**
+ * Sentinel X — API client wrapper around fetch.
+ * Auto-attaches JWT token from secure storage.
+ */
+import { storage } from "@/src/utils/storage";
+
+const BASE_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
+const API_PREFIX = "/api/v1";
+
+export const TOKEN_KEY = "sentinelx_token";
+export const TENANT_KEY = "sentinelx_tenant";
+
+export type ApiResult<T> = { ok: true; data: T } | { ok: false; error: string; status: number };
+
+async function request<T>(
+  method: string,
+  path: string,
+  body?: object,
+  auth: boolean = false,
+): Promise<ApiResult<T>> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (auth) {
+    const token = await storage.secureGet<string>(TOKEN_KEY, "");
+    if (token) headers.Authorization = `Bearer ${token}`;
+  }
+  try {
+    const res = await fetch(`${BASE_URL}${API_PREFIX}${path}`, {
+      method,
+      headers,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    let data: any = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = { detail: text };
+    }
+    if (!res.ok) {
+      return { ok: false, error: data?.detail || "Error desconocido", status: res.status };
+    }
+    return { ok: true, data: data as T };
+  } catch (e: any) {
+    return { ok: false, error: e?.message || "Error de red", status: 0 };
+  }
+}
+
+export const api = {
+  resolveTenant: (dominio: string) =>
+    request<EmpresaPublic>("GET", `/tenants/resolve/${encodeURIComponent(dominio)}`),
+  adminLogin: (tenant_code: string, email: string, password: string) =>
+    request<TokenResponse>("POST", "/auth/admin-login", { tenant_code, email, password }),
+  fieldLogin: (tenant_code: string, codigo_empleado: string, pin: string) =>
+    request<TokenResponse>("POST", "/auth/field-login", { tenant_code, codigo_empleado, pin }),
+  me: () => request<TokenResponse>("GET", "/auth/me", undefined, true),
+};
+
+// ---------------- Types ----------------
+export type EmpresaPublic = {
+  id: string;
+  nombre: string;
+  dominio_empresa: string;
+  logo_url: string | null;
+  color_primario: string | null;
+  qr_payload: string;
+};
+
+export type UsuarioPublic = {
+  id: string;
+  empresa_id: string;
+  nombre: string;
+  role: "super_admin" | "admin_empresa" | "supervisor" | "agente_seguridad";
+  email: string | null;
+  codigo_empleado: string | null;
+  foto_url: string | null;
+};
+
+export type TokenResponse = {
+  access_token: string;
+  token_type: string;
+  user: UsuarioPublic;
+  empresa: EmpresaPublic;
+};

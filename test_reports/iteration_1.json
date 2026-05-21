@@ -1,0 +1,59 @@
+{
+  "summary": "FASE 1 of Sentinel X tested end-to-end. Backend (17 pytest tests, 100% pass): health, tenant resolve OK/404, admin-login (super_admin + admin_empresa + supervisor), wrong-pw/wrong-tenant/unknown-email all return 400 with generic 'Credenciales inválidas' (no leak), admin endpoint refuses officers, field-login OK + refuses admins + 5-attempt 429 rate-limit verified, /auth/me with/without/invalid token, JWT claims include empresa_id+role+sub. Frontend (web 1280x800): / -> /tenant-access redirect works, all testIDs present, bad domain 'xxxxx' shows tenant-error='Empresa no encontrada', 'agsprotect' loads /login with AGS PROTECT branding + institutional form (Platform.OS==='web' branch), wrong password shows admin-login-error='Credenciales inválidas', correct login navigates to /dashboard which renders Panel Administrativo + tenant header AGS PROTECT + ADMIN EMPRESA badge + 4 stat cards (Oficiales activos, GPS conectados, Rondines hoy, Incidencias) + 'Próximamente (Fase 2-6)' panel — exactly per spec. header-logout button present. ONE CRITICAL BUG: JWT-persistence on page reload throws React error and dashboard fails to render (see frontend_issues).",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {
+        "component": "app/dashboard.tsx",
+        "issue": "On full page reload, dashboard calls `router.replace('/')` during render BEFORE AuthContext finishes hydrating the token (loading=true, user=null). This triggers expo-router error: 'Attempted to navigate before mounting the Root Layout component'. URL stays on /dashboard but content does not render. JWT persistence is therefore visibly broken to the user even though the token IS in storage.",
+        "testID": "dashboard-admin_empresa",
+        "priority": "HIGH"
+      }
+    ],
+    "integration_issues": [
+      {
+        "flow": "page reload after login (JWT persistence)",
+        "issue": "Dashboard mounts before AuthProvider bootstrap completes; the `if (!user || !empresa) router.replace('/')` block runs immediately, side-effecting during render. After bootstrap fills user, dashboard already errored out. Token does survive in storage (api.me succeeds in logs) but UX is broken.",
+        "affected_testIDs": ["dashboard-admin_empresa", "header-logout"]
+      }
+    ],
+    "design_issues": [],
+    "react_native_issues": [
+      {
+        "component": "dashboard.tsx (and likely login.tsx / index.tsx have the same anti-pattern)",
+        "issue": "Calling router.replace() inside the render body is a side-effect during render. Must move to useEffect and gate on AuthContext.loading. Also produces React warning: 'Can't perform a React state update on a component that hasn't mounted yet.'"
+      }
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_sentinelx_auth.py",
+    "/app/test_reports/pytest/sentinelx_results.xml"
+  ],
+  "action_items": [
+    "FIX (HIGH): In /app/frontend/app/dashboard.tsx, replace the in-render router.replace('/') guard with a useEffect that depends on auth.loading. Suggested pattern: `const { user, empresa, loading } = useAuth(); useEffect(() => { if (!loading && (!user || !empresa)) router.replace('/'); }, [loading, user, empresa]); if (loading) return <Splash/>; if (!user || !empresa) return null;`",
+    "Audit /app/frontend/app/login.tsx and /app/frontend/app/index.tsx for the same in-render navigation pattern — same bug likely exists and may explain occasional 'Attempted to navigate before mounting Root Layout' on cold load.",
+    "After fix, retest: (1) login as agsprotect/admin@agsprotect.com → reload page → must stay on /dashboard with content rendered. (2) login as super_admin (sentinelx/hnavarro@sentinelx.com) → must show 'Control Global SaaS' panel. (3) header-logout must clear token and return to /login."
+  ],
+  "critical_code_review_comments": [
+    "auth.py: in-memory `_pin_attempts` dict — fine for single-instance dev, but in multi-worker/multi-pod deploy this rate limit becomes per-worker and bypassable. Move to Redis or Mongo TTL collection before production.",
+    "server.py uses deprecated `@app.on_event('startup'/'shutdown')` — switch to FastAPI lifespan context for forward compat.",
+    "CORS allow_origins=['*'] with allow_credentials=True is technically invalid per CORS spec and browsers ignore credentials; tighten to explicit origins.",
+    "AuthContext: logout() keeps empresa cached but does not navigate — relies on each screen to redirect; consider centralizing route guards.",
+    "dashboard.tsx (384 lines) is borderline but acceptable; if more panels are added, split per-role into separate files."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_sentinelx_auth.py (new)"
+  ],
+  "success_rate": {
+    "backend": "100% (17/17)",
+    "frontend": "~92% (12/13 verified flows pass; JWT persistence on reload fails)"
+  },
+  "seed_data_creation": "None — used existing seed (sentinelx + agsprotect tenants and users from seed.py).",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Backend is solid; focus retest only on the JWT-persistence reload bug after E1 fixes dashboard.tsx (and likely login.tsx/index.tsx) to use useEffect-based navigation. Mobile PIN-pad UI cannot be tested in web bundle (Platform.OS branch); covered by backend field-login tests. Super_admin dashboard rendering was NOT visually verified — only backend confirmed it returns super_admin role; recommend a quick visual check after the reload fix.",
+  "rca_of_issue": "BUG: JWT persistence broken on page reload. RCA: dashboard.tsx line 46-49 — `if (!user || !empresa) { router.replace('/'); return null; }` executes during the FIRST render. On a reload, AuthProvider starts with user=null while it asynchronously hydrates from storage (loading=true). Dashboard sees null user and triggers navigation immediately, but the Root Layout's Stack hasn't mounted yet, producing the expo-router error 'Attempted to navigate before mounting the Root Layout component'. By the time AuthProvider finishes (api.me() succeeds), the component tree is already in error state. REPRO: login as admin@agsprotect.com/Admin123 → wait for dashboard → press F5/reload. MITIGATION: gate the redirect behind `loading===false` inside a useEffect; show a splash/null while loading is true. Token is still in storage and /api/v1/auth/me works — the bug is purely in client-side timing of the redirect."
+}

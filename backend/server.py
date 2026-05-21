@@ -1,59 +1,205 @@
-from fastapi import FastAPI, APIRouter
-from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
+"""Sentinel X — Multi-tenant SaaS API.
+All routes versioned at /api/v1.
+"""
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request
+from fastapi.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
+from dotenv import load_dotenv
+from pathlib import Path
 import os
 import logging
-from pathlib import Path
-from pydantic import BaseModel, Field
-from typing import List
-import uuid
-from datetime import datetime
+
+ROOT = Path(__file__).parent
+load_dotenv(ROOT / ".env")
+
+from models import (  # noqa: E402
+    AdminLoginRequest,
+    FieldLoginRequest,
+    TokenResponse,
+    EmpresaPublic,
+    UsuarioPublic,
+)
+from auth import (  # noqa: E402
+    verify_secret,
+    create_access_token,
+    pin_rate_check,
+    pin_rate_reset,
+    get_current_user,
+    CurrentUser,
+)
+from seed import ensure_seed  # noqa: E402
 
 
-ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
+# ---------------- App setup ----------------
+app = FastAPI(title="Sentinel X API", version="1.0.0")
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
-client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+MONGO_URL = os.environ["MONGO_URL"]
+DB_NAME = os.environ["DB_NAME"]
 
-# Create the main app without a prefix
-app = FastAPI()
-
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
+api = APIRouter(prefix="/api/v1")
 
 
-# Define Models
-class StatusCheck(BaseModel):
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+@app.on_event("startup")
+async def startup_event():
+    app.state.mongo = AsyncIOMotorClient(MONGO_URL)
+    app.state.db = app.state.mongo[DB_NAME]
+    await ensure_seed(app.state.db)
+    logging.info("Sentinel X API started. Seed completed.")
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
 
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
-async def root():
-    return {"message": "Hello World"}
+@app.on_event("shutdown")
+async def shutdown_event():
+    app.state.mongo.close()
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.dict()
-    status_obj = StatusCheck(**status_dict)
-    _ = await db.status_checks.insert_one(status_obj.dict())
-    return status_obj
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    status_checks = await db.status_checks.find().to_list(1000)
-    return [StatusCheck(**status_check) for status_check in status_checks]
+# ---------------- Helpers ----------------
+def _empresa_public(emp: dict) -> EmpresaPublic:
+    return EmpresaPublic(
+        id=emp["id"],
+        nombre=emp["nombre"],
+        dominio_empresa=emp["dominio_empresa"],
+        logo_url=emp.get("logo_url"),
+        color_primario=emp.get("color_primario"),
+        qr_payload=f"sentinelx://tenant/{emp['dominio_empresa']}",
+    )
 
-# Include the router in the main app
-app.include_router(api_router)
+
+def _user_public(u: dict) -> UsuarioPublic:
+    return UsuarioPublic(
+        id=u["id"],
+        empresa_id=u["empresa_id"],
+        nombre=u["nombre"],
+        role=u["role"],
+        email=u.get("email"),
+        codigo_empleado=u.get("codigo_empleado"),
+        foto_url=u.get("foto_url"),
+    )
+
+
+# ---------------- Health ----------------
+@api.get("/health")
+async def health():
+    return {"status": "ok", "service": "sentinel-x"}
+
+
+# ---------------- Tenant resolution (public) ----------------
+@api.get("/tenants/resolve/{dominio}", response_model=EmpresaPublic)
+async def resolve_tenant(dominio: str, request: Request):
+    """Resolve tenant by domain. Used by QR scan or manual entry. Public endpoint."""
+    db = request.app.state.db
+    emp = await db.empresas.find_one(
+        {"dominio_empresa": dominio.lower().strip(), "estado": "activo", "deleted_at": None},
+        {"_id": 0},
+    )
+    if not emp:
+        raise HTTPException(status_code=404, detail="Empresa no encontrada")
+    return _empresa_public(emp)
+
+
+# ---------------- Admin / Supervisor login ----------------
+@api.post("/auth/admin-login", response_model=TokenResponse)
+async def admin_login(payload: AdminLoginRequest, request: Request):
+    db = request.app.state.db
+    emp = await db.empresas.find_one(
+        {"dominio_empresa": payload.tenant_code.lower().strip(), "deleted_at": None},
+        {"_id": 0},
+    )
+    if not emp:
+        raise HTTPException(status_code=400, detail="Credenciales inválidas")
+
+    user = await db.usuarios.find_one(
+        {
+            "empresa_id": emp["id"],
+            "email": payload.email.lower(),
+            "deleted_at": None,
+        },
+        {"_id": 0},
+    )
+    if not user or not user.get("password_hash"):
+        raise HTTPException(status_code=400, detail="Credenciales inválidas")
+
+    if not verify_secret(payload.password, user["password_hash"]):
+        raise HTTPException(status_code=400, detail="Credenciales inválidas")
+
+    if not user.get("is_active", True):
+        raise HTTPException(status_code=403, detail="Usuario inactivo")
+
+    if user["role"] not in ("super_admin", "admin_empresa", "supervisor"):
+        raise HTTPException(status_code=403, detail="Use el acceso móvil para oficiales")
+
+    token = create_access_token(user["id"], user["empresa_id"], user["role"])
+    return TokenResponse(
+        access_token=token,
+        user=_user_public(user),
+        empresa=_empresa_public(emp),
+    )
+
+
+# ---------------- Officer login (codigo + PIN) ----------------
+@api.post("/auth/field-login", response_model=TokenResponse)
+async def field_login(payload: FieldLoginRequest, request: Request):
+    db = request.app.state.db
+    emp = await db.empresas.find_one(
+        {"dominio_empresa": payload.tenant_code.lower().strip(), "deleted_at": None},
+        {"_id": 0},
+    )
+    if not emp:
+        raise HTTPException(status_code=400, detail="Credenciales inválidas")
+
+    rate_key = f"{emp['id']}::{payload.codigo_empleado}"
+    if not pin_rate_check(rate_key):
+        raise HTTPException(
+            status_code=429, detail="Demasiados intentos. Intente en 5 minutos."
+        )
+
+    user = await db.usuarios.find_one(
+        {
+            "empresa_id": emp["id"],
+            "codigo_empleado": payload.codigo_empleado,
+            "deleted_at": None,
+        },
+        {"_id": 0},
+    )
+    if not user or not user.get("pin_hash"):
+        raise HTTPException(status_code=400, detail="Credenciales inválidas")
+
+    if not verify_secret(payload.pin, user["pin_hash"]):
+        raise HTTPException(status_code=400, detail="Credenciales inválidas")
+
+    if not user.get("is_active", True):
+        raise HTTPException(status_code=403, detail="Usuario inactivo")
+
+    if user["role"] != "agente_seguridad":
+        raise HTTPException(status_code=403, detail="Use el acceso web institucional")
+
+    pin_rate_reset(rate_key)
+    token = create_access_token(user["id"], user["empresa_id"], user["role"])
+    return TokenResponse(
+        access_token=token,
+        user=_user_public(user),
+        empresa=_empresa_public(emp),
+    )
+
+
+# ---------------- Who am I ----------------
+@api.get("/auth/me", response_model=TokenResponse)
+async def me(request: Request, current: CurrentUser = Depends(get_current_user)):
+    db = request.app.state.db
+    user = await db.usuarios.find_one({"id": current.user_id, "deleted_at": None}, {"_id": 0})
+    emp = await db.empresas.find_one(
+        {"id": current.empresa_id, "deleted_at": None}, {"_id": 0}
+    )
+    if not user or not emp:
+        raise HTTPException(status_code=404, detail="Datos no encontrados")
+    return TokenResponse(
+        access_token="",  # not re-issued
+        user=_user_public(user),
+        empresa=_empresa_public(emp),
+    )
+
+
+# ---------------- Mount ----------------
+app.include_router(api)
 
 app.add_middleware(
     CORSMiddleware,
@@ -63,13 +209,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Configure logging
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
-logger = logging.getLogger(__name__)
-
-@app.on_event("shutdown")
-async def shutdown_db_client():
-    client.close()

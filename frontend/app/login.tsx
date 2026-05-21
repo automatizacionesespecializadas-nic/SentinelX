@@ -1,0 +1,487 @@
+/**
+ * Sentinel X — Differentiated login.
+ * - Web (desktop): institutional admin login (tenant + email + password).
+ * - Mobile (iOS/Android): officer PIN login (codigo_empleado + PIN).
+ * On mobile, an "Acceso administrativo" link allows admins to use email/password too.
+ */
+import React, { useState } from "react";
+import {
+  View,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  StyleSheet,
+  Image,
+  ActivityIndicator,
+  KeyboardAvoidingView,
+  Platform,
+  ScrollView,
+} from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
+import { useRouter } from "expo-router";
+import { ShieldCheck, Lock, Mail, User, Delete, ArrowLeft, ChevronRight } from "lucide-react-native";
+import { api } from "@/src/api/client";
+import { useAuth } from "@/src/context/AuthContext";
+import { colors, spacing, typography, radius, media } from "@/src/theme";
+
+const isWeb = Platform.OS === "web";
+
+export default function Login() {
+  const router = useRouter();
+  const { empresa, setSession } = useAuth();
+  const [mobileAdminMode, setMobileAdminMode] = useState(false);
+
+  if (!empresa) {
+    // No tenant resolved → go back
+    router.replace("/tenant-access");
+    return null;
+  }
+
+  // Decide which UI: web shows admin; mobile shows PIN unless toggled
+  const showAdminForm = isWeb || mobileAdminMode;
+
+  return (
+    <SafeAreaView style={styles.container} testID="login-screen">
+      <KeyboardAvoidingView
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
+        style={{ flex: 1 }}
+      >
+        {showAdminForm ? (
+          <AdminLoginForm
+            empresa={empresa}
+            onBack={isWeb ? () => router.replace("/tenant-access") : () => setMobileAdminMode(false)}
+            onSuccess={async (token, user, emp) => {
+              await setSession(token, user, emp);
+              router.replace("/dashboard");
+            }}
+          />
+        ) : (
+          <MobilePinForm
+            empresa={empresa}
+            onAdminMode={() => setMobileAdminMode(true)}
+            onChangeTenant={() => router.replace("/tenant-access")}
+            onSuccess={async (token, user, emp) => {
+              await setSession(token, user, emp);
+              router.replace("/dashboard");
+            }}
+          />
+        )}
+      </KeyboardAvoidingView>
+    </SafeAreaView>
+  );
+}
+
+// ====================== ADMIN (Web / Mobile-Admin) ======================
+function AdminLoginForm({
+  empresa,
+  onBack,
+  onSuccess,
+}: {
+  empresa: any;
+  onBack: () => void;
+  onSuccess: (token: string, user: any, emp: any) => void;
+}) {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  const submit = async () => {
+    if (!email || !password) {
+      setError("Complete todos los campos");
+      return;
+    }
+    setLoading(true);
+    setError("");
+    const res = await api.adminLogin(empresa.dominio_empresa, email.trim(), password);
+    setLoading(false);
+    if (!res.ok) {
+      setError(res.error);
+      return;
+    }
+    onSuccess(res.data.access_token, res.data.user, res.data.empresa);
+  };
+
+  return (
+    <View style={[styles.flex1, isWeb && stylesWeb.webContainer]}>
+      {isWeb && <Image source={{ uri: media.webLoginBg }} style={stylesWeb.webBg} />}
+      {isWeb && <View style={stylesWeb.webOverlay} />}
+
+      <ScrollView
+        contentContainerStyle={[styles.scrollContent, isWeb && stylesWeb.webCard]}
+        keyboardShouldPersistTaps="handled"
+      >
+        <TouchableOpacity onPress={onBack} style={styles.backBtn} testID="login-back-button">
+          <ArrowLeft size={20} color={colors.text.secondary} />
+          <Text style={styles.backText}>Cambiar empresa</Text>
+        </TouchableOpacity>
+
+        <View style={styles.brandRow}>
+          <ShieldCheck size={36} color={colors.tactical.telemetry} strokeWidth={1.5} />
+          <View>
+            <Text style={styles.tenantName}>{empresa.nombre}</Text>
+            <Text style={styles.tenantDomain}>{empresa.dominio_empresa}.sentinelx.app</Text>
+          </View>
+        </View>
+
+        <Text style={styles.bigTitle}>Acceso Institucional</Text>
+        <Text style={styles.bigSubtitle}>Administradores y Supervisores</Text>
+
+        <Text style={styles.label}>CORREO ELECTRÓNICO</Text>
+        <View style={styles.inputContainer}>
+          <Mail size={18} color={colors.text.muted} />
+          <TextInput
+            style={styles.inputFlat}
+            placeholder="usuario@empresa.com"
+            placeholderTextColor={colors.text.muted}
+            value={email}
+            onChangeText={(t) => {
+              setEmail(t);
+              setError("");
+            }}
+            keyboardType="email-address"
+            autoCapitalize="none"
+            autoCorrect={false}
+            testID="admin-email-input"
+          />
+        </View>
+
+        <Text style={styles.label}>CONTRASEÑA</Text>
+        <View style={styles.inputContainer}>
+          <Lock size={18} color={colors.text.muted} />
+          <TextInput
+            style={styles.inputFlat}
+            placeholder="••••••••"
+            placeholderTextColor={colors.text.muted}
+            value={password}
+            onChangeText={(t) => {
+              setPassword(t);
+              setError("");
+            }}
+            secureTextEntry
+            testID="admin-password-input"
+          />
+        </View>
+
+        {error ? (
+          <Text style={styles.errorText} testID="admin-login-error">
+            {error}
+          </Text>
+        ) : null}
+
+        <TouchableOpacity
+          style={[styles.primaryBtn, (!email || !password) && styles.btnDisabled]}
+          onPress={submit}
+          disabled={loading || !email || !password}
+          testID="admin-login-submit"
+          activeOpacity={0.85}
+        >
+          {loading ? (
+            <ActivityIndicator color={colors.bg.obsidian} />
+          ) : (
+            <>
+              <Text style={styles.primaryBtnText}>Iniciar sesión</Text>
+              <ChevronRight size={20} color={colors.bg.obsidian} />
+            </>
+          )}
+        </TouchableOpacity>
+
+        <Text style={styles.footerSmall}>
+          Acceso para Super Administrador, Administrador de Empresa y Supervisor.
+        </Text>
+      </ScrollView>
+    </View>
+  );
+}
+
+// ====================== MOBILE PIN ======================
+function MobilePinForm({
+  empresa,
+  onAdminMode,
+  onChangeTenant,
+  onSuccess,
+}: {
+  empresa: any;
+  onAdminMode: () => void;
+  onChangeTenant: () => void;
+  onSuccess: (token: string, user: any, emp: any) => void;
+}) {
+  const [codigo, setCodigo] = useState("");
+  const [pin, setPin] = useState("");
+  const [step, setStep] = useState<"codigo" | "pin">("codigo");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  const submit = async (finalPin: string) => {
+    setLoading(true);
+    setError("");
+    const res = await api.fieldLogin(empresa.dominio_empresa, codigo.trim(), finalPin);
+    setLoading(false);
+    if (!res.ok) {
+      setError(res.error);
+      setPin("");
+      return;
+    }
+    onSuccess(res.data.access_token, res.data.user, res.data.empresa);
+  };
+
+  const onDigit = (d: string) => {
+    if (loading) return;
+    if (step === "codigo") {
+      if (codigo.length >= 6) return;
+      const next = codigo + d;
+      setCodigo(next);
+      setError("");
+    } else {
+      if (pin.length >= 6) return;
+      const next = pin + d;
+      setPin(next);
+      setError("");
+      if (next.length === 5) {
+        submit(next);
+      }
+    }
+  };
+
+  const onDelete = () => {
+    if (step === "codigo") setCodigo(codigo.slice(0, -1));
+    else setPin(pin.slice(0, -1));
+    setError("");
+  };
+
+  const onNext = () => {
+    if (codigo.length < 1) {
+      setError("Ingrese su código de empleado");
+      return;
+    }
+    setStep("pin");
+    setError("");
+  };
+
+  const onBackStep = () => {
+    if (step === "pin") {
+      setStep("codigo");
+      setPin("");
+      setError("");
+    } else {
+      onChangeTenant();
+    }
+  };
+
+  return (
+    <View style={styles.pinContainer} testID="mobile-pin-login">
+      {/* Header */}
+      <View style={styles.pinHeader}>
+        <TouchableOpacity onPress={onBackStep} style={styles.backBtn} testID="pin-back-button">
+          <ArrowLeft size={20} color={colors.text.secondary} />
+          <Text style={styles.backText}>{step === "codigo" ? "Cambiar empresa" : "Atrás"}</Text>
+        </TouchableOpacity>
+        <Text style={styles.pinTenantName}>{empresa.nombre}</Text>
+        <Text style={styles.pinTenantDomain}>{empresa.dominio_empresa}.sentinelx.app</Text>
+      </View>
+
+      {/* Display */}
+      <View style={styles.pinBody}>
+        {step === "codigo" ? (
+          <>
+            <User size={32} color={colors.tactical.telemetry} strokeWidth={1.5} />
+            <Text style={styles.pinTitle}>Código de empleado</Text>
+            <View style={styles.codeDisplay}>
+              <Text style={styles.codeText} testID="codigo-display">
+                {codigo || "—"}
+              </Text>
+            </View>
+          </>
+        ) : (
+          <>
+            <Lock size={32} color={colors.tactical.telemetry} strokeWidth={1.5} />
+            <Text style={styles.pinTitle}>PIN de acceso</Text>
+            <Text style={styles.pinSubtitle}>Últimos 5 dígitos de su cédula</Text>
+            <View style={styles.pinDots}>
+              {[0, 1, 2, 3, 4].map((i) => (
+                <View
+                  key={i}
+                  style={[
+                    styles.pinDot,
+                    pin.length > i && { backgroundColor: colors.tactical.telemetry },
+                  ]}
+                />
+              ))}
+            </View>
+          </>
+        )}
+        {error ? (
+          <Text style={styles.pinError} testID="pin-error">
+            {error}
+          </Text>
+        ) : null}
+        {loading ? <ActivityIndicator color={colors.tactical.telemetry} style={{ marginTop: spacing.md }} /> : null}
+      </View>
+
+      {/* Numpad */}
+      <NumPad onDigit={onDigit} onDelete={onDelete} />
+
+      {step === "codigo" && (
+        <TouchableOpacity
+          style={[styles.primaryBtn, !codigo && styles.btnDisabled, { marginHorizontal: spacing.lg }]}
+          onPress={onNext}
+          disabled={!codigo}
+          testID="codigo-next-button"
+          activeOpacity={0.85}
+        >
+          <Text style={styles.primaryBtnText}>Continuar</Text>
+          <ChevronRight size={20} color={colors.bg.obsidian} />
+        </TouchableOpacity>
+      )}
+
+      <TouchableOpacity onPress={onAdminMode} style={styles.adminLink} testID="admin-mode-link">
+        <Text style={styles.adminLinkText}>Acceso administrativo (Email + contraseña)</Text>
+      </TouchableOpacity>
+    </View>
+  );
+}
+
+function NumPad({ onDigit, onDelete }: { onDigit: (d: string) => void; onDelete: () => void }) {
+  const keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
+  return (
+    <View style={styles.numpad} testID="numpad">
+      {keys.map((k, idx) => {
+        if (k === "")
+          return <View key={idx} style={styles.numKey} />;
+        if (k === "del")
+          return (
+            <TouchableOpacity
+              key={idx}
+              style={styles.numKey}
+              onPress={onDelete}
+              testID="numpad-delete"
+              activeOpacity={0.6}
+            >
+              <Delete size={28} color={colors.text.primary} />
+            </TouchableOpacity>
+          );
+        return (
+          <TouchableOpacity
+            key={idx}
+            style={styles.numKey}
+            onPress={() => onDigit(k)}
+            testID={`numpad-${k}`}
+            activeOpacity={0.6}
+          >
+            <Text style={styles.numKeyText}>{k}</Text>
+          </TouchableOpacity>
+        );
+      })}
+    </View>
+  );
+}
+
+// ====================== STYLES ======================
+const styles = StyleSheet.create({
+  container: { flex: 1, backgroundColor: colors.bg.obsidian },
+  flex1: { flex: 1 },
+  scrollContent: { padding: spacing.lg, gap: spacing.sm, maxWidth: 480, width: "100%", alignSelf: "center" },
+  backBtn: { flexDirection: "row", alignItems: "center", gap: spacing.xs, paddingVertical: spacing.sm, alignSelf: "flex-start" },
+  backText: { color: colors.text.secondary, fontSize: 13 },
+  brandRow: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginTop: spacing.md, marginBottom: spacing.lg },
+  tenantName: { ...typography.h3, color: colors.text.primary },
+  tenantDomain: { ...typography.small, color: colors.text.muted },
+  bigTitle: { ...typography.h1, color: colors.text.primary, marginTop: spacing.md },
+  bigSubtitle: { ...typography.body, color: colors.text.secondary, marginBottom: spacing.xl },
+  label: { color: colors.text.secondary, fontSize: 11, letterSpacing: 1.5, marginTop: spacing.md, marginBottom: spacing.xs, fontWeight: "700" },
+  inputContainer: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    backgroundColor: colors.surface.card,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.md,
+    minHeight: 56,
+  },
+  inputFlat: { flex: 1, color: colors.text.primary, fontSize: 16, fontWeight: "500" },
+  errorText: { color: colors.tactical.panic, fontSize: 13, marginTop: spacing.sm },
+  primaryBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: spacing.xs,
+    backgroundColor: colors.tactical.telemetry,
+    paddingVertical: spacing.md,
+    borderRadius: radius.md,
+    marginTop: spacing.xl,
+    minHeight: 56,
+  },
+  btnDisabled: { opacity: 0.4 },
+  primaryBtnText: { color: colors.bg.obsidian, fontSize: 16, fontWeight: "700", letterSpacing: 0.5 },
+  footerSmall: { color: colors.text.muted, fontSize: 11, textAlign: "center", marginTop: spacing.lg, lineHeight: 16 },
+
+  // PIN
+  pinContainer: { flex: 1, paddingBottom: spacing.md },
+  pinHeader: { paddingHorizontal: spacing.lg, paddingTop: spacing.sm, alignItems: "flex-start" },
+  pinTenantName: { ...typography.h3, color: colors.text.primary, marginTop: spacing.sm },
+  pinTenantDomain: { ...typography.small, color: colors.text.muted },
+  pinBody: { flex: 1, alignItems: "center", justifyContent: "center", padding: spacing.lg },
+  pinTitle: { ...typography.h2, color: colors.text.primary, marginTop: spacing.md },
+  pinSubtitle: { ...typography.small, color: colors.text.secondary, marginTop: spacing.xs },
+  codeDisplay: {
+    marginTop: spacing.xl,
+    paddingHorizontal: spacing.xl,
+    paddingVertical: spacing.lg,
+    backgroundColor: colors.surface.card,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: radius.md,
+    minWidth: 200,
+    alignItems: "center",
+  },
+  codeText: { color: colors.text.primary, fontSize: 32, fontWeight: "700", letterSpacing: 4, fontVariant: ["tabular-nums"] },
+  pinDots: { flexDirection: "row", gap: spacing.md, marginTop: spacing.xl },
+  pinDot: {
+    width: 16,
+    height: 16,
+    borderRadius: 8,
+    backgroundColor: colors.surface.card,
+    borderWidth: 1.5,
+    borderColor: colors.surface.border,
+  },
+  pinError: { color: colors.tactical.panic, fontSize: 14, marginTop: spacing.lg },
+  numpad: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    paddingHorizontal: spacing.lg,
+    gap: spacing.sm,
+    justifyContent: "center",
+  },
+  numKey: {
+    width: "30%",
+    aspectRatio: 1.5,
+    maxHeight: 72,
+    backgroundColor: colors.surface.card,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: radius.md,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  numKeyText: { color: colors.text.primary, fontSize: 28, fontWeight: "600" },
+  adminLink: { alignSelf: "center", padding: spacing.md, marginTop: spacing.sm },
+  adminLinkText: { color: colors.tactical.telemetry, fontSize: 13, fontWeight: "600" },
+});
+
+const stylesWeb = StyleSheet.create({
+  webContainer: { flex: 1, justifyContent: "center", alignItems: "center" },
+  webBg: { ...StyleSheet.absoluteFillObject, opacity: 0.35 },
+  webOverlay: { ...StyleSheet.absoluteFillObject, backgroundColor: "rgba(5,5,5,0.7)" },
+  webCard: {
+    backgroundColor: "rgba(18,18,21,0.9)",
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: radius.lg,
+    padding: spacing.xl,
+    width: "92%",
+    maxWidth: 480,
+    marginVertical: spacing.xl,
+  },
+});
