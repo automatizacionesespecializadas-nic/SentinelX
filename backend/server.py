@@ -201,6 +201,9 @@ async def me(request: Request, current: CurrentUser = Depends(get_current_user))
 # ---------------- Mount ----------------
 app.include_router(api)
 
+from crud_routes import crud_router  # noqa: E402
+app.include_router(crud_router)
+
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,

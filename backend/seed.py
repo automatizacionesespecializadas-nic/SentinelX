@@ -105,3 +105,93 @@ async def ensure_seed(db) -> None:
             password_hash=hash_secret("Super123"),
         ).model_dump()
         await db.usuarios.insert_one(supervisor)
+
+    # 7) FASE 2 — Demo CRUD data for AGSPROTECT
+    from models import Cargo, Vendedor, TipoIncidencia, Cliente, Objetivo
+
+    empresa_id = demo["id"]
+
+    # Cargos
+    cargos_seed = ["SUPERVISOR", "OFICIAL", "GERENTE", "DIGITADOR",
+                   "COORDINADOR SEGURIDAD", "CONTADOR", "RRHH"]
+    for nombre in cargos_seed:
+        exists = await db.cargos.find_one(
+            {"empresa_id": empresa_id, "nombre": nombre, "deleted_at": None}, {"_id": 0}
+        )
+        if not exists:
+            await db.cargos.insert_one(
+                Cargo(empresa_id=empresa_id, nombre=nombre).model_dump()
+            )
+
+    # Vendedores (placeholder)
+    vendedores_seed = [{"nombre": "Vendedor Default", "cedula": "8-000-0000"}]
+    for v in vendedores_seed:
+        exists = await db.vendedores.find_one(
+            {"empresa_id": empresa_id, "nombre": v["nombre"], "deleted_at": None}, {"_id": 0}
+        )
+        if not exists:
+            await db.vendedores.insert_one(
+                Vendedor(empresa_id=empresa_id, **v).model_dump()
+            )
+
+    # Tipos de Incidencia
+    tipos_seed = ["Robo", "Intrusión", "Incendio", "Accidente", "Sospecha", "Falla técnica"]
+    for nombre in tipos_seed:
+        exists = await db.tipos_incidencia.find_one(
+            {"empresa_id": empresa_id, "nombre": nombre, "deleted_at": None}, {"_id": 0}
+        )
+        if not exists:
+            await db.tipos_incidencia.insert_one(
+                TipoIncidencia(empresa_id=empresa_id, nombre=nombre).model_dump()
+            )
+
+    # Clientes
+    clientes_seed = [
+        {"nombre": "AVICOLA LA BARRANCA", "contacto": "Sr. Pérez", "telefono": "+507 6111-1111"},
+        {"nombre": "SERTRASA", "contacto": "Sr. Gómez", "telefono": "+507 6222-2222"},
+    ]
+    cliente_ids: dict = {}
+    for c in clientes_seed:
+        exists = await db.clientes.find_one(
+            {"empresa_id": empresa_id, "nombre": c["nombre"], "deleted_at": None}, {"_id": 0}
+        )
+        if exists:
+            cliente_ids[c["nombre"]] = exists["id"]
+        else:
+            obj = Cliente(empresa_id=empresa_id, **c).model_dump()
+            await db.clientes.insert_one(obj)
+            cliente_ids[c["nombre"]] = obj["id"]
+
+    # Objetivos
+    objetivos_seed = [
+        {
+            "nombre": "PLANTEL SAN ANTONIO",
+            "cliente_id": cliente_ids.get("AVICOLA LA BARRANCA", ""),
+            "tipo": "avicola",
+            "requiere_produccion": True,
+            "requiere_mortandad": True,
+            "requiere_rondin_qr": False,
+        },
+        {
+            "nombre": "PLANTA DE ALIMENTO",
+            "cliente_id": cliente_ids.get("AVICOLA LA BARRANCA", ""),
+            "tipo": "industrial",
+            "requiere_rondin_qr": True,
+        },
+        {
+            "nombre": "SERTRASA",
+            "cliente_id": cliente_ids.get("SERTRASA", ""),
+            "tipo": "industrial",
+            "requiere_rondin_qr": True,
+        },
+    ]
+    for o in objetivos_seed:
+        if not o["cliente_id"]:
+            continue
+        exists = await db.objetivos.find_one(
+            {"empresa_id": empresa_id, "nombre": o["nombre"], "deleted_at": None}, {"_id": 0}
+        )
+        if not exists:
+            await db.objetivos.insert_one(
+                Objetivo(empresa_id=empresa_id, **o).model_dump()
+            )

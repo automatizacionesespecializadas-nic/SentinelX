@@ -8,7 +8,7 @@
  *
  * Web blocks agente_seguridad from access (mobile-only).
  */
-import React, { useEffect } from "react";
+import React, { useEffect, useState } from "react";
 import {
   View,
   Text,
@@ -34,9 +34,17 @@ import {
   Camera,
   QrCode,
   Mic,
+  LayoutGrid,
+  UserCircle2,
+  Briefcase,
+  Tag,
+  Calendar,
+  ListTodo,
 } from "lucide-react-native";
 import { useAuth } from "@/src/context/AuthContext";
 import { colors, spacing, typography, radius } from "@/src/theme";
+import CrudPanel from "@/src/components/CrudPanel";
+import { RESOURCES } from "@/src/resources";
 
 const isWeb = Platform.OS === "web";
 
@@ -79,16 +87,73 @@ export default function Dashboard() {
     router.replace("/login");
   };
 
+  const isAdminLike = ["super_admin", "admin_empresa", "supervisor"].includes(user.role);
+
   return (
     <SafeAreaView style={styles.container} testID={`dashboard-${user.role}`}>
       <Header empresa={empresa} user={user} onLogout={onLogout} />
-      <ScrollView contentContainerStyle={styles.content}>
-        {user.role === "super_admin" && <SuperAdminPanel />}
-        {user.role === "admin_empresa" && <AdminPanel />}
-        {user.role === "supervisor" && <SupervisorPanel />}
-        {user.role === "agente_seguridad" && <GuardPanel />}
-      </ScrollView>
+      {isAdminLike ? (
+        <AdminTabsView role={user.role} />
+      ) : (
+        <ScrollView contentContainerStyle={styles.content}>
+          <GuardPanel />
+        </ScrollView>
+      )}
     </SafeAreaView>
+  );
+}
+
+// ---------------- Admin tabs (Web + Mobile) ----------------
+const ADMIN_TABS = [
+  { key: "overview", label: "Dashboard", icon: LayoutGrid },
+  { key: "clientes", label: "Clientes", icon: Building2 },
+  { key: "objetivos", label: "Objetivos", icon: MapPin },
+  { key: "empleados", label: "Empleados", icon: UserCircle2 },
+  { key: "cargos", label: "Cargos", icon: Briefcase },
+  { key: "vendedores", label: "Vendedores", icon: Users },
+  { key: "tipos-incidencia", label: "Tipos Incidencia", icon: Tag },
+  { key: "turnos", label: "Turnos", icon: Calendar },
+  { key: "asignaciones", label: "Asignaciones", icon: ListTodo },
+];
+
+function AdminTabsView({ role }: { role: string }) {
+  const [tab, setTab] = useState("overview");
+  return (
+    <View style={{ flex: 1 }}>
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        style={styles.tabsBar}
+        contentContainerStyle={styles.tabsContent}
+      >
+        {ADMIN_TABS.map((t) => {
+          const Icon = t.icon;
+          const active = tab === t.key;
+          return (
+            <TouchableOpacity
+              key={t.key}
+              onPress={() => setTab(t.key)}
+              style={[styles.tabBtn, active && styles.tabBtnActive]}
+              testID={`tab-${t.key}`}
+            >
+              <Icon size={16} color={active ? colors.tactical.telemetry : colors.text.secondary} />
+              <Text style={[styles.tabText, active && styles.tabTextActive]}>{t.label}</Text>
+            </TouchableOpacity>
+          );
+        })}
+      </ScrollView>
+      <View style={{ flex: 1 }}>
+        {tab === "overview" ? (
+          <ScrollView contentContainerStyle={styles.content}>
+            {role === "super_admin" && <SuperAdminPanel />}
+            {role === "admin_empresa" && <AdminPanel />}
+            {role === "supervisor" && <SupervisorPanel />}
+          </ScrollView>
+        ) : (
+          <CrudPanel resource={RESOURCES[tab]} />
+        )}
+      </View>
+    </View>
   );
 }
 
@@ -387,4 +452,27 @@ const styles = StyleSheet.create({
     marginTop: spacing.md,
   },
   logoutText: { color: colors.text.primary, fontSize: 14, fontWeight: "600" },
+  tabsBar: {
+    maxHeight: 52,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.surface.border,
+    backgroundColor: colors.bg.charcoal,
+  },
+  tabsContent: { paddingHorizontal: spacing.md, gap: spacing.xs, alignItems: "center" },
+  tabBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    borderRadius: radius.sm,
+    height: 40,
+  },
+  tabBtnActive: {
+    backgroundColor: colors.surface.card,
+    borderWidth: 1,
+    borderColor: colors.tactical.telemetry,
+  },
+  tabText: { color: colors.text.secondary, fontSize: 13, fontWeight: "600" },
+  tabTextActive: { color: colors.tactical.telemetry, fontWeight: "700" },
 });

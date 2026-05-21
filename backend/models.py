@@ -97,3 +97,96 @@ class TokenResponse(BaseModel):
 # ======================== TENANT RESOLUTION ========================
 class TenantResolveRequest(BaseModel):
     dominio_empresa: str
+
+
+
+# ======================== FASE 2 — CRUD models ========================
+class Cargo(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    empresa_id: str
+    nombre: str
+    habilitado: bool = True
+    created_at: datetime = Field(default_factory=_now)
+    deleted_at: Optional[datetime] = None
+
+
+class Vendedor(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    empresa_id: str
+    nombre: str
+    cedula: Optional[str] = None
+    telefono: Optional[str] = None
+    habilitado: bool = True
+    created_at: datetime = Field(default_factory=_now)
+    deleted_at: Optional[datetime] = None
+
+
+class TipoIncidencia(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    empresa_id: str
+    nombre: str  # 'tipo' in PRD; we call it nombre for consistency
+    habilitado: bool = True
+    created_at: datetime = Field(default_factory=_now)
+    deleted_at: Optional[datetime] = None
+
+
+class Cliente(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    empresa_id: str
+    nombre: str
+    ruc: Optional[str] = None
+    contacto: Optional[str] = None
+    telefono: Optional[str] = None
+    vendedor_id: Optional[str] = None
+    logo_url: Optional[str] = None
+    habilitado: bool = True
+    created_at: datetime = Field(default_factory=_now)
+    deleted_at: Optional[datetime] = None
+
+
+class Objetivo(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    empresa_id: str
+    cliente_id: str
+    nombre: str
+    contacto: Optional[str] = None
+    telefono: Optional[str] = None
+    tipo: str = "industrial"  # avicola | industrial | residencial
+    requiere_produccion: bool = False
+    requiere_mortandad: bool = False
+    requiere_rondin_qr: bool = True
+    habilitado: bool = True
+    created_at: datetime = Field(default_factory=_now)
+    deleted_at: Optional[datetime] = None
+
+
+# NOTE: Empleado uses the existing Usuario collection (role=agente_seguridad / supervisor / admin_empresa)
+# This avoids duplication. CRUD on /empleados queries usuarios with role filter.
+
+
+class Turno(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    empresa_id: str
+    descripcion: str
+    fecha: str  # ISO date YYYY-MM-DD (operational date)
+    objetivo_id: str
+    area: Optional[str] = None
+    oficial_id: str  # usuario_id with role=agente_seguridad
+    habilitado: bool = True
+    created_at: datetime = Field(default_factory=_now)
+    deleted_at: Optional[datetime] = None
+
+
+class Asignacion(BaseModel):
+    """An officer assignment for a specific operational day.
+    Rule: only ONE active assignment per officer per fecha (enforced at insert).
+    """
+    id: str = Field(default_factory=_uuid)
+    empresa_id: str
+    oficial_id: str
+    cliente_id: str
+    objetivo_id: str
+    fecha: str  # ISO date YYYY-MM-DD (fecha_operativa)
+    habilitado: bool = True
+    created_at: datetime = Field(default_factory=_now)
+    deleted_at: Optional[datetime] = None

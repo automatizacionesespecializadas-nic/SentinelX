@@ -1,0 +1,454 @@
+"""Sentinel X — Fase 2 CRUD routes for all operational resources.
+Tenant isolation enforced via current_user.empresa_id.
+Soft delete: deleted_at field. Habilitado is a separate user-facing toggle.
+"""
+from datetime import datetime, date, timedelta, timezone
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Query
+
+from auth import CurrentUser, get_current_user, require_roles
+from models import (
+    Cargo,
+    Vendedor,
+    TipoIncidencia,
+    Cliente,
+    Objetivo,
+    Turno,
+    Asignacion,
+    _now,
+)
+
+
+crud_router = APIRouter(prefix="/api/v1")
+
+# Roles allowed to CRUD operational data
+ADMIN_ROLES = ("super_admin", "admin_empresa", "supervisor")
+
+
+# ---------------- Generic helpers ----------------
+def _strip(doc: dict) -> dict:
+    """Mongo doc → clean dict (drop _id)."""
+    if not doc:
+        return doc
+    doc.pop("_id", None)
+    return doc
+
+
+def _tenant_query(user: CurrentUser, extra: Optional[dict] = None) -> dict:
+    q = {"deleted_at": None}
+    if user.role != "super_admin":
+        q["empresa_id"] = user.empresa_id
+    if extra:
+        q.update(extra)
+    return q
+
+
+async def _list(db, col: str, user: CurrentUser, filters: Optional[dict] = None) -> List[dict]:
+    q = _tenant_query(user, filters)
+    cursor = db[col].find(q, {"_id": 0}).sort("created_at", -1)
+    return [doc async for doc in cursor]
+
+
+async def _get(db, col: str, item_id: str, user: CurrentUser) -> dict:
+    doc = await db[col].find_one(_tenant_query(user, {"id": item_id}), {"_id": 0})
+    if not doc:
+        raise HTTPException(status_code=404, detail="No encontrado")
+    return doc
+
+
+async def _create(db, col: str, model_cls, payload: dict, user: CurrentUser) -> dict:
+    payload["empresa_id"] = user.empresa_id
+    obj = model_cls(**payload).model_dump()
+    await db[col].insert_one(obj)
+    return _strip(obj)
+
+
+async def _update(db, col: str, item_id: str, payload: dict, user: CurrentUser) -> dict:
+    payload.pop("id", None)
+    payload.pop("empresa_id", None)
+    payload.pop("created_at", None)
+    payload.pop("deleted_at", None)
+    result = await db[col].update_one(
+        _tenant_query(user, {"id": item_id}),
+        {"$set": payload},
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="No encontrado")
+    return await _get(db, col, item_id, user)
+
+
+async def _delete(db, col: str, item_id: str, user: CurrentUser) -> dict:
+    result = await db[col].update_one(
+        _tenant_query(user, {"id": item_id}),
+        {"$set": {"deleted_at": _now(), "habilitado": False}},
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="No encontrado")
+    return {"ok": True}
+
+
+async def _toggle(db, col: str, item_id: str, user: CurrentUser) -> dict:
+    doc = await _get(db, col, item_id, user)
+    new_val = not doc.get("habilitado", True)
+    await db[col].update_one(
+        _tenant_query(user, {"id": item_id}),
+        {"$set": {"habilitado": new_val}},
+    )
+    return await _get(db, col, item_id, user)
+
+
+def _make_routes(resource: str, model_cls, col: str, body_required: list):
+    """Generate standard CRUD endpoints for a resource."""
+
+    @crud_router.get(f"/{resource}")
+    async def list_items(
+        request: Request,
+        user: CurrentUser = Depends(get_current_user),
+    ):
+        return await _list(request.app.state.db, col, user)
+
+    list_items.__name__ = f"list_{resource}"
+
+    @crud_router.post(f"/{resource}")
+    async def create_item(
+        payload: Dict[str, Any],
+        request: Request,
+        user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    ):
+        for f in body_required:
+            if not payload.get(f):
+                raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
+        return await _create(request.app.state.db, col, model_cls, payload, user)
+
+    create_item.__name__ = f"create_{resource}"
+
+    @crud_router.get(f"/{resource}/{{item_id}}")
+    async def get_item(
+        item_id: str,
+        request: Request,
+        user: CurrentUser = Depends(get_current_user),
+    ):
+        return await _get(request.app.state.db, col, item_id, user)
+
+    get_item.__name__ = f"get_{resource}"
+
+    @crud_router.put(f"/{resource}/{{item_id}}")
+    async def update_item(
+        item_id: str,
+        payload: Dict[str, Any],
+        request: Request,
+        user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    ):
+        return await _update(request.app.state.db, col, item_id, payload, user)
+
+    update_item.__name__ = f"update_{resource}"
+
+    @crud_router.delete(f"/{resource}/{{item_id}}")
+    async def delete_item(
+        item_id: str,
+        request: Request,
+        user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    ):
+        return await _delete(request.app.state.db, col, item_id, user)
+
+    delete_item.__name__ = f"delete_{resource}"
+
+    @crud_router.patch(f"/{resource}/{{item_id}}/toggle")
+    async def toggle_item(
+        item_id: str,
+        request: Request,
+        user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    ):
+        return await _toggle(request.app.state.db, col, item_id, user)
+
+    toggle_item.__name__ = f"toggle_{resource}"
+
+
+# ---------------- Register CRUD resources ----------------
+_make_routes("cargos", Cargo, "cargos", ["nombre"])
+_make_routes("vendedores", Vendedor, "vendedores", ["nombre"])
+_make_routes("tipos-incidencia", TipoIncidencia, "tipos_incidencia", ["nombre"])
+_make_routes("clientes", Cliente, "clientes", ["nombre"])
+_make_routes("objetivos", Objetivo, "objetivos", ["nombre", "cliente_id"])
+
+
+# ---------------- Empleados (uses usuarios collection) ----------------
+@crud_router.get("/empleados")
+async def list_empleados(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """List operational employees (oficiales + supervisores of this empresa)."""
+    db = request.app.state.db
+    q = _tenant_query(user, {"role": {"$in": ["agente_seguridad", "supervisor", "admin_empresa"]}})
+    cursor = db.usuarios.find(
+        q,
+        {"_id": 0, "password_hash": 0, "pin_hash": 0},
+    ).sort("created_at", -1)
+    return [doc async for doc in cursor]
+
+
+@crud_router.post("/empleados")
+async def create_empleado(
+    payload: Dict[str, Any],
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    """Create an officer (agente_seguridad). PIN is auto-derived from last 5 digits of cedula."""
+    from auth import hash_secret
+    from models import Usuario
+
+    for f in ("nombre", "codigo_empleado", "cedula"):
+        if not payload.get(f):
+            raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
+
+    db = request.app.state.db
+
+    # check unique codigo_empleado in this empresa
+    existing = await db.usuarios.find_one({
+        "empresa_id": user.empresa_id,
+        "codigo_empleado": payload["codigo_empleado"],
+        "deleted_at": None,
+    })
+    if existing:
+        raise HTTPException(status_code=400, detail="Código de empleado ya existe")
+
+    cedula_digits = "".join(c for c in payload["cedula"] if c.isdigit())
+    if len(cedula_digits) < 5:
+        raise HTTPException(status_code=400, detail="Cédula debe tener al menos 5 dígitos")
+    pin = cedula_digits[-5:]
+
+    obj = Usuario(
+        empresa_id=user.empresa_id,
+        nombre=payload["nombre"],
+        role=payload.get("role", "agente_seguridad"),
+        codigo_empleado=payload["codigo_empleado"],
+        cedula=payload["cedula"],
+        telefono=payload.get("telefono"),
+        cargo_id=payload.get("cargo_id"),
+        foto_url=payload.get("foto_url"),
+        pin_hash=hash_secret(pin),
+    ).model_dump()
+    await db.usuarios.insert_one(obj)
+    obj.pop("password_hash", None)
+    obj.pop("pin_hash", None)
+    return _strip(obj)
+
+
+@crud_router.put("/empleados/{item_id}")
+async def update_empleado(
+    item_id: str,
+    payload: Dict[str, Any],
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    """Update employee. If cedula changes, PIN regenerates."""
+    from auth import hash_secret
+
+    db = request.app.state.db
+    updates = {}
+    for k in ("nombre", "telefono", "cargo_id", "foto_url", "is_active"):
+        if k in payload:
+            updates[k] = payload[k]
+    if "cedula" in payload and payload["cedula"]:
+        cedula_digits = "".join(c for c in payload["cedula"] if c.isdigit())
+        if len(cedula_digits) < 5:
+            raise HTTPException(status_code=400, detail="Cédula inválida")
+        updates["cedula"] = payload["cedula"]
+        updates["pin_hash"] = hash_secret(cedula_digits[-5:])
+
+    if not updates:
+        raise HTTPException(status_code=400, detail="Nada que actualizar")
+
+    result = await db.usuarios.update_one(
+        _tenant_query(user, {"id": item_id}),
+        {"$set": updates},
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="No encontrado")
+    doc = await db.usuarios.find_one(
+        {"id": item_id}, {"_id": 0, "password_hash": 0, "pin_hash": 0}
+    )
+    return doc
+
+
+@crud_router.delete("/empleados/{item_id}")
+async def delete_empleado(
+    item_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    return await _delete(request.app.state.db, "usuarios", item_id, user)
+
+
+@crud_router.patch("/empleados/{item_id}/toggle")
+async def toggle_empleado(
+    item_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    db = request.app.state.db
+    doc = await db.usuarios.find_one(
+        _tenant_query(user, {"id": item_id}), {"_id": 0}
+    )
+    if not doc:
+        raise HTTPException(status_code=404, detail="No encontrado")
+    new_val = not doc.get("is_active", True)
+    await db.usuarios.update_one(
+        _tenant_query(user, {"id": item_id}),
+        {"$set": {"is_active": new_val}},
+    )
+    return {"id": item_id, "is_active": new_val}
+
+
+# ---------------- TURNOS ----------------
+@crud_router.get("/turnos")
+async def list_turnos(
+    request: Request,
+    fecha: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    user: CurrentUser = Depends(get_current_user),
+):
+    db = request.app.state.db
+    extra = {"fecha": fecha} if fecha else None
+    return await _list(db, "turnos", user, extra)
+
+
+@crud_router.post("/turnos")
+async def create_turno(
+    payload: Dict[str, Any],
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    for f in ("descripcion", "fecha", "objetivo_id", "oficial_id"):
+        if not payload.get(f):
+            raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
+    return await _create(request.app.state.db, "turnos", Turno, payload, user)
+
+
+@crud_router.put("/turnos/{item_id}")
+async def update_turno(
+    item_id: str,
+    payload: Dict[str, Any],
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    return await _update(request.app.state.db, "turnos", item_id, payload, user)
+
+
+@crud_router.delete("/turnos/{item_id}")
+async def delete_turno(
+    item_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    return await _delete(request.app.state.db, "turnos", item_id, user)
+
+
+@crud_router.patch("/turnos/{item_id}/toggle")
+async def toggle_turno(
+    item_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    return await _toggle(request.app.state.db, "turnos", item_id, user)
+
+
+# ---------------- ASIGNACIONES (1 active per officer per day) ----------------
+@crud_router.get("/asignaciones")
+async def list_asignaciones(
+    request: Request,
+    fecha: Optional[str] = Query(None),
+    oficial_id: Optional[str] = Query(None),
+    user: CurrentUser = Depends(get_current_user),
+):
+    extra: Dict[str, Any] = {}
+    if fecha:
+        extra["fecha"] = fecha
+    if oficial_id:
+        extra["oficial_id"] = oficial_id
+    return await _list(request.app.state.db, "asignaciones", user, extra or None)
+
+
+@crud_router.post("/asignaciones")
+async def create_asignacion(
+    payload: Dict[str, Any],
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    for f in ("oficial_id", "cliente_id", "objetivo_id", "fecha"):
+        if not payload.get(f):
+            raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
+    db = request.app.state.db
+    # CRITICAL RULE: only 1 active assignment per officer per fecha
+    existing = await db.asignaciones.find_one({
+        "empresa_id": user.empresa_id,
+        "oficial_id": payload["oficial_id"],
+        "fecha": payload["fecha"],
+        "habilitado": True,
+        "deleted_at": None,
+    })
+    if existing:
+        raise HTTPException(
+            status_code=400,
+            detail="El oficial ya tiene una asignación activa para esa fecha",
+        )
+    return await _create(db, "asignaciones", Asignacion, payload, user)
+
+
+@crud_router.put("/asignaciones/{item_id}")
+async def update_asignacion(
+    item_id: str,
+    payload: Dict[str, Any],
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    return await _update(request.app.state.db, "asignaciones", item_id, payload, user)
+
+
+@crud_router.delete("/asignaciones/{item_id}")
+async def delete_asignacion(
+    item_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    return await _delete(request.app.state.db, "asignaciones", item_id, user)
+
+
+@crud_router.patch("/asignaciones/{item_id}/toggle")
+async def toggle_asignacion(
+    item_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    return await _toggle(request.app.state.db, "asignaciones", item_id, user)
+
+
+# ---------------- FECHA OPERATIVA helper ----------------
+@crud_router.get("/fecha-operativa")
+async def fecha_operativa(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Return the current operational date for the tenant based on hora_inicio_turno.
+    Rule: if current time < hora_inicio_turno → fecha_operativa = yesterday, else today.
+    """
+    db = request.app.state.db
+    emp = await db.empresas.find_one({"id": user.empresa_id, "deleted_at": None}, {"_id": 0})
+    if not emp:
+        raise HTTPException(status_code=404, detail="Empresa no encontrada")
+    hora_inicio = emp.get("hora_inicio_turno", "06:00")
+    try:
+        hh, mm = [int(x) for x in hora_inicio.split(":")[:2]]
+    except Exception:
+        hh, mm = 6, 0
+
+    now = datetime.now(timezone.utc)
+    op_date = now.date()
+    if (now.hour, now.minute) < (hh, mm):
+        op_date = op_date - timedelta(days=1)
+    return {
+        "fecha_operativa": op_date.isoformat(),
+        "hora_inicio_turno": hora_inicio,
+        "now_utc": now.isoformat(),
+    }

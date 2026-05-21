@@ -1,0 +1,45 @@
+{
+  "summary": "FASE 2 (CRUDs operativos + multi-tenant + asignaciones) tested end-to-end. Backend: 16/16 pytest tests pass (100%) covering Clientes/Objetivos/Cargos/Vendedores/TiposIncidencia/Empleados/Turnos/Asignaciones, RBAC (officer 403), tenant isolation (admin only sees own empresa; super_admin cross-tenant), empresa_id forced from token, PIN regen on cedula update, duplicate codigo_empleado rejected (400), CRITICAL asignación-única-por-oficial-por-fecha rule enforced (second POST → 400 'El oficial ya tiene una asignación activa para esa fecha'), filters fecha/oficial_id work, /fecha-operativa returns {fecha_operativa, hora_inicio_turno='06:00', now_utc}, soft-delete + toggle habilitado + PUT update verified end-to-end with GET re-fetch. Frontend (web 1400x900): login as admin@agsprotect.com → /dashboard renders header AGS PROTECT + 9 horizontal tabs (all visible with testIDs). CrudPanel for Clientes shows seeded SERTRASA + AVICOLA LA BARRANCA; Objetivos shows all 3 seed (SERTRASA, PLANTA DE ALIMENTO, PLANTEL SAN ANTONIO) with ✓/✗ icons; create cliente 'PRUEBA SA' via modal (crud-clientes-add → form-nombre + form-telefono → crud-form-submit) closes modal and appears in list; Cargos shows all 7 seed (SUPERVISOR, OFICIAL, GERENTE, DIGITADOR, COORDINADOR, CONTADOR, RRHH); Empleados shows 6 records w/ Código + Cédula + Rol + Activo columns. JWT persistence regression test: page reload while on /dashboard keeps the user on /dashboard with content rendered → Fase 1 doom-loop bug is FIXED.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_fase2_crud.py",
+    "/app/test_reports/pytest/fase2_results.xml",
+    "/app/backend/tests/test_sentinelx_auth.py (Fase 1 regression)"
+  ],
+  "action_items": [
+    "(Trivial) Dashboard tab key is 'overview' in dashboard.tsx but the PRD/spec calls it 'Dashboard' — testID is `tab-overview`, not `tab-dashboard`. Either rename to keep naming consistent ({key:'dashboard'}) or document. Not blocking.",
+    "(Future) Add a backend uniqueness index on (empresa_id, oficial_id, fecha, deleted_at:null, habilitado:true) for asignaciones to prevent race-condition duplicates if two POSTs arrive simultaneously (currently enforced via read-then-write which is non-atomic).",
+    "(Future) Backend rate-limit dict still in-memory (Fase 1 finding, not blocking Fase 2)."
+  ],
+  "critical_code_review_comments": [
+    "crud_routes.py uses generic _make_routes factory — clean and DRY. _tenant_query correctly excludes empresa_id for super_admin (cross-tenant) and adds it for everyone else. Soft delete + habilitado toggle separated correctly.",
+    "Asignaciones critical rule implemented as pre-insert read (read-modify-write). For higher concurrency consider unique partial index on Mongo. Acceptable for current scale.",
+    "Empleados list explicitly excludes password_hash + pin_hash via projection — verified in test.",
+    "PIN derivation: last-5-digits of cedula digits-only — consistent between seed.py, create_empleado, update_empleado. Field-login with new PIN verified end-to-end.",
+    "CrudPanel.tsx renders ✓/✗ for boolean columns; uses testIDs `crud-{resource}`, `crud-{resource}-add`, `form-{key}`, `crud-form-submit` — all stable for automation.",
+    "Multi-tenant isolation verified: admin_empresa GET /clientes returns only items where empresa_id == own empresa_id; super_admin sees the freshly-created tenant client across tenants."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_fase2_crud.py (new — 16 pytest tests)",
+    "/app/test_reports/iteration_2.json (new)",
+    "/app/test_reports/pytest/fase2_results.xml (new — JUnit)"
+  ],
+  "success_rate": {
+    "backend": "100% (16/16 Fase 2 pytest)",
+    "frontend": "100% (all 9 admin tabs render, Clientes/Objetivos/Cargos/Empleados data verified, create-cliente flow works, JWT persistence reload now stable)"
+  },
+  "seed_data_creation": "None — used existing seed (sentinelx + agsprotect). Test artifacts (TEST_CLI_*, TEST_EMP_*, TEST_ISO_*, PRUEBA SA, far-date asignacion) created and cleaned up where applicable. NOTE: 'PRUEBA SA' cliente and one 'TEST_EMP_T4831' empleado remain in db after frontend test (not cleaned). Main agent may delete via UI if desired.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Fase 1 + Fase 2 backend fully covered by pytest (test_sentinelx_auth.py + test_fase2_crud.py = 33 tests). For Fase 3+, reuse fixtures admin_token/super_token/officer_token from test_fase2_crud.py. Frontend dashboard at /dashboard requires tenant-domain-input → admin-email-input/admin-password-input flow before reaching CrudPanel. The tab-dashboard testID is actually `tab-overview` (key='overview'). Reload-persistence works → Fase 1 doom-loop is resolved. Multi-tenant isolation is robust at the query layer (_tenant_query).",
+  "rca_of_issue": "No bugs found in Fase 2. Fase 1 JWT-persistence-on-reload bug (iteration_1.json) is now verified fixed: F5 on /dashboard keeps the user on /dashboard with dashboard-admin_empresa testID still visible — confirmed by Playwright reload test."
+}

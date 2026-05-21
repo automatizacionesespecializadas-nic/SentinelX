@@ -53,6 +53,29 @@ export const api = {
   fieldLogin: (tenant_code: string, codigo_empleado: string, pin: string) =>
     request<TokenResponse>("POST", "/auth/field-login", { tenant_code, codigo_empleado, pin }),
   me: () => request<TokenResponse>("GET", "/auth/me", undefined, true),
+
+  // FASE 2 — Generic CRUD (auth required)
+  list: <T = any>(resource: string, params?: Record<string, string>) => {
+    const qs = params
+      ? "?" + Object.entries(params).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&")
+      : "";
+    return request<T[]>("GET", `/${resource}${qs}`, undefined, true);
+  },
+  create: <T = any>(resource: string, body: object) =>
+    request<T>("POST", `/${resource}`, body, true),
+  update: <T = any>(resource: string, id: string, body: object) =>
+    request<T>("PUT", `/${resource}/${id}`, body, true),
+  remove: (resource: string, id: string) =>
+    request<{ ok: boolean }>("DELETE", `/${resource}/${id}`, undefined, true),
+  toggle: <T = any>(resource: string, id: string) =>
+    request<T>("PATCH", `/${resource}/${id}/toggle`, undefined, true),
+  fechaOperativa: () =>
+    request<{ fecha_operativa: string; hora_inicio_turno: string; now_utc: string }>(
+      "GET",
+      "/fecha-operativa",
+      undefined,
+      true,
+    ),
 };
 
 // ---------------- Types ----------------
