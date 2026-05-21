@@ -3,7 +3,7 @@
  * Each resource maps a key to the backend `/api/v1/{resource}` endpoint and
  * a list of fields rendered by <CrudPanel>.
  */
-export type FieldType = "text" | "number" | "boolean" | "select" | "ref";
+export type FieldType = "text" | "number" | "boolean" | "select" | "ref" | "image";
 
 export type FieldDef = {
   key: string;
@@ -32,6 +32,7 @@ export const RESOURCES: Record<string, ResourceDef> = {
     name: "clientes",
     label: "Clientes",
     fields: [
+      { key: "logo_url", label: "Logo", type: "image", formOnly: true },
       { key: "nombre", label: "Nombre", type: "text", required: true },
       { key: "ruc", label: "RUC", type: "text" },
       { key: "contacto", label: "Contacto", type: "text" },
@@ -69,6 +70,7 @@ export const RESOURCES: Record<string, ResourceDef> = {
     name: "empleados",
     label: "Empleados",
     fields: [
+      { key: "foto_url", label: "Foto", type: "image", formOnly: true },
       { key: "nombre", label: "Nombre", type: "text", required: true },
       { key: "codigo_empleado", label: "Código", type: "text", required: true },
       { key: "cedula", label: "Cédula (PIN = últimos 5 dígitos)", type: "text", required: true },
@@ -213,7 +215,7 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "telefono", label: "Teléfono", type: "text" },
       { key: "direccion", label: "Dirección", type: "text", formOnly: true },
       { key: "color_primario", label: "Color primario", type: "text", placeholder: "#00E5FF", formOnly: true },
-      { key: "logo_url", label: "Logo URL", type: "text", placeholder: "https://...", formOnly: true },
+      { key: "logo_url", label: "Logo", type: "image", formOnly: true },
       { key: "hora_inicio_turno", label: "Hora inicio turno", type: "text", placeholder: "06:00", formOnly: true },
       { key: "hora_fin_turno", label: "Hora fin turno", type: "text", placeholder: "06:00", formOnly: true },
       { key: "usuarios_count", label: "Usuarios", type: "text", listOnly: true },

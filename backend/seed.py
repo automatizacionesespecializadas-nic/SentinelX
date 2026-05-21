@@ -32,7 +32,7 @@ async def ensure_seed(db) -> None:
     if not existing_super:
         super_user = Usuario(
             empresa_id=global_tenant["id"],
-            nombre="Hector Navarro",
+            nombre="Harry Navarro",
             role="super_admin",
             email=SUPER_ADMIN_EMAIL,
             password_hash=hash_secret(SUPER_ADMIN_PASSWORD),
