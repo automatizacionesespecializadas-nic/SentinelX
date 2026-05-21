@@ -1,0 +1,333 @@
+/**
+ * Sentinel X — Real-time admin panels (Fase 5).
+ * - GpsMapPanel: live officer positions; embeds Leaflet map on web via iframe srcdoc.
+ * - PanicAlertsPanel: list of active alerts with atender/cerrar actions.
+ */
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  View,
+  Text,
+  StyleSheet,
+  ScrollView,
+  TouchableOpacity,
+  Platform,
+  ActivityIndicator,
+  Alert,
+} from "react-native";
+import { Siren, MapPin, RefreshCw, CheckCircle2, XCircle } from "lucide-react-native";
+import { api } from "@/src/api/client";
+import { colors, spacing, radius, typography } from "@/src/theme";
+
+const isWeb = Platform.OS === "web";
+
+// ============== GPS Map Panel ==============
+export function GpsMapPanel() {
+  const [items, setItems] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [autoRefresh, setAutoRefresh] = useState(true);
+
+  const load = useCallback(async () => {
+    const r = await api.gpsActive(15);
+    if (r.ok) setItems(r.data);
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    load();
+    if (!autoRefresh) return;
+    const id = setInterval(load, 15_000);
+    return () => clearInterval(id);
+  }, [load, autoRefresh]);
+
+  const center = items.length > 0
+    ? { lat: items[0].lat, lng: items[0].lng }
+    : { lat: 8.9824, lng: -79.5199 }; // Panamá City default
+
+  return (
+    <View style={styles.container} testID="gps-map-panel">
+      <View style={styles.toolbar}>
+        <MapPin size={18} color={colors.tactical.telemetry} />
+        <Text style={styles.title}>Mapa GPS · {items.length} activos (últ. 15 min)</Text>
+        <View style={{ flex: 1 }} />
+        <TouchableOpacity onPress={() => setAutoRefresh((v) => !v)} style={styles.smallBtn}>
+          <Text style={{ color: autoRefresh ? colors.tactical.safe : colors.text.muted, fontSize: 12 }}>
+            {autoRefresh ? "● Auto-actualizar 15s" : "○ Manual"}
+          </Text>
+        </TouchableOpacity>
+        <TouchableOpacity onPress={load} style={styles.smallBtn} testID="gps-refresh">
+          <RefreshCw size={16} color={colors.tactical.telemetry} />
+        </TouchableOpacity>
+      </View>
+
+      {isWeb && (
+        <View style={styles.mapWrap}>
+          <LeafletMap center={center} markers={items} />
+        </View>
+      )}
+
+      <ScrollView style={{ flex: 1 }}>
+        {loading ? (
+          <ActivityIndicator color={colors.tactical.telemetry} style={{ marginTop: 30 }} />
+        ) : items.length === 0 ? (
+          <Text style={styles.empty}>Sin oficiales conectados en los últimos 15 minutos.</Text>
+        ) : (
+          items.map((it) => (
+            <View key={it.id} style={styles.gpsRow}>
+              <View style={[styles.dot, { backgroundColor: colors.tactical.safe }]} />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.gpsName}>
+                  {it.nombre} {it.codigo_empleado ? `· #${it.codigo_empleado}` : ""}
+                </Text>
+                <Text style={styles.gpsMeta}>
+                  {Number(it.lat).toFixed(5)}, {Number(it.lng).toFixed(5)} · {new Date(it.timestamp).toLocaleTimeString("es")}
+                </Text>
+              </View>
+              {it.bateria != null && (
+                <Text style={[styles.battery, Number(it.bateria) < 25 && { color: colors.tactical.panic }]}>
+                  🔋 {Math.round(it.bateria)}%
+                </Text>
+              )}
+              {it.precision != null && (
+                <Text style={styles.gpsMeta}>±{Math.round(it.precision)}m</Text>
+              )}
+            </View>
+          ))
+        )}
+      </ScrollView>
+    </View>
+  );
+}
+
+function LeafletMap({ center, markers }: { center: { lat: number; lng: number }; markers: any[] }) {
+  if (!isWeb) return null;
+  const points = markers.map((m) => ({
+    lat: m.lat,
+    lng: m.lng,
+    name: (m.nombre || "Oficial").replace(/'/g, "\\'"),
+    code: m.codigo_empleado || "",
+  }));
+  const html = `<!DOCTYPE html><html><head>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<style>html,body,#map{margin:0;padding:0;height:100%;background:#050505;}</style>
+</head><body><div id="map"></div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const m = L.map('map').setView([${center.lat}, ${center.lng}], 13);
+L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',{attribution:'© OSM · CARTO',maxZoom:19}).addTo(m);
+const data = ${JSON.stringify(points)};
+const icon = L.divIcon({className:'',html:'<div style="width:14px;height:14px;border-radius:50%;background:#00E5FF;border:2px solid #050505;box-shadow:0 0 8px #00E5FF"></div>'});
+data.forEach(p=>{L.marker([p.lat,p.lng],{icon}).addTo(m).bindPopup('<b>'+p.name+'</b><br>#'+p.code);});
+if(data.length>1){m.fitBounds(data.map(p=>[p.lat,p.lng]),{padding:[40,40]})}
+</script></body></html>`;
+  return (
+    // @ts-ignore — react-native-web allows raw HTML in View with dangerouslySetInnerHTML via web
+    <iframe
+      // @ts-ignore
+      srcDoc={html}
+      style={{ width: "100%", height: 360, border: "1px solid " + colors.surface.border, borderRadius: 8 }}
+      title="GPS Map"
+    />
+  );
+}
+
+// ============== Panic Alerts Panel ==============
+export function PanicAlertsPanel() {
+  const [items, setItems] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [filter, setFilter] = useState<"activa" | "atendida" | "cerrada" | "">("activa");
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    const r = await api.listPanico(filter || undefined);
+    if (r.ok) setItems(r.data);
+    setLoading(false);
+  }, [filter]);
+
+  useEffect(() => {
+    load();
+    const id = setInterval(load, 10_000);
+    return () => clearInterval(id);
+  }, [load]);
+
+  const atender = async (id: string) => {
+    const r = await api.atenderPanico(id);
+    if (!r.ok) return Alert.alert("Error", r.error);
+    await load();
+  };
+  const cerrar = async (id: string) => {
+    const r = await api.cerrarPanico(id);
+    if (!r.ok) return Alert.alert("Error", r.error);
+    await load();
+  };
+
+  const activeCount = items.filter((x) => x.estado === "activa").length;
+
+  return (
+    <View style={styles.container} testID="panic-alerts-panel">
+      <View style={styles.toolbar}>
+        <Siren size={18} color={colors.tactical.panic} />
+        <Text style={styles.title}>Alertas de Pánico</Text>
+        <View style={{ flex: 1 }} />
+        {(["activa", "atendida", "cerrada", ""] as const).map((f) => (
+          <TouchableOpacity
+            key={f || "todas"}
+            onPress={() => setFilter(f)}
+            style={[styles.filterChip, filter === f && styles.filterChipActive]}
+            testID={`panic-filter-${f || "all"}`}
+          >
+            <Text style={[styles.filterText, filter === f && styles.filterTextActive]}>
+              {f ? f.toUpperCase() : "TODAS"}
+            </Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+      {activeCount > 0 && filter === "activa" && (
+        <View style={styles.alertBanner}>
+          <Siren size={16} color={colors.tactical.panic} />
+          <Text style={styles.alertBannerText}>{activeCount} alerta(s) activa(s) requieren atención inmediata</Text>
+        </View>
+      )}
+      <ScrollView style={{ flex: 1 }}>
+        {loading ? (
+          <ActivityIndicator color={colors.tactical.telemetry} style={{ marginTop: 30 }} />
+        ) : items.length === 0 ? (
+          <Text style={styles.empty}>Sin alertas en este filtro.</Text>
+        ) : (
+          items.map((a) => (
+            <View
+              key={a.id}
+              style={[
+                styles.alertCard,
+                a.estado === "activa" && { borderColor: colors.tactical.panic, borderWidth: 2 },
+              ]}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm, marginBottom: 4 }}>
+                <Siren
+                  size={18}
+                  color={
+                    a.estado === "activa"
+                      ? colors.tactical.panic
+                      : a.estado === "atendida"
+                        ? colors.tactical.warning
+                        : colors.tactical.safe
+                  }
+                />
+                <Text style={styles.alertTitle}>
+                  {a.oficial_nombre || "Oficial"} {a.oficial_codigo ? `· #${a.oficial_codigo}` : ""}
+                </Text>
+                <View style={{ flex: 1 }} />
+                <Text style={[styles.alertEstado, { color: a.estado === "activa" ? colors.tactical.panic : colors.text.secondary }]}>
+                  {a.estado.toUpperCase()}
+                </Text>
+              </View>
+              <Text style={styles.alertMeta}>
+                {new Date(a.created_at).toLocaleString("es")}
+                {a.lat && a.lng ? ` · ${Number(a.lat).toFixed(5)}, ${Number(a.lng).toFixed(5)}` : " · sin GPS"}
+              </Text>
+              {a.atendida_at && <Text style={styles.alertMeta}>Atendida: {new Date(a.atendida_at).toLocaleString("es")}</Text>}
+              {a.cerrada_at && <Text style={styles.alertMeta}>Cerrada: {new Date(a.cerrada_at).toLocaleString("es")}</Text>}
+              {a.estado !== "cerrada" && (
+                <View style={{ flexDirection: "row", gap: spacing.sm, marginTop: spacing.sm }}>
+                  {a.estado === "activa" && (
+                    <TouchableOpacity onPress={() => atender(a.id)} style={styles.btnWarn} testID={`atender-${a.id}`}>
+                      <CheckCircle2 size={16} color={colors.bg.obsidian} />
+                      <Text style={styles.btnWarnText}>Atender</Text>
+                    </TouchableOpacity>
+                  )}
+                  <TouchableOpacity onPress={() => cerrar(a.id)} style={styles.btnGhost} testID={`cerrar-${a.id}`}>
+                    <XCircle size={16} color={colors.text.secondary} />
+                    <Text style={styles.btnGhostText}>Cerrar</Text>
+                  </TouchableOpacity>
+                  {a.lat && a.lng && isWeb && (
+                    <TouchableOpacity
+                      onPress={() => window.open(`https://www.google.com/maps?q=${a.lat},${a.lng}`, "_blank")}
+                      style={styles.btnGhost}
+                    >
+                      <MapPin size={16} color={colors.tactical.telemetry} />
+                      <Text style={[styles.btnGhostText, { color: colors.tactical.telemetry }]}>Ver mapa</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+              )}
+            </View>
+          ))
+        )}
+      </ScrollView>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1, padding: spacing.md },
+  toolbar: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginBottom: spacing.md, flexWrap: "wrap" },
+  title: { ...typography.h3, color: colors.text.primary },
+  smallBtn: { padding: spacing.xs, borderRadius: radius.sm },
+  empty: { color: colors.text.muted, textAlign: "center", marginTop: 40 },
+  mapWrap: { marginBottom: spacing.md },
+  gpsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    padding: spacing.sm,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.surface.border,
+  },
+  dot: { width: 10, height: 10, borderRadius: 5 },
+  gpsName: { color: colors.text.primary, fontSize: 14, fontWeight: "600" },
+  gpsMeta: { color: colors.text.muted, fontSize: 11 },
+  battery: { color: colors.text.secondary, fontSize: 12, marginHorizontal: spacing.sm },
+  filterChip: {
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 4,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+  },
+  filterChipActive: { backgroundColor: colors.tactical.telemetry, borderColor: colors.tactical.telemetry },
+  filterText: { color: colors.text.secondary, fontSize: 11, fontWeight: "700", letterSpacing: 0.5 },
+  filterTextActive: { color: colors.bg.obsidian },
+  alertBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.xs,
+    backgroundColor: colors.tactical.panic + "20",
+    borderWidth: 1,
+    borderColor: colors.tactical.panic,
+    borderRadius: radius.md,
+    padding: spacing.sm,
+    marginBottom: spacing.md,
+  },
+  alertBannerText: { color: colors.tactical.panic, fontWeight: "700" },
+  alertCard: {
+    backgroundColor: colors.surface.card,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    marginBottom: spacing.sm,
+  },
+  alertTitle: { color: colors.text.primary, fontSize: 15, fontWeight: "700" },
+  alertEstado: { fontSize: 11, fontWeight: "800", letterSpacing: 1 },
+  alertMeta: { color: colors.text.muted, fontSize: 12 },
+  btnWarn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    backgroundColor: colors.tactical.warning,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 8,
+    borderRadius: radius.sm,
+  },
+  btnWarnText: { color: colors.bg.obsidian, fontWeight: "700" },
+  btnGhost: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 8,
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+  },
+  btnGhostText: { color: colors.text.secondary, fontWeight: "600" },
+});

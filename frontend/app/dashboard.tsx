@@ -49,6 +49,7 @@ import { colors, spacing, typography, radius } from "@/src/theme";
 import CrudPanel from "@/src/components/CrudPanel";
 import { RESOURCES } from "@/src/resources";
 import GuardScreen from "@/src/components/GuardScreen";
+import { GpsMapPanel, PanicAlertsPanel } from "@/src/components/RealtimePanels";
 
 const isWeb = Platform.OS === "web";
 
@@ -119,6 +120,8 @@ const ADMIN_TABS = [
   { key: "armas", label: "Armas", icon: Crosshair },
   { key: "nylon", label: "Nylon", icon: Package },
   { key: "traslados", label: "Traslados", icon: Truck },
+  { key: "gps-map", label: "Mapa GPS", icon: MapPin },
+  { key: "panico", label: "Pánico", icon: Siren },
 ];
 
 function AdminTabsView({ role }: { role: string }) {
@@ -154,6 +157,10 @@ function AdminTabsView({ role }: { role: string }) {
             {role === "admin_empresa" && <AdminPanel />}
             {role === "supervisor" && <SupervisorPanel />}
           </ScrollView>
+        ) : tab === "gps-map" ? (
+          <GpsMapPanel />
+        ) : tab === "panico" ? (
+          <PanicAlertsPanel />
         ) : (
           <CrudPanel resource={RESOURCES[tab]} />
         )}

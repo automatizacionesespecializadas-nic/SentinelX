@@ -54,6 +54,8 @@ export default function GuardScreen() {
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState(0);
   const [online, setOnline] = useState(true);
+  const [gpsActive, setGpsActive] = useState(false);
+  const gpsIntervalRef = useRef<any>(null);
 
   const loadTurno = useCallback(async () => {
     setLoading(true);
@@ -68,8 +70,67 @@ export default function GuardScreen() {
       setPending(count);
       setOnline(isOnline);
     });
-    return unsub;
+    // Register Expo Push token (mobile only)
+    (async () => {
+      if (Platform.OS === "web" || !Device.isDevice) return;
+      try {
+        const perm = await Notifications.getPermissionsAsync();
+        let status = perm.status;
+        if (status !== "granted") {
+          const ask = await Notifications.requestPermissionsAsync();
+          status = ask.status;
+        }
+        if (status !== "granted") return;
+        const projectId = (Constants?.expoConfig as any)?.extra?.eas?.projectId
+          || (Constants as any)?.easConfig?.projectId;
+        const t = await Notifications.getExpoPushTokenAsync(projectId ? { projectId } : undefined);
+        if (t?.data) await api.pushRegister(t.data, Platform.OS);
+      } catch {}
+    })();
+    return () => {
+      unsub();
+      if (gpsIntervalRef.current) clearInterval(gpsIntervalRef.current);
+    };
   }, [loadTurno]);
+
+  // GPS tracking toggle (foreground every 30s)
+  const toggleGps = async () => {
+    if (gpsActive) {
+      if (gpsIntervalRef.current) clearInterval(gpsIntervalRef.current);
+      gpsIntervalRef.current = null;
+      setGpsActive(false);
+      return;
+    }
+    const perm = await Location.requestForegroundPermissionsAsync();
+    if (perm.status !== "granted") {
+      Alert.alert("Permiso requerido", "Habilite la ubicación en Ajustes para compartir su posición durante el turno.");
+      return;
+    }
+    Alert.alert(
+      "Compartir ubicación",
+      "Su ubicación será compartida cada 30 segundos durante su turno activo. Desactive cuando termine.",
+      [
+        { text: "Cancelar", style: "cancel" },
+        {
+          text: "Aceptar",
+          onPress: async () => {
+            const sendOnce = async () => {
+              try {
+                const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+                await api.gpsPing(loc.coords.latitude, loc.coords.longitude, {
+                  precision: loc.coords.accuracy,
+                  velocidad: loc.coords.speed,
+                });
+              } catch {}
+            };
+            await sendOnce();
+            gpsIntervalRef.current = setInterval(sendOnce, 30_000);
+            setGpsActive(true);
+          },
+        },
+      ],
+    );
+  };
 
   const objetivo = turno?.objetivo;
   const showProduccion = !!objetivo?.requiere_produccion;
@@ -79,12 +140,21 @@ export default function GuardScreen() {
   return (
     <View style={styles.container} testID="guard-screen">
       <NetStatusBar pending={pending} online={online} />
+      {gpsActive && (
+        <View style={styles.gpsBar} testID="gps-active-banner">
+          <MapPin size={14} color={colors.tactical.safe} />
+          <Text style={styles.gpsBarText}>Ubicación compartiéndose en tiempo real</Text>
+          <TouchableOpacity onPress={toggleGps} style={{ marginLeft: "auto" }}>
+            <ShieldOff size={16} color={colors.tactical.warning} />
+          </TouchableOpacity>
+        </View>
+      )}
 
       <View style={{ flex: 1 }}>
         {loading ? (
           <ActivityIndicator color={colors.tactical.telemetry} style={{ marginTop: 60 }} />
         ) : tab === "home" ? (
-          <HomeTab turno={turno} />
+          <HomeTab turno={turno} gpsActive={gpsActive} onToggleGps={toggleGps} />
         ) : tab === "bitacora" ? (
           <BitacoraTab turno={turno} />
         ) : tab === "rondines" ? (
@@ -159,13 +229,55 @@ function NetStatusBar({ pending, online }: { pending: number; online: boolean })
 }
 
 // ============== Home Tab ==============
-function HomeTab({ turno }: { turno: Turno | null }) {
-  const onPanic = () => {
-    Alert.alert(
-      "Botón de Pánico",
-      "Esta acción enviará una alerta inmediata al panel de monitoreo. Disponible en Fase 5 (GPS + push).",
-    );
+function HomeTab({ turno, gpsActive, onToggleGps }: { turno: Turno | null; gpsActive: boolean; onToggleGps: () => void }) {
+  const [holding, setHolding] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const holdTimer = useRef<any>(null);
+
+  const triggerPanic = async () => {
+    try {
+      let lat: number | undefined; let lng: number | undefined;
+      if (Platform.OS !== "web") {
+        try {
+          const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+          lat = loc.coords.latitude; lng = loc.coords.longitude;
+        } catch {}
+      }
+      const res = await api.panico(lat, lng);
+      if (res.ok) {
+        Alert.alert("ALERTA ENVIADA", "Su supervisor ha sido notificado. Mantenga la calma.");
+      } else if (!offlineQueue.isOnline()) {
+        await offlineQueue.enqueue("/panico", { lat, lng });
+        Alert.alert("Sin conexión", "La alerta se enviará automáticamente al recuperar internet.");
+      } else {
+        Alert.alert("Error", res.error);
+      }
+    } catch (e: any) {
+      Alert.alert("Error", e?.message || "No se pudo enviar la alerta");
+    }
   };
+
+  const startHold = () => {
+    setHolding(true);
+    setProgress(0);
+    const start = Date.now();
+    holdTimer.current = setInterval(() => {
+      const p = Math.min(100, (Date.now() - start) / 30);
+      setProgress(p);
+      if (p >= 100) {
+        clearInterval(holdTimer.current);
+        setHolding(false);
+        setProgress(0);
+        triggerPanic();
+      }
+    }, 50);
+  };
+  const cancelHold = () => {
+    if (holdTimer.current) clearInterval(holdTimer.current);
+    setHolding(false);
+    setProgress(0);
+  };
+
   if (!turno?.asignacion) {
     return (
       <ScrollView contentContainerStyle={styles.tabContent}>
@@ -191,10 +303,37 @@ function HomeTab({ turno }: { turno: Turno | null }) {
         <Text style={styles.heroSmall}>{turno.cliente?.nombre || "—"} · {turno.objetivo?.tipo || ""}</Text>
       </View>
 
-      <TouchableOpacity style={styles.panicBtn} onPress={onPanic} testID="panic-button" activeOpacity={0.85}>
+      {/* GPS toggle */}
+      <TouchableOpacity
+        style={[styles.gpsToggle, gpsActive && { backgroundColor: colors.tactical.safe + "20", borderColor: colors.tactical.safe }]}
+        onPress={onToggleGps}
+        testID="gps-toggle"
+      >
+        <MapPin size={20} color={gpsActive ? colors.tactical.safe : colors.text.secondary} />
+        <View style={{ flex: 1 }}>
+          <Text style={styles.gpsToggleTitle}>{gpsActive ? "Ubicación COMPARTIENDO" : "Compartir ubicación"}</Text>
+          <Text style={styles.gpsToggleSub}>{gpsActive ? "Enviando cada 30s · Toque para detener" : "Solo durante turno activo · Consentimiento requerido"}</Text>
+        </View>
+      </TouchableOpacity>
+
+      {/* Panic button — long press 3s */}
+      <TouchableOpacity
+        style={[styles.panicBtn, holding && { backgroundColor: "#9b0a00" }]}
+        onPressIn={startHold}
+        onPressOut={cancelHold}
+        activeOpacity={0.9}
+        testID="panic-button"
+      >
         <Siren size={42} color={colors.text.primary} strokeWidth={2.4} />
         <Text style={styles.panicText}>PÁNICO</Text>
-        <Text style={styles.panicSubtext}>Mantenga 3s para alertar (Fase 5)</Text>
+        <Text style={styles.panicSubtext}>
+          {holding ? `Mantenga… ${Math.round(progress)}%` : "Mantenga presionado 3 segundos"}
+        </Text>
+        {holding ? (
+          <View style={styles.progressBar}>
+            <View style={[styles.progressFill, { width: `${progress}%` }]} />
+          </View>
+        ) : null}
       </TouchableOpacity>
     </ScrollView>
   );
@@ -702,4 +841,11 @@ const styles = StyleSheet.create({
   actionPillText: { color: colors.text.primary, fontWeight: "600" },
   submitBtn: { backgroundColor: colors.tactical.telemetry, paddingVertical: spacing.md, borderRadius: radius.md, alignItems: "center", marginTop: spacing.sm },
   submitText: { color: colors.bg.obsidian, fontWeight: "800", fontSize: 16 },
+  gpsBar: { flexDirection: "row", alignItems: "center", gap: spacing.xs, paddingVertical: 6, paddingHorizontal: spacing.md, backgroundColor: colors.tactical.safe + "20", borderBottomWidth: 1, borderBottomColor: colors.tactical.safe },
+  gpsBarText: { color: colors.tactical.safe, fontSize: 12, fontWeight: "600" },
+  gpsToggle: { flexDirection: "row", alignItems: "center", gap: spacing.sm, padding: spacing.md, borderWidth: 1, borderColor: colors.surface.border, borderRadius: radius.md, backgroundColor: colors.surface.card },
+  gpsToggleTitle: { color: colors.text.primary, fontWeight: "700", fontSize: 14 },
+  gpsToggleSub: { color: colors.text.muted, fontSize: 11 },
+  progressBar: { width: "80%", height: 4, backgroundColor: "rgba(255,255,255,0.2)", borderRadius: 2, marginTop: spacing.sm },
+  progressFill: { height: "100%", backgroundColor: colors.text.primary, borderRadius: 2 },
 });

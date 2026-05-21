@@ -111,6 +111,22 @@ export const api = {
       return { ok: false, error: e?.message || "Error de red", status: 0 };
     }
   },
+
+  // FASE 5 — Real-time GPS + Pánico + Push
+  gpsPing: (lat: number, lng: number, extra: Record<string, any> = {}) =>
+    request<{ ok: boolean; id: string; timestamp: string }>("POST", "/gps/ping", { lat, lng, ...extra }, true),
+  gpsActive: (minutes = 10) =>
+    request<any[]>("GET", `/gps/active?minutes=${minutes}`, undefined, true),
+  panico: (lat?: number, lng?: number, observaciones?: string) =>
+    request<any>("POST", "/panico", { lat, lng, observaciones }, true),
+  listPanico: (estado?: string) =>
+    request<any[]>("GET", `/panico${estado ? `?estado=${estado}` : ""}`, undefined, true),
+  atenderPanico: (id: string) =>
+    request<{ ok: boolean }>("PATCH", `/panico/${id}/atender`, undefined, true),
+  cerrarPanico: (id: string) =>
+    request<{ ok: boolean }>("PATCH", `/panico/${id}/cerrar`, undefined, true),
+  pushRegister: (expo_token: string, platform: string) =>
+    request<{ ok: boolean }>("POST", "/push/register", { expo_token, platform }, true),
 };
 
 // ---------------- Types ----------------
