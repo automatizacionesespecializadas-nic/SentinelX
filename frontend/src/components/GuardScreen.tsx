@@ -76,9 +76,12 @@ export default function GuardScreen() {
       setPending(count);
       setOnline(isOnline);
     });
-    // Register Expo Push token (mobile only)
+    // Register Expo Push token (mobile only — skip Expo Go on SDK 53+)
     (async () => {
       if (Platform.OS === "web" || !Device.isDevice) return;
+      // Expo Go on SDK 53+ no longer supports remote push notifications.
+      // appOwnership === "expo" means running inside Expo Go.
+      if ((Constants as any)?.appOwnership === "expo") return;
       try {
         const perm = await Notifications.getPermissionsAsync();
         let status = perm.status;
