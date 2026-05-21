@@ -16,12 +16,17 @@ import {
   Platform,
   Alert,
 } from "react-native";
-import { Plus, Edit3, Trash2, X, Power } from "lucide-react-native";
+import { Plus, Edit3, Trash2, X, Power, AlertTriangle } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { FieldDef, ResourceDef, RESOURCES } from "@/src/resources";
 import { colors, spacing, radius, typography } from "@/src/theme";
 
 type Props = { resource: ResourceDef };
+
+type ConfirmState = {
+  type: "delete" | "toggle";
+  item: any;
+} | null;
 
 export default function CrudPanel({ resource }: Props) {
   const [items, setItems] = useState<any[]>([]);
@@ -29,6 +34,8 @@ export default function CrudPanel({ resource }: Props) {
   const [error, setError] = useState("");
   const [editing, setEditing] = useState<any | null>(null);
   const [showForm, setShowForm] = useState(false);
+  const [confirm, setConfirm] = useState<ConfirmState>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
   // refs for select dropdowns (only loaded once per panel mount)
   const [refs, setRefs] = useState<Record<string, any[]>>({});
 
@@ -74,32 +81,26 @@ export default function CrudPanel({ resource }: Props) {
     await load();
   };
 
-  const onDelete = (item: any) => {
-    const doDelete = async () => {
-      const res = await api.remove(resource.name, item.id);
+  const onDelete = (item: any) => setConfirm({ type: "delete", item });
+  const onToggle = (item: any) => setConfirm({ type: "toggle", item });
+
+  const runConfirm = async () => {
+    if (!confirm) return;
+    setConfirmBusy(true);
+    try {
+      const res =
+        confirm.type === "delete"
+          ? await api.remove(resource.name, confirm.item.id)
+          : await api.toggle(resource.name, confirm.item.id);
       if (!res.ok) {
         Alert.alert("Error", res.error);
         return;
       }
+      setConfirm(null);
       await load();
-    };
-    if (Platform.OS === "web") {
-      if (confirm(`¿Eliminar "${item.nombre || item.descripcion || item.id}"?`)) doDelete();
-    } else {
-      Alert.alert("Confirmar", "¿Eliminar este registro?", [
-        { text: "Cancelar", style: "cancel" },
-        { text: "Eliminar", style: "destructive", onPress: doDelete },
-      ]);
+    } finally {
+      setConfirmBusy(false);
     }
-  };
-
-  const onToggle = async (item: any) => {
-    const res = await api.toggle(resource.name, item.id);
-    if (!res.ok) {
-      Alert.alert("Error", res.error);
-      return;
-    }
-    await load();
   };
 
   const listFields = resource.fields.filter((f) => !f.formOnly);
@@ -208,7 +209,11 @@ export default function CrudPanel({ resource }: Props) {
                     >
                       <Edit3 size={16} color={colors.tactical.telemetry} />
                     </TouchableOpacity>
-                    <TouchableOpacity onPress={() => onToggle(item)} style={styles.actionBtn}>
+                    <TouchableOpacity
+                      onPress={() => onToggle(item)}
+                      style={styles.actionBtn}
+                      testID={`crud-${resource.name}-toggle-${item.id}`}
+                    >
                       <Power
                         size={16}
                         color={
@@ -218,7 +223,11 @@ export default function CrudPanel({ resource }: Props) {
                         }
                       />
                     </TouchableOpacity>
-                    <TouchableOpacity onPress={() => onDelete(item)} style={styles.actionBtn}>
+                    <TouchableOpacity
+                      onPress={() => onDelete(item)}
+                      style={styles.actionBtn}
+                      testID={`crud-${resource.name}-delete-${item.id}`}
+                    >
                       <Trash2 size={16} color={colors.tactical.panic} />
                     </TouchableOpacity>
                   </View>
@@ -243,6 +252,101 @@ export default function CrudPanel({ resource }: Props) {
               onSubmit={onSave}
             />
           </View>
+        </View>
+      </Modal>
+
+      {/* Confirmation modal — delete & enable/disable */}
+      <Modal
+        visible={confirm !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => !confirmBusy && setConfirm(null)}
+      >
+        <View style={styles.modalOverlay}>
+          {confirm && (
+            <View
+              style={[
+                styles.confirmCard,
+                confirm.type === "delete"
+                  ? { borderColor: colors.tactical.panic }
+                  : confirm.item.habilitado === false
+                  ? { borderColor: colors.tactical.safe }
+                  : { borderColor: colors.tactical.warning },
+              ]}
+            >
+              <View
+                style={[
+                  styles.confirmIcon,
+                  confirm.type === "delete"
+                    ? { backgroundColor: colors.tactical.panic + "20", borderColor: colors.tactical.panic }
+                    : confirm.item.habilitado === false
+                    ? { backgroundColor: colors.tactical.safe + "20", borderColor: colors.tactical.safe }
+                    : { backgroundColor: colors.tactical.warning + "20", borderColor: colors.tactical.warning },
+                ]}
+              >
+                {confirm.type === "delete" ? (
+                  <Trash2 size={32} color={colors.tactical.panic} />
+                ) : confirm.item.habilitado === false ? (
+                  <Power size={32} color={colors.tactical.safe} />
+                ) : (
+                  <AlertTriangle size={32} color={colors.tactical.warning} />
+                )}
+              </View>
+              <Text style={styles.confirmTitle}>
+                {confirm.type === "delete"
+                  ? "¿Eliminar registro?"
+                  : confirm.item.habilitado === false
+                  ? "¿Habilitar este registro?"
+                  : "¿Deshabilitar este registro?"}
+              </Text>
+              <Text style={styles.confirmName} numberOfLines={2}>
+                {confirm.item.nombre || confirm.item.descripcion || confirm.item.codigo_empleado || confirm.item.id}
+              </Text>
+              <Text style={styles.confirmBody}>
+                {confirm.type === "delete"
+                  ? "Esta acción marcará el registro como eliminado. Podrá ser restaurado por un super administrador."
+                  : confirm.item.habilitado === false
+                  ? "El registro volverá a estar disponible para asignaciones y operaciones."
+                  : "El registro quedará oculto en listas operativas hasta que vuelva a habilitarlo."}
+              </Text>
+              <View style={styles.confirmActions}>
+                <TouchableOpacity
+                  style={[styles.confirmBtn, styles.confirmCancel]}
+                  onPress={() => setConfirm(null)}
+                  disabled={confirmBusy}
+                  testID="confirm-cancel"
+                >
+                  <Text style={styles.confirmCancelText}>CANCELAR</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[
+                    styles.confirmBtn,
+                    confirm.type === "delete"
+                      ? { backgroundColor: colors.tactical.panic }
+                      : confirm.item.habilitado === false
+                      ? { backgroundColor: colors.tactical.safe }
+                      : { backgroundColor: colors.tactical.warning },
+                    confirmBusy && { opacity: 0.6 },
+                  ]}
+                  onPress={runConfirm}
+                  disabled={confirmBusy}
+                  testID="confirm-accept"
+                >
+                  {confirmBusy ? (
+                    <ActivityIndicator color={colors.bg.obsidian} />
+                  ) : (
+                    <Text style={styles.confirmAcceptText}>
+                      {confirm.type === "delete"
+                        ? "SÍ, ELIMINAR"
+                        : confirm.item.habilitado === false
+                        ? "SÍ, HABILITAR"
+                        : "SÍ, DESHABILITAR"}
+                    </Text>
+                  )}
+                </TouchableOpacity>
+              </View>
+            </View>
+          )}
         </View>
       </Modal>
     </View>
@@ -478,4 +582,74 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bg.obsidian,
   },
   selectText: { color: colors.text.primary, fontSize: 12 },
+  // ---- Confirm modal ----
+  confirmCard: {
+    width: "100%",
+    maxWidth: 420,
+    backgroundColor: colors.surface.card,
+    borderRadius: radius.lg,
+    borderWidth: 2,
+    padding: spacing.lg,
+    alignItems: "center",
+    gap: spacing.sm,
+  },
+  confirmIcon: {
+    width: 72,
+    height: 72,
+    borderRadius: 36,
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 2,
+    marginBottom: spacing.xs,
+  },
+  confirmTitle: {
+    color: colors.text.primary,
+    fontSize: 19,
+    fontWeight: "800",
+    textAlign: "center",
+    letterSpacing: 0.2,
+  },
+  confirmName: {
+    color: colors.tactical.telemetry,
+    fontSize: 14,
+    fontWeight: "700",
+    textAlign: "center",
+    paddingHorizontal: spacing.md,
+  },
+  confirmBody: {
+    color: colors.text.secondary,
+    fontSize: 13,
+    lineHeight: 18,
+    textAlign: "center",
+    marginBottom: spacing.sm,
+  },
+  confirmActions: {
+    flexDirection: "row",
+    gap: spacing.sm,
+    width: "100%",
+  },
+  confirmBtn: {
+    flex: 1,
+    minHeight: 48,
+    borderRadius: radius.md,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  confirmCancel: {
+    backgroundColor: "transparent",
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+  },
+  confirmCancelText: {
+    color: colors.text.secondary,
+    fontSize: 13,
+    fontWeight: "700",
+    letterSpacing: 1.2,
+  },
+  confirmAcceptText: {
+    color: colors.bg.obsidian,
+    fontSize: 13,
+    fontWeight: "800",
+    letterSpacing: 1.2,
+  },
 });
