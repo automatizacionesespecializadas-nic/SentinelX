@@ -19,7 +19,7 @@ Multi-tenant SaaS platform for private security operations. Universal codebase (
 
 ## Phases (Confirmed by user)
 - **Fase 1 ✓** — Foundations: backend + JWT auth + tenant resolution + login differentiated + role-based dashboard placeholders + branding.
-- **Fase 2** — CRUDs: clients, objectives, employees, shifts, assignments, fecha_operativa rule.
+- **Fase 2 ✓** — CRUDs: clients, objectives, employees, cargos, vendedores, tipos-incidencia, turnos, asignaciones (1 active/day rule), fecha_operativa rule.
 - **Fase 3** — Guard operations: logbook (voice→Whisper), QR rounds, production/mortality (conditional), evidence photos, offline.
 - **Fase 4** — Weapons inventory + nylon control + valuables transport + chain of custody + digital signature.
 - **Fase 5** — Real-time GPS (background) + panic button + push notifications + admin web map.
@@ -66,5 +66,27 @@ Multi-tenant SaaS platform for private security operations. Universal codebase (
 ## Business Smart-Enhancement (Fase 1)
 The seeded **AGSPROTECT demo tenant** comes pre-configured with admin, supervisor and 3 real officers (Miguel/Cristobal/Wilberth) so any prospect can demo Sentinel X in under 60 seconds without manual setup — accelerating sales conversion.
 
-## Next Steps (Fase 2)
-User confirmation pending. Next module: CRUD of `clientes`, `objetivos` (with avicola/industrial/residencial flags), `empleados`, `cargos`, `vendedores`, `incidencias`, `turnos`, `asignaciones` (1 active/day rule), and the `fecha_operativa` rule based on `hora_inicio_turno`.
+## Next Steps (Fase 3)
+User confirmation pending. Next: Guard mobile operations.
+
+---
+
+## Fase 2 — Delivered
+
+### Backend
+- `models.py` — added Cargo, Vendedor, TipoIncidencia, Cliente, Objetivo, Turno, Asignacion (all with `empresa_id`, `habilitado`, `deleted_at`).
+- `crud_routes.py` — generic CRUD via `_make_routes()` helper for cargos/vendedores/tipos-incidencia/clientes/objetivos. Custom routes for `empleados` (re-uses `usuarios` collection, derives PIN from cédula last 5 digits, prevents duplicate codigo_empleado), `turnos`, and `asignaciones` (enforces **1 active assignment per officer per fecha** rule).
+- `GET /api/v1/fecha-operativa` — returns current operational date based on tenant's `hora_inicio_turno`.
+- Seed data: 2 clientes (AVICOLA LA BARRANCA, SERTRASA), 3 objetivos (PLANTEL SAN ANTONIO avícola, PLANTA DE ALIMENTO industrial, SERTRASA industrial), 7 cargos, 6 tipos de incidencia.
+
+### Frontend
+- `src/resources.ts` — declarative schema for all 8 resources (field types: text, boolean, select, ref).
+- `src/components/CrudPanel.tsx` — reusable CRUD panel with list table + modal form, supports references (dropdowns), boolean switches, select options.
+- `app/dashboard.tsx` — added `AdminTabsView` with 9 horizontal tabs (Dashboard + 8 CRUDs). Guards (`agente_seguridad`) keep their mobile-only view.
+
+### Coverage
+- 16/16 pytest backend tests pass (multi-tenant isolation, duplicate prevention, soft-delete, RBAC).
+- Frontend e2e: tabs render, CRUD create/list/edit/delete works end-to-end on web, JWT persistence on reload confirmed.
+
+## Smart Business Hook (Fase 2)
+The CrudPanel is **schema-driven**: adding a new entity in Fase 3+ takes minutes — just declare the schema in `resources.ts` and register the backend route via `_make_routes()`. This dramatically reduces the cost of expanding the SaaS catalog (weapons, nylon, transports, incidents, rounds, etc.) — translating to faster feature velocity for the customer.
