@@ -33,10 +33,15 @@ import {
   WifiOff,
   Siren,
   CheckCircle2,
+  MapPin,
+  ShieldOff,
 } from "lucide-react-native";
 import * as ImagePicker from "expo-image-picker";
 import { Audio } from "expo-av";
 import { CameraView, useCameraPermissions } from "expo-camera";
+import * as Device from "expo-device";
+import * as Notifications from "expo-notifications";
+import Constants from "expo-constants";
 import { api } from "@/src/api/client";
 import { offlineQueue } from "@/src/utils/offlineQueue";
 import { colors, spacing, radius, typography } from "@/src/theme";
