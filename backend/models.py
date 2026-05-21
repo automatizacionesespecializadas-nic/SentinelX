@@ -190,3 +190,95 @@ class Asignacion(BaseModel):
     habilitado: bool = True
     created_at: datetime = Field(default_factory=_now)
     deleted_at: Optional[datetime] = None
+
+
+
+# ======================== FASE 4 — Activos y Custodia ========================
+class Arma(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    empresa_id: str
+    tipo_arma: str
+    marca: Optional[str] = None
+    modelo: Optional[str] = None
+    calibre: Optional[str] = None
+    serie: str
+    estado: str = "disponible"
+    ubicacion_actual: Optional[str] = None
+    observaciones: Optional[str] = None
+    habilitado: bool = True
+    created_at: datetime = Field(default_factory=_now)
+    deleted_at: Optional[datetime] = None
+
+
+class AsignacionArma(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    empresa_id: str
+    arma_id: str
+    empleado_id: str
+    objetivo_id: Optional[str] = None
+    fecha_asignacion: str
+    fecha_devolucion: Optional[str] = None
+    entregado_por: Optional[str] = None
+    recibido_por: Optional[str] = None
+    observaciones: Optional[str] = None
+    firma_base64: Optional[str] = None
+    evidencia_base64: Optional[str] = None
+    activa: bool = True
+    habilitado: bool = True
+    created_at: datetime = Field(default_factory=_now)
+    deleted_at: Optional[datetime] = None
+
+
+class Nylon(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    empresa_id: str
+    codigo: str
+    descripcion: Optional[str] = None
+    medida: Optional[str] = None
+    estado: str = "disponible"
+    observaciones: Optional[str] = None
+    habilitado: bool = True
+    created_at: datetime = Field(default_factory=_now)
+    deleted_at: Optional[datetime] = None
+
+
+class AsignacionNylon(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    empresa_id: str
+    nylon_id: str
+    empleado_id: str
+    objetivo_id: Optional[str] = None
+    fecha_entrega: str
+    fecha_cambio: Optional[str] = None
+    cantidad: int = 1
+    observaciones: Optional[str] = None
+    evidencia_base64: Optional[str] = None
+    firma_base64: Optional[str] = None
+    activa: bool = True
+    habilitado: bool = True
+    created_at: datetime = Field(default_factory=_now)
+    deleted_at: Optional[datetime] = None
+
+
+class TrasladoValor(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    empresa_id: str
+    codigo_servicio: str
+    cliente_id: str
+    objetivo_id: Optional[str] = None
+    descripcion: Optional[str] = None
+    fecha: str
+    monto_referencia: Optional[float] = None
+    estado: str = "programado"
+    conductor_id: Optional[str] = None
+    custodio_1_id: Optional[str] = None
+    custodio_2_id: Optional[str] = None
+    vehiculo: Optional[str] = None
+    placa: Optional[str] = None
+    hora_salida: Optional[str] = None
+    hora_llegada: Optional[str] = None
+    incidentes: Optional[str] = None
+    firma_base64: Optional[str] = None
+    habilitado: bool = True
+    created_at: datetime = Field(default_factory=_now)
+    deleted_at: Optional[datetime] = None

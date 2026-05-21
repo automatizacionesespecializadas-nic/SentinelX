@@ -40,6 +40,9 @@ import {
   Tag,
   Calendar,
   ListTodo,
+  Crosshair,
+  Package,
+  Truck,
 } from "lucide-react-native";
 import { useAuth } from "@/src/context/AuthContext";
 import { colors, spacing, typography, radius } from "@/src/theme";
@@ -113,6 +116,9 @@ const ADMIN_TABS = [
   { key: "tipos-incidencia", label: "Tipos Incidencia", icon: Tag },
   { key: "turnos", label: "Turnos", icon: Calendar },
   { key: "asignaciones", label: "Asignaciones", icon: ListTodo },
+  { key: "armas", label: "Armas", icon: Crosshair },
+  { key: "nylon", label: "Nylon", icon: Package },
+  { key: "traslados", label: "Traslados", icon: Truck },
 ];
 
 function AdminTabsView({ role }: { role: string }) {
