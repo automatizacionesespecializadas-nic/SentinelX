@@ -94,3 +94,38 @@ User confirmation pending. Next: Guard mobile operations.
 
 ## Smart Business Hook (Fase 2)
 The CrudPanel is **schema-driven**: adding a new entity in Fase 3+ takes minutes — just declare the schema in `resources.ts` and register the backend route via `_make_routes()`. This dramatically reduces the cost of expanding the SaaS catalog (weapons, nylon, transports, incidents, rounds, etc.) — translating to faster feature velocity for the customer.
+
+---
+
+## Fase 6 — Delivered (Dashboard Ejecutivo + Auditoría + Exports)
+
+### Backend
+- **`audit.py`** — `audit()` helper (best-effort, never blocks) + endpoints `GET /api/v1/audit` (filters: days, action, resource, user_id, limit; RBAC: admin/supervisor/super_admin) and `GET /api/v1/audit/summary` (aggregated breakdown).
+- **Auto-write** auditoría wired into: `admin-login`, `field-login`, generic CRUD `_create/_update/_delete/_toggle`. Captures user, role, IP, before/after diff for updates.
+- **`executive_routes.py`** — 4 analytics endpoints:
+  - `/exec/timeseries?metric&days` (7 métricas válidas: bitacora/rondines/alertas/asignaciones/produccion/mortandad/traslados)
+  - `/exec/top?metric&dim=objetivo|oficial|cliente&days&limit` (con enriquecimiento de nombres)
+  - `/exec/heatmap?metric&days` (matriz 7×24 día-de-semana × hora)
+  - `/exec/kpi-trend?days` (current vs previous period con delta_pct)
+- **`exports_routes.py`** — 5 exports (openpyxl + reportlab):
+  - `/export/bitacora.xlsx`, `/export/bitacora.pdf`
+  - `/export/asignaciones.xlsx`
+  - `/export/audit.xlsx`
+  - `/export/incidencias.pdf` (paisaje, branding del tenant)
+- **Multi-tenant**: super_admin cross-tenant; otros scoped a `empresa_id`.
+
+### Frontend
+- **`src/components/ExecutivePanels.tsx`** — 3 paneles (todo SVG nativo, sin libs de gráficos):
+  - **ExecutivePanel**: 4 KPI cards con delta vs período anterior (verde/rojo + ícono TrendingUp/Down), switcher de métrica + período, line chart con área (`Polygon` + `Polyline`), bar chart horizontal, heatmap 7×24.
+  - **AuditPanel**: tabla filtrable con buscador, chips por acción, períodos (7/14/30d), pill coloreada por tipo de acción.
+  - **ReportsPanel**: 5 tarjetas de descarga, selector de período, descarga web vía `fetch + blob + anchor`. En nativo: aviso para usar web/escritorio.
+- **`app/dashboard.tsx`** — 3 nuevas tabs (Ejecutivo / Auditoría / Reportes) integradas en `ADMIN_TABS`.
+- **`src/api/client.ts`** — 9 nuevos métodos: `execTimeseries`, `execTop`, `execHeatmap`, `execKpiTrend`, `audit`, `auditSummary`, `exportUrl`.
+
+### Coverage
+- 40 tests pytest creados (`test_fase6_executive.py`) — **100% passing** después del fix de audit en field-login.
+- Cubre: RBAC, filtros, multi-tenant isolation, integración audit auto-write en login + CRUD, shape de gráficos, magic bytes de archivos (PK\x03\x04 xlsx, %PDF pdf), regression de Fases 1-5.
+
+## Smart Business Hook (Fase 6)
+Los gráficos están construidos con **react-native-svg puro** — sin libs externas — lo cual asegura que **funcionan idénticamente en web, iOS y Android** sin diferencias de renderizado. Esto elimina riesgos de incompatibilidad y reduce el bundle. Los exports Excel/PDF se generan server-side con branding del tenant, permitiendo a los clientes entregar reportes ejecutivos imprimibles a sus directivos sin trabajo manual.
+

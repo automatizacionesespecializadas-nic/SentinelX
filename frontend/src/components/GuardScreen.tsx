@@ -4,7 +4,7 @@
  * Producción/Mortandad visible only if objetivo flags require them.
  * All POSTs go through the offline queue.
  */
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   View,
   Text,

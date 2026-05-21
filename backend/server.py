@@ -180,6 +180,11 @@ async def field_login(payload: FieldLoginRequest, request: Request):
 
     pin_rate_reset(rate_key)
     token = create_access_token(user["id"], user["empresa_id"], user["role"])
+    await audit(db, type("U", (), {"user_id": user["id"], "empresa_id": user["empresa_id"], "role": user["role"]})(),
+                action="login", resource="auth",
+                user_nombre=user.get("nombre"),
+                ip=request.client.host if request.client else None,
+                extra={"channel": "field"})
     return TokenResponse(
         access_token=token,
         user=_user_public(user),
