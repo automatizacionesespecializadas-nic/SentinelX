@@ -88,7 +88,7 @@ export default function TenantAccess() {
           <View style={styles.inputRow}>
             <TextInput
               style={styles.input}
-              placeholder="agsprotect"
+              placeholder="miempresa"
               placeholderTextColor={colors.text.muted}
               value={domain}
               onChangeText={(t) => {
@@ -160,10 +160,11 @@ const styles = StyleSheet.create({
     borderColor: colors.surface.border,
     borderRadius: radius.md,
     paddingHorizontal: spacing.md,
-    minHeight: 56,
+    minHeight: 52,
+    gap: spacing.xs,
   },
-  input: { flex: 1, color: colors.text.primary, fontSize: 16, fontWeight: "600" },
-  suffix: { color: colors.text.muted, fontSize: 14 },
+  input: { flex: 1, color: colors.text.primary, fontSize: 15, fontWeight: "600", minWidth: 0 },
+  suffix: { color: colors.text.secondary, fontSize: 14, fontWeight: "600", flexShrink: 0 },
   error: { color: colors.tactical.panic, fontSize: 13, marginTop: spacing.sm },
   continueBtn: {
     flexDirection: "row",
