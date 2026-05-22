@@ -37,13 +37,22 @@ function applyWebClass(mode: ThemeMode) {
 }
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
-  const [mode, setModeState] = useState<ThemeMode>("light"); // default = light (per user request)
+  // Mobile (iOS/Android) is locked to DARK — tactical guard UI.
+  const isMobile = Platform.OS !== "web";
+  const [mode, setModeState] = useState<ThemeMode>(isMobile ? "dark" : "light");
   const [ready, setReady] = useState(false);
 
   // Initial hydration
   useEffect(() => {
     (async () => {
       try {
+        if (isMobile) {
+          setPalette("dark");
+          rebuildAllStyles();
+          applyWebClass("dark");
+          setModeState("dark");
+          return;
+        }
         const stored = await AsyncStorage.getItem(STORAGE_KEY);
         const m: ThemeMode = stored === "dark" ? "dark" : stored === "light" ? "light" : "light";
         setPalette(m);
@@ -51,9 +60,9 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
         applyWebClass(m);
         setModeState(m);
       } catch {
-        setPalette("light");
+        setPalette(isMobile ? "dark" : "light");
         rebuildAllStyles();
-        applyWebClass("light");
+        applyWebClass(isMobile ? "dark" : "light");
       } finally {
         setReady(true);
       }
@@ -61,16 +70,18 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const setMode = useCallback(async (m: ThemeMode) => {
+    if (isMobile) return; // locked
     setPalette(m);
     rebuildAllStyles();
     applyWebClass(m);
     try { await AsyncStorage.setItem(STORAGE_KEY, m); } catch {}
     setModeState(m);
-  }, []);
+  }, [isMobile]);
 
   const toggle = useCallback(async () => {
+    if (isMobile) return;
     await setMode(mode === "dark" ? "light" : "dark");
-  }, [mode, setMode]);
+  }, [mode, setMode, isMobile]);
 
   const value: Ctx = {
     mode,

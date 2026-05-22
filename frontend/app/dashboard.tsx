@@ -232,9 +232,11 @@ function Header({ empresa, user, onLogout }: any) {
         </View>
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-        <TouchableOpacity onPress={() => setThemeOpen(true)} style={styles.iconBtn} testID="header-theme">
-          {isDark ? <Moon size={20} color={colors.text.secondary} /> : <Sun size={20} color={colors.text.secondary} />}
-        </TouchableOpacity>
+        {Platform.OS === "web" && (
+          <TouchableOpacity onPress={() => setThemeOpen(true)} style={styles.iconBtn} testID="header-theme">
+            {isDark ? <Moon size={20} color={colors.text.secondary} /> : <Sun size={20} color={colors.text.secondary} />}
+          </TouchableOpacity>
+        )}
         <TouchableOpacity onPress={onLogout} style={styles.iconBtn} testID="header-logout">
           <LogOut size={20} color={colors.text.secondary} />
         </TouchableOpacity>
