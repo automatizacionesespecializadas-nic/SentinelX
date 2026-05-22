@@ -20,6 +20,7 @@ import {
 import * as ImagePicker from "expo-image-picker";
 import { Plus, Edit3, Trash2, X, Power, AlertTriangle, Image as ImageIcon, Camera, FolderOpen } from "lucide-react-native";
 import { api } from "@/src/api/client";
+import { useAuth } from "@/src/context/AuthContext";
 import { FieldDef, ResourceDef, RESOURCES } from "@/src/resources";
 import { colors, spacing, radius, typography } from "@/src/theme";
 import { createThemedStyles } from "@/src/utils/themedStyles";
@@ -32,6 +33,7 @@ type ConfirmState = {
 } | null;
 
 export default function CrudPanel({ resource }: Props) {
+  const { user } = useAuth();
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -106,7 +108,18 @@ export default function CrudPanel({ resource }: Props) {
     }
   };
 
-  const listFields = resource.fields.filter((f) => !f.formOnly);
+  const listFields: FieldDef[] = (() => {
+    const baseFields = resource.fields.filter((f) => !f.formOnly);
+    // For super_admin viewing tenant-scoped CRUDs (NOT the empresas catalog itself),
+    // prepend a virtual "Empresa" column.
+    if (user?.role === "super_admin" && resource.name !== "empresas") {
+      return [
+        { key: "empresa_nombre", label: "Empresa", type: "text" } as FieldDef,
+        ...baseFields,
+      ];
+    }
+    return baseFields;
+  })();
 
   // Column width logic: booleans are narrow/centered, refs/selects get a bit more,
   // text columns flex. Actions column is fixed.

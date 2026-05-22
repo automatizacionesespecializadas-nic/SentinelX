@@ -48,7 +48,20 @@ def _tenant_query(user: CurrentUser, extra: Optional[dict] = None) -> dict:
 async def _list(db, col: str, user: CurrentUser, filters: Optional[dict] = None) -> List[dict]:
     q = _tenant_query(user, filters)
     cursor = db[col].find(q, {"_id": 0}).sort("created_at", -1)
-    return [doc async for doc in cursor]
+    items = [doc async for doc in cursor]
+    # Super admin sees cross-tenant data — enrich every row with empresa_nombre
+    if user.role == "super_admin" and items:
+        emp_ids = {it.get("empresa_id") for it in items if it.get("empresa_id")}
+        if emp_ids:
+            empresas = {
+                e["id"]: e.get("nombre", "—")
+                async for e in db.empresas.find(
+                    {"id": {"$in": list(emp_ids)}}, {"_id": 0, "id": 1, "nombre": 1}
+                )
+            }
+            for it in items:
+                it["empresa_nombre"] = empresas.get(it.get("empresa_id"), "—")
+    return items
 
 
 async def _get(db, col: str, item_id: str, user: CurrentUser) -> dict:
