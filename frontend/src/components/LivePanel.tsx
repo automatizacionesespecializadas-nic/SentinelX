@@ -181,7 +181,7 @@ export function LivePanel() {
       {/* Top filter bar */}
       <View style={styles.filterBar}>
         <View style={styles.filterRow}>
-          <View style={styles.filterChip}>
+          <View style={styles.dateChip}>
             <Calendar size={14} color={colors.tactical.telemetry} />
             <PresetSelector value={preset} onChange={setPreset} />
             {preset === "custom" && (
@@ -410,6 +410,12 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
     backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border,
     paddingHorizontal: 10, paddingVertical: 6, borderRadius: radius.sm,
     maxWidth: 240,
+  },
+  dateChip: {
+    flexDirection: "row", alignItems: "center", gap: 6,
+    backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border,
+    paddingHorizontal: 10, paddingVertical: 6, borderRadius: radius.sm,
+    flexShrink: 0,
   },
   chipText: { color: colors.text.primary, fontSize: 12, fontWeight: "600" },
   refreshBtn: {
