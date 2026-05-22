@@ -123,6 +123,7 @@ export default function GuardScreen() {
   const [pending, setPending] = useState(0);
   const [online, setOnline] = useState(true);
   const [gpsActive, setGpsActive] = useState(false);
+  const [confirmPanic, setConfirmPanic] = useState(false);
   const gpsIntervalRef = useRef<any>(null);
 
   const loadTurno = useCallback(async () => {
@@ -163,8 +164,9 @@ export default function GuardScreen() {
     };
   }, [loadTurno]);
 
-  // Auto-refresh asignación every 10s on iOS/Android (no-op on web).
-  useMobileAutoRefresh(loadTurno, 10_000);
+  // Auto-refresh asignación every 10s on iOS/Android, but ONLY when on the
+  // Inicio (home) tab AND the panic confirmation modal is not open.
+  useMobileAutoRefresh(loadTurno, 10_000, tab === "home" && !confirmPanic);
 
   // GPS tracking toggle (foreground every 30s)
   const toggleGps = async () => {
@@ -227,7 +229,13 @@ export default function GuardScreen() {
         {loading ? (
           <ActivityIndicator color={colors.tactical.telemetry} style={{ marginTop: 60 }} />
         ) : tab === "home" ? (
-          <HomeTab turno={turno} gpsActive={gpsActive} onToggleGps={toggleGps} />
+          <HomeTab
+            turno={turno}
+            gpsActive={gpsActive}
+            onToggleGps={toggleGps}
+            confirmPanic={confirmPanic}
+            setConfirmPanic={setConfirmPanic}
+          />
         ) : tab === "bitacora" ? (
           <BitacoraTab turno={turno} />
         ) : tab === "incidencias" ? (
@@ -305,8 +313,19 @@ function NetStatusBar({ pending, online }: { pending: number; online: boolean })
 }
 
 // ============== Home Tab ==============
-function HomeTab({ turno, gpsActive, onToggleGps }: { turno: Turno | null; gpsActive: boolean; onToggleGps: () => void }) {
-  const [confirmPanic, setConfirmPanic] = useState(false);
+function HomeTab({
+  turno,
+  gpsActive,
+  onToggleGps,
+  confirmPanic,
+  setConfirmPanic,
+}: {
+  turno: Turno | null;
+  gpsActive: boolean;
+  onToggleGps: () => void;
+  confirmPanic: boolean;
+  setConfirmPanic: (v: boolean) => void;
+}) {
   const [sendingPanic, setSendingPanic] = useState(false);
 
   const triggerPanic = async () => {
@@ -440,7 +459,6 @@ function BitacoraTab({ turno }: { turno: Turno | null }) {
   }, []);
 
   useEffect(() => { load(); }, [load]);
-  useMobileAutoRefresh(load, 10_000);
 
   return (
     <View style={{ flex: 1 }}>
@@ -636,7 +654,6 @@ function IncidenciasTab({ turno }: { turno: Turno | null }) {
     setLoading(false);
   }, []);
   useEffect(() => { load(); }, [load]);
-  useMobileAutoRefresh(load, 10_000);
 
   return (
     <View style={{ flex: 1 }}>
@@ -893,7 +910,6 @@ function RondinesTab({ turno, enabled }: { turno: Turno | null; enabled: boolean
     if (res.ok) setItems(res.data);
   }, []);
   useEffect(() => { load(); }, [load]);
-  useMobileAutoRefresh(load, 10_000);
 
   if (!enabled) return <Disabled text="Este objetivo no requiere rondines QR." />;
   if (!turno?.asignacion) return <Disabled text="Sin asignación activa." />;
@@ -973,7 +989,6 @@ function ProduccionTab({ turno, enabled }: { turno: Turno | null; enabled: boole
     if (r.ok) setItems(r.data);
   }, []);
   useEffect(() => { load(); }, [load]);
-  useMobileAutoRefresh(load, 10_000, enabled);
   if (!enabled) return <Disabled text="Este objetivo no requiere producción." />;
   if (!turno?.asignacion) return <Disabled text="Sin asignación activa." />;
 
@@ -1019,7 +1034,6 @@ function MortandadTab({ turno, enabled }: { turno: Turno | null; enabled: boolea
     if (r.ok) setItems(r.data);
   }, []);
   useEffect(() => { load(); }, [load]);
-  useMobileAutoRefresh(load, 10_000, enabled);
   if (!enabled) return <Disabled text="Este objetivo no requiere mortandad." />;
   if (!turno?.asignacion) return <Disabled text="Sin asignación activa." />;
 
