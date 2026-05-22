@@ -1,0 +1,460 @@
+/**
+ * Sentinel X — Live Operations Panel
+ * Real-time view of bitácora, incidencias and rondines with filters:
+ *   - Date range (presets: hoy, ayer, semana, mes, custom)
+ *   - Objetivo
+ *   - Cliente
+ * Auto-refresh every 5 minutes + manual refresh button.
+ */
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  View,
+  Text,
+  TouchableOpacity,
+  ScrollView,
+  ActivityIndicator,
+  Image,
+  StyleSheet,
+  TextInput,
+  Modal,
+  Platform,
+} from "react-native";
+import {
+  RefreshCw,
+  Filter,
+  ClipboardList,
+  AlertTriangle,
+  QrCode,
+  Mic,
+  Calendar,
+  MapPin,
+  Building2,
+  X,
+  Search,
+  Check,
+  ChevronDown,
+} from "lucide-react-native";
+
+import { api } from "@/src/api/client";
+import { colors, spacing, radius } from "@/src/theme";
+import { createThemedStyles } from "@/src/utils/themedStyles";
+
+type Item = { id: string; created_at: string; descripcion?: string; texto?: string;
+  qr_contenido?: string; oficial_id?: string; objetivo_id?: string; cliente_id?: string;
+  origen?: string; evidencia_base64?: string;
+  oficial_nombre?: string; oficial_codigo?: string;
+  objetivo_nombre?: string; cliente_nombre?: string };
+
+type DatePreset = "hoy" | "ayer" | "semana" | "mes" | "custom";
+
+const REFRESH_MS = 5 * 60_000; // 5 minutes
+
+function dateOnly(d: Date): string {
+  return d.toISOString().slice(0, 10);
+}
+function presetRange(p: DatePreset): { desde: string; hasta: string; label: string } {
+  const today = new Date();
+  const hoy = dateOnly(today);
+  if (p === "hoy") return { desde: hoy, hasta: hoy, label: "Hoy" };
+  if (p === "ayer") {
+    const y = new Date(today); y.setDate(y.getDate() - 1);
+    const d = dateOnly(y);
+    return { desde: d, hasta: d, label: "Ayer" };
+  }
+  if (p === "semana") {
+    const s = new Date(today); s.setDate(s.getDate() - 6);
+    return { desde: dateOnly(s), hasta: hoy, label: "Últimos 7 días" };
+  }
+  // mes
+  const s = new Date(today); s.setDate(s.getDate() - 29);
+  return { desde: dateOnly(s), hasta: hoy, label: "Últimos 30 días" };
+}
+
+export function LivePanel() {
+  const [tab, setTab] = useState<"bitacora" | "incidencias" | "rondines">("bitacora");
+  const [preset, setPreset] = useState<DatePreset>("hoy");
+  const [customDesde, setCustomDesde] = useState("");
+  const [customHasta, setCustomHasta] = useState("");
+  const [clienteId, setClienteId] = useState<string>("");
+  const [objetivoId, setObjetivoId] = useState<string>("");
+  const [items, setItems] = useState<{ bitacora: Item[]; incidencias: Item[]; rondines: Item[] }>({
+    bitacora: [], incidencias: [], rondines: [],
+  });
+  const [loading, setLoading] = useState(true);
+  const [lastUpdate, setLastUpdate] = useState<Date | null>(null);
+  const [refs, setRefs] = useState<{ clientes: any[]; objetivos: any[]; empleados: any[] }>({
+    clientes: [], objetivos: [], empleados: [],
+  });
+
+  const range = useMemo(() => {
+    if (preset === "custom") {
+      return { desde: customDesde, hasta: customHasta };
+    }
+    const r = presetRange(preset);
+    return { desde: r.desde, hasta: r.hasta };
+  }, [preset, customDesde, customHasta]);
+
+  // Load reference data once
+  useEffect(() => {
+    (async () => {
+      const [cli, obj, emp] = await Promise.all([
+        api.list<any>("clientes"),
+        api.list<any>("objetivos"),
+        api.list<any>("empleados"),
+      ]);
+      setRefs({
+        clientes: cli.ok ? cli.data : [],
+        objetivos: obj.ok ? obj.data : [],
+        empleados: emp.ok ? emp.data : [],
+      });
+    })();
+  }, []);
+
+  // When cliente changes, clear objetivo if it doesn't belong to that cliente.
+  useEffect(() => {
+    if (!clienteId || !objetivoId) return;
+    const obj = refs.objetivos.find((o) => o.id === objetivoId);
+    if (obj && obj.cliente_id !== clienteId) setObjetivoId("");
+  }, [clienteId, objetivoId, refs.objetivos]);
+
+  const objetivosFiltered = useMemo(
+    () =>
+      clienteId
+        ? refs.objetivos.filter((o) => o.cliente_id === clienteId)
+        : refs.objetivos,
+    [clienteId, refs.objetivos],
+  );
+
+  const load = useCallback(async () => {
+    if (!range.desde || !range.hasta) return;
+    setLoading(true);
+    const params: Record<string, string> = {
+      desde: range.desde,
+      hasta: range.hasta,
+    };
+    if (objetivoId) params.objetivo_id = objetivoId;
+    if (clienteId) params.cliente_id = clienteId;
+    const [b, i, r] = await Promise.all([
+      api.list<Item>("bitacora", params),
+      api.list<Item>("incidencias", params),
+      api.list<Item>("rondines", params),
+    ]);
+    setItems({
+      bitacora: b.ok ? b.data : [],
+      incidencias: i.ok ? i.data : [],
+      rondines: r.ok ? r.data : [],
+    });
+    setLastUpdate(new Date());
+    setLoading(false);
+  }, [range.desde, range.hasta, objetivoId, clienteId]);
+
+  useEffect(() => { load(); }, [load]);
+
+  // Auto-refresh every 5 min
+  useEffect(() => {
+    const t = setInterval(() => { load(); }, REFRESH_MS);
+    return () => clearInterval(t);
+  }, [load]);
+
+  // Resolve names from refs (fallback when snapshot fields missing — bitacora doesn't snapshot).
+  const enrich = useCallback((it: Item) => {
+    const oficial = refs.empleados.find((e) => e.id === it.oficial_id);
+    const obj = refs.objetivos.find((o) => o.id === it.objetivo_id);
+    const cli = refs.clientes.find((c) => c.id === it.cliente_id || c.id === obj?.cliente_id);
+    return {
+      oficial_nombre: it.oficial_nombre || oficial?.nombre || "—",
+      oficial_codigo: it.oficial_codigo || oficial?.codigo_empleado,
+      objetivo_nombre: it.objetivo_nombre || obj?.nombre || "—",
+      cliente_nombre: it.cliente_nombre || cli?.nombre || "—",
+    };
+  }, [refs]);
+
+  const list = items[tab];
+  const counts = {
+    bitacora: items.bitacora.length,
+    incidencias: items.incidencias.length,
+    rondines: items.rondines.length,
+  };
+
+  return (
+    <View style={styles.container}>
+      {/* Top filter bar */}
+      <View style={styles.filterBar}>
+        <View style={styles.filterRow}>
+          <View style={styles.filterChip}>
+            <Calendar size={14} color={colors.tactical.telemetry} />
+            <PresetSelector value={preset} onChange={setPreset} />
+            {preset === "custom" && (
+              <>
+                <TextInput
+                  style={styles.dateInput}
+                  value={customDesde}
+                  onChangeText={setCustomDesde}
+                  placeholder="YYYY-MM-DD"
+                  placeholderTextColor={colors.text.muted}
+                />
+                <Text style={styles.dateSep}>→</Text>
+                <TextInput
+                  style={styles.dateInput}
+                  value={customHasta}
+                  onChangeText={setCustomHasta}
+                  placeholder="YYYY-MM-DD"
+                  placeholderTextColor={colors.text.muted}
+                />
+              </>
+            )}
+          </View>
+
+          <RefDropdown
+            icon={Building2}
+            placeholder="Todos los clientes"
+            value={clienteId}
+            options={refs.clientes}
+            onChange={setClienteId}
+          />
+
+          <RefDropdown
+            icon={MapPin}
+            placeholder="Todos los objetivos"
+            value={objetivoId}
+            options={objetivosFiltered}
+            onChange={setObjetivoId}
+          />
+
+          <View style={{ flex: 1 }} />
+
+          <TouchableOpacity style={styles.refreshBtn} onPress={load} disabled={loading}>
+            <RefreshCw size={14} color={colors.tactical.telemetry} />
+            <Text style={styles.refreshText}>{loading ? "Actualizando…" : "Refrescar"}</Text>
+          </TouchableOpacity>
+        </View>
+
+        <View style={styles.metaRow}>
+          <Text style={styles.metaText}>
+            {lastUpdate
+              ? `Actualizado ${lastUpdate.toLocaleTimeString("es")} · Auto cada 5 min`
+              : "Cargando…"}
+          </Text>
+        </View>
+      </View>
+
+      {/* Sub-tabs */}
+      <View style={styles.subTabs}>
+        <SubTab label="Bitácora" icon={ClipboardList} count={counts.bitacora} active={tab === "bitacora"} onPress={() => setTab("bitacora")} />
+        <SubTab label="Incidencias" icon={AlertTriangle} count={counts.incidencias} active={tab === "incidencias"} onPress={() => setTab("incidencias")} highlight={counts.incidencias > 0 ? colors.tactical.warning : undefined} />
+        <SubTab label="Rondines" icon={QrCode} count={counts.rondines} active={tab === "rondines"} onPress={() => setTab("rondines")} />
+      </View>
+
+      {/* Items list */}
+      {loading && list.length === 0 ? (
+        <ActivityIndicator color={colors.tactical.telemetry} style={{ marginTop: 40 }} />
+      ) : list.length === 0 ? (
+        <View style={styles.empty}>
+          <Text style={styles.emptyText}>Sin registros para los filtros seleccionados</Text>
+        </View>
+      ) : (
+        <ScrollView contentContainerStyle={styles.listContent}>
+          {list.map((it) => {
+            const e = enrich(it);
+            const isInci = tab === "incidencias";
+            const isRond = tab === "rondines";
+            return (
+              <View
+                key={it.id}
+                style={[
+                  styles.card,
+                  isInci && { borderLeftWidth: 3, borderLeftColor: colors.tactical.warning },
+                ]}
+              >
+                <View style={styles.cardHeader}>
+                  <Text style={styles.cardTime}>
+                    {new Date(it.created_at).toLocaleString("es")}
+                  </Text>
+                  {it.origen === "voz" ? <Mic size={12} color={colors.tactical.telemetry} /> : null}
+                  {isInci ? <AlertTriangle size={12} color={colors.tactical.warning} /> : null}
+                  {isRond ? <QrCode size={12} color={colors.tactical.telemetry} /> : null}
+                </View>
+                <Text style={styles.cardSnapshot} numberOfLines={1}>
+                  {e.objetivo_nombre} · {e.cliente_nombre}
+                </Text>
+                <Text style={styles.cardSnapshot2} numberOfLines={1}>
+                  {e.oficial_nombre}
+                  {e.oficial_codigo ? ` · ${e.oficial_codigo}` : ""}
+                </Text>
+                <Text style={styles.cardBody}>
+                  {it.descripcion || it.texto || it.qr_contenido || "—"}
+                </Text>
+                {it.evidencia_base64 ? (
+                  <Image
+                    source={{ uri: `data:image/jpeg;base64,${it.evidencia_base64}` }}
+                    style={styles.cardPhoto}
+                  />
+                ) : null}
+              </View>
+            );
+          })}
+        </ScrollView>
+      )}
+    </View>
+  );
+}
+
+// ---------- Helpers ----------
+function PresetSelector({ value, onChange }: { value: DatePreset; onChange: (v: DatePreset) => void }) {
+  const opts: { v: DatePreset; label: string }[] = [
+    { v: "hoy", label: "Hoy" },
+    { v: "ayer", label: "Ayer" },
+    { v: "semana", label: "7 días" },
+    { v: "mes", label: "30 días" },
+    { v: "custom", label: "Personalizado" },
+  ];
+  return (
+    <View style={{ flexDirection: "row", gap: 4 }}>
+      {opts.map((o) => (
+        <TouchableOpacity
+          key={o.v}
+          style={[styles.presetBtn, value === o.v && styles.presetBtnActive]}
+          onPress={() => onChange(o.v)}
+        >
+          <Text style={[styles.presetText, value === o.v && styles.presetTextActive]}>{o.label}</Text>
+        </TouchableOpacity>
+      ))}
+    </View>
+  );
+}
+
+function SubTab({
+  label, icon: Icon, count, active, onPress, highlight,
+}: { label: string; icon: any; count: number; active: boolean; onPress: () => void; highlight?: string }) {
+  return (
+    <TouchableOpacity
+      style={[styles.subTabBtn, active && styles.subTabBtnActive]}
+      onPress={onPress}
+    >
+      <Icon size={14} color={active ? colors.tactical.telemetry : colors.text.secondary} />
+      <Text style={[styles.subTabText, active && styles.subTabTextActive]}>{label}</Text>
+      <View style={[styles.subTabBadge, highlight ? { backgroundColor: highlight + "30", borderColor: highlight } : null]}>
+        <Text style={[styles.subTabBadgeText, highlight ? { color: highlight } : null]}>{count}</Text>
+      </View>
+    </TouchableOpacity>
+  );
+}
+
+function RefDropdown({
+  icon: Icon, placeholder, value, options, onChange,
+}: { icon: any; placeholder: string; value: string; options: any[]; onChange: (v: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState("");
+  const selected = options.find((o) => o.id === value);
+  const filtered = useMemo(() => {
+    const qq = q.trim().toLowerCase();
+    return options.filter((o) => !qq || (o.nombre || "").toLowerCase().includes(qq));
+  }, [options, q]);
+  return (
+    <>
+      <TouchableOpacity style={styles.filterChip} onPress={() => { setQ(""); setOpen(true); }}>
+        <Icon size={14} color={colors.tactical.telemetry} />
+        <Text style={styles.chipText} numberOfLines={1}>
+          {selected ? selected.nombre : placeholder}
+        </Text>
+        <ChevronDown size={12} color={colors.text.muted} />
+      </TouchableOpacity>
+      <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
+        <TouchableOpacity style={styles.modalBg} activeOpacity={1} onPress={() => setOpen(false)}>
+          <View style={styles.modalCard} onStartShouldSetResponder={() => true}>
+            <View style={styles.searchRow}>
+              <Search size={14} color={colors.text.muted} />
+              <TextInput
+                value={q}
+                onChangeText={setQ}
+                style={styles.searchInput}
+                placeholder={placeholder}
+                placeholderTextColor={colors.text.muted}
+                autoFocus
+              />
+            </View>
+            <ScrollView style={{ maxHeight: 320 }}>
+              <TouchableOpacity
+                style={[styles.optRow, !value && styles.optActive]}
+                onPress={() => { onChange(""); setOpen(false); }}
+              >
+                <Text style={styles.optDim}>— Todos —</Text>
+                {!value && <Check size={14} color={colors.tactical.telemetry} />}
+              </TouchableOpacity>
+              {filtered.map((o) => (
+                <TouchableOpacity
+                  key={o.id}
+                  style={[styles.optRow, value === o.id && styles.optActive]}
+                  onPress={() => { onChange(o.id); setOpen(false); }}
+                >
+                  <Text style={[styles.optText, value === o.id && styles.optTextActive]} numberOfLines={1}>
+                    {o.nombre}
+                  </Text>
+                  {value === o.id && <Check size={14} color={colors.tactical.telemetry} />}
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
+          </View>
+        </TouchableOpacity>
+      </Modal>
+    </>
+  );
+}
+
+const styles: any = createThemedStyles(() => StyleSheet.create({
+  container: { flex: 1, backgroundColor: colors.bg.obsidian },
+  filterBar: { padding: spacing.md, gap: spacing.sm, borderBottomWidth: 1, borderBottomColor: colors.surface.border, backgroundColor: colors.bg.charcoal },
+  filterRow: { flexDirection: "row", flexWrap: "wrap", gap: spacing.sm, alignItems: "center" },
+  filterChip: {
+    flexDirection: "row", alignItems: "center", gap: 6,
+    backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border,
+    paddingHorizontal: 10, paddingVertical: 6, borderRadius: radius.sm,
+    maxWidth: 240,
+  },
+  chipText: { color: colors.text.primary, fontSize: 12, fontWeight: "600" },
+  refreshBtn: {
+    flexDirection: "row", alignItems: "center", gap: 6,
+    backgroundColor: colors.tactical.telemetry + "20", borderWidth: 1, borderColor: colors.tactical.telemetry,
+    paddingHorizontal: 12, paddingVertical: 6, borderRadius: radius.sm,
+  },
+  refreshText: { color: colors.tactical.telemetry, fontSize: 12, fontWeight: "700" },
+  metaRow: { flexDirection: "row", alignItems: "center", gap: spacing.sm },
+  metaText: { color: colors.text.muted, fontSize: 10, letterSpacing: 0.5 },
+  presetBtn: { paddingHorizontal: 8, paddingVertical: 4, borderRadius: radius.sm },
+  presetBtnActive: { backgroundColor: colors.tactical.telemetry + "30" },
+  presetText: { color: colors.text.secondary, fontSize: 11, fontWeight: "600" },
+  presetTextActive: { color: colors.tactical.telemetry, fontWeight: "800" },
+  dateInput: {
+    color: colors.text.primary, fontSize: 11, paddingHorizontal: 6, paddingVertical: 2,
+    backgroundColor: colors.bg.obsidian, borderWidth: 1, borderColor: colors.surface.border,
+    borderRadius: 4, width: 100,
+    ...(Platform.OS === "web" ? ({ outlineStyle: "none" } as any) : {}),
+  },
+  dateSep: { color: colors.text.muted, fontSize: 11 },
+  subTabs: { flexDirection: "row", paddingHorizontal: spacing.md, paddingVertical: spacing.sm, gap: spacing.sm, borderBottomWidth: 1, borderBottomColor: colors.surface.border },
+  subTabBtn: { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 12, paddingVertical: 6, borderRadius: radius.sm, borderWidth: 1, borderColor: "transparent" },
+  subTabBtnActive: { borderColor: colors.tactical.telemetry, backgroundColor: colors.tactical.telemetry + "15" },
+  subTabText: { color: colors.text.secondary, fontSize: 12, fontWeight: "600" },
+  subTabTextActive: { color: colors.tactical.telemetry, fontWeight: "800" },
+  subTabBadge: { paddingHorizontal: 6, paddingVertical: 1, borderRadius: 10, backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border },
+  subTabBadgeText: { color: colors.text.primary, fontSize: 10, fontWeight: "700" },
+  listContent: { padding: spacing.md, gap: spacing.sm },
+  card: { backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border, borderRadius: radius.md, padding: spacing.md, gap: 4 },
+  cardHeader: { flexDirection: "row", alignItems: "center", gap: 6 },
+  cardTime: { color: colors.text.muted, fontSize: 10, letterSpacing: 0.5, fontWeight: "700" },
+  cardSnapshot: { color: colors.text.primary, fontSize: 12, fontWeight: "700" },
+  cardSnapshot2: { color: colors.text.secondary, fontSize: 11 },
+  cardBody: { color: colors.text.primary, fontSize: 13, lineHeight: 18, marginTop: 4 },
+  cardPhoto: { width: "100%", height: 150, borderRadius: radius.sm, marginTop: spacing.sm },
+  empty: { padding: spacing.xl, alignItems: "center" },
+  emptyText: { color: colors.text.muted, fontSize: 13, fontStyle: "italic" },
+  modalBg: { flex: 1, backgroundColor: "rgba(0,0,0,0.55)", alignItems: "center", justifyContent: "center", padding: spacing.lg },
+  modalCard: { width: "100%", maxWidth: 420, backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border, borderRadius: radius.lg, padding: spacing.md, gap: spacing.sm },
+  searchRow: { flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: colors.bg.obsidian, borderWidth: 1, borderColor: colors.surface.border, borderRadius: radius.sm, paddingHorizontal: spacing.sm },
+  searchInput: { flex: 1, color: colors.text.primary, fontSize: 13, paddingVertical: spacing.sm, ...(Platform.OS === "web" ? ({ outlineStyle: "none" } as any) : {}) },
+  optRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: spacing.md, paddingVertical: 10, borderRadius: radius.sm, borderWidth: 1, borderColor: "transparent", gap: spacing.sm },
+  optActive: { borderColor: colors.tactical.telemetry, backgroundColor: colors.tactical.telemetry + "15" },
+  optText: { flex: 1, color: colors.text.primary, fontSize: 13, fontWeight: "600" },
+  optTextActive: { color: colors.tactical.telemetry, fontWeight: "800" },
+  optDim: { flex: 1, color: colors.text.muted, fontSize: 13, fontStyle: "italic" },
+}));

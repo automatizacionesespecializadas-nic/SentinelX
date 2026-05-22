@@ -89,6 +89,10 @@ async def create_bitacora(
 async def list_bitacora(
     request: Request,
     fecha: Optional[str] = None,
+    desde: Optional[str] = None,
+    hasta: Optional[str] = None,
+    objetivo_id: Optional[str] = None,
+    cliente_id: Optional[str] = None,
     user: CurrentUser = Depends(get_current_user),
 ):
     db = request.app.state.db
@@ -99,7 +103,16 @@ async def list_bitacora(
         q["oficial_id"] = user.user_id
     if fecha:
         q["fecha_operativa"] = fecha
-    cursor = db.bitacora.find(q, {"_id": 0}).sort("created_at", -1).limit(200)
+    elif desde or hasta:
+        rng: Dict[str, Any] = {}
+        if desde: rng["$gte"] = desde[:10]
+        if hasta: rng["$lte"] = hasta[:10]
+        q["fecha_operativa"] = rng
+    if objetivo_id:
+        q["objetivo_id"] = objetivo_id
+    if cliente_id:
+        q["cliente_id"] = cliente_id
+    cursor = db.bitacora.find(q, {"_id": 0}).sort("created_at", -1).limit(500)
     return [doc async for doc in cursor]
 
 
@@ -169,6 +182,10 @@ async def create_incidencia(
 async def list_incidencias(
     request: Request,
     fecha: Optional[str] = None,
+    desde: Optional[str] = None,
+    hasta: Optional[str] = None,
+    objetivo_id: Optional[str] = None,
+    cliente_id: Optional[str] = None,
     user: CurrentUser = Depends(get_current_user),
 ):
     db = request.app.state.db
@@ -179,7 +196,16 @@ async def list_incidencias(
         q["oficial_id"] = user.user_id
     if fecha:
         q["fecha_operativa"] = fecha
-    cursor = db.incidencias.find(q, {"_id": 0}).sort("created_at", -1).limit(200)
+    elif desde or hasta:
+        rng: Dict[str, Any] = {}
+        if desde: rng["$gte"] = desde[:10]
+        if hasta: rng["$lte"] = hasta[:10]
+        q["fecha_operativa"] = rng
+    if objetivo_id:
+        q["objetivo_id"] = objetivo_id
+    if cliente_id:
+        q["cliente_id"] = cliente_id
+    cursor = db.incidencias.find(q, {"_id": 0}).sort("created_at", -1).limit(500)
     return [doc async for doc in cursor]
 
 
@@ -305,6 +331,10 @@ async def create_rondin(
 async def list_rondines(
     request: Request,
     fecha: Optional[str] = None,
+    desde: Optional[str] = None,
+    hasta: Optional[str] = None,
+    objetivo_id: Optional[str] = None,
+    cliente_id: Optional[str] = None,
     user: CurrentUser = Depends(get_current_user),
 ):
     db = request.app.state.db
@@ -315,7 +345,21 @@ async def list_rondines(
         q["oficial_id"] = user.user_id
     if fecha:
         q["fecha_operativa"] = fecha
-    cursor = db.rondines.find(q, {"_id": 0}).sort("created_at", -1).limit(200)
+    elif desde or hasta:
+        rng: Dict[str, Any] = {}
+        if desde: rng["$gte"] = desde[:10]
+        if hasta: rng["$lte"] = hasta[:10]
+        q["fecha_operativa"] = rng
+    if objetivo_id:
+        q["objetivo_id"] = objetivo_id
+    # Rondines don't store cliente_id directly, but objetivo links to cliente.
+    # For cliente filter, resolve objetivos belonging to that cliente.
+    if cliente_id and not objetivo_id:
+        obj_ids = [o["id"] async for o in db.objetivos.find(
+            {"cliente_id": cliente_id, "deleted_at": None}, {"_id": 0, "id": 1}
+        )]
+        q["objetivo_id"] = {"$in": obj_ids} if obj_ids else "__none__"
+    cursor = db.rondines.find(q, {"_id": 0}).sort("created_at", -1).limit(500)
     return [doc async for doc in cursor]
 
 

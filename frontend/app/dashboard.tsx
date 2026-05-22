@@ -50,6 +50,7 @@ import {
   Sun,
   Moon,
   Monitor,
+  Database,
 } from "lucide-react-native";
 import { useAuth } from "@/src/context/AuthContext";
 import { useTheme } from "@/src/context/ThemeContext";
@@ -62,6 +63,7 @@ import { RESOURCES } from "@/src/resources";
 import GuardScreen from "@/src/components/GuardScreen";
 import { GpsMapPanel, PanicAlertsPanel } from "@/src/components/RealtimePanels";
 import { ExecutivePanel, AuditPanel, ReportsPanel } from "@/src/components/ExecutivePanels";
+import { LivePanel } from "@/src/components/LivePanel";
 
 const isWeb = Platform.OS === "web";
 
@@ -122,34 +124,63 @@ export default function Dashboard() {
 }
 
 // ---------------- Admin tabs (Web + Mobile) ----------------
-type TabDef = { key: string; label: string; icon: any; roles?: string[] };
+type TabDef = { key: string; label: string; icon: any; roles?: string[]; group: string };
+
+// 5 functional groups for cleaner navigation
+const GROUPS = [
+  { key: "dashboard", label: "Dashboard", icon: LayoutGrid },
+  { key: "operaciones", label: "Operaciones", icon: Activity },
+  { key: "catalogos", label: "Catálogos", icon: Database },
+  { key: "activos", label: "Activos", icon: Package },
+  { key: "reportes", label: "Reportes", icon: BarChart3 },
+];
 
 const ADMIN_TABS: TabDef[] = [
-  { key: "overview", label: "Dashboard", icon: LayoutGrid },
-  { key: "empresas", label: "Empresas", icon: Building2, roles: ["super_admin"] },
-  { key: "clientes", label: "Clientes", icon: Building2, roles: ["super_admin", "admin_empresa"] },
-  { key: "objetivos", label: "Objetivos", icon: MapPin, roles: ["super_admin", "admin_empresa"] },
-  { key: "empleados", label: "Empleados", icon: UserCircle2, roles: ["super_admin", "admin_empresa"] },
-  { key: "cargos", label: "Cargos", icon: Briefcase, roles: ["super_admin", "admin_empresa"] },
-  { key: "vendedores", label: "Vendedores", icon: Users, roles: ["super_admin", "admin_empresa"] },
-  { key: "tipos-incidencia", label: "Tipos Incidencia", icon: Tag, roles: ["super_admin", "admin_empresa"] },
-  { key: "turnos", label: "Turnos", icon: Calendar, roles: ["super_admin", "admin_empresa"] },
-  { key: "puestos", label: "Puestos", icon: MapPin, roles: ["super_admin", "admin_empresa"] },
-  { key: "asignaciones", label: "Asignaciones", icon: ListTodo, roles: ["super_admin", "admin_empresa", "supervisor"] },
-  { key: "armas", label: "Armas", icon: Crosshair, roles: ["super_admin", "admin_empresa"] },
-  { key: "nylon", label: "Nylon", icon: Package, roles: ["super_admin", "admin_empresa"] },
-  { key: "traslados", label: "Traslados", icon: Truck, roles: ["super_admin", "admin_empresa", "supervisor"] },
-  { key: "gps-map", label: "Mapa GPS", icon: MapPin },
-  { key: "panico", label: "Pánico", icon: Siren },
-  { key: "ejecutivo", label: "Ejecutivo", icon: BarChart3 },
-  { key: "auditoria", label: "Auditoría", icon: ScrollText },
-  { key: "reportes", label: "Reportes", icon: FileDown },
+  // Dashboard
+  { key: "overview", label: "Resumen", icon: LayoutGrid, group: "dashboard" },
+  // Operaciones (live, day-to-day)
+  { key: "live", label: "En Vivo", icon: Activity, group: "operaciones" },
+  { key: "asignaciones", label: "Asignaciones", icon: ListTodo, group: "operaciones", roles: ["super_admin", "admin_empresa", "supervisor"] },
+  { key: "gps-map", label: "Mapa GPS", icon: MapPin, group: "operaciones" },
+  { key: "panico", label: "Pánico", icon: Siren, group: "operaciones" },
+  // Catálogos (master data — change rarely)
+  { key: "empresas", label: "Empresas", icon: Building2, group: "catalogos", roles: ["super_admin"] },
+  { key: "clientes", label: "Clientes", icon: Building2, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
+  { key: "objetivos", label: "Objetivos", icon: MapPin, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
+  { key: "empleados", label: "Empleados", icon: UserCircle2, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
+  { key: "cargos", label: "Cargos", icon: Briefcase, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
+  { key: "vendedores", label: "Vendedores", icon: Users, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
+  { key: "turnos", label: "Turnos", icon: Calendar, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
+  { key: "puestos", label: "Puestos", icon: MapPin, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
+  { key: "tipos-incidencia", label: "Tipos Incidencia", icon: Tag, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
+  // Activos (custodia / inventory)
+  { key: "armas", label: "Armas", icon: Crosshair, group: "activos", roles: ["super_admin", "admin_empresa"] },
+  { key: "nylon", label: "Nylon", icon: Package, group: "activos", roles: ["super_admin", "admin_empresa"] },
+  { key: "traslados", label: "Traslados", icon: Truck, group: "activos", roles: ["super_admin", "admin_empresa", "supervisor"] },
+  // Reportes (analytics / read-only)
+  { key: "ejecutivo", label: "Ejecutivo", icon: BarChart3, group: "reportes" },
+  { key: "auditoria", label: "Auditoría", icon: ScrollText, group: "reportes" },
+  { key: "reportes", label: "Exportar", icon: FileDown, group: "reportes" },
 ];
 
 function AdminTabsView({ role }: { role: string }) {
   const visibleTabs = ADMIN_TABS.filter((t) => !t.roles || t.roles.includes(role));
+  // Default: open Dashboard → overview
+  const [group, setGroup] = useState("dashboard");
   const [tab, setTab] = useState("overview");
   const [stats, setStats] = useState<Record<string, number>>({});
+
+  // Visible groups: only those that have at least one visible tab
+  const visibleGroups = GROUPS.filter((g) => visibleTabs.some((t) => t.group === g.key));
+  const groupTabs = visibleTabs.filter((t) => t.group === group);
+
+  // When switching group, jump to its first tab
+  const switchGroup = (g: string) => {
+    setGroup(g);
+    const first = visibleTabs.find((t) => t.group === g);
+    if (first) setTab(first.key);
+  };
+
   useEffect(() => {
     let active = true;
     const load = async () => {
@@ -164,28 +195,51 @@ function AdminTabsView({ role }: { role: string }) {
   }, []);
   return (
     <View style={{ flex: 1 }}>
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        style={styles.tabsBar}
-        contentContainerStyle={styles.tabsContent}
-      >
-        {visibleTabs.map((t) => {
-          const Icon = t.icon;
-          const active = tab === t.key;
+      {/* Top-level group nav */}
+      <View style={styles.groupBar}>
+        {visibleGroups.map((g) => {
+          const Icon = g.icon;
+          const active = group === g.key;
           return (
             <TouchableOpacity
-              key={t.key}
-              onPress={() => setTab(t.key)}
-              style={[styles.tabBtn, active && styles.tabBtnActive]}
-              testID={`tab-${t.key}`}
+              key={g.key}
+              onPress={() => switchGroup(g.key)}
+              style={[styles.groupBtn, active && styles.groupBtnActive]}
+              testID={`group-${g.key}`}
             >
-              <Icon size={16} color={active ? colors.tactical.telemetry : colors.text.secondary} />
-              <Text style={[styles.tabText, active && styles.tabTextActive]}>{t.label}</Text>
+              <Icon size={18} color={active ? colors.tactical.telemetry : colors.text.secondary} />
+              <Text style={[styles.groupText, active && styles.groupTextActive]}>{g.label}</Text>
             </TouchableOpacity>
           );
         })}
-      </ScrollView>
+      </View>
+
+      {/* Sub-tabs within selected group (only if more than one tab) */}
+      {groupTabs.length > 1 ? (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={styles.tabsBar}
+          contentContainerStyle={styles.tabsContent}
+        >
+          {groupTabs.map((t) => {
+            const Icon = t.icon;
+            const active = tab === t.key;
+            return (
+              <TouchableOpacity
+                key={t.key}
+                onPress={() => setTab(t.key)}
+                style={[styles.tabBtn, active && styles.tabBtnActive]}
+                testID={`tab-${t.key}`}
+              >
+                <Icon size={16} color={active ? colors.tactical.telemetry : colors.text.secondary} />
+                <Text style={[styles.tabText, active && styles.tabTextActive]}>{t.label}</Text>
+              </TouchableOpacity>
+            );
+          })}
+        </ScrollView>
+      ) : null}
+
       <View style={{ flex: 1 }}>
         {tab === "overview" ? (
           <ScrollView contentContainerStyle={styles.content}>
@@ -193,6 +247,8 @@ function AdminTabsView({ role }: { role: string }) {
             {role === "admin_empresa" && <AdminPanel stats={stats} />}
             {role === "supervisor" && <SupervisorPanel stats={stats} />}
           </ScrollView>
+        ) : tab === "live" ? (
+          <LivePanel />
         ) : tab === "gps-map" ? (
           <GpsMapPanel />
         ) : tab === "panico" ? (
@@ -568,6 +624,34 @@ const makeStyles = (c: typeof colors) => StyleSheet.create({
     backgroundColor: colors.bg.charcoal,
   },
   tabsContent: { paddingHorizontal: spacing.md, paddingRight: spacing.xl, gap: spacing.xs, alignItems: "center" },
+  groupBar: {
+    flexDirection: "row",
+    paddingHorizontal: spacing.md,
+    paddingTop: spacing.sm,
+    paddingBottom: spacing.sm,
+    gap: spacing.xs,
+    backgroundColor: colors.bg.obsidian,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.surface.border,
+    flexWrap: "wrap",
+  },
+  groupBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    backgroundColor: colors.surface.card,
+  },
+  groupBtnActive: {
+    backgroundColor: colors.tactical.telemetry + "20",
+    borderColor: colors.tactical.telemetry,
+  },
+  groupText: { color: colors.text.secondary, fontSize: 13, fontWeight: "700", letterSpacing: 0.3 },
+  groupTextActive: { color: colors.tactical.telemetry, fontWeight: "800" },
   tabBtn: {
     flexDirection: "row",
     alignItems: "center",
