@@ -210,7 +210,20 @@ async def list_empleados(
         q,
         {"_id": 0, "password_hash": 0, "pin_hash": 0},
     ).sort("created_at", -1)
-    return [doc async for doc in cursor]
+    items = [doc async for doc in cursor]
+    # Enrich with empresa_nombre for super_admin viewing cross-tenant
+    if user.role == "super_admin" and items:
+        emp_ids = {it.get("empresa_id") for it in items if it.get("empresa_id")}
+        if emp_ids:
+            empresas = {
+                e["id"]: e.get("nombre", "—")
+                async for e in db.empresas.find(
+                    {"id": {"$in": list(emp_ids)}}, {"_id": 0, "id": 1, "nombre": 1}
+                )
+            }
+            for it in items:
+                it["empresa_nombre"] = empresas.get(it.get("empresa_id"), "—")
+    return items
 
 
 @crud_router.post("/empleados")
