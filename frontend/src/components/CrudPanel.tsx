@@ -500,6 +500,12 @@ function FormField({
         </View>
       ) : field.type === "image" ? (
         <ImagePickerField value={value} onChange={onChange} label={field.label} />
+      ) : field.type === "datetime" ? (
+        <DateTimePickerField value={value} onChange={onChange} mode="datetime" placeholder={field.placeholder} />
+      ) : field.type === "date" ? (
+        <DateTimePickerField value={value} onChange={onChange} mode="date" placeholder={field.placeholder} />
+      ) : field.type === "timezone" ? (
+        <TimezoneSelectField value={value} onChange={onChange} />
       ) : (
         <TextInput
           style={styles.input}
@@ -592,6 +598,142 @@ function ImagePickerField({ value, onChange, label }: { value: string | null; on
     </View>
   );
 }
+
+
+// ============== DateTimePickerField (web: input, native: modal picker) ==============
+function DateTimePickerField({
+  value, onChange, mode = "datetime", placeholder,
+}: { value: string | null; onChange: (v: string | null) => void; mode?: "date" | "datetime"; placeholder?: string }) {
+  const [showPicker, setShowPicker] = useState(false);
+
+  // Parse incoming value (ISO 8601 with or without time, or YYYY-MM-DD)
+  const asDate = (): Date => {
+    if (!value) return new Date();
+    try {
+      const d = new Date(value);
+      return isNaN(d.getTime()) ? new Date() : d;
+    } catch { return new Date(); }
+  };
+
+  const pretty = value
+    ? mode === "datetime"
+      ? new Date(value).toLocaleString("es", { dateStyle: "medium", timeStyle: "short" })
+      : new Date(value).toLocaleDateString("es", { dateStyle: "long" } as any)
+    : "";
+
+  if (Platform.OS === "web") {
+    return (
+      <View>
+        {/* @ts-ignore — native HTML input on web */}
+        <input
+          type={mode === "date" ? "date" : "datetime-local"}
+          value={value ? toLocalInputValue(value, mode === "date") : ""}
+          onChange={(e: any) => {
+            const v = e.target.value;
+            if (!v) return onChange(null);
+            // datetime-local has no TZ — append :00 + tenant local treated as ISO local
+            const iso = mode === "date" ? v : new Date(v).toISOString();
+            onChange(iso);
+          }}
+          style={{
+            backgroundColor: colors.surface.card,
+            color: colors.text.primary,
+            border: `1px solid ${colors.surface.border}`,
+            borderRadius: radius.sm,
+            padding: 8,
+            fontSize: 14,
+            fontFamily: "inherit",
+            outline: "none",
+          } as any}
+        />
+      </View>
+    );
+  }
+
+  // Native: tap to open picker modal
+  const Picker = require("@react-native-community/datetimepicker").default;
+  return (
+    <View>
+      <TouchableOpacity style={styles.input} onPress={() => setShowPicker(true)}>
+        <Text style={{ color: value ? colors.text.primary : colors.text.muted, fontSize: 14 }}>
+          {pretty || placeholder || (mode === "date" ? "Seleccionar fecha" : "Seleccionar fecha y hora")}
+        </Text>
+      </TouchableOpacity>
+      {showPicker && (
+        <Picker
+          value={asDate()}
+          mode={mode === "date" ? "date" : "datetime"}
+          display={Platform.OS === "ios" ? "spinner" : "default"}
+          onChange={(_e: any, d?: Date) => {
+            setShowPicker(false);
+            if (d) onChange(d.toISOString());
+          }}
+        />
+      )}
+    </View>
+  );
+}
+
+function toLocalInputValue(iso: string, dateOnly: boolean): string {
+  try {
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return "";
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const ymd = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    if (dateOnly) return ymd;
+    return `${ymd}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  } catch { return ""; }
+}
+
+// ============== TimezoneSelectField ==============
+function TimezoneSelectField({ value, onChange }: { value: string | null; onChange: (v: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [items, setItems] = useState<string[]>([]);
+  useEffect(() => {
+    (async () => {
+      const r = await api.timezones();
+      if (r.ok) setItems(r.data.items);
+    })();
+  }, []);
+  const filtered = items;
+  return (
+    <View>
+      <TouchableOpacity style={styles.input} onPress={() => setOpen(true)}>
+        <Text style={{ color: value ? colors.text.primary : colors.text.muted, fontSize: 14 }}>
+          {value || "America/Panama"}
+        </Text>
+      </TouchableOpacity>
+      <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
+        <TouchableOpacity activeOpacity={1} style={tzStyles.overlay} onPress={() => setOpen(false)}>
+          <View style={tzStyles.card} onStartShouldSetResponder={() => true}>
+            <Text style={tzStyles.title}>Selecciona zona horaria</Text>
+            <ScrollView style={{ maxHeight: 360 }}>
+              {filtered.map((tz) => (
+                <TouchableOpacity
+                  key={tz}
+                  style={[tzStyles.opt, value === tz && tzStyles.optActive]}
+                  onPress={() => { onChange(tz); setOpen(false); }}
+                >
+                  <Text style={[tzStyles.optText, value === tz && tzStyles.optTextActive]}>{tz}</Text>
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
+          </View>
+        </TouchableOpacity>
+      </Modal>
+    </View>
+  );
+}
+
+const tzStyles: any = createThemedStyles(() => StyleSheet.create({
+  overlay: { flex: 1, backgroundColor: "rgba(0,0,0,0.55)", alignItems: "center", justifyContent: "center", padding: spacing.lg },
+  card: { width: "100%", maxWidth: 480, backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border, borderRadius: radius.lg, padding: spacing.md, gap: spacing.sm },
+  title: { color: colors.text.primary, fontSize: 15, fontWeight: "800", marginBottom: spacing.xs },
+  opt: { paddingHorizontal: spacing.md, paddingVertical: 10, borderRadius: radius.sm, borderWidth: 1, borderColor: "transparent" },
+  optActive: { borderColor: colors.tactical.telemetry, backgroundColor: colors.tactical.telemetry + "15" },
+  optText: { color: colors.text.primary, fontSize: 13, fontWeight: "600" },
+  optTextActive: { color: colors.tactical.telemetry, fontWeight: "800" },
+}));
 
 const imgPickerStyles = StyleSheet.create({
   container: { flexDirection: "row", gap: spacing.md, alignItems: "center" },

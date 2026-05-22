@@ -3,7 +3,7 @@
  * Each resource maps a key to the backend `/api/v1/{resource}` endpoint and
  * a list of fields rendered by <CrudPanel>.
  */
-export type FieldType = "text" | "number" | "boolean" | "select" | "ref" | "image";
+export type FieldType = "text" | "number" | "boolean" | "select" | "ref" | "image" | "datetime" | "date" | "timezone";
 
 export type FieldDef = {
   key: string;
@@ -121,7 +121,7 @@ export const RESOURCES: Record<string, ResourceDef> = {
     label: "Turnos",
     fields: [
       { key: "descripcion", label: "Descripción", type: "text", required: true },
-      { key: "fecha", label: "Fecha (YYYY-MM-DD)", type: "text", required: true, placeholder: "2026-05-21" },
+      { key: "fecha", label: "Fecha y hora", type: "datetime", required: true },
       { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre", required: true },
       { key: "oficial_id", label: "Oficial", type: "ref", refResource: "empleados", refLabelKey: "nombre", required: true },
       { key: "area", label: "Área", type: "text" },
@@ -132,7 +132,7 @@ export const RESOURCES: Record<string, ResourceDef> = {
     name: "asignaciones",
     label: "Asignaciones",
     fields: [
-      { key: "fecha", label: "Fecha (YYYY-MM-DD)", type: "text", required: true, placeholder: "2026-05-21" },
+      { key: "fecha", label: "Fecha y hora", type: "datetime", required: true },
       { key: "oficial_id", label: "Oficial", type: "ref", refResource: "empleados", refLabelKey: "nombre", required: true },
       { key: "cliente_id", label: "Cliente", type: "ref", refResource: "clientes", refLabelKey: "nombre", required: true },
       { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre", required: true },
@@ -188,7 +188,7 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "codigo_servicio", label: "Código Servicio", type: "text", required: true },
       { key: "cliente_id", label: "Cliente", type: "ref", refResource: "clientes", refLabelKey: "nombre", required: true },
       { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre" },
-      { key: "fecha", label: "Fecha (YYYY-MM-DD)", type: "text", required: true, placeholder: "2026-05-21" },
+      { key: "fecha", label: "Fecha y hora", type: "datetime", required: true },
       { key: "monto_referencia", label: "Monto Ref.", type: "number" },
       { key: "estado", label: "Estado", type: "select", options: [
         { value: "programado", label: "Programado" },
@@ -218,6 +218,7 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "logo_url", label: "Logo", type: "image", formOnly: true },
       { key: "hora_inicio_turno", label: "Hora inicio turno", type: "text", placeholder: "06:00", formOnly: true },
       { key: "hora_fin_turno", label: "Hora fin turno", type: "text", placeholder: "06:00", formOnly: true },
+      { key: "timezone", label: "Zona horaria", type: "timezone", placeholder: "America/Panama" },
       { key: "usuarios_count", label: "Usuarios", type: "text", listOnly: true },
       {
         key: "estado",

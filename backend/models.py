@@ -29,6 +29,7 @@ class Empresa(BaseModel):
     hora_inicio_turno: str = "06:00"  # HH:MM — used for fecha_operativa
     hora_fin_turno: str = "06:00"
     color_primario: Optional[str] = None  # tenant branding override
+    timezone: str = "America/Panama"  # IANA timezone — all dates rendered in this TZ
     created_at: datetime = Field(default_factory=_now)
     deleted_at: Optional[datetime] = None
 

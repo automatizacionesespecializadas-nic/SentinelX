@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Query
 
 from auth import CurrentUser, get_current_user, require_roles
 from audit import audit
+from tz_utils import tenant_tz, compute_fecha_operativa, COMMON_TIMEZONES
 from models import (
     Cargo,
     Vendedor,
@@ -461,17 +462,20 @@ async def fecha_operativa(
     if not emp:
         raise HTTPException(status_code=404, detail="Empresa no encontrada")
     hora_inicio = emp.get("hora_inicio_turno", "06:00")
-    try:
-        hh, mm = [int(x) for x in hora_inicio.split(":")[:2]]
-    except Exception:
-        hh, mm = 6, 0
-
-    now = datetime.now(timezone.utc)
-    op_date = now.date()
-    if (now.hour, now.minute) < (hh, mm):
-        op_date = op_date - timedelta(days=1)
+    tz = tenant_tz(emp.get("timezone"))
+    now_utc = datetime.now(timezone.utc)
+    op = compute_fecha_operativa(now_utc, tz, hora_inicio)
     return {
-        "fecha_operativa": op_date.isoformat(),
+        "fecha_operativa": op,
         "hora_inicio_turno": hora_inicio,
-        "now_utc": now.isoformat(),
+        "timezone": str(tz),
+        "now_utc": now_utc.isoformat(),
+        "now_tenant": now_utc.astimezone(tz).isoformat(),
     }
+
+
+# ---------------- Available timezones (for Empresa form select) ----------------
+@crud_router.get("/timezones")
+async def list_timezones(user: CurrentUser = Depends(get_current_user)) -> Dict[str, Any]:
+    """Curated list of IANA timezones for Empresa selector."""
+    return {"items": COMMON_TIMEZONES}

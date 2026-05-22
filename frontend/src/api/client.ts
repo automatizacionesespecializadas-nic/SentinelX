@@ -175,6 +175,10 @@ export const api = {
       true,
     ),
 
+  // FASE 6+ — Timezones (Empresa form)
+  timezones: () =>
+    request<{ items: string[] }>("GET", "/timezones", undefined, true),
+
   // FASE 6 — Exports (returns URL with token for window.open)
   exportUrl: async (path: string): Promise<string> => {
     const token = await storage.secureGet<string>(TOKEN_KEY, "");

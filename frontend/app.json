@@ -8,7 +8,11 @@
     "scheme": "sentinelx",
     "userInterfaceStyle": "automatic",
     "newArchEnabled": true,
-    "platforms": ["ios", "android", "web"],
+    "platforms": [
+      "ios",
+      "android",
+      "web"
+    ],
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.sentinelx.app",
@@ -18,7 +22,10 @@
         "NSPhotoLibraryUsageDescription": "Adjuntar fotos como evidencia operativa",
         "NSLocationWhenInUseUsageDescription": "Compartir su ubicación durante el turno activo",
         "NSLocationAlwaysAndWhenInUseUsageDescription": "Compartir ubicación durante turnos y traslados",
-        "UIBackgroundModes": ["audio", "location"]
+        "UIBackgroundModes": [
+          "audio",
+          "location"
+        ]
       }
     },
     "android": {
@@ -72,7 +79,8 @@
         {
           "photosPermission": "Adjuntar fotos como evidencia operativa"
         }
-      ]
+      ],
+      "@react-native-community/datetimepicker"
     ],
     "experiments": {
       "typedRoutes": true
