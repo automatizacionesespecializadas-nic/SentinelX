@@ -416,6 +416,10 @@ async def create_asignacion(
     for f in ("oficial_id", "cliente_id", "objetivo_id", "fecha"):
         if not payload.get(f):
             raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
+    # Normalize fecha to YYYY-MM-DD (operational date). Accept either a plain
+    # date string or a full ISO datetime — only the first 10 chars are used.
+    fecha_raw = str(payload["fecha"])
+    payload["fecha"] = fecha_raw[:10]
     db = request.app.state.db
     # CRITICAL RULE: only 1 active assignment per officer per fecha
     existing = await db.asignaciones.find_one({
@@ -440,6 +444,8 @@ async def update_asignacion(
     request: Request,
     user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
 ):
+    if "fecha" in payload and payload["fecha"]:
+        payload["fecha"] = str(payload["fecha"])[:10]
     return await _update(request.app.state.db, "asignaciones", item_id, payload, user)
 
 

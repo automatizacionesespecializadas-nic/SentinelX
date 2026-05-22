@@ -132,7 +132,7 @@ export const RESOURCES: Record<string, ResourceDef> = {
     name: "asignaciones",
     label: "Asignaciones",
     fields: [
-      { key: "fecha", label: "Fecha y hora", type: "datetime", required: true },
+      { key: "fecha", label: "Fecha operativa", type: "date", required: true },
       { key: "oficial_id", label: "Oficial", type: "ref", refResource: "empleados", refLabelKey: "nombre", required: true },
       { key: "cliente_id", label: "Cliente", type: "ref", refResource: "clientes", refLabelKey: "nombre", required: true },
       { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre", required: true },

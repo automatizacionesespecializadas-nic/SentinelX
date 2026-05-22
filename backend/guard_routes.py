@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File
 
 from auth import CurrentUser, get_current_user
 from models import _now, _uuid
+from tz_utils import tenant_tz, compute_fecha_operativa as _compute_fecha_op_tz
 
 
 guard_router = APIRouter(prefix="/api/v1")
@@ -20,17 +21,13 @@ GUARD_ROLES = ("agente_seguridad", "supervisor", "admin_empresa", "super_admin")
 
 # ---------------- fecha_operativa helper ----------------
 async def compute_fecha_operativa(db, empresa_id: str) -> str:
-    emp = await db.empresas.find_one({"id": empresa_id, "deleted_at": None}, {"_id": 0})
-    hora = (emp or {}).get("hora_inicio_turno", "06:00")
-    try:
-        hh, mm = [int(x) for x in hora.split(":")[:2]]
-    except Exception:
-        hh, mm = 6, 0
-    now = datetime.now(timezone.utc)
-    d = now.date()
-    if (now.hour, now.minute) < (hh, mm):
-        d = d - timedelta(days=1)
-    return d.isoformat()
+    """Return tenant-local operational date YYYY-MM-DD.
+    Uses the tenant's configured timezone (falls back to America/Panama).
+    """
+    emp = await db.empresas.find_one({"id": empresa_id, "deleted_at": None}, {"_id": 0}) or {}
+    tz = tenant_tz(emp.get("timezone"))
+    hora = emp.get("hora_inicio_turno", "06:00")
+    return _compute_fecha_op_tz(datetime.now(timezone.utc), tz, hora)
 
 
 async def require_assignment(db, user: CurrentUser, fecha: str) -> Optional[dict]:
