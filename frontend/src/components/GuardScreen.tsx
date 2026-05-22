@@ -44,6 +44,7 @@ import * as Notifications from "expo-notifications";
 import * as Location from "expo-location";
 import Constants from "expo-constants";
 import { api } from "@/src/api/client";
+import { useMobileAutoRefresh } from "@/src/utils/useMobileAutoRefresh";
 import { offlineQueue } from "@/src/utils/offlineQueue";
 import { colors, spacing, radius, typography } from "@/src/theme";
 
@@ -132,7 +133,6 @@ export default function GuardScreen() {
       setPending(count);
       setOnline(isOnline);
     });
-    // Register Expo Push token (mobile only — skip Expo Go on SDK 53+)
     (async () => {
       if (Platform.OS === "web" || !Device.isDevice) return;
       // Expo Go on SDK 53+ no longer supports remote push notifications.
@@ -157,6 +157,9 @@ export default function GuardScreen() {
       if (gpsIntervalRef.current) clearInterval(gpsIntervalRef.current);
     };
   }, [loadTurno]);
+
+  // Auto-refresh asignación every 10s on iOS/Android (no-op on web).
+  useMobileAutoRefresh(loadTurno, 10_000);
 
   // GPS tracking toggle (foreground every 30s)
   const toggleGps = async () => {
@@ -429,6 +432,7 @@ function BitacoraTab({ turno }: { turno: Turno | null }) {
   }, []);
 
   useEffect(() => { load(); }, [load]);
+  useMobileAutoRefresh(load, 10_000);
 
   return (
     <View style={{ flex: 1 }}>
@@ -623,6 +627,7 @@ function RondinesTab({ turno, enabled }: { turno: Turno | null; enabled: boolean
     if (res.ok) setItems(res.data);
   }, []);
   useEffect(() => { load(); }, [load]);
+  useMobileAutoRefresh(load, 10_000);
 
   if (!enabled) return <Disabled text="Este objetivo no requiere rondines QR." />;
   if (!turno?.asignacion) return <Disabled text="Sin asignación activa." />;
@@ -702,6 +707,7 @@ function ProduccionTab({ turno, enabled }: { turno: Turno | null; enabled: boole
     if (r.ok) setItems(r.data);
   }, []);
   useEffect(() => { load(); }, [load]);
+  useMobileAutoRefresh(load, 10_000, enabled);
   if (!enabled) return <Disabled text="Este objetivo no requiere producción." />;
   if (!turno?.asignacion) return <Disabled text="Sin asignación activa." />;
 
@@ -747,6 +753,7 @@ function MortandadTab({ turno, enabled }: { turno: Turno | null; enabled: boolea
     if (r.ok) setItems(r.data);
   }, []);
   useEffect(() => { load(); }, [load]);
+  useMobileAutoRefresh(load, 10_000, enabled);
   if (!enabled) return <Disabled text="Este objetivo no requiere mortandad." />;
   if (!turno?.asignacion) return <Disabled text="Sin asignación activa." />;
 

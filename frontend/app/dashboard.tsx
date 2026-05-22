@@ -156,7 +156,9 @@ function AdminTabsView({ role }: { role: string }) {
       if (active && r.ok) setStats(r.data);
     };
     load();
-    const id = setInterval(load, 30_000);
+    // 10s refresh on iOS/Android, 30s on web (less aggressive for desktop admins).
+    const intervalMs = Platform.OS === "web" ? 30_000 : 10_000;
+    const id = setInterval(load, intervalMs);
     return () => { active = false; clearInterval(id); };
   }, []);
   return (
