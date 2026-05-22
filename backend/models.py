@@ -165,14 +165,32 @@ class Objetivo(BaseModel):
 # This avoids duplication. CRUD on /empleados queries usuarios with role filter.
 
 
-class Turno(BaseModel):
+class Puesto(BaseModel):
+    """Catalog of named positions/posts under an Objetivo (ej. "Garita Norte").
+    Per-objetivo scope: each plantel has its own posts.
+    """
     id: str = Field(default_factory=_uuid)
     empresa_id: str
-    descripcion: str
-    fecha: str  # ISO date YYYY-MM-DD (operational date)
     objetivo_id: str
-    area: Optional[str] = None
-    oficial_id: str  # usuario_id with role=agente_seguridad
+    nombre: str
+    descripcion: Optional[str] = None
+    habilitado: bool = True
+    created_at: datetime = Field(default_factory=_now)
+    deleted_at: Optional[datetime] = None
+
+
+class Turno(BaseModel):
+    """Catalog of reusable shift schedules (per empresa).
+    No officer or date tied: Turno is a template, used by Asignacion.
+    """
+    id: str = Field(default_factory=_uuid)
+    empresa_id: str
+    nombre: str  # ej. "Mañana 06-14"
+    hora_inicio: str  # HH:MM
+    hora_fin: str  # HH:MM
+    duracion_horas: float  # explicit, supports custom durations (8 / 12 / 24 hrs)
+    cruza_medianoche: bool = False
+    descripcion: Optional[str] = None
     habilitado: bool = True
     created_at: datetime = Field(default_factory=_now)
     deleted_at: Optional[datetime] = None
@@ -187,6 +205,9 @@ class Asignacion(BaseModel):
     oficial_id: str
     cliente_id: str
     objetivo_id: str
+    turno_id: Optional[str] = None  # ref to Turno catalog
+    puesto_id: Optional[str] = None  # ref to Puesto catalog (filtered by objetivo)
+    relevo_id: Optional[str] = None  # ref to Empleado (usuarios collection)
     fecha: str  # ISO date YYYY-MM-DD (fecha_operativa)
     habilitado: bool = True
     created_at: datetime = Field(default_factory=_now)

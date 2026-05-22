@@ -461,12 +461,27 @@ async def turno_actual(
     )
     objetivo = None
     cliente = None
+    turno = None
+    puesto = None
+    relevo = None
     if asign:
         objetivo = await db.objetivos.find_one({"id": asign["objetivo_id"]}, {"_id": 0})
         cliente = await db.clientes.find_one({"id": asign["cliente_id"]}, {"_id": 0})
+        if asign.get("turno_id"):
+            turno = await db.turnos.find_one({"id": asign["turno_id"], "deleted_at": None}, {"_id": 0})
+        if asign.get("puesto_id"):
+            puesto = await db.puestos.find_one({"id": asign["puesto_id"], "deleted_at": None}, {"_id": 0})
+        if asign.get("relevo_id"):
+            relevo = await db.usuarios.find_one(
+                {"id": asign["relevo_id"]},
+                {"_id": 0, "id": 1, "nombre": 1, "codigo_empleado": 1, "telefono": 1},
+            )
     return {
         "fecha_operativa": fecha_op,
         "asignacion": asign,
         "objetivo": objetivo,
         "cliente": cliente,
+        "turno": turno,
+        "puesto": puesto,
+        "relevo": relevo,
     }

@@ -134,6 +134,7 @@ const ADMIN_TABS: TabDef[] = [
   { key: "vendedores", label: "Vendedores", icon: Users, roles: ["super_admin", "admin_empresa"] },
   { key: "tipos-incidencia", label: "Tipos Incidencia", icon: Tag, roles: ["super_admin", "admin_empresa"] },
   { key: "turnos", label: "Turnos", icon: Calendar, roles: ["super_admin", "admin_empresa"] },
+  { key: "puestos", label: "Puestos", icon: MapPin, roles: ["super_admin", "admin_empresa"] },
   { key: "asignaciones", label: "Asignaciones", icon: ListTodo, roles: ["super_admin", "admin_empresa", "supervisor"] },
   { key: "armas", label: "Armas", icon: Crosshair, roles: ["super_admin", "admin_empresa"] },
   { key: "nylon", label: "Nylon", icon: Package, roles: ["super_admin", "admin_empresa"] },

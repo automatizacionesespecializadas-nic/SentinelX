@@ -16,6 +16,7 @@ from models import (
     TipoIncidencia,
     Cliente,
     Objetivo,
+    Puesto,
     Turno,
     Asignacion,
     _now,
@@ -339,16 +340,79 @@ async def toggle_empleado(
     return {"id": item_id, "is_active": new_val}
 
 
-# ---------------- TURNOS ----------------
+# ---------------- PUESTOS (catálogo per Objetivo) ----------------
+@crud_router.get("/puestos")
+async def list_puestos(
+    request: Request,
+    objetivo_id: Optional[str] = Query(None),
+    user: CurrentUser = Depends(get_current_user),
+):
+    extra = {"objetivo_id": objetivo_id} if objetivo_id else None
+    return await _list(request.app.state.db, "puestos", user, extra)
+
+
+@crud_router.post("/puestos")
+async def create_puesto(
+    payload: Dict[str, Any],
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    for f in ("nombre", "objetivo_id"):
+        if not payload.get(f):
+            raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
+    return await _create(request.app.state.db, "puestos", Puesto, payload, user)
+
+
+@crud_router.put("/puestos/{item_id}")
+async def update_puesto(
+    item_id: str,
+    payload: Dict[str, Any],
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    return await _update(request.app.state.db, "puestos", item_id, payload, user)
+
+
+@crud_router.delete("/puestos/{item_id}")
+async def delete_puesto(
+    item_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    return await _delete(request.app.state.db, "puestos", item_id, user)
+
+
+@crud_router.patch("/puestos/{item_id}/toggle")
+async def toggle_puesto(
+    item_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    return await _toggle(request.app.state.db, "puestos", item_id, user)
+
+
+# ---------------- TURNOS (catálogo de horarios reutilizables) ----------------
+def _compute_turno_duration(hora_inicio: str, hora_fin: str) -> tuple[float, bool]:
+    """Return (duracion_horas, cruza_medianoche). Handles overnight shifts."""
+    try:
+        hi_h, hi_m = [int(x) for x in hora_inicio.split(":")[:2]]
+        hf_h, hf_m = [int(x) for x in hora_fin.split(":")[:2]]
+    except Exception:
+        return 0.0, False
+    start = hi_h * 60 + hi_m
+    end = hf_h * 60 + hf_m
+    cruza = end <= start
+    if cruza:
+        end += 24 * 60  # add a full day
+    return round((end - start) / 60.0, 2), cruza
+
+
 @crud_router.get("/turnos")
 async def list_turnos(
     request: Request,
-    fecha: Optional[str] = Query(None, description="YYYY-MM-DD"),
     user: CurrentUser = Depends(get_current_user),
 ):
-    db = request.app.state.db
-    extra = {"fecha": fecha} if fecha else None
-    return await _list(db, "turnos", user, extra)
+    return await _list(request.app.state.db, "turnos", user)
 
 
 @crud_router.post("/turnos")
@@ -357,9 +421,14 @@ async def create_turno(
     request: Request,
     user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
 ):
-    for f in ("descripcion", "fecha", "objetivo_id", "oficial_id"):
+    for f in ("nombre", "hora_inicio", "hora_fin"):
         if not payload.get(f):
             raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
+    # Auto-compute duration & cruza_medianoche if not provided
+    dur, cruza = _compute_turno_duration(payload["hora_inicio"], payload["hora_fin"])
+    if not payload.get("duracion_horas"):
+        payload["duracion_horas"] = dur
+    payload["cruza_medianoche"] = cruza
     return await _create(request.app.state.db, "turnos", Turno, payload, user)
 
 
@@ -370,6 +439,12 @@ async def update_turno(
     request: Request,
     user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
 ):
+    # Recompute duration when hours change
+    if payload.get("hora_inicio") and payload.get("hora_fin"):
+        dur, cruza = _compute_turno_duration(payload["hora_inicio"], payload["hora_fin"])
+        if not payload.get("duracion_horas"):
+            payload["duracion_horas"] = dur
+        payload["cruza_medianoche"] = cruza
     return await _update(request.app.state.db, "turnos", item_id, payload, user)
 
 

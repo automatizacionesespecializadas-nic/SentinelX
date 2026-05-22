@@ -58,6 +58,9 @@ type Turno = {
   asignacion: any | null;
   objetivo: any | null;
   cliente: any | null;
+  turno?: { nombre: string; hora_inicio: string; hora_fin: string; duracion_horas: number; cruza_medianoche?: boolean } | null;
+  puesto?: { nombre: string; descripcion?: string | null } | null;
+  relevo?: { nombre: string; codigo_empleado?: string | null; telefono?: string | null } | null;
 };
 
 // ---- Photo helper: prompt camera or gallery (used by Bitácora + Rondines forms) ----
@@ -379,6 +382,35 @@ function HomeTab({
         <Text style={styles.heroValue}>{turno.objetivo?.nombre || "—"}</Text>
         <Text style={styles.heroSmall}>{turno.cliente?.nombre || "—"} · {turno.objetivo?.tipo || ""}</Text>
       </View>
+
+      {/* Mi Turno — schedule + puesto + relevo */}
+      {(turno.turno || turno.puesto || turno.relevo) ? (
+        <View style={styles.shiftCard}>
+          <View style={styles.shiftRow}>
+            <Clock size={16} color={colors.tactical.telemetry} />
+            <Text style={styles.shiftLabel}>Turno</Text>
+            <Text style={styles.shiftValue} numberOfLines={1}>
+              {turno.turno
+                ? `${turno.turno.nombre} · ${turno.turno.hora_inicio}–${turno.turno.hora_fin} (${turno.turno.duracion_horas}h)`
+                : "—"}
+            </Text>
+          </View>
+          <View style={styles.shiftRow}>
+            <MapPin size={16} color={colors.tactical.telemetry} />
+            <Text style={styles.shiftLabel}>Puesto</Text>
+            <Text style={styles.shiftValue} numberOfLines={1}>{turno.puesto?.nombre || "—"}</Text>
+          </View>
+          <View style={styles.shiftRow}>
+            <UserIcon size={16} color={colors.tactical.telemetry} />
+            <Text style={styles.shiftLabel}>Relevo</Text>
+            <Text style={styles.shiftValue} numberOfLines={1}>
+              {turno.relevo
+                ? `${turno.relevo.nombre}${turno.relevo.codigo_empleado ? " · " + turno.relevo.codigo_empleado : ""}`
+                : "Sin relevo asignado"}
+            </Text>
+          </View>
+        </View>
+      ) : null}
 
       {/* GPS toggle */}
       <TouchableOpacity
@@ -1213,6 +1245,10 @@ const styles = StyleSheet.create({
   heroLabel: { color: colors.text.secondary, fontSize: 10, letterSpacing: 1.5, fontWeight: "700" },
   heroValue: { color: colors.text.primary, fontSize: 22, fontWeight: "800" },
   heroSmall: { color: colors.text.muted, fontSize: 12 },
+  shiftCard: { backgroundColor: colors.bg.charcoal, borderWidth: 1, borderColor: colors.surface.border, borderRadius: radius.lg, padding: spacing.md, gap: spacing.sm, marginTop: spacing.sm },
+  shiftRow: { flexDirection: "row", alignItems: "center", gap: spacing.sm },
+  shiftLabel: { color: colors.text.muted, fontSize: 11, letterSpacing: 0.5, width: 56, textTransform: "uppercase", fontWeight: "700" },
+  shiftValue: { color: colors.text.primary, fontSize: 13, fontWeight: "600", flex: 1 },
   divider2: { height: 1, backgroundColor: colors.surface.border, marginVertical: spacing.sm },
   alertCard: { backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border, borderRadius: radius.md, padding: spacing.lg, gap: spacing.sm, alignItems: "center" },
   alertTitle: { color: colors.text.primary, fontSize: 18, fontWeight: "700" },
