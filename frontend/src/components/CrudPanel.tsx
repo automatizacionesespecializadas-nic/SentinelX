@@ -475,29 +475,14 @@ function FormField({
           ))}
         </View>
       ) : field.type === "ref" && field.refResource ? (
-        <View style={styles.selectRow}>
-          <TouchableOpacity
-            onPress={() => onChange("")}
-            style={[styles.selectOpt, !value && { backgroundColor: colors.surface.border }]}
-          >
-            <Text style={styles.selectText}>—</Text>
-          </TouchableOpacity>
-          {(refs[field.refResource] || []).map((ref: any) => (
-            <TouchableOpacity
-              key={ref.id}
-              onPress={() => onChange(ref.id)}
-              style={[
-                styles.selectOpt,
-                value === ref.id && { backgroundColor: colors.tactical.telemetry, borderColor: colors.tactical.telemetry },
-              ]}
-              testID={`form-${field.key}-${ref.id}`}
-            >
-              <Text style={[styles.selectText, value === ref.id && { color: colors.bg.obsidian, fontWeight: "700" }]}>
-                {ref[field.refLabelKey || "nombre"]}
-              </Text>
-            </TouchableOpacity>
-          ))}
-        </View>
+        <SearchableRefSelect
+          value={value}
+          options={refs[field.refResource] || []}
+          labelKey={field.refLabelKey || "nombre"}
+          placeholder={`Buscar ${field.label.toLowerCase()}…`}
+          testID={`form-${field.key}`}
+          onChange={onChange}
+        />
       ) : field.type === "image" ? (
         <ImagePickerField value={value} onChange={onChange} label={field.label} />
       ) : field.type === "datetime" ? (
