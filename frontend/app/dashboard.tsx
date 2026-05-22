@@ -18,6 +18,7 @@ import {
   Platform,
   Alert,
   ActivityIndicator,
+  Modal,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter, Redirect } from "expo-router";
@@ -46,8 +47,12 @@ import {
   BarChart3,
   ScrollText,
   FileDown,
+  Sun,
+  Moon,
+  Monitor,
 } from "lucide-react-native";
 import { useAuth } from "@/src/context/AuthContext";
+import { useTheme } from "@/src/context/ThemeContext";
 import { colors, spacing, typography, radius, media } from "@/src/theme";
 import { api } from "@/src/api/client";
 import { Image } from "react-native";
@@ -60,6 +65,9 @@ import { ExecutivePanel, AuditPanel, ReportsPanel } from "@/src/components/Execu
 const isWeb = Platform.OS === "web";
 
 export default function Dashboard() {
+  const { mode } = useTheme();
+  const [, force] = useState(0);
+  React.useEffect(() => { rebuildStyles(); force((n) => n + 1); }, [mode]);
   const router = useRouter();
   const { user, empresa, loading, logout } = useAuth();
 
@@ -205,6 +213,8 @@ function AdminTabsView({ role }: { role: string }) {
 function Header({ empresa, user, onLogout }: any) {
   const tenantColor = empresa.color_primario || colors.tactical.telemetry;
   const logoUri = empresa.logo_url || media.logo;
+  const { mode, setMode, isDark } = useTheme();
+  const [themeOpen, setThemeOpen] = useState(false);
   return (
     <View style={[styles.header, { borderBottomColor: colors.surface.border }]}>
       <View style={styles.headerLeft}>
@@ -220,9 +230,62 @@ function Header({ empresa, user, onLogout }: any) {
           </Text>
         </View>
       </View>
-      <TouchableOpacity onPress={onLogout} style={styles.iconBtn} testID="header-logout">
-        <LogOut size={20} color={colors.text.secondary} />
-      </TouchableOpacity>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        <TouchableOpacity onPress={() => setThemeOpen(true)} style={styles.iconBtn} testID="header-theme">
+          {isDark ? <Moon size={20} color={colors.text.secondary} /> : <Sun size={20} color={colors.text.secondary} />}
+        </TouchableOpacity>
+        <TouchableOpacity onPress={onLogout} style={styles.iconBtn} testID="header-logout">
+          <LogOut size={20} color={colors.text.secondary} />
+        </TouchableOpacity>
+      </View>
+
+      {/* Theme picker modal */}
+      <Modal visible={themeOpen} transparent animationType="fade" onRequestClose={() => setThemeOpen(false)}>
+        <TouchableOpacity style={styles.themeOverlay} activeOpacity={1} onPress={() => setThemeOpen(false)}>
+          <View style={styles.themeCard} onStartShouldSetResponder={() => true}>
+            <Text style={styles.themeTitle}>Apariencia</Text>
+            <Text style={styles.themeSubtitle}>Elige el tema visual del panel</Text>
+            <View style={styles.themeOptions}>
+              <TouchableOpacity
+                style={[styles.themeOption, !isDark && styles.themeOptionActive]}
+                onPress={() => { setMode("light"); setThemeOpen(false); }}
+                testID="theme-light"
+              >
+                <View style={[styles.themeSwatchLight]}>
+                  <View style={styles.swatchHeaderLight} />
+                  <View style={styles.swatchBodyLight}>
+                    <View style={styles.swatchCardLight} />
+                    <View style={[styles.swatchCardLight, { width: "45%" }]} />
+                  </View>
+                </View>
+                <View style={styles.themeOptionRow}>
+                  <Sun size={14} color={!isDark ? colors.tactical.telemetry : colors.text.secondary} />
+                  <Text style={[styles.themeOptionLabel, !isDark && { color: colors.tactical.telemetry }]}>Modo Claro</Text>
+                </View>
+                {!isDark && <Text style={styles.themeActiveBadge}>ACTIVO</Text>}
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.themeOption, isDark && styles.themeOptionActive]}
+                onPress={() => { setMode("dark"); setThemeOpen(false); }}
+                testID="theme-dark"
+              >
+                <View style={[styles.themeSwatchDark]}>
+                  <View style={styles.swatchHeaderDark} />
+                  <View style={styles.swatchBodyDark}>
+                    <View style={styles.swatchCardDark} />
+                    <View style={[styles.swatchCardDark, { width: "45%" }]} />
+                  </View>
+                </View>
+                <View style={styles.themeOptionRow}>
+                  <Moon size={14} color={isDark ? colors.tactical.telemetry : colors.text.secondary} />
+                  <Text style={[styles.themeOptionLabel, isDark && { color: colors.tactical.telemetry }]}>Modo Oscuro</Text>
+                </View>
+                {isDark && <Text style={styles.themeActiveBadge}>ACTIVO</Text>}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </TouchableOpacity>
+      </Modal>
     </View>
   );
 }
@@ -375,7 +438,7 @@ function ComingSoon({ title, items }: { title: string; items: string[] }) {
 }
 
 // ---------------- Styles ----------------
-const styles = StyleSheet.create({
+const makeStyles = (c: typeof colors) => StyleSheet.create({
   container: { flex: 1, backgroundColor: colors.bg.obsidian },
   header: {
     flexDirection: "row",
@@ -515,4 +578,47 @@ const styles = StyleSheet.create({
   },
   tabText: { color: colors.text.secondary, fontSize: 13, fontWeight: "600" },
   tabTextActive: { color: colors.bg.obsidian, fontWeight: "800" },
+  // ---- Theme picker modal ----
+  themeOverlay: {
+    flex: 1, backgroundColor: "rgba(0,0,0,0.55)",
+    alignItems: "flex-end", justifyContent: "flex-start",
+    paddingTop: 70, paddingRight: 14,
+  },
+  themeCard: {
+    width: 360, maxWidth: "94%",
+    backgroundColor: colors.surface.card,
+    borderWidth: 1, borderColor: colors.surface.border,
+    borderRadius: radius.lg, padding: spacing.lg,
+    shadowColor: "#000", shadowOpacity: 0.18, shadowRadius: 12, shadowOffset: { width: 0, height: 8 },
+  },
+  themeTitle: { color: colors.text.primary, fontSize: 16, fontWeight: "800" },
+  themeSubtitle: { color: colors.text.muted, fontSize: 12, marginTop: 2, marginBottom: spacing.md },
+  themeOptions: { flexDirection: "row", gap: spacing.sm },
+  themeOption: {
+    flex: 1, padding: spacing.sm, borderRadius: radius.md,
+    borderWidth: 1.5, borderColor: colors.surface.border,
+    backgroundColor: colors.bg.charcoal,
+    alignItems: "stretch",
+  },
+  themeOptionActive: { borderColor: colors.tactical.telemetry, backgroundColor: colors.tactical.telemetry + "10" },
+  themeOptionRow: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: spacing.sm },
+  themeOptionLabel: { color: colors.text.primary, fontSize: 13, fontWeight: "700" },
+  themeActiveBadge: { color: colors.tactical.telemetry, fontSize: 10, fontWeight: "800", letterSpacing: 1, marginTop: 4 },
+  // Light swatch
+  themeSwatchLight: { height: 78, borderRadius: 6, overflow: "hidden", borderWidth: 1, borderColor: "#E2E8F0", backgroundColor: "#F1F5F9" },
+  swatchHeaderLight: { height: 18, backgroundColor: "#FFFFFF", borderBottomWidth: 1, borderBottomColor: "#E2E8F0" },
+  swatchBodyLight: { flex: 1, padding: 6, gap: 4 },
+  swatchCardLight: { height: 12, borderRadius: 3, backgroundColor: "#FFFFFF", borderWidth: 1, borderColor: "#E2E8F0" },
+  // Dark swatch
+  themeSwatchDark: { height: 78, borderRadius: 6, overflow: "hidden", borderWidth: 1, borderColor: "#272730", backgroundColor: "#050505" },
+  swatchHeaderDark: { height: 18, backgroundColor: "#0F0F13", borderBottomWidth: 1, borderBottomColor: "#272730" },
+  swatchBodyDark: { flex: 1, padding: 6, gap: 4 },
+  swatchCardDark: { height: 12, borderRadius: 3, backgroundColor: "#121215", borderWidth: 1, borderColor: "#272730" },
 });
+
+// Live styles singleton — Proxy delegates to current makeStyles() result. After theme
+// switch ThemeProvider's force-remount triggers Dashboard's useEffect → rebuildStyles().
+const _ss: { current: ReturnType<typeof makeStyles> } = { current: makeStyles(colors) };
+const styles: any = new Proxy({} as any, { get: (_t, k: string) => (_ss.current as any)[k] });
+function rebuildStyles() { _ss.current = makeStyles(colors); }
+

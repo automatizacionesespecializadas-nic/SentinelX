@@ -1,47 +1,68 @@
 /**
- * Sentinel X — Design tokens (tactical/command-center palette).
- * Per design_guidelines.json — dark, mission-critical.
+ * Sentinel X — Design tokens (dual palette: DARK tactical + LIGHT corporate).
+ * `colors` is a MUTABLE singleton: ThemeProvider replaces its inner palette
+ * and force-remounts the consumer tree so StyleSheet.create() picks the new tones.
  */
-export const colors = {
-  bg: {
-    obsidian: "#050505",
-    charcoal: "#0F0F13",
-    slate: "#1A1A24",
-  },
-  surface: {
-    card: "#121215",
-    border: "#272730",
-  },
-  text: {
-    primary: "#FFFFFF",
-    secondary: "#A1A1AA",
-    muted: "#71717A",
-  },
-  tactical: {
-    panic: "#FF3B30",
-    warning: "#FF9F0A",
-    safe: "#34C759",
-    telemetry: "#00E5FF",
-  },
-  tenant: {
-    fallback: "#007AFF",
-  },
+export type ThemeMode = "light" | "dark";
+
+export const DARK_COLORS = {
+  mode: "dark" as ThemeMode,
+  bg: { obsidian: "#050505", charcoal: "#0F0F13", slate: "#1A1A24" },
+  surface: { card: "#121215", border: "#272730" },
+  text: { primary: "#FFFFFF", secondary: "#A1A1AA", muted: "#71717A" },
+  tactical: { panic: "#FF3B30", warning: "#FF9F0A", safe: "#34C759", telemetry: "#00E5FF" },
+  tenant: { fallback: "#007AFF" },
 };
 
+export const LIGHT_COLORS = {
+  mode: "light" as ThemeMode,
+  bg: {
+    obsidian: "#FFFFFF",     // header / nav bg
+    charcoal: "#F1F5F9",     // body / page bg (slate-100)
+    slate:    "#E2E8F0",     // toolbars / subtle separators (slate-200)
+  },
+  surface: {
+    card:   "#FFFFFF",       // cards (white)
+    border: "#CBD5E1",       // (slate-300)
+  },
+  text: {
+    primary:   "#0F172A",    // slate-900
+    secondary: "#475569",    // slate-600
+    muted:     "#94A3B8",    // slate-400
+  },
+  tactical: {
+    panic:     "#DC2626",    // red-600
+    warning:   "#D97706",    // amber-600
+    safe:      "#16A34A",    // green-600
+    telemetry: "#2563EB",    // blue-600 — corporate cyan replacement
+  },
+  tenant: { fallback: "#2563EB" },
+};
+
+// Mutable singleton — assigned palette is replaced by ThemeProvider on theme change
+const _state: { palette: typeof DARK_COLORS } = { palette: DARK_COLORS };
+
+export const colors = new Proxy({} as typeof DARK_COLORS, {
+  get(_t, k: string) {
+    // @ts-ignore
+    return _state.palette[k];
+  },
+});
+
+export function setPalette(mode: ThemeMode) {
+  _state.palette = mode === "light" ? LIGHT_COLORS : DARK_COLORS;
+}
+
+export function getCurrentMode(): ThemeMode {
+  return _state.palette.mode;
+}
+
 export const spacing = {
-  xs: 4,
-  sm: 8,
-  md: 16,
-  lg: 24,
-  xl: 32,
-  xxl: 48,
+  xs: 4, sm: 8, md: 16, lg: 24, xl: 32, xxl: 48,
 };
 
 export const radius = {
-  sm: 4,
-  md: 8,
-  lg: 12,
-  pill: 999,
+  sm: 4, md: 8, lg: 12, pill: 999,
 };
 
 export const typography = {

@@ -5,6 +5,7 @@ import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { ShieldCheck } from "lucide-react-native";
 import { AuthProvider, useAuth } from "@/src/context/AuthContext";
+import { ThemeProvider, useTheme } from "@/src/context/ThemeContext";
 import { colors, spacing, typography, media } from "@/src/theme";
 
 /** Splash shown while AuthContext is hydrating. Avoids early router calls. */
@@ -25,25 +26,33 @@ function BootSplash() {
 
 function RouterTree() {
   const { loading } = useAuth();
+  const { isDark, colors: c } = useTheme();
   if (loading) return <BootSplash />;
   return (
     <Stack
       screenOptions={{
         headerShown: false,
-        contentStyle: { backgroundColor: colors.bg.obsidian },
+        contentStyle: { backgroundColor: c.bg.obsidian },
         animation: "fade",
       }}
     />
   );
 }
 
+function ThemedStatusBar() {
+  const { isDark, colors: c } = useTheme();
+  return <StatusBar style={isDark ? "light" : "dark"} backgroundColor={c.bg.obsidian} />;
+}
+
 export default function RootLayout() {
   return (
     <SafeAreaProvider>
-      <AuthProvider>
-        <StatusBar style="light" backgroundColor={colors.bg.obsidian} />
-        <RouterTree />
-      </AuthProvider>
+      <ThemeProvider>
+        <AuthProvider>
+          <ThemedStatusBar />
+          <RouterTree />
+        </AuthProvider>
+      </ThemeProvider>
     </SafeAreaProvider>
   );
 }
