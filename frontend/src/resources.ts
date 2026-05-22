@@ -200,7 +200,7 @@ export const RESOURCES: Record<string, ResourceDef> = {
     fields: [
       { key: "codigo_servicio", label: "Código Servicio", type: "text", required: true },
       { key: "cliente_id", label: "Cliente", type: "ref", refResource: "clientes", refLabelKey: "nombre", required: true },
-      { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre" },
+      { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre", required: true },
       { key: "fecha", label: "Fecha y hora", type: "datetime", required: true },
       { key: "monto_referencia", label: "Monto Ref.", type: "number" },
       { key: "estado", label: "Estado", type: "select", options: [

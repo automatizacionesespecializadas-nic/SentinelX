@@ -285,7 +285,7 @@ async def create_traslado(
     request: Request,
     user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
 ):
-    for f in ("codigo_servicio", "cliente_id", "fecha"):
+    for f in ("codigo_servicio", "cliente_id", "objetivo_id", "fecha"):
         if not payload.get(f):
             raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
     estado = payload.get("estado", "programado")
