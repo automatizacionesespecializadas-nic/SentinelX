@@ -49,6 +49,8 @@ import * as Notifications from "expo-notifications";
 import * as Location from "expo-location";
 import Constants from "expo-constants";
 import { api } from "@/src/api/client";
+import { useAuth } from "@/src/context/AuthContext";
+import { formatDateTime } from "@/src/utils/datetime";
 import { useMobileAutoRefresh } from "@/src/utils/useMobileAutoRefresh";
 import { offlineQueue } from "@/src/utils/offlineQueue";
 import { colors, spacing, radius, typography } from "@/src/theme";
@@ -480,6 +482,8 @@ function HomeTab({
 
 // ============== Bitácora Tab ==============
 function BitacoraTab({ turno }: { turno: Turno | null }) {
+  const { empresa } = useAuth();
+  const tz = empresa?.timezone || null;
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
@@ -507,7 +511,7 @@ function BitacoraTab({ turno }: { turno: Turno | null }) {
             <View key={it.id} style={styles.entryCard}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.xs, marginBottom: 4 }}>
                 {it.origen === "voz" ? <Mic size={14} color={colors.tactical.telemetry} /> : <ClipboardList size={14} color={colors.text.muted} />}
-                <Text style={styles.entryMeta}>{new Date(it.created_at).toLocaleString("es")}</Text>
+                <Text style={styles.entryMeta}>{formatDateTime(it.created_at, tz)}</Text>
               </View>
               <Text style={styles.entryText}>{it.descripcion}</Text>
               {it.evidencia_base64 ? (
@@ -678,6 +682,8 @@ function BitacoraForm({ onClose }: { onClose: () => void }) {
 
 // ============== Incidencias Tab ==============
 function IncidenciasTab({ turno }: { turno: Turno | null }) {
+  const { empresa } = useAuth();
+  const tz = empresa?.timezone || null;
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
@@ -710,7 +716,7 @@ function IncidenciasTab({ turno }: { turno: Turno | null }) {
             <View key={it.id} style={[styles.entryCard, { borderLeftWidth: 3, borderLeftColor: colors.tactical.warning }]}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.xs, marginBottom: 4 }}>
                 <AlertTriangle size={14} color={colors.tactical.warning} />
-                <Text style={styles.entryMeta}>{new Date(it.created_at).toLocaleString("es")}</Text>
+                <Text style={styles.entryMeta}>{formatDateTime(it.created_at, tz)}</Text>
                 {it.origen === "voz" ? <Mic size={12} color={colors.tactical.telemetry} /> : null}
               </View>
               {(it.objetivo_nombre || it.cliente_nombre) ? (
@@ -737,6 +743,8 @@ function IncidenciasTab({ turno }: { turno: Turno | null }) {
 
 // ============== Incidencia Form (con contexto auto + voz/texto) ==============
 function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () => void }) {
+  const { empresa } = useAuth();
+  const tz = empresa?.timezone || null;
   const [text, setText] = useState("");
   const [photoB64, setPhotoB64] = useState<string | null>(null);
   const [origen, setOrigen] = useState<"texto" | "voz">("texto");
@@ -875,7 +883,7 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
             <Text style={[styles.entryMeta, { marginBottom: 4, color: colors.tactical.telemetry, fontWeight: "700" }]}>
               CONTEXTO (automático)
             </Text>
-            <ContextRow icon={Clock} label="Fecha/hora" value={now.toLocaleString("es")} />
+            <ContextRow icon={Clock} label="Fecha/hora" value={formatDateTime(now, tz)} />
             <ContextRow icon={Building2} label="Cliente" value={cliente?.nombre} />
             <ContextRow icon={MapPin} label="Objetivo" value={objetivo?.nombre} />
             <ContextRow icon={UserIcon} label="Contacto" value={objetivo?.contacto || cliente?.contacto} />
@@ -937,6 +945,8 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
 
 // ============== Rondines QR ==============
 function RondinesTab({ turno, enabled }: { turno: Turno | null; enabled: boolean }) {
+  const { empresa } = useAuth();
+  const tz = empresa?.timezone || null;
   const [items, setItems] = useState<any[]>([]);
   const [scanning, setScanning] = useState(false);
   const [perm, requestPerm] = useCameraPermissions();
@@ -989,7 +999,7 @@ function RondinesTab({ turno, enabled }: { turno: Turno | null; enabled: boolean
             <View key={it.id} style={styles.entryCard}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.xs }}>
                 <CheckCircle2 size={14} color={colors.tactical.safe} />
-                <Text style={styles.entryMeta}>{new Date(it.created_at).toLocaleString("es")}</Text>
+                <Text style={styles.entryMeta}>{formatDateTime(it.created_at, tz)}</Text>
               </View>
               <Text style={styles.entryText} numberOfLines={2}>{it.qr_contenido}</Text>
             </View>
@@ -1020,6 +1030,8 @@ function RondinesTab({ turno, enabled }: { turno: Turno | null; enabled: boolean
 
 // ============== Produccion ==============
 function ProduccionTab({ turno, enabled }: { turno: Turno | null; enabled: boolean }) {
+  const { empresa } = useAuth();
+  const tz = empresa?.timezone || null;
   const [items, setItems] = useState<any[]>([]);
   const [showForm, setShowForm] = useState(false);
   const fecha = turno?.fecha_operativa;
@@ -1041,7 +1053,7 @@ function ProduccionTab({ turno, enabled }: { turno: Turno | null; enabled: boole
         <ScrollView contentContainerStyle={styles.tabContent}>
           {items.map((it) => (
             <View key={it.id} style={styles.entryCard}>
-              <Text style={styles.entryMeta}>{new Date(it.created_at).toLocaleString("es")} · Galera {it.galera}</Text>
+              <Text style={styles.entryMeta}>{formatDateTime(it.created_at, tz)} · Galera {it.galera}</Text>
               <Text style={styles.entryText}>
                 Blanco: {it.cantidad_huevo_blanco} · Rojo: {it.cantidad_huevo_rojo} · Total: <Text style={{ color: colors.tactical.telemetry, fontWeight: "700" }}>{it.total}</Text>
               </Text>
@@ -1067,6 +1079,8 @@ function ProduccionTab({ turno, enabled }: { turno: Turno | null; enabled: boole
 
 // ============== Mortandad ==============
 function MortandadTab({ turno, enabled }: { turno: Turno | null; enabled: boolean }) {
+  const { empresa } = useAuth();
+  const tz = empresa?.timezone || null;
   const [items, setItems] = useState<any[]>([]);
   const [showForm, setShowForm] = useState(false);
   const fecha = turno?.fecha_operativa;
@@ -1088,7 +1102,7 @@ function MortandadTab({ turno, enabled }: { turno: Turno | null; enabled: boolea
         <ScrollView contentContainerStyle={styles.tabContent}>
           {items.map((it) => (
             <View key={it.id} style={styles.entryCard}>
-              <Text style={styles.entryMeta}>{new Date(it.created_at).toLocaleString("es")}</Text>
+              <Text style={styles.entryMeta}>{formatDateTime(it.created_at, tz)}{it.galera ? ` · Galera ${it.galera}` : ""}</Text>
               <Text style={styles.entryText}>Aves muertas: <Text style={{ color: colors.tactical.panic, fontWeight: "700" }}>{it.cantidad_aves_muertas}</Text></Text>
               {it.observaciones ? <Text style={styles.entryMeta}>{it.observaciones}</Text> : null}
             </View>
@@ -1099,6 +1113,7 @@ function MortandadTab({ turno, enabled }: { turno: Turno | null; enabled: boolea
         <NumericForm
           title="Mortandad"
           fields={[
+            { key: "galera", label: "Galera", placeholder: "G1" },
             { key: "cantidad_aves_muertas", label: "Cantidad de aves muertas", numeric: true },
             { key: "observaciones", label: "Observaciones", multiline: true },
           ]}

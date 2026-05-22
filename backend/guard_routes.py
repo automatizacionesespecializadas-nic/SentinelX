@@ -448,6 +448,9 @@ async def create_mortandad(
     cantidad = int(payload.get("cantidad_aves_muertas") or 0)
     if cantidad < 0:
         raise HTTPException(status_code=400, detail="Cantidad inválida")
+    galera = payload.get("galera")
+    if not galera:
+        raise HTTPException(status_code=400, detail="Galera requerida")
 
     doc = {
         "id": _uuid(),
@@ -455,6 +458,7 @@ async def create_mortandad(
         "oficial_id": user.user_id,
         "objetivo_id": objetivo_id,
         "fecha_operativa": fecha_op,
+        "galera": str(galera),
         "cantidad_aves_muertas": cantidad,
         "observaciones": (payload.get("observaciones") or "").strip(),
         "evidencia_base64": payload.get("evidencia_base64"),
