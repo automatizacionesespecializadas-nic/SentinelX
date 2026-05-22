@@ -123,11 +123,13 @@ function AdminLoginForm({
         </TouchableOpacity>
 
         <View style={styles.brandRow}>
-          <ShieldCheck size={36} color={colors.tactical.telemetry} strokeWidth={1.5} />
-          <View>
-            <Text style={styles.tenantName}>{empresa.nombre}</Text>
-            <Text style={styles.tenantDomain}>{empresa.dominio_empresa}.sentinelx.app</Text>
-          </View>
+          {empresa.logo_url ? (
+            <Image source={{ uri: empresa.logo_url }} style={{ width: 96, height: 96, borderRadius: 16 }} resizeMode="contain" />
+          ) : (
+            <ShieldCheck size={64} color={colors.tactical.telemetry} strokeWidth={1.5} />
+          )}
+          <Text style={styles.tenantName}>{empresa.nombre}</Text>
+          <Text style={styles.tenantDomain}>{empresa.dominio_empresa}.sentinelx.app</Text>
         </View>
 
         <Text style={styles.bigTitle}>Acceso Institucional</Text>
@@ -389,12 +391,12 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
   scrollContent: { padding: spacing.lg, gap: spacing.sm, maxWidth: 480, width: "100%", alignSelf: "center" },
   backBtn: { flexDirection: "row", alignItems: "center", gap: spacing.xs, paddingVertical: spacing.sm, alignSelf: "flex-start" },
   backText: { color: colors.text.secondary, fontSize: 13 },
-  brandRow: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginTop: spacing.md, marginBottom: spacing.lg },
-  tenantName: { ...typography.h3, color: colors.text.primary },
-  tenantDomain: { ...typography.small, color: colors.text.muted },
-  bigTitle: { ...typography.h1, color: colors.text.primary, marginTop: spacing.md },
-  bigSubtitle: { ...typography.body, color: colors.text.secondary, marginBottom: spacing.xl },
-  label: { color: colors.text.secondary, fontSize: 11, letterSpacing: 1.5, marginTop: spacing.md, marginBottom: spacing.xs, fontWeight: "700" },
+  brandRow: { flexDirection: "column", alignItems: "center", gap: spacing.xs, marginTop: spacing.md, marginBottom: spacing.lg },
+  tenantName: { ...typography.h2, color: "#FFFFFF", textAlign: "center", marginTop: spacing.sm },
+  tenantDomain: { ...typography.small, color: "rgba(255,255,255,0.65)", textAlign: "center" },
+  bigTitle: { ...typography.h1, color: "#FFFFFF", marginTop: spacing.md, textAlign: "center" },
+  bigSubtitle: { ...typography.body, color: "rgba(255,255,255,0.75)", marginBottom: spacing.xl, textAlign: "center" },
+  label: { color: "rgba(255,255,255,0.75)", fontSize: 11, letterSpacing: 1.5, marginTop: spacing.md, marginBottom: spacing.xs, fontWeight: "700" },
   inputContainer: {
     flexDirection: "row",
     alignItems: "center",
@@ -406,7 +408,7 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
     paddingHorizontal: spacing.md,
     minHeight: 56,
   },
-  inputFlat: { flex: 1, color: colors.text.primary, fontSize: 16, fontWeight: "500" },
+  inputFlat: { flex: 1, color: "#FFFFFF", fontSize: 16, fontWeight: "500" },
   errorText: { color: colors.tactical.panic, fontSize: 13, marginTop: spacing.sm },
   primaryBtn: {
     flexDirection: "row",
