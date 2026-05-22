@@ -124,9 +124,9 @@ function AdminLoginForm({
 
         <View style={styles.brandRow}>
           {empresa.logo_url ? (
-            <Image source={{ uri: empresa.logo_url }} style={{ width: 96, height: 96, borderRadius: 16 }} resizeMode="contain" />
+            <Image source={{ uri: empresa.logo_url }} style={{ width: 72, height: 72, borderRadius: 12 }} resizeMode="contain" />
           ) : (
-            <ShieldCheck size={64} color={colors.tactical.telemetry} strokeWidth={1.5} />
+            <ShieldCheck size={48} color={colors.tactical.telemetry} strokeWidth={1.5} />
           )}
           <Text style={styles.tenantName}>{empresa.nombre}</Text>
           <Text style={styles.tenantDomain}>{empresa.dominio_empresa}.sentinelx.app</Text>
@@ -391,12 +391,12 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
   scrollContent: { padding: spacing.lg, gap: spacing.sm, maxWidth: 480, width: "100%", alignSelf: "center" },
   backBtn: { flexDirection: "row", alignItems: "center", gap: spacing.xs, paddingVertical: spacing.sm, alignSelf: "flex-start" },
   backText: { color: colors.text.secondary, fontSize: 13 },
-  brandRow: { flexDirection: "column", alignItems: "center", gap: spacing.xs, marginTop: spacing.md, marginBottom: spacing.lg },
-  tenantName: { ...typography.h2, color: "#FFFFFF", textAlign: "center", marginTop: spacing.sm },
-  tenantDomain: { ...typography.small, color: "rgba(255,255,255,0.65)", textAlign: "center" },
-  bigTitle: { ...typography.h1, color: "#FFFFFF", marginTop: spacing.md, textAlign: "center" },
-  bigSubtitle: { ...typography.body, color: "rgba(255,255,255,0.75)", marginBottom: spacing.xl, textAlign: "center" },
-  label: { color: "rgba(255,255,255,0.75)", fontSize: 11, letterSpacing: 1.5, marginTop: spacing.md, marginBottom: spacing.xs, fontWeight: "700" },
+  brandRow: { flexDirection: "column", alignItems: "center", gap: 2, marginTop: spacing.xs, marginBottom: spacing.sm },
+  tenantName: { fontSize: 18, fontWeight: "800", color: "#FFFFFF", textAlign: "center", marginTop: spacing.xs, letterSpacing: 0.5 },
+  tenantDomain: { fontSize: 11, color: "rgba(255,255,255,0.55)", textAlign: "center" },
+  bigTitle: { fontSize: 18, fontWeight: "700", color: "#FFFFFF", marginTop: spacing.sm, textAlign: "center" },
+  bigSubtitle: { fontSize: 12, color: "rgba(255,255,255,0.65)", marginBottom: spacing.md, textAlign: "center" },
+  label: { color: "rgba(255,255,255,0.75)", fontSize: 11, letterSpacing: 1.5, marginTop: spacing.sm, marginBottom: spacing.xs, fontWeight: "700" },
   inputContainer: {
     flexDirection: "row",
     alignItems: "center",
