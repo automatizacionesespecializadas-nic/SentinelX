@@ -54,6 +54,62 @@ type Turno = {
   cliente: any | null;
 };
 
+// ---- Photo helper: prompt camera or gallery (used by Bitácora + Rondines forms) ----
+async function pickFromCameraOrGallery(): Promise<string | null> {
+  return new Promise<string | null>((resolve) => {
+    const takePhoto = async () => {
+      try {
+        const perm = await ImagePicker.requestCameraPermissionsAsync();
+        if (!perm.granted) {
+          Alert.alert("Permiso requerido", "Habilite el acceso a la cámara en Ajustes.");
+          return resolve(null);
+        }
+        const r = await ImagePicker.launchCameraAsync({
+          base64: true,
+          quality: 0.6,
+          allowsEditing: false,
+        });
+        if (!r.canceled && r.assets?.[0]?.base64) return resolve(r.assets[0].base64);
+        resolve(null);
+      } catch (e: any) {
+        Alert.alert("Error", e?.message || "No se pudo abrir la cámara");
+        resolve(null);
+      }
+    };
+    const pickGallery = async () => {
+      try {
+        const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        if (!perm.granted) {
+          Alert.alert("Permiso requerido", "Habilite acceso a la galería en Ajustes.");
+          return resolve(null);
+        }
+        const r = await ImagePicker.launchImageLibraryAsync({
+          base64: true,
+          quality: 0.6,
+          mediaTypes: ImagePicker.MediaTypeOptions.Images,
+        });
+        if (!r.canceled && r.assets?.[0]?.base64) return resolve(r.assets[0].base64);
+        resolve(null);
+      } catch (e: any) {
+        Alert.alert("Error", e?.message || "No se pudo abrir la galería");
+        resolve(null);
+      }
+    };
+    Alert.alert(
+      "Adjuntar foto",
+      "¿Desde dónde quiere obtener la imagen?",
+      [
+        { text: "📷 Tomar foto", onPress: takePhoto },
+        { text: "🖼️ Elegir de galería", onPress: pickGallery },
+        { text: "Cancelar", style: "cancel", onPress: () => resolve(null) },
+      ],
+      { cancelable: true, onDismiss: () => resolve(null) },
+    );
+  });
+}
+
+
+
 export default function GuardScreen() {
   const [tab, setTab] = useState<"home" | "bitacora" | "rondines" | "produccion" | "mortandad">("home");
   const [turno, setTurno] = useState<Turno | null>(null);
@@ -413,13 +469,8 @@ function BitacoraForm({ onClose }: { onClose: () => void }) {
   const [transcribing, setTranscribing] = useState(false);
 
   const pickPhoto = async () => {
-    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) {
-      Alert.alert("Permiso requerido", "Habilite acceso a la galería en Ajustes.");
-      return;
-    }
-    const r = await ImagePicker.launchImageLibraryAsync({ base64: true, quality: 0.6, mediaTypes: ImagePicker.MediaTypeOptions.Images });
-    if (!r.canceled && r.assets?.[0]?.base64) setPhotoB64(r.assets[0].base64);
+    const b64 = await pickFromCameraOrGallery();
+    if (b64) setPhotoB64(b64);
   };
 
   const startRec = async () => {
@@ -750,10 +801,8 @@ function NumericForm({
   const [submitting, setSubmitting] = useState(false);
 
   const pickPhoto = async () => {
-    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) return;
-    const r = await ImagePicker.launchImageLibraryAsync({ base64: true, quality: 0.6, mediaTypes: ImagePicker.MediaTypeOptions.Images });
-    if (!r.canceled && r.assets?.[0]?.base64) setPhotoB64(r.assets[0].base64);
+    const b64 = await pickFromCameraOrGallery();
+    if (b64) setPhotoB64(b64);
   };
 
   const submit = async () => {
