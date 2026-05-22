@@ -25,6 +25,7 @@ import * as Linking from "expo-linking";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 import { colors, spacing, typography, radius, media } from "@/src/theme";
+import { createThemedStyles } from "@/src/utils/themedStyles";
 
 export default function TenantAccess() {
   const router = useRouter();
@@ -203,7 +204,7 @@ export default function TenantAccess() {
   );
 }
 
-const styles = StyleSheet.create({
+const styles: any = createThemedStyles(() => StyleSheet.create({
   container: { flex: 1, backgroundColor: colors.bg.obsidian },
   header: { alignItems: "center", paddingTop: spacing.xl, gap: spacing.sm },
   brand: { ...typography.h2, color: colors.text.primary, letterSpacing: 4 },
@@ -259,4 +260,4 @@ const styles = StyleSheet.create({
   scannerCorner: { position: "absolute", width: 38, height: 38, borderColor: colors.tactical.telemetry },
   scannerHint: { color: colors.text.primary, fontSize: 14, fontWeight: "600", marginTop: spacing.xl, paddingHorizontal: spacing.lg, textAlign: "center" },
   scannerClose: { position: "absolute", top: 50, right: 20, width: 44, height: 44, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(0,0,0,0.6)", borderRadius: 22 },
-});
+}));

@@ -54,6 +54,7 @@ import {
 import { useAuth } from "@/src/context/AuthContext";
 import { useTheme } from "@/src/context/ThemeContext";
 import { colors, spacing, typography, radius, media } from "@/src/theme";
+import { createThemedStyles } from "@/src/utils/themedStyles";
 import { api } from "@/src/api/client";
 import { Image } from "react-native";
 import CrudPanel from "@/src/components/CrudPanel";
@@ -67,7 +68,7 @@ const isWeb = Platform.OS === "web";
 export default function Dashboard() {
   const { mode } = useTheme();
   const [, force] = useState(0);
-  React.useEffect(() => { rebuildStyles(); force((n) => n + 1); }, [mode]);
+  React.useEffect(() => { force((n) => n + 1); }, [mode]);
   const router = useRouter();
   const { user, empresa, loading, logout } = useAuth();
 
@@ -616,9 +617,6 @@ const makeStyles = (c: typeof colors) => StyleSheet.create({
   swatchCardDark: { height: 12, borderRadius: 3, backgroundColor: "#121215", borderWidth: 1, borderColor: "#272730" },
 });
 
-// Live styles singleton — Proxy delegates to current makeStyles() result. After theme
-// switch ThemeProvider's force-remount triggers Dashboard's useEffect → rebuildStyles().
-const _ss: { current: ReturnType<typeof makeStyles> } = { current: makeStyles(colors) };
-const styles: any = new Proxy({} as any, { get: (_t, k: string) => (_ss.current as any)[k] });
-function rebuildStyles() { _ss.current = makeStyles(colors); }
+// Themed styles: auto-rebuilt on theme change via shared registry.
+const styles: any = createThemedStyles(() => makeStyles(colors));
 

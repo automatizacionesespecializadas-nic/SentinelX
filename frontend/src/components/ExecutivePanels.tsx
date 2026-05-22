@@ -35,6 +35,7 @@ import { api } from "@/src/api/client";
 import { storage } from "@/src/utils/storage";
 import { TOKEN_KEY } from "@/src/api/client";
 import { colors, spacing, radius, typography } from "@/src/theme";
+import { createThemedStyles } from "@/src/utils/themedStyles";
 
 const isWeb = Platform.OS === "web";
 
@@ -595,7 +596,7 @@ export function ReportsPanel() {
 // ============================================================
 // Styles
 // ============================================================
-const styles = StyleSheet.create({
+const styles: any = createThemedStyles(() => StyleSheet.create({
   container: { padding: spacing.lg, gap: spacing.md, maxWidth: 1280, alignSelf: "center", width: "100%" },
   headerRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: spacing.md },
   h1: { color: colors.text.primary, fontSize: 22, fontWeight: "800" },
@@ -671,4 +672,4 @@ const styles = StyleSheet.create({
   },
   reportTitle: { color: colors.text.primary, fontSize: 14, fontWeight: "700" },
   reportDesc: { color: colors.text.muted, fontSize: 12, marginTop: 2 },
-});
+}));

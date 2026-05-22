@@ -8,6 +8,7 @@ import React, { createContext, useCallback, useContext, useEffect, useState } fr
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { Platform } from "react-native";
 import { setPalette, LIGHT_COLORS, DARK_COLORS, ThemeMode } from "@/src/theme";
+import { rebuildAllStyles } from "@/src/utils/themedStyles";
 
 const STORAGE_KEY = "@sentinelx/theme";
 
@@ -46,10 +47,12 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
         const stored = await AsyncStorage.getItem(STORAGE_KEY);
         const m: ThemeMode = stored === "dark" ? "dark" : stored === "light" ? "light" : "light";
         setPalette(m);
+        rebuildAllStyles();
         applyWebClass(m);
         setModeState(m);
       } catch {
         setPalette("light");
+        rebuildAllStyles();
         applyWebClass("light");
       } finally {
         setReady(true);
@@ -59,6 +62,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 
   const setMode = useCallback(async (m: ThemeMode) => {
     setPalette(m);
+    rebuildAllStyles();
     applyWebClass(m);
     try { await AsyncStorage.setItem(STORAGE_KEY, m); } catch {}
     setModeState(m);

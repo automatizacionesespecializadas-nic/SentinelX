@@ -23,6 +23,7 @@ import { ShieldCheck, Lock, Mail, User, Delete, ArrowLeft, ChevronRight } from "
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 import { colors, spacing, typography, radius, media } from "@/src/theme";
+import { createThemedStyles } from "@/src/utils/themedStyles";
 
 const isWeb = Platform.OS === "web";
 
@@ -382,7 +383,7 @@ function NumPad({ onDigit, onDelete }: { onDigit: (d: string) => void; onDelete:
 }
 
 // ====================== STYLES ======================
-const styles = StyleSheet.create({
+const styles: any = createThemedStyles(() => StyleSheet.create({
   container: { flex: 1, backgroundColor: colors.bg.obsidian },
   flex1: { flex: 1 },
   scrollContent: { padding: spacing.lg, gap: spacing.sm, maxWidth: 480, width: "100%", alignSelf: "center" },
@@ -473,9 +474,9 @@ const styles = StyleSheet.create({
   numKeyText: { color: colors.text.primary, fontSize: 28, fontWeight: "600" },
   adminLink: { alignSelf: "center", padding: spacing.md, marginTop: spacing.sm },
   adminLinkText: { color: colors.tactical.telemetry, fontSize: 13, fontWeight: "600" },
-});
+}));
 
-const stylesWeb = StyleSheet.create({
+const stylesWeb: any = createThemedStyles(() => StyleSheet.create({
   webContainer: { flex: 1, justifyContent: "center", alignItems: "center" },
   webBg: { ...StyleSheet.absoluteFillObject, opacity: 0.35 },
   webOverlay: { ...StyleSheet.absoluteFillObject, backgroundColor: "rgba(5,5,5,0.7)" },
@@ -489,4 +490,4 @@ const stylesWeb = StyleSheet.create({
     maxWidth: 480,
     marginVertical: spacing.xl,
   },
-});
+}));

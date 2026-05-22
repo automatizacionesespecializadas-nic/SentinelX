@@ -22,6 +22,7 @@ import { Plus, Edit3, Trash2, X, Power, AlertTriangle, Image as ImageIcon, Camer
 import { api } from "@/src/api/client";
 import { FieldDef, ResourceDef, RESOURCES } from "@/src/resources";
 import { colors, spacing, radius, typography } from "@/src/theme";
+import { createThemedStyles } from "@/src/utils/themedStyles";
 
 type Props = { resource: ResourceDef };
 
@@ -610,7 +611,7 @@ const imgPickerStyles = StyleSheet.create({
   btnText: { color: colors.text.primary, fontSize: 12, fontWeight: "700" },
 });
 
-const styles = StyleSheet.create({
+const styles: any = createThemedStyles(() => StyleSheet.create({
   container: { flex: 1, padding: spacing.md },
   toolbar: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginBottom: spacing.md },
   title: { ...typography.h2, color: colors.text.primary },
@@ -766,4 +767,4 @@ const styles = StyleSheet.create({
     fontWeight: "800",
     letterSpacing: 1.2,
   },
-});
+}));

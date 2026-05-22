@@ -17,6 +17,7 @@ import {
 import { Siren, MapPin, RefreshCw, CheckCircle2, XCircle } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { colors, spacing, radius, typography } from "@/src/theme";
+import { createThemedStyles } from "@/src/utils/themedStyles";
 
 const isWeb = Platform.OS === "web";
 
@@ -257,7 +258,7 @@ export function PanicAlertsPanel() {
   );
 }
 
-const styles = StyleSheet.create({
+const styles: any = createThemedStyles(() => StyleSheet.create({
   container: { flex: 1, padding: spacing.md },
   toolbar: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginBottom: spacing.md, flexWrap: "wrap" },
   title: { ...typography.h3, color: colors.text.primary },
@@ -330,4 +331,4 @@ const styles = StyleSheet.create({
     borderColor: colors.surface.border,
   },
   btnGhostText: { color: colors.text.secondary, fontWeight: "600" },
-});
+}));

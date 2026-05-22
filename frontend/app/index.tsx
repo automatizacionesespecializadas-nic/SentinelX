@@ -11,6 +11,7 @@ import { useRouter, Redirect } from "expo-router";
 import { ShieldCheck } from "lucide-react-native";
 import { useAuth } from "@/src/context/AuthContext";
 import { colors, spacing, typography, media } from "@/src/theme";
+import { createThemedStyles } from "@/src/utils/themedStyles";
 
 export default function Index() {
   const { user, empresa, loading } = useAuth();
@@ -35,11 +36,11 @@ export default function Index() {
   );
 }
 
-const styles = StyleSheet.create({
+const styles: any = createThemedStyles(() => StyleSheet.create({
   container: { flex: 1, backgroundColor: colors.bg.obsidian, justifyContent: "center", alignItems: "center" },
   bg: { ...StyleSheet.absoluteFillObject, opacity: 0.4 },
   overlay: { ...StyleSheet.absoluteFillObject, backgroundColor: "rgba(0,0,0,0.6)" },
   content: { alignItems: "center", justifyContent: "center" },
   title: { ...typography.h1, color: colors.text.primary, marginTop: spacing.md, letterSpacing: 6 },
   subtitle: { ...typography.small, color: colors.text.secondary, letterSpacing: 4, marginTop: spacing.xs },
-});
+}));
