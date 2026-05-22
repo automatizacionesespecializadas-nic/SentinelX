@@ -194,6 +194,7 @@ export type EmpresaPublic = {
   logo_url: string | null;
   color_primario: string | null;
   qr_payload: string;
+  timezone: string | null;
 };
 
 export type UsuarioPublic = {

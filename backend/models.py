@@ -42,6 +42,7 @@ class EmpresaPublic(BaseModel):
     logo_url: Optional[str] = None
     color_primario: Optional[str] = None
     qr_payload: str  # what the QR encodes
+    timezone: Optional[str] = None  # tenant tz (e.g. America/Managua) for client-side date formatting
 
 
 # ======================== USUARIO ========================

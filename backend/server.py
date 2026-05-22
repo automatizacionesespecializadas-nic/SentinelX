@@ -62,6 +62,7 @@ def _empresa_public(emp: dict) -> EmpresaPublic:
         logo_url=emp.get("logo_url"),
         color_primario=emp.get("color_primario"),
         qr_payload=f"sentinelx://tenant/{emp['dominio_empresa']}",
+        timezone=emp.get("timezone"),
     )
 
 

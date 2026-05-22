@@ -36,6 +36,8 @@ import {
 } from "lucide-react-native";
 
 import { api } from "@/src/api/client";
+import { useAuth } from "@/src/context/AuthContext";
+import { formatDateTime, formatTime } from "@/src/utils/datetime";
 import { colors, spacing, radius } from "@/src/theme";
 import { createThemedStyles } from "@/src/utils/themedStyles";
 
@@ -71,6 +73,8 @@ function presetRange(p: DatePreset): { desde: string; hasta: string; label: stri
 }
 
 export function LivePanel() {
+  const { empresa } = useAuth();
+  const tz = empresa?.timezone || null;
   const [tab, setTab] = useState<"bitacora" | "incidencias" | "rondines">("bitacora");
   const [preset, setPreset] = useState<DatePreset>("hoy");
   const [customDesde, setCustomDesde] = useState("");
@@ -232,7 +236,7 @@ export function LivePanel() {
         <View style={styles.metaRow}>
           <Text style={styles.metaText}>
             {lastUpdate
-              ? `Actualizado ${lastUpdate.toLocaleTimeString("es")} · Auto cada 5 min`
+              ? `Actualizado ${formatTime(lastUpdate, tz)} · Auto cada 5 min${tz ? ` · TZ ${tz}` : ""}`
               : "Cargando…"}
           </Text>
         </View>
@@ -267,9 +271,9 @@ export function LivePanel() {
                 ]}
               >
                 <View style={styles.cardHeader}>
-                  <Text style={styles.cardTime}>
-                    {new Date(it.created_at).toLocaleString("es")}
-                  </Text>
+                <Text style={styles.cardTime}>
+                  {formatDateTime(it.created_at, tz)}
+                </Text>
                   {it.origen === "voz" ? <Mic size={12} color={colors.tactical.telemetry} /> : null}
                   {isInci ? <AlertTriangle size={12} color={colors.tactical.warning} /> : null}
                   {isRond ? <QrCode size={12} color={colors.tactical.telemetry} /> : null}
