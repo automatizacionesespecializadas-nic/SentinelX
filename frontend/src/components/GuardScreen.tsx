@@ -452,11 +452,13 @@ function BitacoraTab({ turno }: { turno: Turno | null }) {
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
 
+  const fecha = turno?.fecha_operativa;
   const load = useCallback(async () => {
-    const res = await api.list<any>("bitacora");
+    if (!fecha) { setItems([]); setLoading(false); return; }
+    const res = await api.list<any>("bitacora", { fecha });
     if (res.ok) setItems(res.data);
     setLoading(false);
-  }, []);
+  }, [fecha]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -648,11 +650,13 @@ function IncidenciasTab({ turno }: { turno: Turno | null }) {
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
 
+  const fecha = turno?.fecha_operativa;
   const load = useCallback(async () => {
-    const res = await api.list<any>("incidencias");
+    if (!fecha) { setItems([]); setLoading(false); return; }
+    const res = await api.list<any>("incidencias", { fecha });
     if (res.ok) setItems(res.data);
     setLoading(false);
-  }, []);
+  }, [fecha]);
   useEffect(() => { load(); }, [load]);
 
   return (
@@ -905,10 +909,12 @@ function RondinesTab({ turno, enabled }: { turno: Turno | null; enabled: boolean
   const [scanning, setScanning] = useState(false);
   const [perm, requestPerm] = useCameraPermissions();
 
+  const fecha = turno?.fecha_operativa;
   const load = useCallback(async () => {
-    const res = await api.list<any>("rondines");
+    if (!fecha) { setItems([]); return; }
+    const res = await api.list<any>("rondines", { fecha });
     if (res.ok) setItems(res.data);
-  }, []);
+  }, [fecha]);
   useEffect(() => { load(); }, [load]);
 
   if (!enabled) return <Disabled text="Este objetivo no requiere rondines QR." />;
@@ -984,10 +990,12 @@ function RondinesTab({ turno, enabled }: { turno: Turno | null; enabled: boolean
 function ProduccionTab({ turno, enabled }: { turno: Turno | null; enabled: boolean }) {
   const [items, setItems] = useState<any[]>([]);
   const [showForm, setShowForm] = useState(false);
+  const fecha = turno?.fecha_operativa;
   const load = useCallback(async () => {
-    const r = await api.list<any>("produccion");
+    if (!fecha) { setItems([]); return; }
+    const r = await api.list<any>("produccion", { fecha });
     if (r.ok) setItems(r.data);
-  }, []);
+  }, [fecha]);
   useEffect(() => { load(); }, [load]);
   if (!enabled) return <Disabled text="Este objetivo no requiere producción." />;
   if (!turno?.asignacion) return <Disabled text="Sin asignación activa." />;
@@ -1029,10 +1037,12 @@ function ProduccionTab({ turno, enabled }: { turno: Turno | null; enabled: boole
 function MortandadTab({ turno, enabled }: { turno: Turno | null; enabled: boolean }) {
   const [items, setItems] = useState<any[]>([]);
   const [showForm, setShowForm] = useState(false);
+  const fecha = turno?.fecha_operativa;
   const load = useCallback(async () => {
-    const r = await api.list<any>("mortandad");
+    if (!fecha) { setItems([]); return; }
+    const r = await api.list<any>("mortandad", { fecha });
     if (r.ok) setItems(r.data);
-  }, []);
+  }, [fecha]);
   useEffect(() => { load(); }, [load]);
   if (!enabled) return <Disabled text="Este objetivo no requiere mortandad." />;
   if (!turno?.asignacion) return <Disabled text="Sin asignación activa." />;
