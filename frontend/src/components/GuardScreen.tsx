@@ -35,6 +35,11 @@ import {
   CheckCircle2,
   MapPin,
   ShieldOff,
+  AlertTriangle,
+  User as UserIcon,
+  Building2,
+  Phone,
+  Clock,
 } from "lucide-react-native";
 import * as ImagePicker from "expo-image-picker";
 import { Audio } from "expo-av";
@@ -112,7 +117,7 @@ async function pickFromCameraOrGallery(): Promise<string | null> {
 
 
 export default function GuardScreen() {
-  const [tab, setTab] = useState<"home" | "bitacora" | "rondines" | "produccion" | "mortandad">("home");
+  const [tab, setTab] = useState<"home" | "bitacora" | "incidencias" | "rondines" | "produccion" | "mortandad">("home");
   const [turno, setTurno] = useState<Turno | null>(null);
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState(0);
@@ -225,6 +230,8 @@ export default function GuardScreen() {
           <HomeTab turno={turno} gpsActive={gpsActive} onToggleGps={toggleGps} />
         ) : tab === "bitacora" ? (
           <BitacoraTab turno={turno} />
+        ) : tab === "incidencias" ? (
+          <IncidenciasTab turno={turno} />
         ) : tab === "rondines" ? (
           <RondinesTab turno={turno} enabled={showRondinQr} />
         ) : tab === "produccion" ? (
@@ -249,6 +256,7 @@ function BottomTabs({ tab, setTab, showProduccion, showMortandad }: any) {
   const items: any[] = [
     { key: "home", label: "Inicio", icon: Home },
     { key: "bitacora", label: "Bitácora", icon: ClipboardList },
+    { key: "incidencias", label: "Incidencia", icon: AlertTriangle },
     { key: "rondines", label: "Rondín", icon: QrCode },
   ];
   if (showProduccion) items.push({ key: "produccion", label: "Producción", icon: Egg });
@@ -609,6 +617,264 @@ function BitacoraForm({ onClose }: { onClose: () => void }) {
             testID="bitacora-submit"
           >
             {submitting ? <ActivityIndicator color={colors.bg.obsidian} /> : <Text style={styles.submitText}>Guardar entrada</Text>}
+          </TouchableOpacity>
+        </ScrollView>
+      </View>
+    </View>
+  );
+}
+
+// ============== Incidencias Tab ==============
+function IncidenciasTab({ turno }: { turno: Turno | null }) {
+  const [items, setItems] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [showForm, setShowForm] = useState(false);
+
+  const load = useCallback(async () => {
+    const res = await api.list<any>("incidencias");
+    if (res.ok) setItems(res.data);
+    setLoading(false);
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  useMobileAutoRefresh(load, 10_000);
+
+  return (
+    <View style={{ flex: 1 }}>
+      <SectionHeader
+        title="Incidencias"
+        onAdd={() => setShowForm(true)}
+        disabled={!turno?.asignacion}
+        iconAdd={AlertTriangle}
+        addLabel="Reportar"
+      />
+      {loading ? (
+        <ActivityIndicator color={colors.tactical.telemetry} style={{ marginTop: 30 }} />
+      ) : items.length === 0 ? (
+        <Empty text="Sin incidencias reportadas. Toque Reportar para crear una." />
+      ) : (
+        <ScrollView contentContainerStyle={styles.tabContent}>
+          {items.map((it) => (
+            <View key={it.id} style={[styles.entryCard, { borderLeftWidth: 3, borderLeftColor: colors.tactical.warning }]}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.xs, marginBottom: 4 }}>
+                <AlertTriangle size={14} color={colors.tactical.warning} />
+                <Text style={styles.entryMeta}>{new Date(it.created_at).toLocaleString("es")}</Text>
+                {it.origen === "voz" ? <Mic size={12} color={colors.tactical.telemetry} /> : null}
+              </View>
+              {(it.objetivo_nombre || it.cliente_nombre) ? (
+                <Text style={[styles.entryMeta, { color: colors.text.secondary }]} numberOfLines={1}>
+                  {it.objetivo_nombre || ""}
+                  {it.objetivo_nombre && it.cliente_nombre ? " · " : ""}
+                  {it.cliente_nombre || ""}
+                </Text>
+              ) : null}
+              <Text style={styles.entryText}>{it.descripcion}</Text>
+              {it.evidencia_base64 ? (
+                <Image source={{ uri: `data:image/jpeg;base64,${it.evidencia_base64}` }} style={styles.entryPhoto} />
+              ) : null}
+            </View>
+          ))}
+        </ScrollView>
+      )}
+      <Modal visible={showForm} animationType="slide" transparent onRequestClose={() => setShowForm(false)}>
+        <IncidenciaForm turno={turno} onClose={() => { setShowForm(false); load(); }} />
+      </Modal>
+    </View>
+  );
+}
+
+// ============== Incidencia Form (con contexto auto + voz/texto) ==============
+function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () => void }) {
+  const [text, setText] = useState("");
+  const [photoB64, setPhotoB64] = useState<string | null>(null);
+  const [origen, setOrigen] = useState<"texto" | "voz">("texto");
+  const [submitting, setSubmitting] = useState(false);
+  const [recording, setRecording] = useState<Audio.Recording | null>(null);
+  const [transcribing, setTranscribing] = useState(false);
+  const [now, setNow] = useState(() => new Date());
+
+  // Update timestamp every minute while modal is open.
+  useEffect(() => {
+    const t = setInterval(() => setNow(new Date()), 60_000);
+    return () => clearInterval(t);
+  }, []);
+
+  const oficial = (turno as any)?.oficial || null;
+  // Fallback: pull oficial info from turno.asignacion is sparse — best to derive name/code
+  // from useAuth context; but turnoActual response doesn't include it. We display "(usted)"
+  // and let backend snapshot the real values.
+  const objetivo = turno?.objetivo;
+  const cliente = turno?.cliente;
+
+  const pickPhoto = async () => {
+    const b64 = await pickFromCameraOrGallery();
+    if (b64) setPhotoB64(b64);
+  };
+
+  const startRec = async () => {
+    try {
+      const perm = await Audio.requestPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert("Permiso requerido", "Habilite acceso al micrófono en Ajustes.");
+        return;
+      }
+      await Audio.setAudioModeAsync({ allowsRecordingIOS: true, playsInSilentModeIOS: true });
+      const rec = new Audio.Recording();
+      const speechOptimized: Audio.RecordingOptions = {
+        android: {
+          extension: ".m4a",
+          outputFormat: Audio.AndroidOutputFormat.MPEG_4,
+          audioEncoder: Audio.AndroidAudioEncoder.AAC,
+          sampleRate: 16000,
+          numberOfChannels: 1,
+          bitRate: 32000,
+        },
+        ios: {
+          extension: ".m4a",
+          outputFormat: Audio.IOSOutputFormat.MPEG4AAC,
+          audioQuality: Audio.IOSAudioQuality.LOW,
+          sampleRate: 16000,
+          numberOfChannels: 1,
+          bitRate: 32000,
+          linearPCMBitDepth: 16,
+          linearPCMIsBigEndian: false,
+          linearPCMIsFloat: false,
+        },
+        web: { mimeType: "audio/webm", bitsPerSecond: 32000 },
+      };
+      await rec.prepareToRecordAsync(speechOptimized);
+      await rec.startAsync();
+      setRecording(rec);
+      setOrigen("voz");
+    } catch (e: any) {
+      Alert.alert("Error", e?.message || "No se pudo iniciar la grabación");
+    }
+  };
+
+  const stopRec = async () => {
+    if (!recording) return;
+    setTranscribing(true);
+    try {
+      await recording.stopAndUnloadAsync();
+      const uri = recording.getURI();
+      setRecording(null);
+      if (!uri) throw new Error("Sin URI");
+      const res = await api.transcribe(uri, "es");
+      if (res.ok) {
+        setText((t) => (t ? t + "\n" : "") + (res.data.text || ""));
+      } else {
+        Alert.alert("Transcripción", `No disponible: ${res.error}`);
+      }
+    } catch (e: any) {
+      Alert.alert("Error", e?.message || "Fallo al transcribir");
+    } finally {
+      setTranscribing(false);
+    }
+  };
+
+  const submit = async () => {
+    if (!text.trim()) {
+      Alert.alert("Validación", "La descripción del incidente es obligatoria");
+      return;
+    }
+    setSubmitting(true);
+    const body = { descripcion: text.trim(), origen, evidencia_base64: photoB64 };
+    if (offlineQueue.isOnline()) {
+      const res = await api.create("incidencias", body);
+      if (!res.ok) await offlineQueue.enqueue("/incidencias", body);
+    } else {
+      await offlineQueue.enqueue("/incidencias", body);
+    }
+    setSubmitting(false);
+    onClose();
+  };
+
+  const ContextRow = ({ icon: Icon, label, value }: { icon: any; label: string; value?: string | null }) => (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm, paddingVertical: 4 }}>
+      <Icon size={14} color={colors.tactical.telemetry} />
+      <Text style={[styles.entryMeta, { width: 78 }]}>{label}</Text>
+      <Text style={[styles.entryText, { flex: 1, fontSize: 13 }]} numberOfLines={2}>
+        {value || "—"}
+      </Text>
+    </View>
+  );
+
+  return (
+    <View style={styles.modalRoot}>
+      <View style={styles.modalSheet}>
+        <View style={styles.modalHeader}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.xs }}>
+            <AlertTriangle size={20} color={colors.tactical.warning} />
+            <Text style={styles.modalTitle}>Nueva Incidencia</Text>
+          </View>
+          <TouchableOpacity onPress={onClose}><X size={22} color={colors.text.secondary} /></TouchableOpacity>
+        </View>
+        <ScrollView contentContainerStyle={{ padding: spacing.md, gap: spacing.md }}>
+          {/* Context auto-populated card */}
+          <View
+            style={{
+              backgroundColor: colors.bg.charcoal,
+              borderWidth: 1,
+              borderColor: colors.surface.border,
+              borderRadius: radius.md,
+              padding: spacing.sm,
+            }}
+          >
+            <Text style={[styles.entryMeta, { marginBottom: 4, color: colors.tactical.telemetry, fontWeight: "700" }]}>
+              CONTEXTO (automático)
+            </Text>
+            <ContextRow icon={Clock} label="Fecha/hora" value={now.toLocaleString("es")} />
+            <ContextRow icon={Building2} label="Cliente" value={cliente?.nombre} />
+            <ContextRow icon={MapPin} label="Objetivo" value={objetivo?.nombre} />
+            <ContextRow icon={UserIcon} label="Contacto" value={objetivo?.contacto || cliente?.contacto} />
+            <ContextRow icon={Phone} label="Teléfono" value={objetivo?.telefono} />
+          </View>
+
+          <TextInput
+            multiline
+            style={styles.textArea}
+            placeholder="Describa el incidente en detalle…"
+            placeholderTextColor={colors.text.muted}
+            value={text}
+            onChangeText={setText}
+            testID="incidencia-text"
+          />
+          <View style={{ flexDirection: "row", gap: spacing.sm }}>
+            <TouchableOpacity
+              style={[styles.actionPill, recording && { backgroundColor: colors.tactical.panic + "30", borderColor: colors.tactical.panic }]}
+              onPress={recording ? stopRec : startRec}
+              disabled={transcribing}
+              testID="incidencia-voice"
+            >
+              {transcribing ? (
+                <ActivityIndicator color={colors.tactical.telemetry} />
+              ) : recording ? (
+                <MicOff size={18} color={colors.tactical.panic} />
+              ) : (
+                <Mic size={18} color={colors.tactical.telemetry} />
+              )}
+              <Text style={styles.actionPillText}>{recording ? "Escuchando…" : transcribing ? "Convirtiendo a texto…" : "Dictar (voz → texto)"}</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.actionPill} onPress={pickPhoto} testID="incidencia-photo">
+              <CameraIcon size={18} color={colors.tactical.telemetry} />
+              <Text style={styles.actionPillText}>{photoB64 ? "Foto adjunta" : "Adjuntar foto"}</Text>
+            </TouchableOpacity>
+          </View>
+          {photoB64 ? <Image source={{ uri: `data:image/jpeg;base64,${photoB64}` }} style={styles.previewPhoto} /> : null}
+          <TouchableOpacity
+            style={[
+              styles.submitBtn,
+              { backgroundColor: colors.tactical.warning },
+              (submitting || !text.trim()) && { opacity: 0.5 },
+            ]}
+            onPress={submit}
+            disabled={submitting || !text.trim()}
+            testID="incidencia-submit"
+          >
+            {submitting ? (
+              <ActivityIndicator color={colors.bg.obsidian} />
+            ) : (
+              <Text style={styles.submitText}>Reportar Incidencia</Text>
+            )}
           </TouchableOpacity>
         </ScrollView>
       </View>

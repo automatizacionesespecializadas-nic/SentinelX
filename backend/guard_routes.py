@@ -103,6 +103,87 @@ async def list_bitacora(
     return [doc async for doc in cursor]
 
 
+# ---------------- INCIDENCIAS ----------------
+@guard_router.post("/incidencias")
+async def create_incidencia(
+    payload: Dict[str, Any],
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Create an incident report from the guard/supervisor app.
+
+    Auto-snapshots names (oficial, cliente, objetivo, contacto) so the report
+    stays meaningful even if the underlying records change later.
+    """
+    db = request.app.state.db
+    fecha_op = await compute_fecha_operativa(db, user.empresa_id)
+    asign = await require_assignment(db, user, fecha_op)
+
+    descripcion = (payload.get("descripcion") or "").strip()
+    if not descripcion:
+        raise HTTPException(status_code=400, detail="La descripción es obligatoria")
+
+    # Resolve referenced entities for snapshot (single round-trip each).
+    oficial = await db.usuarios.find_one(
+        {"id": user.user_id}, {"_id": 0, "nombre": 1, "codigo_empleado": 1}
+    ) or {}
+    objetivo_id = (asign or {}).get("objetivo_id") or payload.get("objetivo_id")
+    cliente_id = (asign or {}).get("cliente_id") or payload.get("cliente_id")
+    objetivo = await db.objetivos.find_one(
+        {"id": objetivo_id}, {"_id": 0, "nombre": 1, "contacto": 1, "telefono": 1}
+    ) if objetivo_id else None
+    cliente = await db.clientes.find_one(
+        {"id": cliente_id}, {"_id": 0, "nombre": 1, "contacto": 1}
+    ) if cliente_id else None
+
+    doc = {
+        "id": _uuid(),
+        "empresa_id": user.empresa_id,
+        "oficial_id": user.user_id,
+        "objetivo_id": objetivo_id,
+        "cliente_id": cliente_id,
+        "tipo_incidencia_id": payload.get("tipo_incidencia_id"),
+        "fecha_operativa": fecha_op,
+        "descripcion": descripcion,
+        "origen": payload.get("origen", "texto"),  # texto | voz
+        "evidencia_base64": payload.get("evidencia_base64"),
+        "lat": payload.get("lat"),
+        "lng": payload.get("lng"),
+        # ---- Snapshot fields (for reporting & historical fidelity) ----
+        "oficial_nombre": oficial.get("nombre"),
+        "oficial_codigo": oficial.get("codigo_empleado"),
+        "cliente_nombre": (cliente or {}).get("nombre"),
+        "objetivo_nombre": (objetivo or {}).get("nombre"),
+        "contacto_nombre": (objetivo or {}).get("contacto") or (cliente or {}).get("contacto"),
+        "contacto_telefono": (objetivo or {}).get("telefono"),
+        # -------------------------------------------------------------
+        "created_at": _now(),
+        "deleted_at": None,
+    }
+    await db.incidencias.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+
+@guard_router.get("/incidencias")
+async def list_incidencias(
+    request: Request,
+    fecha: Optional[str] = None,
+    user: CurrentUser = Depends(get_current_user),
+):
+    db = request.app.state.db
+    q: Dict[str, Any] = {"deleted_at": None}
+    if user.role != "super_admin":
+        q["empresa_id"] = user.empresa_id
+    if user.role == "agente_seguridad":
+        q["oficial_id"] = user.user_id
+    if fecha:
+        q["fecha_operativa"] = fecha
+    cursor = db.incidencias.find(q, {"_id": 0}).sort("created_at", -1).limit(200)
+    return [doc async for doc in cursor]
+
+
+
 # ---------------- WHISPER transcription ----------------
 @guard_router.post("/bitacora/transcribe")
 async def transcribe_audio(
