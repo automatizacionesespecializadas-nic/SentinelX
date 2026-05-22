@@ -190,21 +190,9 @@ export function LivePanel() {
             <PresetSelector value={preset} onChange={setPreset} />
             {preset === "custom" && (
               <>
-                <TextInput
-                  style={styles.dateInput}
-                  value={customDesde}
-                  onChangeText={setCustomDesde}
-                  placeholder="YYYY-MM-DD"
-                  placeholderTextColor={colors.text.muted}
-                />
+                <WebDateInput value={customDesde} onChange={setCustomDesde} placeholder="Desde" />
                 <Text style={styles.dateSep}>→</Text>
-                <TextInput
-                  style={styles.dateInput}
-                  value={customHasta}
-                  onChangeText={setCustomHasta}
-                  placeholder="YYYY-MM-DD"
-                  placeholderTextColor={colors.text.muted}
-                />
+                <WebDateInput value={customHasta} onChange={setCustomHasta} placeholder="Hasta" />
               </>
             )}
           </View>
@@ -304,6 +292,40 @@ export function LivePanel() {
 }
 
 // ---------- Helpers ----------
+function WebDateInput({
+  value, onChange, placeholder,
+}: { value: string; onChange: (v: string) => void; placeholder?: string }) {
+  // On web, render a real <input type="date"> for the native browser date picker.
+  // On native, fall back to a plain text input (admins use web anyway).
+  if (Platform.OS === "web") {
+    return React.createElement("input", {
+      type: "date",
+      value: value || "",
+      onChange: (e: any) => onChange(e.target.value),
+      style: {
+        background: colors.bg.obsidian,
+        color: colors.text.primary,
+        border: `1px solid ${colors.surface.border}`,
+        borderRadius: 4,
+        padding: "4px 8px",
+        fontSize: 12,
+        fontFamily: "inherit",
+        outline: "none",
+        colorScheme: "dark",
+      },
+    });
+  }
+  return (
+    <TextInput
+      style={styles.dateInput}
+      value={value}
+      onChangeText={onChange}
+      placeholder={placeholder || "YYYY-MM-DD"}
+      placeholderTextColor={colors.text.muted}
+    />
+  );
+}
+
 function PresetSelector({ value, onChange }: { value: DatePreset; onChange: (v: DatePreset) => void }) {
   const opts: { v: DatePreset; label: string }[] = [
     { v: "hoy", label: "Hoy" },
