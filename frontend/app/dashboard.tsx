@@ -65,6 +65,7 @@ import GuardScreen from "@/src/components/GuardScreen";
 import { GpsMapPanel, PanicAlertsPanel } from "@/src/components/RealtimePanels";
 import { ExecutivePanel, AuditPanel, ReportsPanel } from "@/src/components/ExecutivePanels";
 import { LivePanel } from "@/src/components/LivePanel";
+import { CapacitacionesPorEmpleado } from "@/src/components/CapacitacionesPorEmpleado";
 
 const isWeb = Platform.OS === "web";
 
@@ -155,6 +156,7 @@ const ADMIN_TABS: TabDef[] = [
   { key: "puestos", label: "Puestos", icon: MapPin, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
   { key: "tipos-incidencia", label: "Tipos Incidencia", icon: Tag, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
   { key: "capacitaciones", label: "Capacitaciones", icon: GraduationCap, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
+  { key: "cap-empleado", label: "Capac. por Empleado", icon: UserCircle2, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
   // Activos (custodia / inventory)
   { key: "armas", label: "Armas", icon: Crosshair, group: "activos", roles: ["super_admin", "admin_empresa"] },
   { key: "nylon", label: "Nylon", icon: Package, group: "activos", roles: ["super_admin", "admin_empresa"] },
@@ -261,6 +263,8 @@ function AdminTabsView({ role }: { role: string }) {
           <AuditPanel />
         ) : tab === "reportes" ? (
           <ReportsPanel />
+        ) : tab === "cap-empleado" ? (
+          <CapacitacionesPorEmpleado />
         ) : RESOURCES[tab] ? (
           <CrudPanel resource={RESOURCES[tab]} />
         ) : (
