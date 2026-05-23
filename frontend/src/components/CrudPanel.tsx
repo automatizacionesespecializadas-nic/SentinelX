@@ -45,6 +45,8 @@ export default function CrudPanel({ resource }: Props) {
   const [confirmBusy, setConfirmBusy] = useState(false);
   // refs for select dropdowns (only loaded once per panel mount)
   const [refs, setRefs] = useState<Record<string, any[]>>({});
+  // Search filter (text-based, matches against text/select/ref labels)
+  const [search, setSearch] = useState("");
 
   const refResources = useMemo(
     () => [...new Set(resource.fields.filter((f) => f.type === "ref" && f.refResource).map((f) => f.refResource as string))],
@@ -123,6 +125,33 @@ export default function CrudPanel({ resource }: Props) {
     return baseFields;
   })();
 
+  // Filter items by the search term. Matches against text/select/ref/number
+  // fields and the resolved label of ref fields. Empty term ⇒ all items.
+  const filteredItems = useMemo(() => {
+    const term = search.trim().toLowerCase();
+    if (!term) return items;
+    return items.filter((item) => {
+      if (String(item.id || "").toLowerCase().includes(term)) return true;
+      for (const f of resource.fields) {
+        const v = item[f.key];
+        if (v === null || v === undefined || v === "") continue;
+        if (f.type === "ref" && f.refResource) {
+          const list = refs[f.refResource] || [];
+          const ref = list.find((r) => r.id === v);
+          const label = ref ? String(ref[f.refLabelKey || "nombre"] || "") : "";
+          if (label.toLowerCase().includes(term)) return true;
+        } else if (
+          f.type === "text" || f.type === "number" || f.type === "select"
+        ) {
+          if (String(v).toLowerCase().includes(term)) return true;
+        }
+      }
+      // Also search snapshot fields commonly used (e.g., empresa_nombre)
+      if (String(item.empresa_nombre || "").toLowerCase().includes(term)) return true;
+      return false;
+    });
+  }, [items, search, refs, resource]);
+
   // Column width logic: booleans are narrow/centered, refs/selects get a bit more,
   // text columns flex. Actions column is fixed.
   const colStyle = (f: FieldDef) => {
@@ -163,8 +192,26 @@ export default function CrudPanel({ resource }: Props) {
     <View style={styles.container} testID={`crud-${resource.name}`}>
       <View style={styles.toolbar}>
         <Text style={styles.title}>{resource.label}</Text>
-        <View style={{ flex: 1 }} />
-        <Text style={styles.count}>{items.length} registros</Text>
+        <View style={styles.searchBox} testID={`crud-${resource.name}-search`}>
+          <Search size={14} color={colors.text.muted} />
+          <TextInput
+            style={styles.searchInput}
+            placeholder="Buscar…"
+            placeholderTextColor={colors.text.muted}
+            value={search}
+            onChangeText={setSearch}
+          />
+          {search ? (
+            <TouchableOpacity onPress={() => setSearch("")} hitSlop={8}>
+              <X size={14} color={colors.text.muted} />
+            </TouchableOpacity>
+          ) : null}
+        </View>
+        <Text style={styles.count}>
+          {search
+            ? `${filteredItems.length} / ${items.length}`
+            : `${items.length} registros`}
+        </Text>
         <TouchableOpacity
           style={styles.addBtn}
           onPress={() => {
@@ -181,8 +228,12 @@ export default function CrudPanel({ resource }: Props) {
       {error ? <Text style={styles.error}>{error}</Text> : null}
       {loading ? (
         <ActivityIndicator color={colors.tactical.telemetry} style={{ marginTop: spacing.lg }} />
-      ) : items.length === 0 ? (
-        <Text style={styles.empty}>Sin registros. Cree el primero con &quot;Nuevo&quot;.</Text>
+      ) : filteredItems.length === 0 ? (
+        <Text style={styles.empty}>
+          {search
+            ? `Sin resultados para "${search}".`
+            : "Sin registros. Cree el primero con \"Nuevo\"."}
+        </Text>
       ) : (
         <ScrollView style={{ flex: 1 }} horizontal showsHorizontalScrollIndicator>
           <View>
@@ -200,7 +251,7 @@ export default function CrudPanel({ resource }: Props) {
               </View>
             </View>
             <ScrollView>
-              {items.map((item, idx) => (
+              {filteredItems.map((item, idx) => (
                 <View key={item.id} style={[styles.row, idx % 2 === 1 && styles.rowAlt]}>
                   {listFields.map((f) => (
                     <View key={f.key} style={[styles.cellWrap, colStyle(f)]}>
@@ -1098,6 +1149,28 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
   container: { flex: 1, padding: spacing.md },
   toolbar: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginBottom: spacing.md },
   title: { ...typography.h2, color: colors.text.primary },
+  searchBox: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    maxWidth: 380,
+    minWidth: 180,
+    backgroundColor: colors.surface.card,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 6,
+    marginLeft: spacing.sm,
+  },
+  searchInput: {
+    flex: 1,
+    color: colors.text.primary,
+    fontSize: 13,
+    paddingVertical: 2,
+    outlineStyle: "none" as any,
+  },
   count: { color: colors.text.muted, fontSize: 12, marginRight: spacing.md },
   addBtn: {
     flexDirection: "row",
