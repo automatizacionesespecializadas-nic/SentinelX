@@ -16,6 +16,8 @@ import {
 } from "react-native";
 import { Siren, MapPin, RefreshCw, CheckCircle2, XCircle } from "lucide-react-native";
 import { api } from "@/src/api/client";
+import { useAuth } from "@/src/context/AuthContext";
+import { formatDateTime, formatTime } from "@/src/utils/datetime";
 import { colors, spacing, radius, typography } from "@/src/theme";
 import { createThemedStyles } from "@/src/utils/themedStyles";
 
@@ -23,6 +25,8 @@ const isWeb = Platform.OS === "web";
 
 // ============== GPS Map Panel ==============
 export function GpsMapPanel() {
+  const { empresa } = useAuth();
+  const tz = empresa?.timezone || null;
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [autoRefresh, setAutoRefresh] = useState(true);
@@ -80,7 +84,7 @@ export function GpsMapPanel() {
                   {it.nombre} {it.codigo_empleado ? `· #${it.codigo_empleado}` : ""}
                 </Text>
                 <Text style={styles.gpsMeta}>
-                  {Number(it.lat).toFixed(5)}, {Number(it.lng).toFixed(5)} · {new Date(it.timestamp).toLocaleTimeString("es")}
+                  {Number(it.lat).toFixed(5)}, {Number(it.lng).toFixed(5)} · {formatTime(it.timestamp, tz)}
                 </Text>
               </View>
               {it.bateria != null && (
@@ -133,6 +137,8 @@ if(data.length>1){m.fitBounds(data.map(p=>[p.lat,p.lng]),{padding:[40,40]})}
 
 // ============== Panic Alerts Panel ==============
 export function PanicAlertsPanel() {
+  const { empresa } = useAuth();
+  const tz = empresa?.timezone || null;
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<"activa" | "atendida" | "cerrada" | "">("activa");
@@ -222,11 +228,11 @@ export function PanicAlertsPanel() {
                 </Text>
               </View>
               <Text style={styles.alertMeta}>
-                {new Date(a.created_at).toLocaleString("es")}
+                {formatDateTime(a.created_at, tz)}
                 {a.lat && a.lng ? ` · ${Number(a.lat).toFixed(5)}, ${Number(a.lng).toFixed(5)}` : " · sin GPS"}
               </Text>
-              {a.atendida_at && <Text style={styles.alertMeta}>Atendida: {new Date(a.atendida_at).toLocaleString("es")}</Text>}
-              {a.cerrada_at && <Text style={styles.alertMeta}>Cerrada: {new Date(a.cerrada_at).toLocaleString("es")}</Text>}
+              {a.atendida_at && <Text style={styles.alertMeta}>Atendida: {formatDateTime(a.atendida_at, tz)}</Text>}
+              {a.cerrada_at && <Text style={styles.alertMeta}>Cerrada: {formatDateTime(a.cerrada_at, tz)}</Text>}
               {a.estado !== "cerrada" && (
                 <View style={{ flexDirection: "row", gap: spacing.sm, marginTop: spacing.sm }}>
                   {a.estado === "activa" && (

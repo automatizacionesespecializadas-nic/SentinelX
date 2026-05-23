@@ -32,6 +32,8 @@ import {
   Calendar,
 } from "lucide-react-native";
 import { api } from "@/src/api/client";
+import { useAuth } from "@/src/context/AuthContext";
+import { formatDateTime } from "@/src/utils/datetime";
 import { storage } from "@/src/utils/storage";
 import { TOKEN_KEY } from "@/src/api/client";
 import { colors, spacing, radius, typography } from "@/src/theme";
@@ -342,6 +344,8 @@ function Heatmap({ matrix }: { matrix: number[][] }) {
 // AuditPanel
 // ============================================================
 export function AuditPanel() {
+  const { empresa } = useAuth();
+  const tz = empresa?.timezone || null;
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [days, setDays] = useState(7);
@@ -430,7 +434,7 @@ export function AuditPanel() {
             filtered.map((it, i) => (
               <View key={i} style={styles.tableRow}>
                 <Text style={[styles.td, { flex: 1.4, color: colors.text.secondary }]} numberOfLines={1}>
-                  {formatTs(it.ts)}
+                  {formatDateTime(it.ts, tz)}
                 </Text>
                 <Text style={[styles.td, { flex: 1.2 }]} numberOfLines={1}>
                   {it.user_nombre}
@@ -450,13 +454,6 @@ export function AuditPanel() {
   );
 }
 
-function formatTs(ts: any): string {
-  if (!ts) return "—";
-  try {
-    const d = new Date(ts);
-    return `${d.toISOString().slice(0, 10)} ${d.toISOString().slice(11, 19)}`;
-  } catch { return String(ts); }
-}
 function actionColor(action: string) {
   const m: Record<string, any> = {
     login: { backgroundColor: colors.tactical.telemetry + "30", borderColor: colors.tactical.telemetry },
@@ -501,8 +498,14 @@ async function downloadFile(path: string, suggestedName: string) {
 }
 
 export function ReportsPanel() {
+  const { empresa } = useAuth();
+  const tz = empresa?.timezone || "America/Panama";
   const [days, setDays] = useState(30);
-  const today = new Date().toISOString().slice(0, 10);
+  // Compute "today" in the tenant timezone so reports default to the
+  // tenant's operational day, not the browser's UTC date.
+  const today = new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(new Date());
 
   const reports = [
     {

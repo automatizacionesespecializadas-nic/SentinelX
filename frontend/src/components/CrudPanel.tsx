@@ -21,6 +21,7 @@ import * as ImagePicker from "expo-image-picker";
 import { Plus, Edit3, Trash2, X, Power, AlertTriangle, Image as ImageIcon, Camera, FolderOpen, ChevronDown, Search, Check } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
+import { formatDateTime } from "@/src/utils/datetime";
 import { FieldDef, ResourceDef, RESOURCES } from "@/src/resources";
 import { colors, spacing, radius, typography } from "@/src/theme";
 import { createThemedStyles } from "@/src/utils/themedStyles";
@@ -33,7 +34,8 @@ type ConfirmState = {
 } | null;
 
 export default function CrudPanel({ resource }: Props) {
-  const { user } = useAuth();
+  const { user, empresa } = useAuth();
+  const tz = empresa?.timezone || null;
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -137,6 +139,14 @@ export default function CrudPanel({ resource }: Props) {
     const v = item[field.key];
     if (v === null || v === undefined || v === "") return "—";
     if (field.type === "boolean") return v ? "✓" : "✗";
+    if (field.type === "datetime") {
+      return formatDateTime(v, tz);
+    }
+    if (field.type === "date") {
+      // Already YYYY-MM-DD; render as-is without time conversion to avoid
+      // shifting the operational date.
+      return String(v).slice(0, 10);
+    }
     if (field.type === "ref" && field.refResource) {
       const list = refs[field.refResource] || [];
       const ref = list.find((r) => r.id === v);
@@ -870,6 +880,8 @@ function ImagePickerField({ value, onChange, label }: { value: string | null; on
 function DateTimePickerField({
   value, onChange, mode = "datetime", placeholder,
 }: { value: string | null; onChange: (v: string | null) => void; mode?: "date" | "datetime"; placeholder?: string }) {
+  const { empresa } = useAuth();
+  const tz = empresa?.timezone || null;
   const [showPicker, setShowPicker] = useState(false);
 
   // Parse incoming value (ISO 8601 with or without time, or YYYY-MM-DD)
@@ -883,8 +895,11 @@ function DateTimePickerField({
 
   const pretty = value
     ? mode === "datetime"
-      ? new Date(value).toLocaleString("es", { dateStyle: "medium", timeStyle: "short" })
-      : new Date(value).toLocaleDateString("es", { dateStyle: "long" } as any)
+      ? formatDateTime(value, tz, {
+          day: "2-digit", month: "2-digit", year: "numeric",
+          hour: "2-digit", minute: "2-digit", hour12: false,
+        })
+      : String(value).slice(0, 10)
     : "";
 
   if (Platform.OS === "web") {
