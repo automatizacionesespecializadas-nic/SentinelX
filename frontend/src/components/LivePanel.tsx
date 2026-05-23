@@ -49,7 +49,8 @@ type Item = { id: string; created_at: string; descripcion?: string; texto?: stri
   qr_contenido?: string; oficial_id?: string; objetivo_id?: string; cliente_id?: string;
   origen?: string; evidencia_base64?: string;
   oficial_nombre?: string; oficial_codigo?: string;
-  objetivo_nombre?: string; cliente_nombre?: string };
+  objetivo_nombre?: string; cliente_nombre?: string;
+  tipo_incidencia_id?: string; tipo_incidencia_nombre?: string };
 
 type DatePreset = "hoy" | "ayer" | "semana" | "mes" | "custom";
 
@@ -341,6 +342,13 @@ export function LivePanel() {
                   {it.origen === "voz" ? <Mic size={12} color={colors.tactical.telemetry} /> : null}
                   {isInci ? <AlertTriangle size={12} color={colors.tactical.warning} /> : null}
                   {isRond ? <QrCode size={12} color={colors.tactical.telemetry} /> : null}
+                  {isInci && (it.tipo_incidencia_nombre || it.tipo_incidencia_id) ? (
+                    <View style={styles.tipoPill}>
+                      <Text style={styles.tipoPillTxt} numberOfLines={1}>
+                        {it.tipo_incidencia_nombre || "Tipo"}
+                      </Text>
+                    </View>
+                  ) : null}
                 </View>
                 <Text style={styles.cardSnapshot} numberOfLines={1}>
                   {e.objetivo_nombre} · {e.cliente_nombre}
@@ -545,6 +553,13 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
   subTabText: { color: colors.text.secondary, fontSize: 12, fontWeight: "600" },
   subTabTextActive: { color: colors.tactical.telemetry, fontWeight: "800" },
   subTabBadge: { paddingHorizontal: 6, paddingVertical: 1, borderRadius: 10, backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border },
+  tipoPill: {
+    paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999,
+    backgroundColor: "rgba(245,158,11,0.15)",
+    borderWidth: 1, borderColor: "rgba(245,158,11,0.45)",
+    marginLeft: 4,
+  },
+  tipoPillTxt: { fontSize: 10, fontWeight: "700", color: colors.tactical.warning, letterSpacing: 0.3 },
   exportBtn: {
     flexDirection: "row", alignItems: "center", gap: 6,
     paddingHorizontal: spacing.sm, paddingVertical: 6,

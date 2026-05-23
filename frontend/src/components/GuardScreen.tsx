@@ -752,6 +752,21 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
   const [recording, setRecording] = useState<Audio.Recording | null>(null);
   const [transcribing, setTranscribing] = useState(false);
   const [now, setNow] = useState(() => new Date());
+  const [tipos, setTipos] = useState<Array<{ id: string; nombre: string }>>([]);
+  const [tipoId, setTipoId] = useState<string | null>(null);
+  const [tipoMenuOpen, setTipoMenuOpen] = useState(false);
+
+  // Load tipos de incidencia for the dropdown
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      const res = await api.list<any>("tipos-incidencia");
+      if (mounted && res.ok) {
+        setTipos((res.data || []).filter((t: any) => t.habilitado !== false));
+      }
+    })();
+    return () => { mounted = false; };
+  }, []);
 
   // Update timestamp every minute while modal is open.
   useEffect(() => {
@@ -837,8 +852,13 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
       Alert.alert("Validación", "La descripción del incidente es obligatoria");
       return;
     }
+    if (!tipoId && tipos.length > 0) {
+      Alert.alert("Validación", "Seleccione el tipo de incidencia");
+      return;
+    }
     setSubmitting(true);
-    const body = { descripcion: text.trim(), origen, evidencia_base64: photoB64 };
+    const body: any = { descripcion: text.trim(), origen, evidencia_base64: photoB64 };
+    if (tipoId) body.tipo_incidencia_id = tipoId;
     if (offlineQueue.isOnline()) {
       const res = await api.create("incidencias", body);
       if (!res.ok) await offlineQueue.enqueue("/incidencias", body);
@@ -899,6 +919,52 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
             onChangeText={setText}
             testID="incidencia-text"
           />
+          {/* Tipo de incidencia dropdown */}
+          {tipos.length > 0 && (
+            <View>
+              <TouchableOpacity
+                style={{
+                  flexDirection: "row", alignItems: "center", justifyContent: "space-between",
+                  backgroundColor: colors.bg.charcoal,
+                  borderWidth: 1, borderColor: tipoId ? colors.tactical.warning : colors.surface.border,
+                  borderRadius: radius.md, paddingHorizontal: spacing.md, paddingVertical: spacing.sm + 2,
+                }}
+                onPress={() => setTipoMenuOpen((v) => !v)}
+                testID="incidencia-tipo-select"
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm }}>
+                  <AlertTriangle size={16} color={tipoId ? colors.tactical.warning : colors.text.muted} />
+                  <Text style={{ color: tipoId ? colors.text.primary : colors.text.muted, fontSize: 14 }}>
+                    {tipoId
+                      ? (tipos.find((t) => t.id === tipoId)?.nombre || "Tipo seleccionado")
+                      : "Tipo de incidencia (obligatorio)"}
+                  </Text>
+                </View>
+                <Text style={{ color: colors.text.muted, fontSize: 12 }}>{tipoMenuOpen ? "▲" : "▼"}</Text>
+              </TouchableOpacity>
+              {tipoMenuOpen && (
+                <View style={{
+                  backgroundColor: colors.bg.charcoal,
+                  borderWidth: 1, borderColor: colors.surface.border,
+                  borderRadius: radius.md, marginTop: 4, overflow: "hidden",
+                }}>
+                  {tipos.map((t) => (
+                    <TouchableOpacity
+                      key={t.id}
+                      style={{
+                        paddingHorizontal: spacing.md, paddingVertical: spacing.sm + 2,
+                        borderBottomWidth: 1, borderBottomColor: colors.surface.border,
+                        backgroundColor: tipoId === t.id ? "rgba(245,158,11,0.15)" : "transparent",
+                      }}
+                      onPress={() => { setTipoId(t.id); setTipoMenuOpen(false); }}
+                    >
+                      <Text style={{ color: colors.text.primary, fontSize: 14 }}>{t.nombre}</Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              )}
+            </View>
+          )}
           <View style={{ flexDirection: "row", gap: spacing.sm }}>
             <TouchableOpacity
               style={[styles.actionPill, recording && { backgroundColor: colors.tactical.panic + "30", borderColor: colors.tactical.panic }]}

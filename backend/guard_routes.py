@@ -148,6 +148,10 @@ async def create_incidencia(
     cliente = await db.clientes.find_one(
         {"id": cliente_id}, {"_id": 0, "nombre": 1, "contacto": 1}
     ) if cliente_id else None
+    tipo_id = payload.get("tipo_incidencia_id")
+    tipo = await db.tipos_incidencia.find_one(
+        {"id": tipo_id}, {"_id": 0, "nombre": 1}
+    ) if tipo_id else None
 
     doc = {
         "id": _uuid(),
@@ -155,7 +159,7 @@ async def create_incidencia(
         "oficial_id": user.user_id,
         "objetivo_id": objetivo_id,
         "cliente_id": cliente_id,
-        "tipo_incidencia_id": payload.get("tipo_incidencia_id"),
+        "tipo_incidencia_id": tipo_id,
         "fecha_operativa": fecha_op,
         "descripcion": descripcion,
         "origen": payload.get("origen", "texto"),  # texto | voz
@@ -167,6 +171,7 @@ async def create_incidencia(
         "oficial_codigo": oficial.get("codigo_empleado"),
         "cliente_nombre": (cliente or {}).get("nombre"),
         "objetivo_nombre": (objetivo or {}).get("nombre"),
+        "tipo_incidencia_nombre": (tipo or {}).get("nombre"),
         "contacto_nombre": (objetivo or {}).get("contacto") or (cliente or {}).get("contacto"),
         "contacto_telefono": (objetivo or {}).get("telefono"),
         # -------------------------------------------------------------

@@ -254,93 +254,6 @@ async def export_audit_xlsx(
     return _xlsx_response(wb, f"auditoria_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx")
 
 
-# ---------------- /export/incidencias.pdf ----------------
-@exports_router.get("/incidencias.pdf")
-async def export_incidencias_pdf(
-    request: Request,
-    days: int = Query(7, ge=1, le=90),
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
-):
-    db = request.app.state.db
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-    q = _scope(user, {"created_at": {"$gte": cutoff}})
-    alerts = [d async for d in db.alertas_panico.find(q, {"_id": 0}).sort("created_at", -1)]
-
-    # Enrich
-    off_ids = list({a.get("oficial_id") for a in alerts if a.get("oficial_id")})
-    oficiales = {
-        d["id"]: d["nombre"]
-        async for d in db.usuarios.find({"id": {"$in": off_ids}}, {"_id": 0, "id": 1, "nombre": 1})
-    }
-
-    # Get empresa branding
-    emp = await db.empresas.find_one({"id": user.empresa_id}, {"_id": 0}) if user.role != "super_admin" else None
-    empresa_nombre = emp["nombre"] if emp else "Todas las empresas"
-
-    buf = io.BytesIO()
-    doc = SimpleDocTemplate(
-        buf,
-        pagesize=landscape(A4),
-        leftMargin=15 * mm,
-        rightMargin=15 * mm,
-        topMargin=15 * mm,
-        bottomMargin=15 * mm,
-        title="Reporte de Incidencias — Sentinel X",
-    )
-    styles = getSampleStyleSheet()
-    h1 = ParagraphStyle("h1", parent=styles["Heading1"], fontSize=18, textColor=rl_colors.HexColor("#00E5FF"))
-    sub = ParagraphStyle("sub", parent=styles["Normal"], fontSize=10, textColor=rl_colors.HexColor("#666666"))
-    story: List[Any] = []
-    story.append(Paragraph(f"SENTINEL X — Reporte de Incidencias", h1))
-    story.append(Paragraph(f"{empresa_nombre} · Últimos {days} días · Generado {datetime.now().strftime('%Y-%m-%d %H:%M')} UTC", sub))
-    story.append(Spacer(1, 8 * mm))
-
-    if not alerts:
-        story.append(Paragraph("Sin alertas en el período seleccionado.", styles["Normal"]))
-    else:
-        data = [["Timestamp", "Oficial", "Estado", "Lat", "Lng", "Comentarios"]]
-        for a in alerts:
-            ts = a.get("created_at")
-            ts_str = ts.strftime("%Y-%m-%d %H:%M") if isinstance(ts, datetime) else str(ts or "")
-            data.append([
-                ts_str,
-                oficiales.get(a.get("oficial_id"), "—"),
-                a.get("estado", "—"),
-                f"{a.get('lat'):.5f}" if a.get("lat") is not None else "—",
-                f"{a.get('lng'):.5f}" if a.get("lng") is not None else "—",
-                (a.get("comentarios") or a.get("atendido_por_nombre") or "")[:80],
-            ])
-        tbl = Table(data, repeatRows=1, colWidths=[35*mm, 50*mm, 25*mm, 25*mm, 25*mm, 80*mm])
-        tbl.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), rl_colors.HexColor("#0F0F13")),
-            ("TEXTCOLOR", (0, 0), (-1, 0), rl_colors.white),
-            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-            ("FONTSIZE", (0, 0), (-1, 0), 10),
-            ("FONTSIZE", (0, 1), (-1, -1), 9),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [rl_colors.HexColor("#F7F7F7"), rl_colors.white]),
-            ("GRID", (0, 0), (-1, -1), 0.25, rl_colors.HexColor("#CCCCCC")),
-            ("ALIGN", (0, 0), (-1, -1), "LEFT"),
-            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ("BOTTOMPADDING", (0, 0), (-1, 0), 8),
-            ("TOPPADDING", (0, 0), (-1, 0), 8),
-        ]))
-        story.append(tbl)
-
-    story.append(Spacer(1, 10 * mm))
-    story.append(Paragraph(
-        f"Total: {len(alerts)} alerta(s) — Documento generado automáticamente por Sentinel X.",
-        sub,
-    ))
-
-    doc.build(story)
-    buf.seek(0)
-    return StreamingResponse(
-        buf,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="incidencias_{datetime.now().strftime("%Y%m%d")}.pdf"'},
-    )
-
-
 # ---------------- shared PDF builder ----------------
 def _decode_data_uri_logo(data_uri: Optional[str]) -> Optional[io.BytesIO]:
     """Decode a base64 data URI to a BytesIO buffer usable by reportlab.
@@ -740,8 +653,10 @@ async def export_incidencias_pdf(
 
     obj_ids = list({r.get("objetivo_id") for r in rows if r.get("objetivo_id")})
     off_ids = list({r.get("oficial_id") for r in rows if r.get("oficial_id")})
+    tipo_ids = list({r.get("tipo_incidencia_id") for r in rows if r.get("tipo_incidencia_id")})
     objetivos = {d["id"]: d["nombre"] async for d in db.objetivos.find({"id": {"$in": obj_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
-    oficiales = {d["id"]: d["nombre"] async for d in db.usuarios.find({"id": {"$in": off_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
+    oficiales = {d["id"]: d async for d in db.usuarios.find({"id": {"$in": off_ids}}, {"_id": 0, "id": 1, "nombre": 1, "codigo_empleado": 1})}
+    tipos = {d["id"]: d["nombre"] async for d in db.tipos_incidencia.find({"id": {"$in": tipo_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
     empresa_nombre, empresa_logo, cliente_nombre, cliente_logo, objetivo_nombre = await _resolve_branding(db, user, cliente_id, objetivo_id)
     personal_rows = await _personal_assigned(db, user, cliente_id, objetivo_id, start, end)
     jornada = await _resolve_jornada(db, user, cliente_id, objetivo_id, start, end)
@@ -753,12 +668,18 @@ async def export_incidencias_pdf(
     for r in rows:
         fecha, hora = _fmt_dt(r.get("created_at"), tz)
         ts_str = f"{fecha} {hora}" if fecha else ""
+        off = oficiales.get(r.get("oficial_id"), {}) or {}
+        oficial_txt = off.get("nombre") or r.get("oficial_nombre") or "—"
+        codigo = off.get("codigo_empleado") or r.get("oficial_codigo") or ""
+        if codigo:
+            oficial_txt = f"{oficial_txt}\n#{codigo}"
+        tipo_txt = tipos.get(r.get("tipo_incidencia_id")) or r.get("tipo_incidencia_nombre") or "—"
         rows_data.append([
             ts_str,
+            tipo_txt,
             objetivos.get(r.get("objetivo_id"), "—"),
-            oficiales.get(r.get("oficial_id"), "—") or r.get("oficial_nombre") or "—",
-            Paragraph((r.get("descripcion") or "")[:400], styles["Normal"]),
-            Paragraph((r.get("observaciones") or "")[:200], styles["Normal"]),
+            Paragraph(oficial_txt.replace("\n", "<br/>"), styles["Normal"]),
+            Paragraph((r.get("descripcion") or "")[:500], styles["Normal"]),
         ])
 
     return _build_pdf(
@@ -769,9 +690,9 @@ async def export_incidencias_pdf(
         personal_rows=personal_rows,
         jornada=jornada,
         start=start, end=end, tz_name=tz_name, gen_ts=gen_ts,
-        headers=["Fecha y hora", "Objetivo", "Oficial", "Descripción", "Observaciones"],
+        headers=["Fecha y hora", "Tipo", "Objetivo", "Oficial", "Descripción"],
         rows_data=rows_data,
-        col_widths=[38 * mm, 45 * mm, 40 * mm, 110 * mm, 34 * mm],
+        col_widths=[38 * mm, 35 * mm, 40 * mm, 45 * mm, 119 * mm],
         filename=f"incidencias_{start}_{end}.pdf",
     )
 
