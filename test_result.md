@@ -256,6 +256,23 @@ frontend:
           Auditoría xlsx). Period selector 7-90d. Web download uses fetch+blob+anchor click.
           Native shows a warning to use web/desktop. Will retest by actually clicking and verifying file.
 
+  - task: "LivePanel — Tenant-aware timezone formatting"
+    implemented: true
+    working: true
+    file: "/app/frontend/src/utils/datetime.ts, /app/frontend/src/components/LivePanel.tsx"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: false
+    status_history:
+      - working: true
+        agent: "main"
+        comment: |
+          Bug: timestamps en LivePanel mostraban UTC (19:48) en lugar de hora local de Nicaragua (13:48).
+          Fix: Creado src/utils/datetime.ts con formatDateTime/formatTime usando Intl.DateTimeFormat
+          y `timeZone: empresa.timezone`. Backend ya pasa `timezone` en EmpresaPublic.
+          Verificado por screenshot 23/05/2026: header muestra "TZ America/Managua" y la entrada
+          que el usuario creó a las 13:48 NIC ahora se renderiza como "22/05/2026, 13:48:38".
+
 metadata:
   created_by: "main_agent"
   version: "6.1"
