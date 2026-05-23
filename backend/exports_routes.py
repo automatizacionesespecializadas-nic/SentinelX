@@ -9,8 +9,10 @@ All exports respect tenant isolation. Streaming via StreamingResponse.
 All timestamps are formatted in the tenant's local timezone.
 """
 import io
+import base64
+import re
 from datetime import datetime, timezone, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -24,7 +26,7 @@ from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import (
-    SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, PageBreak
+    SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, PageBreak, Image as RLImage
 )
 from reportlab.lib.enums import TA_CENTER, TA_LEFT
 
@@ -339,6 +341,258 @@ async def export_incidencias_pdf(
     )
 
 
+# ---------------- shared PDF builder ----------------
+def _decode_data_uri_logo(data_uri: Optional[str]) -> Optional[io.BytesIO]:
+    """Decode a base64 data URI to a BytesIO buffer usable by reportlab.
+    Returns None if the input is empty or malformed."""
+    if not data_uri or not isinstance(data_uri, str):
+        return None
+    m = re.match(r"data:image/[^;]+;base64,(.+)", data_uri.strip(), flags=re.DOTALL)
+    if not m:
+        return None
+    try:
+        raw = base64.b64decode(m.group(1))
+        return io.BytesIO(raw)
+    except Exception:
+        return None
+
+
+def _logo_image(data_uri: Optional[str], max_w: float = 30 * mm, max_h: float = 30 * mm):
+    """Return an RLImage flowable for a data URI logo, or None."""
+    buf = _decode_data_uri_logo(data_uri)
+    if not buf:
+        return None
+    try:
+        img = RLImage(buf, width=max_w, height=max_h, kind="proportional")
+        return img
+    except Exception:
+        return None
+
+
+def _build_pdf(
+    *,
+    title: str,
+    empresa_nombre: str,
+    empresa_logo: Optional[str],
+    cliente_nombre: str,
+    cliente_logo: Optional[str],
+    objetivo_nombre: Optional[str],
+    personal_rows: List[List[Any]],  # [[nombre, codigo, puesto], ...]
+    start: str,
+    end: str,
+    tz_name: str,
+    gen_ts: str,
+    headers: List[str],
+    rows_data: List[List[Any]],
+    col_widths: List[float],
+    filename: str,
+) -> StreamingResponse:
+    """Landscape PDF with three sections:
+      1) Branding header (empresa logo + nombre) → Cliente logo + nombre + Objetivo
+      2) Personal asignado (oficial, código, puesto)
+      3) Data table (bitácora / incidencias / rondines)
+    Footer: generation timestamp.
+    """
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf, pagesize=landscape(A4),
+        leftMargin=12 * mm, rightMargin=12 * mm,
+        topMargin=10 * mm, bottomMargin=12 * mm,
+        title=title,
+    )
+    styles = getSampleStyleSheet()
+    h1 = ParagraphStyle("h1", parent=styles["Heading1"], fontSize=16, textColor=rl_colors.HexColor("#00538C"), spaceAfter=0)
+    sub = ParagraphStyle("sub", parent=styles["Normal"], fontSize=10, textColor=rl_colors.HexColor("#444444"))
+    fecha_st = ParagraphStyle("fecha", parent=styles["Normal"], fontSize=9, textColor=rl_colors.HexColor("#666666"))
+    section_title = ParagraphStyle("section", parent=styles["Heading2"], fontSize=11, textColor=rl_colors.HexColor("#0F0F13"), spaceBefore=4, spaceAfter=2)
+    footer_st = ParagraphStyle("footer", parent=styles["Normal"], fontSize=8, textColor=rl_colors.HexColor("#888888"), alignment=TA_CENTER)
+    body_st = styles["Normal"]
+
+    story: List[Any] = []
+
+    # --- (1) Branding header — Empresa ---
+    emp_logo = _logo_image(empresa_logo, max_w=22 * mm, max_h=22 * mm)
+    if emp_logo is not None:
+        emp_cell = [emp_logo,
+                    Paragraph(f"<b>{empresa_nombre}</b>", h1),
+                    Paragraph(f"Reporte: {title}", sub)]
+        header_tbl = Table([[emp_logo, [Paragraph(f"<b>{empresa_nombre}</b>", h1),
+                                        Paragraph(f"Reporte: {title}", sub)]]],
+                           colWidths=[26 * mm, None])
+        header_tbl.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("BOX", (0, 0), (-1, -1), 0, rl_colors.white),
+        ]))
+        story.append(header_tbl)
+    else:
+        story.append(Paragraph(f"<b>{empresa_nombre}</b>", h1))
+        story.append(Paragraph(f"Reporte: {title}", sub))
+
+    story.append(Spacer(1, 3 * mm))
+
+    # --- (2) Cliente / Objetivo ---
+    cli_logo = _logo_image(cliente_logo, max_w=18 * mm, max_h=18 * mm)
+    cliente_info_paras = [
+        Paragraph(f"<b>Cliente:</b> {cliente_nombre}", sub),
+        Paragraph(f"<b>Objetivo:</b> {objetivo_nombre or 'Todos los objetivos'}", sub),
+        Paragraph(f"<b>Período:</b> {start}  →  {end}", fecha_st),
+    ]
+    if cli_logo is not None:
+        cli_tbl = Table([[cli_logo, cliente_info_paras]], colWidths=[22 * mm, None])
+        cli_tbl.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE")]))
+        story.append(cli_tbl)
+    else:
+        for p in cliente_info_paras:
+            story.append(p)
+
+    story.append(Spacer(1, 4 * mm))
+
+    # --- (3) Personal asignado ---
+    if personal_rows:
+        story.append(Paragraph("Personal asignado", section_title))
+        ptable = Table(
+            [["Oficial", "Código", "Puesto"]] + personal_rows,
+            colWidths=[110 * mm, 30 * mm, 127 * mm], repeatRows=1,
+        )
+        ptable.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), rl_colors.HexColor("#0F0F13")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), rl_colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, 0), 9),
+            ("FONTSIZE", (0, 1), (-1, -1), 8),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [rl_colors.HexColor("#F0F4F8"), rl_colors.white]),
+            ("GRID", (0, 0), (-1, -1), 0.25, rl_colors.HexColor("#CCCCCC")),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("BOTTOMPADDING", (0, 0), (-1, 0), 5),
+        ]))
+        story.append(ptable)
+        story.append(Spacer(1, 5 * mm))
+
+    # --- (4) Data table (bitácora / incidencias / rondines) ---
+    story.append(Paragraph(title, section_title))
+    if not rows_data:
+        story.append(Paragraph("Sin registros en el período seleccionado.", body_st))
+    else:
+        data = [headers] + rows_data
+        tbl = Table(data, repeatRows=1, colWidths=col_widths)
+        tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), rl_colors.HexColor("#0F0F13")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), rl_colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, 0), 9),
+            ("FONTSIZE", (0, 1), (-1, -1), 8),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [rl_colors.HexColor("#F7F7F7"), rl_colors.white]),
+            ("GRID", (0, 0), (-1, -1), 0.25, rl_colors.HexColor("#CCCCCC")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("BOTTOMPADDING", (0, 0), (-1, 0), 6),
+        ]))
+        story.append(tbl)
+
+    story.append(Spacer(1, 5 * mm))
+    story.append(Paragraph(f"Total: {len(rows_data)} registro(s)", footer_st))
+    story.append(Spacer(1, 6 * mm))
+    story.append(Paragraph(
+        f"Reporte generado el {gen_ts} ({tz_name}) por Sentinel X",
+        footer_st,
+    ))
+    doc.build(story)
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+async def _resolve_branding(
+    db, user, cliente_id: Optional[str], objetivo_id: Optional[str]
+) -> Tuple[str, Optional[str], str, Optional[str], Optional[str]]:
+    """Return (empresa_nombre, empresa_logo, cliente_nombre, cliente_logo, objetivo_nombre)."""
+    if user.role != "super_admin":
+        emp = await db.empresas.find_one(
+            {"id": user.empresa_id}, {"_id": 0, "nombre": 1, "logo_url": 1}
+        )
+        empresa_nombre = emp["nombre"] if emp else "—"
+        empresa_logo = (emp or {}).get("logo_url")
+    else:
+        empresa_nombre = "Todas las empresas"
+        empresa_logo = None
+
+    if cliente_id:
+        cli = await db.clientes.find_one(
+            {"id": cliente_id}, {"_id": 0, "nombre": 1, "logo_url": 1}
+        )
+        cliente_nombre = cli["nombre"] if cli else "—"
+        cliente_logo = (cli or {}).get("logo_url")
+    else:
+        cliente_nombre = "Todos los clientes"
+        cliente_logo = None
+
+    objetivo_nombre = None
+    if objetivo_id:
+        obj = await db.objetivos.find_one({"id": objetivo_id}, {"_id": 0, "nombre": 1})
+        objetivo_nombre = obj["nombre"] if obj else None
+
+    return empresa_nombre, empresa_logo, cliente_nombre, cliente_logo, objetivo_nombre
+
+
+async def _personal_assigned(
+    db, user, cliente_id: Optional[str], objetivo_id: Optional[str],
+    start: str, end: str,
+) -> List[List[Any]]:
+    """Return [[nombre, codigo_empleado, puesto], ...] for officers assigned to
+    cliente/objetivo during the report range. Deduped by oficial+puesto combo.
+    """
+    q = _scope(user, {"fecha": {"$gte": start, "$lte": end}})
+    if cliente_id:
+        q["cliente_id"] = cliente_id
+    if objetivo_id:
+        q["objetivo_id"] = objetivo_id
+
+    cursor = db.asignaciones.find(q, {"_id": 0, "oficial_id": 1, "puesto_id": 1})
+    asignaciones = [d async for d in cursor]
+    if not asignaciones:
+        return []
+
+    off_ids = list({a.get("oficial_id") for a in asignaciones if a.get("oficial_id")})
+    pue_ids = list({a.get("puesto_id") for a in asignaciones if a.get("puesto_id")})
+    oficiales = {
+        d["id"]: d async for d in db.usuarios.find(
+            {"id": {"$in": off_ids}},
+            {"_id": 0, "id": 1, "nombre": 1, "codigo_empleado": 1},
+        )
+    }
+    puestos = {
+        d["id"]: d["nombre"] async for d in db.puestos.find(
+            {"id": {"$in": pue_ids}}, {"_id": 0, "id": 1, "nombre": 1}
+        )
+    }
+
+    seen: set = set()
+    out: List[List[Any]] = []
+    for a in asignaciones:
+        off = oficiales.get(a.get("oficial_id"))
+        if not off:
+            continue
+        key = (off["id"], a.get("puesto_id") or "")
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append([
+            off.get("nombre", "—"),
+            off.get("codigo_empleado", "—") or "—",
+            puestos.get(a.get("puesto_id"), "—"),
+        ])
+    out.sort(key=lambda r: (str(r[2]).lower(), str(r[0]).lower()))
+    return out
+
+
+async def _resolve_empresa_cliente(db, user, cliente_id: Optional[str]) -> tuple[str, str]:
+    """Legacy helper kept for backwards compatibility."""
+    en, _, cn, _, _ = await _resolve_branding(db, user, cliente_id, None)
+    return en, cn
+
+
 # ---------------- /export/bitacora.pdf ----------------
 @exports_router.get("/bitacora.pdf")
 async def export_bitacora_pdf(
@@ -361,63 +615,154 @@ async def export_bitacora_pdf(
     rows = [d async for d in db.bitacora.find(q, {"_id": 0}).sort("created_at", -1).limit(500)]
 
     obj_ids = list({r.get("objetivo_id") for r in rows if r.get("objetivo_id")})
-    cli_ids = list({r.get("cliente_id") for r in rows if r.get("cliente_id")})
     off_ids = list({r.get("oficial_id") for r in rows if r.get("oficial_id")})
     objetivos = {d["id"]: d["nombre"] async for d in db.objetivos.find({"id": {"$in": obj_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
-    clientes = {d["id"]: d["nombre"] async for d in db.clientes.find({"id": {"$in": cli_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
     oficiales = {d["id"]: d["nombre"] async for d in db.usuarios.find({"id": {"$in": off_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
-    emp = await db.empresas.find_one({"id": user.empresa_id}, {"_id": 0}) if user.role != "super_admin" else None
-    empresa_nombre = emp["nombre"] if emp else "Todas las empresas"
+    empresa_nombre, empresa_logo, cliente_nombre, cliente_logo, objetivo_nombre = await _resolve_branding(db, user, cliente_id, objetivo_id)
+    personal_rows = await _personal_assigned(db, user, cliente_id, objetivo_id, start, end)
     tz_name = str(tz) if tz else "UTC"
-    gen_ts = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M")
-
-    buf = io.BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=12*mm, rightMargin=12*mm, topMargin=12*mm, bottomMargin=12*mm, title="Bitácora — Sentinel X")
+    gen_ts = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M:%S")
     styles = getSampleStyleSheet()
-    h1 = ParagraphStyle("h1", parent=styles["Heading1"], fontSize=16, textColor=rl_colors.HexColor("#00E5FF"))
-    sub = ParagraphStyle("sub", parent=styles["Normal"], fontSize=9, textColor=rl_colors.HexColor("#555555"))
-    story: List[Any] = []
-    story.append(Paragraph("SENTINEL X — Bitácora Digital", h1))
-    story.append(Paragraph(f"{empresa_nombre} · {start} → {end} · Generado {gen_ts} ({tz_name})", sub))
-    story.append(Spacer(1, 6 * mm))
 
-    if not rows:
-        story.append(Paragraph("Sin registros en el período seleccionado.", styles["Normal"]))
-    else:
-        data = [["Fecha y hora", "Cliente", "Objetivo", "Oficial", "Tipo", "Descripción"]]
-        for r in rows:
-            fecha, hora = _fmt_dt(r.get("created_at"), tz)
-            ts_str = f"{fecha} {hora}" if fecha else ""
-            data.append([
-                ts_str,
-                clientes.get(r.get("cliente_id"), "—"),
-                objetivos.get(r.get("objetivo_id"), "—"),
-                oficiales.get(r.get("oficial_id"), "—"),
-                r.get("tipo") or "—",
-                Paragraph((r.get("descripcion") or "")[:300], styles["Normal"]),
-            ])
-        tbl = Table(data, repeatRows=1, colWidths=[26*mm, 25*mm, 28*mm, 25*mm, 18*mm, 63*mm])
-        tbl.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), rl_colors.HexColor("#0F0F13")),
-            ("TEXTCOLOR", (0, 0), (-1, 0), rl_colors.white),
-            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-            ("FONTSIZE", (0, 0), (-1, 0), 9),
-            ("FONTSIZE", (0, 1), (-1, -1), 8),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [rl_colors.HexColor("#F7F7F7"), rl_colors.white]),
-            ("GRID", (0, 0), (-1, -1), 0.25, rl_colors.HexColor("#CCCCCC")),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("BOTTOMPADDING", (0, 0), (-1, 0), 6),
-        ]))
-        story.append(tbl)
+    rows_data: List[List[Any]] = []
+    for r in rows:
+        fecha, hora = _fmt_dt(r.get("created_at"), tz)
+        ts_str = f"{fecha} {hora}" if fecha else ""
+        rows_data.append([
+            ts_str,
+            objetivos.get(r.get("objetivo_id"), "—"),
+            oficiales.get(r.get("oficial_id"), "—"),
+            Paragraph((r.get("descripcion") or "")[:400], styles["Normal"]),
+        ])
 
-    story.append(Spacer(1, 8 * mm))
-    story.append(Paragraph(f"Total: {len(rows)} registro(s).", sub))
-    doc.build(story)
-    buf.seek(0)
-    return StreamingResponse(
-        buf,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="bitacora_{start}_{end}.pdf"'},
+    return _build_pdf(
+        title="Bitácora Digital",
+        empresa_nombre=empresa_nombre, empresa_logo=empresa_logo,
+        cliente_nombre=cliente_nombre, cliente_logo=cliente_logo,
+        objetivo_nombre=objetivo_nombre,
+        personal_rows=personal_rows,
+        start=start, end=end, tz_name=tz_name, gen_ts=gen_ts,
+        headers=["Fecha y hora", "Objetivo", "Oficial", "Descripción"],
+        rows_data=rows_data,
+        col_widths=[38 * mm, 50 * mm, 45 * mm, 134 * mm],
+        filename=f"bitacora_{start}_{end}.pdf",
+    )
+
+
+# ---------------- /export/incidencias.pdf ----------------
+@exports_router.get("/incidencias.pdf")
+async def export_incidencias_pdf(
+    request: Request,
+    days: int = Query(30, ge=1, le=180),
+    desde: Optional[str] = Query(None),
+    hasta: Optional[str] = Query(None),
+    cliente_id: Optional[str] = Query(None),
+    objetivo_id: Optional[str] = Query(None),
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    db = request.app.state.db
+    tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
+    start, end = _resolve_range(desde, hasta, days)
+    q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
+    if cliente_id:
+        q["cliente_id"] = cliente_id
+    if objetivo_id:
+        q["objetivo_id"] = objetivo_id
+    rows = [d async for d in db.incidencias.find(q, {"_id": 0}).sort("created_at", -1).limit(500)]
+
+    obj_ids = list({r.get("objetivo_id") for r in rows if r.get("objetivo_id")})
+    off_ids = list({r.get("oficial_id") for r in rows if r.get("oficial_id")})
+    objetivos = {d["id"]: d["nombre"] async for d in db.objetivos.find({"id": {"$in": obj_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
+    oficiales = {d["id"]: d["nombre"] async for d in db.usuarios.find({"id": {"$in": off_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
+    empresa_nombre, empresa_logo, cliente_nombre, cliente_logo, objetivo_nombre = await _resolve_branding(db, user, cliente_id, objetivo_id)
+    personal_rows = await _personal_assigned(db, user, cliente_id, objetivo_id, start, end)
+    tz_name = str(tz) if tz else "UTC"
+    gen_ts = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M:%S")
+    styles = getSampleStyleSheet()
+
+    rows_data: List[List[Any]] = []
+    for r in rows:
+        fecha, hora = _fmt_dt(r.get("created_at"), tz)
+        ts_str = f"{fecha} {hora}" if fecha else ""
+        rows_data.append([
+            ts_str,
+            objetivos.get(r.get("objetivo_id"), "—"),
+            oficiales.get(r.get("oficial_id"), "—") or r.get("oficial_nombre") or "—",
+            Paragraph((r.get("descripcion") or "")[:400], styles["Normal"]),
+            Paragraph((r.get("observaciones") or "")[:200], styles["Normal"]),
+        ])
+
+    return _build_pdf(
+        title="Reporte de Incidencias",
+        empresa_nombre=empresa_nombre, empresa_logo=empresa_logo,
+        cliente_nombre=cliente_nombre, cliente_logo=cliente_logo,
+        objetivo_nombre=objetivo_nombre,
+        personal_rows=personal_rows,
+        start=start, end=end, tz_name=tz_name, gen_ts=gen_ts,
+        headers=["Fecha y hora", "Objetivo", "Oficial", "Descripción", "Observaciones"],
+        rows_data=rows_data,
+        col_widths=[38 * mm, 45 * mm, 40 * mm, 110 * mm, 34 * mm],
+        filename=f"incidencias_{start}_{end}.pdf",
+    )
+
+
+# ---------------- /export/rondines.pdf ----------------
+@exports_router.get("/rondines.pdf")
+async def export_rondines_pdf(
+    request: Request,
+    days: int = Query(30, ge=1, le=180),
+    desde: Optional[str] = Query(None),
+    hasta: Optional[str] = Query(None),
+    cliente_id: Optional[str] = Query(None),
+    objetivo_id: Optional[str] = Query(None),
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    db = request.app.state.db
+    tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
+    start, end = _resolve_range(desde, hasta, days)
+    q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
+    if cliente_id:
+        q["cliente_id"] = cliente_id
+    if objetivo_id:
+        q["objetivo_id"] = objetivo_id
+    rows = [d async for d in db.rondines.find(q, {"_id": 0}).sort("created_at", -1).limit(500)]
+
+    obj_ids = list({r.get("objetivo_id") for r in rows if r.get("objetivo_id")})
+    off_ids = list({r.get("oficial_id") for r in rows if r.get("oficial_id")})
+    objetivos = {d["id"]: d["nombre"] async for d in db.objetivos.find({"id": {"$in": obj_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
+    oficiales = {d["id"]: d["nombre"] async for d in db.usuarios.find({"id": {"$in": off_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
+    empresa_nombre, empresa_logo, cliente_nombre, cliente_logo, objetivo_nombre = await _resolve_branding(db, user, cliente_id, objetivo_id)
+    personal_rows = await _personal_assigned(db, user, cliente_id, objetivo_id, start, end)
+    tz_name = str(tz) if tz else "UTC"
+    gen_ts = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M:%S")
+    styles = getSampleStyleSheet()
+
+    rows_data: List[List[Any]] = []
+    for r in rows:
+        fecha, hora = _fmt_dt(r.get("created_at"), tz)
+        ts_str = f"{fecha} {hora}" if fecha else ""
+        lat = r.get("lat") or ""
+        lon = r.get("lng") or r.get("lon") or ""
+        gps = f"{lat}, {lon}" if lat or lon else "—"
+        rows_data.append([
+            ts_str,
+            objetivos.get(r.get("objetivo_id"), "—"),
+            oficiales.get(r.get("oficial_id"), "—"),
+            Paragraph((r.get("qr_contenido") or "")[:200], styles["Normal"]),
+            gps,
+        ])
+
+    return _build_pdf(
+        title="Reporte de Rondines",
+        empresa_nombre=empresa_nombre, empresa_logo=empresa_logo,
+        cliente_nombre=cliente_nombre, cliente_logo=cliente_logo,
+        objetivo_nombre=objetivo_nombre,
+        personal_rows=personal_rows,
+        start=start, end=end, tz_name=tz_name, gen_ts=gen_ts,
+        headers=["Fecha y hora", "Objetivo", "Oficial", "QR contenido", "GPS"],
+        rows_data=rows_data,
+        col_widths=[38 * mm, 50 * mm, 45 * mm, 110 * mm, 34 * mm],
+        filename=f"rondines_{start}_{end}.pdf",
     )
 
 

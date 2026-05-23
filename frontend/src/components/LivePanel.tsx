@@ -212,11 +212,7 @@ export function LivePanel() {
     const params = new URLSearchParams({ desde: range.desde, hasta: range.hasta });
     if (clienteId) params.set("cliente_id", clienteId);
     if (objetivoId) params.set("objetivo_id", objetivoId);
-    // PDF only exists for bitacora; everything else is xlsx
-    let endpoint = "";
-    if (tab === "bitacora") endpoint = format === "pdf" ? "bitacora.pdf" : "bitacora.xlsx";
-    else if (tab === "incidencias") endpoint = "incidencias.xlsx";
-    else if (tab === "rondines") endpoint = "rondines.xlsx";
+    const endpoint = format === "pdf" ? `${tab}.pdf` : `${tab}.xlsx`;
 
     const base = process.env.EXPO_PUBLIC_BACKEND_URL || "";
     const url = `${base}/api/v1/export/${endpoint}?${params.toString()}`;
@@ -305,7 +301,7 @@ export function LivePanel() {
           <FileSpreadsheet size={14} color={colors.tactical.safe} />
           <Text style={styles.exportTxt}>Excel</Text>
         </TouchableOpacity>
-        {tab === "bitacora" && (
+        {tab === "bitacora" || tab === "incidencias" || tab === "rondines" ? (
           <TouchableOpacity
             style={[styles.exportBtn, list.length === 0 && styles.exportBtnDisabled]}
             onPress={() => downloadExport("pdf")}
@@ -314,7 +310,7 @@ export function LivePanel() {
             <FileText size={14} color={colors.tactical.panic} />
             <Text style={styles.exportTxt}>PDF</Text>
           </TouchableOpacity>
-        )}
+        ) : null}
       </View>
 
       {/* Items list */}
