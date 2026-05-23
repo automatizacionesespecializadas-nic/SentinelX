@@ -670,15 +670,12 @@ async def export_incidencias_pdf(
         ts_str = f"{fecha} {hora}" if fecha else ""
         off = oficiales.get(r.get("oficial_id"), {}) or {}
         oficial_txt = off.get("nombre") or r.get("oficial_nombre") or "—"
-        codigo = off.get("codigo_empleado") or r.get("oficial_codigo") or ""
-        if codigo:
-            oficial_txt = f"{oficial_txt}\n#{codigo}"
         tipo_txt = tipos.get(r.get("tipo_incidencia_id")) or r.get("tipo_incidencia_nombre") or "—"
         rows_data.append([
             ts_str,
             tipo_txt,
             objetivos.get(r.get("objetivo_id"), "—"),
-            Paragraph(oficial_txt.replace("\n", "<br/>"), styles["Normal"]),
+            oficial_txt,
             Paragraph((r.get("descripcion") or "")[:500], styles["Normal"]),
         ])
 
