@@ -39,6 +39,8 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "telefono", label: "Teléfono", type: "text" },
       { key: "vendedor_id", label: "Vendedor", type: "ref", refResource: "vendedores", refLabelKey: "nombre" },
       { key: "habilitado", label: "Habilitado", type: "boolean" },
+      { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
+      { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
     ],
   },
   objetivos: {
@@ -64,6 +66,8 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "requiere_mortandad", label: "Mortandad", type: "boolean" },
       { key: "requiere_rondin_qr", label: "Rondín QR", type: "boolean" },
       { key: "habilitado", label: "Habilitado", type: "boolean" },
+      { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
+      { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
     ],
   },
   empleados: {
@@ -88,6 +92,8 @@ export const RESOURCES: Record<string, ResourceDef> = {
       },
       { key: "role", label: "Rol", type: "text", listOnly: true },
       { key: "is_active", label: "Activo", type: "boolean" },
+      { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
+      { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
     ],
   },
   cargos: {
@@ -106,6 +112,8 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "cedula", label: "Cédula", type: "text" },
       { key: "telefono", label: "Teléfono", type: "text" },
       { key: "habilitado", label: "Habilitado", type: "boolean" },
+      { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
+      { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
     ],
   },
   "tipos-incidencia": {
@@ -136,6 +144,8 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre", required: true },
       { key: "descripcion", label: "Descripción", type: "text" },
       { key: "habilitado", label: "Habilitado", type: "boolean" },
+      { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
+      { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
     ],
   },
   asignaciones: {
@@ -150,6 +160,8 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "puesto_id", label: "Puesto", type: "ref", refResource: "puestos", refLabelKey: "nombre" },
       { key: "relevo_id", label: "Relevo (oficial)", type: "ref", refResource: "empleados", refLabelKey: "nombre" },
       { key: "habilitado", label: "Habilitado", type: "boolean" },
+      { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
+      { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
     ],
   },
   armas: {
@@ -242,6 +254,8 @@ export const RESOURCES: Record<string, ResourceDef> = {
           { label: "Suspendido", value: "suspendido" },
         ],
       },
+      { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
+      { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
     ],
   },
 };

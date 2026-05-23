@@ -85,7 +85,9 @@ async def _update(db, col: str, item_id: str, payload: dict, user: CurrentUser) 
     payload.pop("id", None)
     payload.pop("empresa_id", None)
     payload.pop("created_at", None)
+    payload.pop("updated_at", None)
     payload.pop("deleted_at", None)
+    payload["updated_at"] = _now()
     before = await db[col].find_one(_tenant_query(user, {"id": item_id}), {"_id": 0})
     result = await db[col].update_one(
         _tenant_query(user, {"id": item_id}),
