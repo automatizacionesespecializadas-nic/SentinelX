@@ -515,12 +515,15 @@ function FormField({
               color: colors.text.primary,
               border: `1px solid ${colors.surface.border}`,
               borderRadius: 6,
-              padding: "10px 12px",
+              padding: "12px 14px",
               fontSize: 14,
+              lineHeight: "20px",
               fontFamily: "inherit",
               outline: "none",
               colorScheme: "dark",
               width: "100%",
+              boxSizing: "border-box",
+              minHeight: 44,
             },
           })
         ) : (
