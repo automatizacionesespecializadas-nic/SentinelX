@@ -190,6 +190,8 @@ export const RESOURCES: Record<string, ResourceDef> = {
       ] },
       { key: "ubicacion_actual", label: "Ubicación", type: "text" },
       { key: "habilitado", label: "Habilitado", type: "boolean" },
+      { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
+      { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
     ],
   },
   nylon: {
@@ -207,6 +209,8 @@ export const RESOURCES: Record<string, ResourceDef> = {
       ] },
       { key: "observaciones", label: "Observaciones", type: "text" },
       { key: "habilitado", label: "Habilitado", type: "boolean" },
+      { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
+      { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
     ],
   },
   traslados: {
@@ -231,6 +235,8 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "vehiculo", label: "Vehículo", type: "text" },
       { key: "placa", label: "Placa", type: "text" },
       { key: "habilitado", label: "Habilitado", type: "boolean" },
+      { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
+      { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
     ],
   },
   empresas: {

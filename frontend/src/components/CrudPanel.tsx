@@ -408,7 +408,7 @@ function CrudForm({
     <View>
       <View style={styles.modalHeader}>
         <Text style={styles.modalTitle}>
-          {initial?.id ? "Editar" : "Nuevo"} · {resource.label.slice(0, -1) || resource.label}
+          {initial?.id ? "Editar" : "Nuevo"} · {resource.label.endsWith("s") ? resource.label.slice(0, -1) : resource.label}
         </Text>
         <TouchableOpacity onPress={onCancel}>
           <X size={20} color={colors.text.secondary} />
