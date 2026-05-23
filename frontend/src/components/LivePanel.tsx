@@ -33,6 +33,8 @@ import {
   Search,
   Check,
   ChevronDown,
+  FileSpreadsheet,
+  FileText,
 } from "lucide-react-native";
 
 import { api } from "@/src/api/client";
@@ -40,6 +42,8 @@ import { useAuth } from "@/src/context/AuthContext";
 import { formatDateTime, formatTime } from "@/src/utils/datetime";
 import { colors, spacing, radius } from "@/src/theme";
 import { createThemedStyles } from "@/src/utils/themedStyles";
+import { storage } from "@/src/utils/storage";
+import { TOKEN_KEY } from "@/src/api/client";
 
 type Item = { id: string; created_at: string; descripcion?: string; texto?: string;
   qr_contenido?: string; oficial_id?: string; objetivo_id?: string; cliente_id?: string;
@@ -197,6 +201,46 @@ export function LivePanel() {
     rondines: items.rondines.length,
   };
 
+  /** Build the export URL for the current tab + filters and trigger the download. */
+  const downloadExport = useCallback(async (format: "xlsx" | "pdf") => {
+    if (!range.desde || !range.hasta) return;
+    if (Platform.OS !== "web") {
+      // Native: open URL in browser (auth header workaround would need expo-file-system)
+      alert("Exporte desde la versión web del panel.");
+      return;
+    }
+    const params = new URLSearchParams({ desde: range.desde, hasta: range.hasta });
+    if (clienteId) params.set("cliente_id", clienteId);
+    if (objetivoId) params.set("objetivo_id", objetivoId);
+    // PDF only exists for bitacora; everything else is xlsx
+    let endpoint = "";
+    if (tab === "bitacora") endpoint = format === "pdf" ? "bitacora.pdf" : "bitacora.xlsx";
+    else if (tab === "incidencias") endpoint = "incidencias.xlsx";
+    else if (tab === "rondines") endpoint = "rondines.xlsx";
+
+    const base = process.env.EXPO_PUBLIC_BACKEND_URL || "";
+    const url = `${base}/api/v1/export/${endpoint}?${params.toString()}`;
+    try {
+      const token = await storage.secureGet<string>(TOKEN_KEY, "");
+      const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok) {
+        alert(`Error al generar reporte (${res.status})`);
+        return;
+      }
+      const blob = await res.blob();
+      const objUrl = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = endpoint.replace(".", `_${range.desde}_${range.hasta}.`);
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.URL.revokeObjectURL(objUrl);
+    } catch (e: any) {
+      alert(`Error: ${e?.message || e}`);
+    }
+  }, [tab, range.desde, range.hasta, clienteId, objetivoId]);
+
   return (
     <View style={styles.container}>
       {/* Top filter bar */}
@@ -252,6 +296,25 @@ export function LivePanel() {
         <SubTab label="Bitácora" icon={ClipboardList} count={counts.bitacora} active={tab === "bitacora"} onPress={() => setTab("bitacora")} />
         <SubTab label="Incidencias" icon={AlertTriangle} count={counts.incidencias} active={tab === "incidencias"} onPress={() => setTab("incidencias")} highlight={counts.incidencias > 0 ? colors.tactical.warning : undefined} />
         <SubTab label="Rondines" icon={QrCode} count={counts.rondines} active={tab === "rondines"} onPress={() => setTab("rondines")} />
+        <View style={{ flex: 1 }} />
+        <TouchableOpacity
+          style={[styles.exportBtn, list.length === 0 && styles.exportBtnDisabled]}
+          onPress={() => downloadExport("xlsx")}
+          disabled={list.length === 0}
+        >
+          <FileSpreadsheet size={14} color={colors.tactical.safe} />
+          <Text style={styles.exportTxt}>Excel</Text>
+        </TouchableOpacity>
+        {tab === "bitacora" && (
+          <TouchableOpacity
+            style={[styles.exportBtn, list.length === 0 && styles.exportBtnDisabled]}
+            onPress={() => downloadExport("pdf")}
+            disabled={list.length === 0}
+          >
+            <FileText size={14} color={colors.tactical.panic} />
+            <Text style={styles.exportTxt}>PDF</Text>
+          </TouchableOpacity>
+        )}
       </View>
 
       {/* Items list */}
@@ -480,12 +543,21 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
     ...(Platform.OS === "web" ? ({ outlineStyle: "none" } as any) : {}),
   },
   dateSep: { color: colors.text.muted, fontSize: 11 },
-  subTabs: { flexDirection: "row", paddingHorizontal: spacing.md, paddingVertical: spacing.sm, gap: spacing.sm, borderBottomWidth: 1, borderBottomColor: colors.surface.border },
+  subTabs: { flexDirection: "row", alignItems: "center", paddingHorizontal: spacing.md, paddingVertical: spacing.sm, gap: spacing.sm, borderBottomWidth: 1, borderBottomColor: colors.surface.border },
   subTabBtn: { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 12, paddingVertical: 6, borderRadius: radius.sm, borderWidth: 1, borderColor: "transparent" },
   subTabBtnActive: { borderColor: colors.tactical.telemetry, backgroundColor: colors.tactical.telemetry + "15" },
   subTabText: { color: colors.text.secondary, fontSize: 12, fontWeight: "600" },
   subTabTextActive: { color: colors.tactical.telemetry, fontWeight: "800" },
   subTabBadge: { paddingHorizontal: 6, paddingVertical: 1, borderRadius: 10, backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border },
+  exportBtn: {
+    flexDirection: "row", alignItems: "center", gap: 6,
+    paddingHorizontal: spacing.sm, paddingVertical: 6,
+    borderRadius: radius.sm,
+    backgroundColor: colors.surface.card,
+    borderWidth: 1, borderColor: colors.surface.border,
+  },
+  exportBtnDisabled: { opacity: 0.4 },
+  exportTxt: { color: colors.text.primary, fontSize: 12, fontWeight: "600" },
   subTabBadgeText: { color: colors.text.primary, fontSize: 10, fontWeight: "700" },
   listContent: { padding: spacing.md, gap: spacing.sm },
   card: { backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border, borderRadius: radius.md, padding: spacing.md, gap: 4 },

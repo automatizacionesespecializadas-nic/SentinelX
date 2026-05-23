@@ -1,6 +1,9 @@
 """Sentinel X — Executive analytics (Fase 6).
 Time-series, top-N rankings, and heat-map matrices for the executive dashboard.
 All endpoints are tenant-isolated except for super_admin.
+
+Timezone: all "today" computations and heatmap day/hour bucketing are done in
+the tenant's local timezone (empresas.timezone). Falls back to America/Panama.
 """
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
@@ -8,6 +11,7 @@ from typing import Any, Dict, List
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from auth import CurrentUser, get_current_user
+from tz_utils import get_tenant_tz, now_in_tenant
 
 
 exec_router = APIRouter(prefix="/api/v1/exec")
@@ -47,28 +51,33 @@ async def timeseries(
         raise HTTPException(status_code=400, detail=f"métrica inválida: {metric}")
     col, date_field = VALID_METRICS[metric]
     db = request.app.state.db
+    tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
 
-    today = datetime.now(timezone.utc).date()
+    # Compute "today" in tenant local time so day buckets align with what the
+    # user sees on the wall clock.
+    today_dt = now_in_tenant(tz) if tz else datetime.now(timezone.utc)
+    today = today_dt.date()
     labels: List[str] = [(today - timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
 
     # Pre-fill
     values_map: Dict[str, int] = {d: 0 for d in labels}
 
     if date_field == "created_at":
-        # datetime field
-        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        # datetime field — group by date in tenant timezone
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days + 1)
         match = _scope(user, {date_field: {"$gte": cutoff}})
+        tz_str = str(tz) if tz else "UTC"
         pipeline = [
             {"$match": match},
             {"$group": {
                 "_id": {
-                    "$dateToString": {"format": "%Y-%m-%d", "date": f"${date_field}"},
+                    "$dateToString": {"format": "%Y-%m-%d", "date": f"${date_field}", "timezone": tz_str},
                 },
                 "count": {"$sum": 1},
             }},
         ]
     else:
-        # ISO string field (YYYY-MM-DD)
+        # ISO string field (YYYY-MM-DD) — already operational date
         match = _scope(user, {date_field: {"$gte": labels[0], "$lte": labels[-1]}})
         pipeline = [
             {"$match": match},
@@ -98,8 +107,9 @@ async def top_n(
         raise HTTPException(status_code=400, detail="métrica inválida")
     col, date_field = VALID_METRICS[metric]
     db = request.app.state.db
+    tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
 
-    today = datetime.now(timezone.utc).date()
+    today = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).date()
     start_iso = (today - timedelta(days=days - 1)).isoformat()
 
     group_field = {
@@ -144,43 +154,47 @@ async def heatmap(
     days: int = Query(14, ge=1, le=60),
     user: CurrentUser = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """Returns 7x24 matrix (day-of-week x hour). 0=Mon..6=Sun."""
+    """Returns 7x24 matrix (day-of-week x hour). 0=Mon..6=Sun.
+    Day and hour are bucketed in the tenant's local timezone so that
+    "9 AM Monday" matches what the user perceives, not UTC.
+    """
     if metric not in VALID_METRICS:
         raise HTTPException(status_code=400, detail="métrica inválida")
     col, date_field = VALID_METRICS[metric]
     db = request.app.state.db
+    tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
 
     matrix = [[0 for _ in range(24)] for _ in range(7)]
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+
+    def _bucket(dt: datetime):
+        if isinstance(dt, str):
+            try:
+                dt = datetime.fromisoformat(dt)
+            except Exception:
+                return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        if tz:
+            dt = dt.astimezone(tz)
+        return dt
 
     if date_field == "created_at":
         match = _scope(user, {date_field: {"$gte": cutoff}})
         cursor = db[col].find(match, {"_id": 0, date_field: 1})
         async for doc in cursor:
-            dt: datetime = doc[date_field]
-            if isinstance(dt, str):
-                try:
-                    dt = datetime.fromisoformat(dt)
-                except Exception:
-                    continue
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
+            dt = _bucket(doc.get(date_field))
+            if not dt:
+                continue
             matrix[dt.weekday()][dt.hour] += 1
     else:
         # Use created_at as the time source even though date_field is ISO date
         match = _scope(user, {"created_at": {"$gte": cutoff}})
         cursor = db[col].find(match, {"_id": 0, "created_at": 1})
         async for doc in cursor:
-            dt: datetime = doc.get("created_at")
+            dt = _bucket(doc.get("created_at"))
             if not dt:
                 continue
-            if isinstance(dt, str):
-                try:
-                    dt = datetime.fromisoformat(dt)
-                except Exception:
-                    continue
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
             matrix[dt.weekday()][dt.hour] += 1
 
     days_labels = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
@@ -195,7 +209,8 @@ async def kpi_trend(
 ) -> Dict[str, Any]:
     """Compares this period vs previous period for key KPIs. Returns deltas."""
     db = request.app.state.db
-    today = datetime.now(timezone.utc).date()
+    tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
+    today = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).date()
     period_start = (today - timedelta(days=days - 1)).isoformat()
     prev_start = (today - timedelta(days=2 * days - 1)).isoformat()
     prev_end = (today - timedelta(days=days)).isoformat()

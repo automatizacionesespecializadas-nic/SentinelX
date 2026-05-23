@@ -6,6 +6,7 @@ Excel (.xlsx via openpyxl) and PDF (via reportlab) generators for:
 - Audit log
 
 All exports respect tenant isolation. Streaming via StreamingResponse.
+All timestamps are formatted in the tenant's local timezone.
 """
 import io
 from datetime import datetime, timezone, timedelta
@@ -28,6 +29,7 @@ from reportlab.platypus import (
 from reportlab.lib.enums import TA_CENTER, TA_LEFT
 
 from auth import CurrentUser, get_current_user, require_roles
+from tz_utils import get_tenant_tz, to_tenant_local, now_in_tenant
 
 
 exports_router = APIRouter(prefix="/api/v1/export")
@@ -49,6 +51,32 @@ def _date_range(days: int) -> tuple[str, str]:
     start = (today - timedelta(days=days - 1)).isoformat()
     end = today.isoformat()
     return start, end
+
+
+def _resolve_range(desde: Optional[str], hasta: Optional[str], days: int) -> tuple[str, str]:
+    """If desde/hasta provided, use them; otherwise derive from `days`."""
+    if desde and hasta:
+        return desde, hasta
+    if desde and not hasta:
+        return desde, datetime.now(timezone.utc).date().isoformat()
+    return _date_range(days)
+
+
+def _fmt_dt(ts: Any, tz) -> tuple[str, str]:
+    """Return (fecha, hora) strings in tenant local time. Accepts datetime or ISO str."""
+    if ts is None:
+        return "", ""
+    if isinstance(ts, str):
+        try:
+            ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        except Exception:
+            return ts, ""
+    if isinstance(ts, datetime):
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        local = ts.astimezone(tz) if tz else ts
+        return local.date().isoformat(), local.strftime("%H:%M:%S")
+    return str(ts), ""
 
 
 def _xlsx_response(wb: Workbook, filename: str) -> StreamingResponse:
@@ -91,13 +119,19 @@ def _autosize(ws, headers: List[str]):
 async def export_bitacora_xlsx(
     request: Request,
     days: int = Query(30, ge=1, le=365),
+    desde: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    hasta: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    cliente_id: Optional[str] = Query(None),
     objetivo_id: Optional[str] = Query(None),
     oficial_id: Optional[str] = Query(None),
     user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
 ):
     db = request.app.state.db
-    start, _ = _date_range(days)
-    q = _scope(user, {"fecha_operativa": {"$gte": start}})
+    tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
+    start, end = _resolve_range(desde, hasta, days)
+    q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
+    if cliente_id:
+        q["cliente_id"] = cliente_id
     if objetivo_id:
         q["objetivo_id"] = objetivo_id
     if oficial_id:
@@ -108,10 +142,15 @@ async def export_bitacora_xlsx(
 
     # Enrich
     obj_ids = {r.get("objetivo_id") for r in rows if r.get("objetivo_id")}
+    cli_ids = {r.get("cliente_id") for r in rows if r.get("cliente_id")}
     off_ids = {r.get("oficial_id") for r in rows if r.get("oficial_id")}
     objetivos = {
         d["id"]: d["nombre"]
         async for d in db.objetivos.find({"id": {"$in": list(obj_ids)}}, {"_id": 0, "id": 1, "nombre": 1})
+    }
+    clientes = {
+        d["id"]: d["nombre"]
+        async for d in db.clientes.find({"id": {"$in": list(cli_ids)}}, {"_id": 0, "id": 1, "nombre": 1})
     }
     oficiales = {
         d["id"]: d["nombre"]
@@ -121,24 +160,24 @@ async def export_bitacora_xlsx(
     wb = Workbook()
     ws = wb.active
     ws.title = "Bitácora"
-    headers = ["Fecha", "Hora", "Oficial", "Objetivo", "Tipo", "Descripción"]
+    headers = ["Fecha", "Hora", "Cliente", "Objetivo", "Oficial", "Tipo", "Descripción"]
     ws.append(headers)
     for r in rows:
-        ts = r.get("created_at")
-        ts_str = ts.isoformat() if isinstance(ts, datetime) else str(ts or "")
-        fecha = r.get("fecha_operativa") or (ts_str.split("T")[0] if ts_str else "")
-        hora = ts_str.split("T")[1][:8] if "T" in ts_str else ""
+        fecha, hora = _fmt_dt(r.get("created_at"), tz)
+        if not fecha:
+            fecha = r.get("fecha_operativa") or ""
         ws.append([
             fecha,
             hora,
-            oficiales.get(r.get("oficial_id"), "—"),
+            clientes.get(r.get("cliente_id"), "—"),
             objetivos.get(r.get("objetivo_id"), "—"),
+            oficiales.get(r.get("oficial_id"), "—"),
             r.get("tipo") or r.get("tipo_incidencia") or "—",
             (r.get("descripcion") or "")[:500],
         ])
     _style_header(ws, len(headers))
     _autosize(ws, headers)
-    return _xlsx_response(wb, f"bitacora_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx")
+    return _xlsx_response(wb, f"bitacora_{start}_{end}.xlsx")
 
 
 # ---------------- /export/asignaciones.xlsx ----------------
@@ -305,22 +344,32 @@ async def export_incidencias_pdf(
 async def export_bitacora_pdf(
     request: Request,
     days: int = Query(7, ge=1, le=90),
+    desde: Optional[str] = Query(None),
+    hasta: Optional[str] = Query(None),
+    cliente_id: Optional[str] = Query(None),
     objetivo_id: Optional[str] = Query(None),
     user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
 ):
     db = request.app.state.db
-    start, _ = _date_range(days)
-    q = _scope(user, {"fecha_operativa": {"$gte": start}})
+    tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
+    start, end = _resolve_range(desde, hasta, days)
+    q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
+    if cliente_id:
+        q["cliente_id"] = cliente_id
     if objetivo_id:
         q["objetivo_id"] = objetivo_id
     rows = [d async for d in db.bitacora.find(q, {"_id": 0}).sort("created_at", -1).limit(500)]
 
     obj_ids = list({r.get("objetivo_id") for r in rows if r.get("objetivo_id")})
+    cli_ids = list({r.get("cliente_id") for r in rows if r.get("cliente_id")})
     off_ids = list({r.get("oficial_id") for r in rows if r.get("oficial_id")})
     objetivos = {d["id"]: d["nombre"] async for d in db.objetivos.find({"id": {"$in": obj_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
+    clientes = {d["id"]: d["nombre"] async for d in db.clientes.find({"id": {"$in": cli_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
     oficiales = {d["id"]: d["nombre"] async for d in db.usuarios.find({"id": {"$in": off_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
     emp = await db.empresas.find_one({"id": user.empresa_id}, {"_id": 0}) if user.role != "super_admin" else None
     empresa_nombre = emp["nombre"] if emp else "Todas las empresas"
+    tz_name = str(tz) if tz else "UTC"
+    gen_ts = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M")
 
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=12*mm, rightMargin=12*mm, topMargin=12*mm, bottomMargin=12*mm, title="Bitácora — Sentinel X")
@@ -329,24 +378,25 @@ async def export_bitacora_pdf(
     sub = ParagraphStyle("sub", parent=styles["Normal"], fontSize=9, textColor=rl_colors.HexColor("#555555"))
     story: List[Any] = []
     story.append(Paragraph("SENTINEL X — Bitácora Digital", h1))
-    story.append(Paragraph(f"{empresa_nombre} · Últimos {days} días · Generado {datetime.now().strftime('%Y-%m-%d %H:%M')} UTC", sub))
+    story.append(Paragraph(f"{empresa_nombre} · {start} → {end} · Generado {gen_ts} ({tz_name})", sub))
     story.append(Spacer(1, 6 * mm))
 
     if not rows:
         story.append(Paragraph("Sin registros en el período seleccionado.", styles["Normal"]))
     else:
-        data = [["Fecha", "Oficial", "Objetivo", "Tipo", "Descripción"]]
+        data = [["Fecha y hora", "Cliente", "Objetivo", "Oficial", "Tipo", "Descripción"]]
         for r in rows:
-            ts = r.get("created_at")
-            ts_str = ts.strftime("%Y-%m-%d %H:%M") if isinstance(ts, datetime) else str(ts or "")
+            fecha, hora = _fmt_dt(r.get("created_at"), tz)
+            ts_str = f"{fecha} {hora}" if fecha else ""
             data.append([
                 ts_str,
-                oficiales.get(r.get("oficial_id"), "—"),
+                clientes.get(r.get("cliente_id"), "—"),
                 objetivos.get(r.get("objetivo_id"), "—"),
+                oficiales.get(r.get("oficial_id"), "—"),
                 r.get("tipo") or "—",
                 Paragraph((r.get("descripcion") or "")[:300], styles["Normal"]),
             ])
-        tbl = Table(data, repeatRows=1, colWidths=[28*mm, 30*mm, 35*mm, 22*mm, 70*mm])
+        tbl = Table(data, repeatRows=1, colWidths=[26*mm, 25*mm, 28*mm, 25*mm, 18*mm, 63*mm])
         tbl.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), rl_colors.HexColor("#0F0F13")),
             ("TEXTCOLOR", (0, 0), (-1, 0), rl_colors.white),
@@ -367,5 +417,113 @@ async def export_bitacora_pdf(
     return StreamingResponse(
         buf,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="bitacora_{datetime.now().strftime("%Y%m%d")}.pdf"'},
+        headers={"Content-Disposition": f'attachment; filename="bitacora_{start}_{end}.pdf"'},
     )
+
+
+# ---------------- /export/incidencias.xlsx ----------------
+@exports_router.get("/incidencias.xlsx")
+async def export_incidencias_xlsx(
+    request: Request,
+    days: int = Query(30, ge=1, le=365),
+    desde: Optional[str] = Query(None),
+    hasta: Optional[str] = Query(None),
+    cliente_id: Optional[str] = Query(None),
+    objetivo_id: Optional[str] = Query(None),
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    db = request.app.state.db
+    tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
+    start, end = _resolve_range(desde, hasta, days)
+    q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
+    if cliente_id:
+        q["cliente_id"] = cliente_id
+    if objetivo_id:
+        q["objetivo_id"] = objetivo_id
+
+    cursor = db.incidencias.find(q, {"_id": 0}).sort("created_at", -1)
+    rows = [doc async for doc in cursor]
+
+    obj_ids = list({r.get("objetivo_id") for r in rows if r.get("objetivo_id")})
+    cli_ids = list({r.get("cliente_id") for r in rows if r.get("cliente_id")})
+    off_ids = list({r.get("oficial_id") for r in rows if r.get("oficial_id")})
+    objetivos = {d["id"]: d["nombre"] async for d in db.objetivos.find({"id": {"$in": obj_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
+    clientes = {d["id"]: d["nombre"] async for d in db.clientes.find({"id": {"$in": cli_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
+    oficiales = {d["id"]: d["nombre"] async for d in db.usuarios.find({"id": {"$in": off_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Incidencias"
+    headers = ["Fecha", "Hora", "Cliente", "Objetivo", "Oficial", "Tipo", "Descripción", "Observaciones"]
+    ws.append(headers)
+    for r in rows:
+        fecha, hora = _fmt_dt(r.get("created_at"), tz)
+        if not fecha:
+            fecha = r.get("fecha_operativa") or ""
+        ws.append([
+            fecha,
+            hora,
+            clientes.get(r.get("cliente_id"), "—"),
+            objetivos.get(r.get("objetivo_id"), "—"),
+            oficiales.get(r.get("oficial_id"), "—") or r.get("oficial_nombre") or "—",
+            r.get("tipo") or r.get("tipo_incidencia") or "—",
+            (r.get("descripcion") or "")[:500],
+            (r.get("observaciones") or "")[:500],
+        ])
+    _style_header(ws, len(headers))
+    _autosize(ws, headers)
+    return _xlsx_response(wb, f"incidencias_{start}_{end}.xlsx")
+
+
+# ---------------- /export/rondines.xlsx ----------------
+@exports_router.get("/rondines.xlsx")
+async def export_rondines_xlsx(
+    request: Request,
+    days: int = Query(30, ge=1, le=365),
+    desde: Optional[str] = Query(None),
+    hasta: Optional[str] = Query(None),
+    cliente_id: Optional[str] = Query(None),
+    objetivo_id: Optional[str] = Query(None),
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    db = request.app.state.db
+    tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
+    start, end = _resolve_range(desde, hasta, days)
+    q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
+    if cliente_id:
+        q["cliente_id"] = cliente_id
+    if objetivo_id:
+        q["objetivo_id"] = objetivo_id
+
+    cursor = db.rondines.find(q, {"_id": 0}).sort("created_at", -1)
+    rows = [doc async for doc in cursor]
+
+    obj_ids = list({r.get("objetivo_id") for r in rows if r.get("objetivo_id")})
+    cli_ids = list({r.get("cliente_id") for r in rows if r.get("cliente_id")})
+    off_ids = list({r.get("oficial_id") for r in rows if r.get("oficial_id")})
+    objetivos = {d["id"]: d["nombre"] async for d in db.objetivos.find({"id": {"$in": obj_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
+    clientes = {d["id"]: d["nombre"] async for d in db.clientes.find({"id": {"$in": cli_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
+    oficiales = {d["id"]: d["nombre"] async for d in db.usuarios.find({"id": {"$in": off_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Rondines"
+    headers = ["Fecha", "Hora", "Cliente", "Objetivo", "Oficial", "QR contenido", "GPS Lat", "GPS Lon"]
+    ws.append(headers)
+    for r in rows:
+        fecha, hora = _fmt_dt(r.get("created_at"), tz)
+        if not fecha:
+            fecha = r.get("fecha_operativa") or ""
+        ws.append([
+            fecha,
+            hora,
+            clientes.get(r.get("cliente_id"), "—"),
+            objetivos.get(r.get("objetivo_id"), "—"),
+            oficiales.get(r.get("oficial_id"), "—"),
+            (r.get("qr_contenido") or "")[:200],
+            r.get("lat") or "",
+            r.get("lng") or r.get("lon") or "",
+        ])
+    _style_header(ws, len(headers))
+    _autosize(ws, headers)
+    return _xlsx_response(wb, f"rondines_{start}_{end}.xlsx")

@@ -164,7 +164,6 @@ const ADMIN_TABS: TabDef[] = [
   // Reportes (analytics / read-only)
   { key: "ejecutivo", label: "Ejecutivo", icon: BarChart3, group: "reportes" },
   { key: "auditoria", label: "Auditoría", icon: ScrollText, group: "reportes" },
-  { key: "reportes", label: "Exportar", icon: FileDown, group: "reportes" },
 ];
 
 function AdminTabsView({ role }: { role: string }) {
