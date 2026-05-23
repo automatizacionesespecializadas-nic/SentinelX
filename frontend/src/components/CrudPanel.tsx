@@ -8,6 +8,7 @@ import {
   Text,
   TextInput,
   TouchableOpacity,
+  Pressable,
   StyleSheet,
   ScrollView,
   Modal,
@@ -678,15 +679,16 @@ function SearchableRefSelect({
         animationType="fade"
         onRequestClose={() => setOpen(false)}
       >
-        <TouchableOpacity
-          activeOpacity={1}
-          style={refSelectStyles.overlay}
-          onPress={() => setOpen(false)}
-        >
-          <View
-            style={refSelectStyles.card}
-            onStartShouldSetResponder={() => true}
-          >
+        <View style={refSelectStyles.overlay}>
+          {/* Backdrop sibling - clicking it closes the modal.
+              Placed BEHIND the card so clicks inside the card don't bubble to it.
+              This fixes the issue on react-native-web where TouchableOpacity
+              nesting caused the modal to close when clicking the search input. */}
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => setOpen(false)}
+          />
+          <View style={refSelectStyles.card}>
             <View style={refSelectStyles.searchRow}>
               <Search size={16} color={colors.text.muted} />
               <TextInput
@@ -771,7 +773,7 @@ function SearchableRefSelect({
               )}
             </ScrollView>
           </View>
-        </TouchableOpacity>
+        </View>
       </Modal>
     </View>
   );
