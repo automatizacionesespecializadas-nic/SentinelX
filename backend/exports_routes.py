@@ -468,16 +468,34 @@ async def _personal_assigned(
     start: str, end: str,
 ) -> List[List[Any]]:
     """Return [[nombre, codigo_empleado, puesto], ...] for officers assigned to
-    cliente/objetivo during the report range. Deduped by oficial+puesto combo.
+    cliente/objetivo during the report range. Falls back to a ±15-day window
+    and finally to all-time when no exact match exists. Deduped by oficial+puesto.
     """
-    q = _scope(user, {"fecha": {"$gte": start, "$lte": end}})
+    base = _scope(user, {})
     if cliente_id:
-        q["cliente_id"] = cliente_id
+        base["cliente_id"] = cliente_id
     if objetivo_id:
-        q["objetivo_id"] = objetivo_id
+        base["objetivo_id"] = objetivo_id
 
-    cursor = db.asignaciones.find(q, {"_id": 0, "oficial_id": 1, "puesto_id": 1})
-    asignaciones = [d async for d in cursor]
+    async def _fetch(extra_filter: Dict[str, Any]) -> List[Dict[str, Any]]:
+        q = dict(base, **extra_filter)
+        return [d async for d in db.asignaciones.find(q, {"_id": 0, "oficial_id": 1, "puesto_id": 1})]
+
+    asignaciones = await _fetch({"fecha": {"$gte": start, "$lte": end}})
+    if not asignaciones:
+        # Wider ±15-day window
+        try:
+            s_dt = datetime(*[int(x) for x in start.split("-")])
+            e_dt = datetime(*[int(x) for x in end.split("-")])
+            s_w = (s_dt - timedelta(days=15)).date().isoformat()
+            e_w = (e_dt + timedelta(days=15)).date().isoformat()
+            asignaciones = await _fetch({"fecha": {"$gte": s_w, "$lte": e_w}})
+        except Exception:
+            asignaciones = []
+    if not asignaciones:
+        # Fallback: any asignación for this cliente/objetivo
+        asignaciones = await _fetch({})
+
     if not asignaciones:
         return []
 
@@ -521,17 +539,38 @@ async def _resolve_jornada(
     """Compute the jornada (service window) summary for the report header.
     Returns None when no asignación matches the filter.
 
-    The summary is based on the FIRST asignación that matches the filter
-    (sorted by fecha asc), and applies its turno's hora_inicio + duracion_horas
-    to compute the fecha/hora de fin (handles 24h shifts crossing midnight).
+    Match strategy (fallback):
+      1) Asignación inside the requested date range [start, end]
+      2) If none, asignación in a ±15-day window around the range
+      3) If none, the most recent asignación matching cliente_id / objetivo_id
     """
-    q = _scope(user, {"fecha": {"$gte": start, "$lte": end}})
+    base = _scope(user, {})
     if cliente_id:
-        q["cliente_id"] = cliente_id
+        base["cliente_id"] = cliente_id
     if objetivo_id:
-        q["objetivo_id"] = objetivo_id
+        base["objetivo_id"] = objetivo_id
 
-    asig = await db.asignaciones.find_one(q, {"_id": 0}, sort=[("fecha", 1)])
+    asig = None
+    # 1) Exact range
+    q1 = dict(base, **{"fecha": {"$gte": start, "$lte": end}})
+    asig = await db.asignaciones.find_one(q1, {"_id": 0}, sort=[("fecha", 1)])
+
+    # 2) Wider window (±15 days)
+    if not asig:
+        try:
+            s_dt = datetime(*[int(x) for x in start.split("-")])
+            e_dt = datetime(*[int(x) for x in end.split("-")])
+            s_w = (s_dt - timedelta(days=15)).date().isoformat()
+            e_w = (e_dt + timedelta(days=15)).date().isoformat()
+            q2 = dict(base, **{"fecha": {"$gte": s_w, "$lte": e_w}})
+            asig = await db.asignaciones.find_one(q2, {"_id": 0}, sort=[("fecha", -1)])
+        except Exception:
+            pass
+
+    # 3) Any asignación for this cliente/objetivo (most recent)
+    if not asig:
+        asig = await db.asignaciones.find_one(base, {"_id": 0}, sort=[("fecha", -1)])
+
     if not asig:
         return None
 
@@ -551,15 +590,14 @@ async def _resolve_jornada(
     try:
         if duracion is not None and fecha_ini and hora_ini:
             hh, mm = (hora_ini.split(":") + ["0"])[:2]
-            base = datetime(
+            base_dt = datetime(
                 *[int(x) for x in fecha_ini.split("-")],
                 hour=int(hh), minute=int(mm),
             )
-            end_dt = base + timedelta(hours=float(duracion))
+            end_dt = base_dt + timedelta(hours=float(duracion))
             fecha_fin = end_dt.date().isoformat()
             hora_fin = end_dt.strftime("%H:%M")
     except Exception:
-        # Keep the turno values if math fails for any reason
         pass
 
     return {
