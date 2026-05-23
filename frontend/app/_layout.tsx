@@ -7,16 +7,28 @@ import { ShieldCheck } from "lucide-react-native";
 import { AuthProvider, useAuth } from "@/src/context/AuthContext";
 import { ThemeProvider, useTheme } from "@/src/context/ThemeContext";
 import { colors, spacing, typography, media } from "@/src/theme";
+import { useTenantBranding } from "@/src/utils/useTenantBranding";
 
 /** Splash shown while AuthContext is hydrating. Avoids early router calls. */
 function BootSplash() {
+  const { empresa } = useAuth();
   return (
     <View style={styles.splash} testID="splash-screen">
       <Image source={{ uri: media.splashBg }} style={styles.bg} />
       <View style={styles.overlay} />
       <View style={styles.content}>
-        <ShieldCheck size={64} color={colors.tactical.telemetry} strokeWidth={1.5} />
-        <Text style={styles.title}>SENTINEL X</Text>
+        {empresa?.logo_url ? (
+          <Image
+            source={{ uri: empresa.logo_url }}
+            style={styles.tenantLogo}
+            resizeMode="contain"
+          />
+        ) : (
+          <ShieldCheck size={64} color={colors.tactical.telemetry} strokeWidth={1.5} />
+        )}
+        <Text style={styles.title}>
+          {empresa?.nombre ? empresa.nombre.toUpperCase() : "SENTINEL X"}
+        </Text>
         <Text style={styles.subtitle}>OPERACIONES DE SEGURIDAD</Text>
         <ActivityIndicator color={colors.tactical.telemetry} style={{ marginTop: spacing.xl }} />
       </View>
@@ -27,6 +39,7 @@ function BootSplash() {
 function RouterTree() {
   const { loading } = useAuth();
   const { isDark, colors: c } = useTheme();
+  useTenantBranding();
   if (loading) return <BootSplash />;
   return (
     <Stack
@@ -62,6 +75,7 @@ const styles = StyleSheet.create({
   bg: { ...StyleSheet.absoluteFillObject, opacity: 0.4 },
   overlay: { ...StyleSheet.absoluteFillObject, backgroundColor: "rgba(0,0,0,0.6)" },
   content: { alignItems: "center", justifyContent: "center" },
-  title: { ...typography.h1, color: colors.text.primary, marginTop: spacing.md, letterSpacing: 6 },
+  tenantLogo: { width: 100, height: 100, marginBottom: spacing.sm },
+  title: { ...typography.h1, color: colors.text.primary, marginTop: spacing.md, letterSpacing: 6, textAlign: "center" },
   subtitle: { ...typography.small, color: colors.text.secondary, letterSpacing: 4, marginTop: spacing.xs },
 });
