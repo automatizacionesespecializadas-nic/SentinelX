@@ -18,6 +18,7 @@ import { Siren, MapPin, RefreshCw, CheckCircle2, XCircle } from "lucide-react-na
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 import { formatDateTime, formatTime } from "@/src/utils/datetime";
+import { getMapCenter } from "@/src/utils/mapCenters";
 import { colors, spacing, radius, typography } from "@/src/theme";
 import { createThemedStyles } from "@/src/utils/themedStyles";
 
@@ -44,9 +45,10 @@ export function GpsMapPanel() {
     return () => clearInterval(id);
   }, [load, autoRefresh]);
 
+  const tenantCenter = getMapCenter(tz);
   const center = items.length > 0
-    ? { lat: items[0].lat, lng: items[0].lng }
-    : { lat: 8.9824, lng: -79.5199 }; // Panamá City default
+    ? { lat: items[0].lat, lng: items[0].lng, zoom: 13 }
+    : tenantCenter; // tenant timezone → country default
 
   return (
     <View style={styles.container} testID="gps-map-panel">
@@ -103,7 +105,7 @@ export function GpsMapPanel() {
   );
 }
 
-function LeafletMap({ center, markers }: { center: { lat: number; lng: number }; markers: any[] }) {
+function LeafletMap({ center, markers }: { center: { lat: number; lng: number; zoom?: number }; markers: any[] }) {
   if (!isWeb) return null;
   const points = markers.map((m) => ({
     lat: m.lat,
@@ -111,13 +113,14 @@ function LeafletMap({ center, markers }: { center: { lat: number; lng: number };
     name: (m.nombre || "Oficial").replace(/'/g, "\\'"),
     code: m.codigo_empleado || "",
   }));
+  const zoom = center.zoom ?? 8;
   const html = `<!DOCTYPE html><html><head>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 <style>html,body,#map{margin:0;padding:0;height:100%;background:#050505;}</style>
 </head><body><div id="map"></div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
-const m = L.map('map').setView([${center.lat}, ${center.lng}], 13);
+const m = L.map('map').setView([${center.lat}, ${center.lng}], ${zoom});
 L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',{attribution:'© OSM · CARTO',maxZoom:19}).addTo(m);
 const data = ${JSON.stringify(points)};
 const icon = L.divIcon({className:'',html:'<div style="width:14px;height:14px;border-radius:50%;background:#00E5FF;border:2px solid #050505;box-shadow:0 0 8px #00E5FF"></div>'});
