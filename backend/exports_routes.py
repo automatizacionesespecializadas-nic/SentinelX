@@ -386,6 +386,7 @@ def _build_pdf(
     rows_data: List[List[Any]],
     col_widths: List[float],
     filename: str,
+    jornada: Optional[Dict[str, Any]] = None,
 ) -> StreamingResponse:
     """Landscape PDF with three sections:
       1) Branding header (empresa logo + nombre) → Cliente logo + nombre + Objetivo
@@ -430,13 +431,26 @@ def _build_pdf(
 
     story.append(Spacer(1, 3 * mm))
 
-    # --- (2) Cliente / Objetivo ---
+    # --- (2) Cliente / Objetivo / Jornada ---
     cli_logo = _logo_image(cliente_logo, max_w=18 * mm, max_h=18 * mm)
     cliente_info_paras = [
         Paragraph(f"<b>Cliente:</b> {cliente_nombre}", sub),
         Paragraph(f"<b>Objetivo:</b> {objetivo_nombre or 'Todos los objetivos'}", sub),
-        Paragraph(f"<b>Período:</b> {start}  →  {end}", fecha_st),
     ]
+    if jornada:
+        dur = jornada.get("duracion_horas")
+        dur_txt = f"{dur:g}h" if isinstance(dur, (int, float)) else ""
+        cliente_info_paras.append(Paragraph(
+            f"<b>Jornada de servicio:</b> "
+            f"{jornada.get('fecha_inicio','')} {jornada.get('hora_inicio','')}  →  "
+            f"{jornada.get('fecha_fin','')} {jornada.get('hora_fin','')}  "
+            f"<font color=\"#888888\">(Turno: {jornada.get('turno_nombre','—')}{', ' + dur_txt if dur_txt else ''})</font>",
+            fecha_st,
+        ))
+    else:
+        cliente_info_paras.append(Paragraph(
+            f"<b>Período:</b> {start}  →  {end}", fecha_st,
+        ))
     if cli_logo is not None:
         cli_tbl = Table([[cli_logo, cliente_info_paras]], colWidths=[22 * mm, None])
         cli_tbl.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE")]))
@@ -587,10 +601,62 @@ async def _personal_assigned(
     return out
 
 
-async def _resolve_empresa_cliente(db, user, cliente_id: Optional[str]) -> tuple[str, str]:
-    """Legacy helper kept for backwards compatibility."""
-    en, _, cn, _, _ = await _resolve_branding(db, user, cliente_id, None)
-    return en, cn
+async def _resolve_jornada(
+    db, user, cliente_id: Optional[str], objetivo_id: Optional[str],
+    start: str, end: str,
+) -> Optional[Dict[str, Any]]:
+    """Compute the jornada (service window) summary for the report header.
+    Returns None when no asignación matches the filter.
+
+    The summary is based on the FIRST asignación that matches the filter
+    (sorted by fecha asc), and applies its turno's hora_inicio + duracion_horas
+    to compute the fecha/hora de fin (handles 24h shifts crossing midnight).
+    """
+    q = _scope(user, {"fecha": {"$gte": start, "$lte": end}})
+    if cliente_id:
+        q["cliente_id"] = cliente_id
+    if objetivo_id:
+        q["objetivo_id"] = objetivo_id
+
+    asig = await db.asignaciones.find_one(q, {"_id": 0}, sort=[("fecha", 1)])
+    if not asig:
+        return None
+
+    turno_id = asig.get("turno_id")
+    turno = None
+    if turno_id:
+        turno = await db.turnos.find_one({"id": turno_id}, {"_id": 0})
+
+    fecha_ini = asig.get("fecha")
+    hora_ini = (turno or {}).get("hora_inicio") or "00:00"
+    hora_fin = (turno or {}).get("hora_fin") or hora_ini
+    duracion = (turno or {}).get("duracion_horas")
+    turno_nombre = (turno or {}).get("nombre") or "—"
+
+    # Compute fecha_fin from fecha_ini + hora_ini + duracion_horas.
+    fecha_fin = fecha_ini
+    try:
+        if duracion is not None and fecha_ini and hora_ini:
+            hh, mm = (hora_ini.split(":") + ["0"])[:2]
+            base = datetime(
+                *[int(x) for x in fecha_ini.split("-")],
+                hour=int(hh), minute=int(mm),
+            )
+            end_dt = base + timedelta(hours=float(duracion))
+            fecha_fin = end_dt.date().isoformat()
+            hora_fin = end_dt.strftime("%H:%M")
+    except Exception:
+        # Keep the turno values if math fails for any reason
+        pass
+
+    return {
+        "fecha_inicio": fecha_ini,
+        "fecha_fin": fecha_fin,
+        "hora_inicio": hora_ini,
+        "hora_fin": hora_fin,
+        "turno_nombre": turno_nombre,
+        "duracion_horas": duracion,
+    }
 
 
 # ---------------- /export/bitacora.pdf ----------------
@@ -620,6 +686,7 @@ async def export_bitacora_pdf(
     oficiales = {d["id"]: d["nombre"] async for d in db.usuarios.find({"id": {"$in": off_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
     empresa_nombre, empresa_logo, cliente_nombre, cliente_logo, objetivo_nombre = await _resolve_branding(db, user, cliente_id, objetivo_id)
     personal_rows = await _personal_assigned(db, user, cliente_id, objetivo_id, start, end)
+    jornada = await _resolve_jornada(db, user, cliente_id, objetivo_id, start, end)
     tz_name = str(tz) if tz else "UTC"
     gen_ts = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M:%S")
     styles = getSampleStyleSheet()
@@ -641,6 +708,7 @@ async def export_bitacora_pdf(
         cliente_nombre=cliente_nombre, cliente_logo=cliente_logo,
         objetivo_nombre=objetivo_nombre,
         personal_rows=personal_rows,
+        jornada=jornada,
         start=start, end=end, tz_name=tz_name, gen_ts=gen_ts,
         headers=["Fecha y hora", "Objetivo", "Oficial", "Descripción"],
         rows_data=rows_data,
@@ -676,6 +744,7 @@ async def export_incidencias_pdf(
     oficiales = {d["id"]: d["nombre"] async for d in db.usuarios.find({"id": {"$in": off_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
     empresa_nombre, empresa_logo, cliente_nombre, cliente_logo, objetivo_nombre = await _resolve_branding(db, user, cliente_id, objetivo_id)
     personal_rows = await _personal_assigned(db, user, cliente_id, objetivo_id, start, end)
+    jornada = await _resolve_jornada(db, user, cliente_id, objetivo_id, start, end)
     tz_name = str(tz) if tz else "UTC"
     gen_ts = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M:%S")
     styles = getSampleStyleSheet()
@@ -698,6 +767,7 @@ async def export_incidencias_pdf(
         cliente_nombre=cliente_nombre, cliente_logo=cliente_logo,
         objetivo_nombre=objetivo_nombre,
         personal_rows=personal_rows,
+        jornada=jornada,
         start=start, end=end, tz_name=tz_name, gen_ts=gen_ts,
         headers=["Fecha y hora", "Objetivo", "Oficial", "Descripción", "Observaciones"],
         rows_data=rows_data,
@@ -733,6 +803,7 @@ async def export_rondines_pdf(
     oficiales = {d["id"]: d["nombre"] async for d in db.usuarios.find({"id": {"$in": off_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
     empresa_nombre, empresa_logo, cliente_nombre, cliente_logo, objetivo_nombre = await _resolve_branding(db, user, cliente_id, objetivo_id)
     personal_rows = await _personal_assigned(db, user, cliente_id, objetivo_id, start, end)
+    jornada = await _resolve_jornada(db, user, cliente_id, objetivo_id, start, end)
     tz_name = str(tz) if tz else "UTC"
     gen_ts = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M:%S")
     styles = getSampleStyleSheet()
@@ -758,6 +829,7 @@ async def export_rondines_pdf(
         cliente_nombre=cliente_nombre, cliente_logo=cliente_logo,
         objetivo_nombre=objetivo_nombre,
         personal_rows=personal_rows,
+        jornada=jornada,
         start=start, end=end, tz_name=tz_name, gen_ts=gen_ts,
         headers=["Fecha y hora", "Objetivo", "Oficial", "QR contenido", "GPS"],
         rows_data=rows_data,
