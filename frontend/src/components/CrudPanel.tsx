@@ -922,6 +922,12 @@ function DateTimePickerField({
   const asDate = (): Date => {
     if (!value) return new Date();
     try {
+      // Pure date YYYY-MM-DD must be created in LOCAL time to avoid the
+      // UTC midnight → previous-day shift in negative timezones.
+      if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
+        const [y, m, dd] = value.split("-").map(Number);
+        return new Date(y, m - 1, dd);
+      }
       const d = new Date(value);
       return isNaN(d.getTime()) ? new Date() : d;
     } catch { return new Date(); }
@@ -991,6 +997,13 @@ function DateTimePickerField({
 
 function toLocalInputValue(iso: string, dateOnly: boolean): string {
   try {
+    // If value is already a pure date (YYYY-MM-DD) or starts with a date,
+    // honour it as-is to avoid the UTC→local off-by-one bug (a "2026-05-23"
+    // gets parsed as UTC midnight, then shifted backwards in negative TZ).
+    if (dateOnly && typeof iso === "string") {
+      const m = iso.match(/^(\d{4}-\d{2}-\d{2})/);
+      if (m) return m[1];
+    }
     const d = new Date(iso);
     if (isNaN(d.getTime())) return "";
     const pad = (n: number) => String(n).padStart(2, "0");
