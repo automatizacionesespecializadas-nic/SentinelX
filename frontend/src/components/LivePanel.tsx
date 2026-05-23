@@ -51,25 +51,39 @@ type DatePreset = "hoy" | "ayer" | "semana" | "mes" | "custom";
 
 const REFRESH_MS = 5 * 60_000; // 5 minutes
 
-function dateOnly(d: Date): string {
-  return d.toISOString().slice(0, 10);
+/**
+ * Return YYYY-MM-DD for a Date in a specific IANA timezone.
+ * Critical: must use the tenant timezone, NOT the browser/UTC date.
+ * Bug repro: at 18:00 Nicaragua = 00:00 UTC next day, `d.toISOString().slice(0,10)`
+ * would return tomorrow, hiding today's records prematurely.
+ */
+function dateOnlyInTz(d: Date, tz: string): string {
+  // en-CA produces "YYYY-MM-DD" natively.
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(d);
 }
-function presetRange(p: DatePreset): { desde: string; hasta: string; label: string } {
+
+function presetRange(p: DatePreset, tz: string): { desde: string; hasta: string; label: string } {
   const today = new Date();
-  const hoy = dateOnly(today);
+  const hoy = dateOnlyInTz(today, tz);
   if (p === "hoy") return { desde: hoy, hasta: hoy, label: "Hoy" };
   if (p === "ayer") {
-    const y = new Date(today); y.setDate(y.getDate() - 1);
-    const d = dateOnly(y);
+    // Subtract 24h, then format in tenant tz. Good enough for non-DST jumps.
+    const y = new Date(today.getTime() - 24 * 60 * 60 * 1000);
+    const d = dateOnlyInTz(y, tz);
     return { desde: d, hasta: d, label: "Ayer" };
   }
   if (p === "semana") {
-    const s = new Date(today); s.setDate(s.getDate() - 6);
-    return { desde: dateOnly(s), hasta: hoy, label: "Últimos 7 días" };
+    const s = new Date(today.getTime() - 6 * 24 * 60 * 60 * 1000);
+    return { desde: dateOnlyInTz(s, tz), hasta: hoy, label: "Últimos 7 días" };
   }
   // mes
-  const s = new Date(today); s.setDate(s.getDate() - 29);
-  return { desde: dateOnly(s), hasta: hoy, label: "Últimos 30 días" };
+  const s = new Date(today.getTime() - 29 * 24 * 60 * 60 * 1000);
+  return { desde: dateOnlyInTz(s, tz), hasta: hoy, label: "Últimos 30 días" };
 }
 
 export function LivePanel() {
@@ -94,9 +108,12 @@ export function LivePanel() {
     if (preset === "custom") {
       return { desde: customDesde, hasta: customHasta };
     }
-    const r = presetRange(preset);
+    // CRITICAL: use tenant tz (e.g. America/Managua), not browser/UTC date.
+    // Without this, at 18:00 Nicaragua = 00:00 UTC next day, "Hoy" would query
+    // tomorrow's date and hide today's records prematurely.
+    const r = presetRange(preset, tz || "America/Panama");
     return { desde: r.desde, hasta: r.hasta };
-  }, [preset, customDesde, customHasta]);
+  }, [preset, customDesde, customHasta, tz]);
 
   // Load reference data once
   useEffect(() => {
