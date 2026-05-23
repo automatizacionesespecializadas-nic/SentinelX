@@ -37,6 +37,7 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "ruc", label: "RUC", type: "text" },
       { key: "contacto", label: "Contacto", type: "text" },
       { key: "telefono", label: "Teléfono", type: "text" },
+      { key: "correo", label: "Correo", type: "text" },
       { key: "vendedor_id", label: "Vendedor", type: "ref", refResource: "vendedores", refLabelKey: "nombre" },
       { key: "habilitado", label: "Habilitado", type: "boolean" },
       { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
@@ -51,6 +52,7 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "cliente_id", label: "Cliente", type: "ref", refResource: "clientes", refLabelKey: "nombre", required: true },
       { key: "contacto", label: "Contacto", type: "text" },
       { key: "telefono", label: "Teléfono", type: "text" },
+      { key: "correo", label: "Correo", type: "text" },
       {
         key: "tipo",
         label: "Tipo",
@@ -79,6 +81,7 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "codigo_empleado", label: "Código", type: "text", required: true },
       { key: "cedula", label: "Cédula (PIN = últimos 5 dígitos)", type: "text", required: true },
       { key: "telefono", label: "Teléfono", type: "text" },
+      { key: "email", label: "Correo", type: "text" },
       { key: "cargo_id", label: "Cargo", type: "ref", refResource: "cargos", refLabelKey: "nombre" },
       {
         key: "role",

@@ -139,6 +139,7 @@ class Cliente(BaseModel):
     ruc: Optional[str] = None
     contacto: Optional[str] = None
     telefono: Optional[str] = None
+    correo: Optional[str] = None
     vendedor_id: Optional[str] = None
     logo_url: Optional[str] = None
     habilitado: bool = True
@@ -153,6 +154,7 @@ class Objetivo(BaseModel):
     nombre: str
     contacto: Optional[str] = None
     telefono: Optional[str] = None
+    correo: Optional[str] = None
     tipo: str = "industrial"  # avicola | industrial | residencial
     requiere_produccion: bool = False
     requiere_mortandad: bool = False
