@@ -501,6 +501,37 @@ function FormField({
         <DateTimePickerField value={value} onChange={onChange} mode="date" placeholder={field.placeholder} />
       ) : field.type === "timezone" ? (
         <TimezoneSelectField value={value} onChange={onChange} />
+      ) : field.type === "time" ? (
+        // Web: native HTML time picker with seconds support (step=1).
+        // Native fallback: plain text input HH:MM:SS.
+        Platform.OS === "web" ? (
+          React.createElement("input", {
+            type: "time",
+            step: 1, // enable seconds
+            value: value || "",
+            onChange: (e: any) => onChange(e.target.value),
+            style: {
+              background: colors.bg.obsidian,
+              color: colors.text.primary,
+              border: `1px solid ${colors.surface.border}`,
+              borderRadius: 6,
+              padding: "10px 12px",
+              fontSize: 14,
+              fontFamily: "inherit",
+              outline: "none",
+              colorScheme: "dark",
+              width: "100%",
+            },
+          })
+        ) : (
+          <TextInput
+            style={styles.input}
+            value={value == null ? "" : String(value)}
+            onChangeText={onChange}
+            placeholder="HH:MM:SS"
+            placeholderTextColor={colors.text.muted}
+          />
+        )
       ) : (
         <TextInput
           style={styles.input}

@@ -129,8 +129,8 @@ export const RESOURCES: Record<string, ResourceDef> = {
     label: "Turnos",
     fields: [
       { key: "nombre", label: "Nombre del turno", type: "text", required: true },
-      { key: "hora_inicio", label: "Hora inicio (HH:MM)", type: "text", required: true },
-      { key: "hora_fin", label: "Hora fin (HH:MM)", type: "text", required: true },
+      { key: "hora_inicio", label: "Hora inicio", type: "time", required: true },
+      { key: "hora_fin", label: "Hora fin", type: "time", required: true },
       { key: "duracion_horas", label: "Duración (horas)", type: "number" },
       { key: "descripcion", label: "Descripción", type: "text" },
       { key: "habilitado", label: "Habilitado", type: "boolean" },

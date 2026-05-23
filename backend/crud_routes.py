@@ -395,18 +395,22 @@ async def toggle_puesto(
 
 # ---------------- TURNOS (catálogo de horarios reutilizables) ----------------
 def _compute_turno_duration(hora_inicio: str, hora_fin: str) -> tuple[float, bool]:
-    """Return (duracion_horas, cruza_medianoche). Handles overnight shifts."""
+    """Return (duracion_horas, cruza_medianoche). Accepts HH:MM or HH:MM:SS."""
+    def _to_seconds(t: str) -> int:
+        parts = t.split(":")
+        h = int(parts[0]) if len(parts) >= 1 and parts[0] else 0
+        m = int(parts[1]) if len(parts) >= 2 and parts[1] else 0
+        s = int(parts[2]) if len(parts) >= 3 and parts[2] else 0
+        return h * 3600 + m * 60 + s
     try:
-        hi_h, hi_m = [int(x) for x in hora_inicio.split(":")[:2]]
-        hf_h, hf_m = [int(x) for x in hora_fin.split(":")[:2]]
+        start = _to_seconds(hora_inicio)
+        end = _to_seconds(hora_fin)
     except Exception:
         return 0.0, False
-    start = hi_h * 60 + hi_m
-    end = hf_h * 60 + hf_m
     cruza = end <= start
     if cruza:
-        end += 24 * 60  # add a full day
-    return round((end - start) / 60.0, 2), cruza
+        end += 24 * 3600
+    return round((end - start) / 3600.0, 2), cruza
 
 
 @crud_router.get("/turnos")
