@@ -413,6 +413,10 @@ function AdminPanel({ stats }: { stats: Record<string, number> }) {
         <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.safe} testID="stat-asignaciones" />
         <StatCard icon={ClipboardList} label="Bitácora hoy" value={v("bitacora_hoy")} color={colors.text.secondary} testID="stat-bitacora" />
         <StatCard icon={ClipboardList} label="Rondines hoy" value={v("rondines_hoy")} color={colors.tactical.warning} testID="stat-rondines" />
+        <StatCard icon={Crosshair} label="Armas asignadas" value={v("armas_asignadas")} color={colors.tactical.warning} testID="stat-armas" />
+        <StatCard icon={Truck} label="Traslados activos" value={v("traslados_activos")} color={colors.tactical.telemetry} testID="stat-traslados" />
+        <StatCard icon={Activity} label="GPS activos" value={v("gps_activos")} color={colors.tactical.telemetry} testID="stat-gps" />
+        <StatCard icon={Siren} label="Alertas activas" value={v("alertas_activas")} color={colors.tactical.panic} testID="stat-alertas" />
       </View>
     </>
   );
