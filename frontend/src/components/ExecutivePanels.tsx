@@ -365,7 +365,7 @@ export function AuditPanel() {
     return items.filter(it => {
       if (actionFilter && it.action !== actionFilter) return false;
       if (!term) return true;
-      const hay = `${it.user_nombre} ${it.action} ${it.resource} ${it.resource_id || ""}`.toLowerCase();
+      const hay = `${it.user_nombre} ${it.action} ${it.resource} ${it.resource_id || ""} ${describeChangedFields(it)}`.toLowerCase();
       return hay.includes(term);
     });
   }, [items, search, actionFilter]);
@@ -409,7 +409,7 @@ export function AuditPanel() {
           </TouchableOpacity>
           {actions.map(a => (
             <TouchableOpacity key={a} onPress={() => setActionFilter(a)} style={[styles.chip, actionFilter === a && styles.chipActive]}>
-              <Text style={[styles.chipTxt, actionFilter === a && styles.chipTxtActive]}>{a}</Text>
+              <Text style={[styles.chipTxt, actionFilter === a && styles.chipTxtActive]}>{ACTION_ES[a] || a}</Text>
             </TouchableOpacity>
           ))}
         </ScrollView>
@@ -420,10 +420,11 @@ export function AuditPanel() {
       ) : (
         <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingHorizontal: spacing.lg, paddingBottom: spacing.xl }}>
           <View style={styles.tableHeader}>
-            <Text style={[styles.th, { flex: 1.4 }]}>Fecha/hora</Text>
-            <Text style={[styles.th, { flex: 1.2 }]}>Usuario</Text>
+            <Text style={[styles.th, { flex: 1.3 }]}>Fecha y hora</Text>
+            <Text style={[styles.th, { flex: 1.1 }]}>Usuario</Text>
             <Text style={[styles.th, { flex: 0.8 }]}>Acción</Text>
-            <Text style={[styles.th, { flex: 1 }]}>Recurso</Text>
+            <Text style={[styles.th, { flex: 1.0 }]}>Recurso</Text>
+            <Text style={[styles.th, { flex: 1.3 }]}>Campos afectados</Text>
             <Text style={[styles.th, { flex: 0.6 }]}>IP</Text>
           </View>
           {filtered.length === 0 ? (
@@ -431,27 +432,187 @@ export function AuditPanel() {
               Sin eventos en el período
             </Text>
           ) : (
-            filtered.map((it, i) => (
-              <View key={i} style={styles.tableRow}>
-                <Text style={[styles.td, { flex: 1.4, color: colors.text.secondary }]} numberOfLines={1}>
-                  {formatDateTime(it.ts, tz)}
-                </Text>
-                <Text style={[styles.td, { flex: 1.2 }]} numberOfLines={1}>
-                  {it.user_nombre}
-                  <Text style={{ color: colors.text.muted, fontSize: 11 }}>  · {it.role || "—"}</Text>
-                </Text>
-                <View style={[{ flex: 0.8 }, styles.actionPill, actionColor(it.action)]}>
-                  <Text style={styles.actionPillTxt}>{it.action}</Text>
+            filtered.map((it, i) => {
+              const fields = describeChangedFields(it);
+              return (
+                <View key={i} style={styles.tableRow}>
+                  <Text style={[styles.td, { flex: 1.3, color: colors.text.secondary }]} numberOfLines={1}>
+                    {formatDateTime(it.ts, tz)}
+                  </Text>
+                  <Text style={[styles.td, { flex: 1.1 }]} numberOfLines={1}>
+                    {it.user_nombre}
+                    <Text style={{ color: colors.text.muted, fontSize: 11 }}>  · {translateRole(it.role)}</Text>
+                  </Text>
+                  <View style={[{ flex: 0.8 }, styles.actionPill, actionColor(it.action)]}>
+                    <Text style={styles.actionPillTxt}>{translateAction(it.action)}</Text>
+                  </View>
+                  <Text style={[styles.td, { flex: 1.0 }]} numberOfLines={1}>{translateResource(it.resource)}</Text>
+                  <Text style={[styles.td, { flex: 1.3, color: fields === "—" ? colors.text.muted : colors.text.primary }]} numberOfLines={1}>
+                    {fields}
+                  </Text>
+                  <Text style={[styles.td, { flex: 0.6, color: colors.text.muted }]} numberOfLines={1}>{it.ip || "—"}</Text>
                 </View>
-                <Text style={[styles.td, { flex: 1 }]} numberOfLines={1}>{it.resource}</Text>
-                <Text style={[styles.td, { flex: 0.6, color: colors.text.muted }]} numberOfLines={1}>{it.ip || "—"}</Text>
-              </View>
-            ))
+              );
+            })
           )}
         </ScrollView>
       )}
     </View>
   );
+}
+
+// ---- helpers ----
+const ACTION_ES: Record<string, string> = {
+  login: "Inicio sesión",
+  logout: "Cerrar sesión",
+  create: "Crear",
+  update: "Actualizar",
+  delete: "Eliminar",
+  toggle: "Habilitar/Deshabilitar",
+  export: "Exportar",
+  import: "Importar",
+};
+function translateAction(a: string): string {
+  return ACTION_ES[a] || a;
+}
+
+const RESOURCE_ES: Record<string, string> = {
+  clientes: "Clientes",
+  oficiales: "Oficiales",
+  objetivos: "Objetivos",
+  empresas: "Empresas",
+  empleados: "Empleados",
+  vendedores: "Vendedores",
+  tipos_objetivo: "Tipos de objetivo",
+  tipos_traslado: "Tipos de traslado",
+  productos: "Productos",
+  armas: "Armas",
+  asignaciones: "Asignaciones",
+  turnos: "Turnos",
+  puestos: "Puestos",
+  bitacora: "Bitácora",
+  rondines: "Rondines",
+  incidencias: "Incidencias",
+  panico: "Pánico",
+  traslados: "Traslados",
+  usuarios: "Usuarios",
+  produccion: "Producción",
+  mortandad: "Mortandad",
+  auth: "Sesión",
+};
+function translateResource(r: string): string {
+  if (!r) return "—";
+  return RESOURCE_ES[r] || r;
+}
+
+const ROLE_ES: Record<string, string> = {
+  super_admin: "Super Admin",
+  admin_empresa: "Admin Empresa",
+  supervisor: "Supervisor",
+  agente_seguridad: "Oficial",
+};
+function translateRole(r?: string | null): string {
+  if (!r) return "—";
+  return ROLE_ES[r] || r;
+}
+
+const FIELD_ES: Record<string, string> = {
+  nombre: "Nombre",
+  habilitado: "Habilitado",
+  email: "Correo",
+  telefono: "Teléfono",
+  direccion: "Dirección",
+  cedula: "Cédula",
+  cargo: "Cargo",
+  comision: "Comisión",
+  precio: "Precio",
+  costo: "Costo",
+  stock: "Stock",
+  hora_inicio: "Hora inicio",
+  hora_fin: "Hora fin",
+  duracion_horas: "Duración (h)",
+  cruza_medianoche: "Cruza medianoche",
+  descripcion: "Descripción",
+  fecha: "Fecha",
+  estado: "Estado",
+  cliente_id: "Cliente",
+  objetivo_id: "Objetivo",
+  oficial_id: "Oficial",
+  relevo_id: "Relevo",
+  turno_id: "Turno",
+  puesto_id: "Puesto",
+  arma_id: "Arma",
+  vendedor_id: "Vendedor",
+  empresa_id: "Empresa",
+  tipo: "Tipo",
+  color_primario: "Color",
+  logo_url: "Logo",
+  timezone: "Zona horaria",
+  hora_inicio_turno: "Hora inicio turno",
+  hora_fin_turno: "Hora fin turno",
+  requiere_rondin_qr: "Rondín QR requerido",
+  requiere_produccion: "Producción requerida",
+  requiere_mortandad: "Mortandad requerida",
+  ruc: "RUC",
+  contacto: "Contacto",
+  ubicacion: "Ubicación",
+  lat: "Latitud",
+  lng: "Longitud",
+  observaciones: "Observaciones",
+  marca: "Marca",
+  modelo: "Modelo",
+  serie: "Serie",
+  calibre: "Calibre",
+  permiso: "Permiso",
+  precio_unitario: "Precio unitario",
+  unidad: "Unidad",
+  dominio_empresa: "Dominio",
+  rol: "Rol",
+  codigo_empleado: "Código empleado",
+  pin_hash: "PIN",
+  fecha_nacimiento: "Fecha nacimiento",
+  fecha_ingreso: "Fecha ingreso",
+};
+// Auto-managed timestamps that should be hidden from the diff
+const HIDDEN_FIELDS = new Set(["updated_at", "created_at", "deleted_at"]);
+function prettyField(k: string): string {
+  return FIELD_ES[k] || k.replace(/_/g, " ");
+}
+
+function describeChangedFields(it: any): string {
+  if (!it) return "—";
+  const action = it.action;
+  if (action === "create") {
+    const after = it.after || {};
+    const keys = Object.keys(after).filter(k => !HIDDEN_FIELDS.has(k));
+    if (keys.length === 0) return "—";
+    return keys.map(prettyField).join(", ");
+  }
+  if (action === "delete") return "—";
+  if (action === "toggle") {
+    const after = it.after || {};
+    if ("habilitado" in after) {
+      return `Habilitado → ${after.habilitado ? "Sí" : "No"}`;
+    }
+    const keys = Object.keys(after).filter(k => !HIDDEN_FIELDS.has(k));
+    return keys.map(prettyField).join(", ") || "—";
+  }
+  if (action === "update") {
+    const before = it.before || {};
+    const after = it.after || {};
+    const keys = Array.from(new Set([...Object.keys(before), ...Object.keys(after)]))
+      .filter(k => !HIDDEN_FIELDS.has(k));
+    const changed = keys.filter(k => JSON.stringify(before[k]) !== JSON.stringify(after[k]));
+    if (changed.length === 0) return "—";
+    return changed.map(prettyField).join(", ");
+  }
+  if (action === "login") {
+    const ch = (it.extra || {}).channel;
+    if (ch === "field") return "Móvil (PIN)";
+    if (ch === "web") return "Web";
+    return "—";
+  }
+  return "—";
 }
 
 function actionColor(action: string) {
