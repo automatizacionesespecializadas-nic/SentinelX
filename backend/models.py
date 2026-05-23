@@ -132,6 +132,21 @@ class TipoIncidencia(BaseModel):
     deleted_at: Optional[datetime] = None
 
 
+class Capacitacion(BaseModel):
+    """Training/certification records for personnel."""
+    id: str = Field(default_factory=_uuid)
+    empresa_id: str
+    empleado_id: Optional[str] = None  # FK to usuarios (oficial/supervisor)
+    nombre_curso: str
+    fecha_capacitacion: Optional[str] = None  # ISO date (YYYY-MM-DD)
+    fecha_vencimiento: Optional[str] = None   # ISO date (YYYY-MM-DD)
+    observaciones: Optional[str] = None
+    habilitado: bool = True
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: Optional[datetime] = None
+    deleted_at: Optional[datetime] = None
+
+
 class Cliente(BaseModel):
     id: str = Field(default_factory=_uuid)
     empresa_id: str

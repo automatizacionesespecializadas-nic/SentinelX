@@ -14,6 +14,7 @@ from models import (
     Cargo,
     Vendedor,
     TipoIncidencia,
+    Capacitacion,
     Cliente,
     Objetivo,
     Puesto,
@@ -196,6 +197,7 @@ def _make_routes(resource: str, model_cls, col: str, body_required: list):
 _make_routes("cargos", Cargo, "cargos", ["nombre"])
 _make_routes("vendedores", Vendedor, "vendedores", ["nombre"])
 _make_routes("tipos-incidencia", TipoIncidencia, "tipos_incidencia", ["nombre"])
+_make_routes("capacitaciones", Capacitacion, "capacitaciones", ["nombre_curso"])
 _make_routes("clientes", Cliente, "clientes", ["nombre"])
 _make_routes("objetivos", Objetivo, "objetivos", ["nombre", "cliente_id"])
 

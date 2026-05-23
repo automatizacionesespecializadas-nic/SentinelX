@@ -51,6 +51,7 @@ import {
   Moon,
   Monitor,
   Database,
+  GraduationCap,
 } from "lucide-react-native";
 import { useAuth } from "@/src/context/AuthContext";
 import { useTheme } from "@/src/context/ThemeContext";
@@ -153,6 +154,7 @@ const ADMIN_TABS: TabDef[] = [
   { key: "turnos", label: "Turnos", icon: Calendar, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
   { key: "puestos", label: "Puestos", icon: MapPin, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
   { key: "tipos-incidencia", label: "Tipos Incidencia", icon: Tag, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
+  { key: "capacitaciones", label: "Capacitaciones", icon: GraduationCap, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
   // Activos (custodia / inventory)
   { key: "armas", label: "Armas", icon: Crosshair, group: "activos", roles: ["super_admin", "admin_empresa"] },
   { key: "nylon", label: "Nylon", icon: Package, group: "activos", roles: ["super_admin", "admin_empresa"] },
@@ -373,7 +375,22 @@ function SuperAdminPanel({ stats }: { stats: Record<string, number> }) {
         <StatCard icon={Activity} label="GPS activos" value={v("gps_activos")} color={colors.tactical.warning} testID="stat-gps" />
         <StatCard icon={AlertTriangle} label="Alertas activas" value={v("alertas_activas")} color={colors.tactical.panic} testID="stat-alertas" />
       </View>
-      <ComingSoon title="Próximamente (Fase 6)" items={["Auditoría global cross-tenant", "Facturación SaaS", "Gestión de planes y suscripciones"]} />
+
+      <SectionTitle title="Operación consolidada" subtitle="Indicadores agregados de todos los tenants" />
+      <View style={styles.grid}>
+        <StatCard icon={UserCircle2} label="Empleados" value={v("empleados")} color={colors.tactical.safe} testID="stat-empleados" />
+        <StatCard icon={Users} label="Oficiales activos" value={v("oficiales_activos")} color={colors.tactical.telemetry} testID="stat-oficiales" />
+        <StatCard icon={Building2} label="Clientes" value={v("clientes")} color={colors.tactical.telemetry} testID="stat-clientes" />
+        <StatCard icon={MapPin} label="Objetivos" value={v("objetivos")} color={colors.tactical.safe} testID="stat-objetivos" />
+        <StatCard icon={MapPin} label="Puestos" value={v("puestos")} color={colors.tactical.warning} testID="stat-puestos" />
+        <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.safe} testID="stat-asignaciones" />
+        <StatCard icon={Crosshair} label="Armas asignadas" value={v("armas_asignadas")} color={colors.tactical.warning} testID="stat-armas" />
+        <StatCard icon={Truck} label="Traslados activos" value={v("traslados_activos")} color={colors.tactical.telemetry} testID="stat-traslados" />
+        <StatCard icon={ClipboardList} label="Bitácora hoy" value={v("bitacora_hoy")} color={colors.text.secondary} testID="stat-bitacora" />
+        <StatCard icon={ClipboardList} label="Rondines hoy" value={v("rondines_hoy")} color={colors.tactical.warning} testID="stat-rondines" />
+        <StatCard icon={AlertTriangle} label="Incidencias total" value={v("incidencias_total")} color={colors.tactical.panic} testID="stat-incidencias" />
+        <StatCard icon={GraduationCap} label="Capacitaciones" value={v("capacitaciones")} color={colors.tactical.telemetry} testID="stat-capacitaciones" />
+      </View>
     </>
   );
 }
@@ -384,16 +401,14 @@ function AdminPanel({ stats }: { stats: Record<string, number> }) {
     <>
       <SectionTitle title="Panel Administrativo" subtitle="Operaciones de su empresa" />
       <View style={styles.grid}>
+        <StatCard icon={UserCircle2} label="Empleados" value={v("empleados")} color={colors.tactical.safe} testID="stat-empleados" />
+        <StatCard icon={AlertTriangle} label="Incidencias total" value={v("incidencias_total")} color={colors.tactical.panic} testID="stat-incidencias" />
+        <StatCard icon={MapPin} label="Puestos" value={v("puestos")} color={colors.tactical.telemetry} testID="stat-puestos" />
+        <StatCard icon={GraduationCap} label="Capacitaciones" value={v("capacitaciones")} color={colors.tactical.warning} testID="stat-capacitaciones" />
         <StatCard icon={Users} label="Oficiales activos" value={v("oficiales_activos")} color={colors.tactical.safe} testID="stat-oficiales" />
-        <StatCard icon={MapPin} label="GPS conectados" value={v("gps_activos")} color={colors.tactical.telemetry} testID="stat-gps" />
-        <StatCard icon={ClipboardList} label="Rondines hoy" value={v("rondines_hoy")} color={colors.tactical.warning} testID="stat-rondines" />
-        <StatCard icon={AlertTriangle} label="Alertas activas" value={v("alertas_activas")} color={colors.tactical.panic} testID="stat-incidencias" />
-        <StatCard icon={Building2} label="Clientes" value={v("clientes")} color={colors.tactical.telemetry} testID="stat-clientes" />
-        <StatCard icon={MapPin} label="Objetivos" value={v("objetivos")} color={colors.tactical.safe} testID="stat-objetivos" />
-        <StatCard icon={Crosshair} label="Armas asignadas" value={v("armas_asignadas")} color={colors.tactical.warning} testID="stat-armas" />
-        <StatCard icon={Truck} label="Traslados activos" value={v("traslados_activos")} color={colors.tactical.telemetry} testID="stat-traslados" />
-        <StatCard icon={ClipboardList} label="Bitácora hoy" value={v("bitacora_hoy")} color={colors.text.secondary} testID="stat-bitacora" />
         <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.safe} testID="stat-asignaciones" />
+        <StatCard icon={ClipboardList} label="Bitácora hoy" value={v("bitacora_hoy")} color={colors.text.secondary} testID="stat-bitacora" />
+        <StatCard icon={ClipboardList} label="Rondines hoy" value={v("rondines_hoy")} color={colors.tactical.warning} testID="stat-rondines" />
       </View>
     </>
   );

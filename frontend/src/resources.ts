@@ -127,6 +127,20 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "habilitado", label: "Habilitado", type: "boolean" },
     ],
   },
+  capacitaciones: {
+    name: "capacitaciones",
+    label: "Capacitaciones",
+    fields: [
+      { key: "nombre_curso", label: "Nombre del curso", type: "text", required: true, placeholder: "Manejo defensivo" },
+      { key: "empleado_id", label: "Empleado", type: "ref", refResource: "empleados", refLabelKey: "nombre" },
+      { key: "fecha_capacitacion", label: "Fecha de capacitación", type: "date" },
+      { key: "fecha_vencimiento", label: "Fecha de vencimiento", type: "date" },
+      { key: "observaciones", label: "Observaciones", type: "text" },
+      { key: "habilitado", label: "Habilitado", type: "boolean" },
+      { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
+      { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
+    ],
+  },
   turnos: {
     name: "turnos",
     label: "Turnos",
