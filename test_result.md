@@ -314,15 +314,88 @@ frontend:
           7. PUT role: agente_seguridad → supervisor updates correctly (then reverted) ✅
           Email is normalized to lowercase as expected. Bug fix confirmed working.
 
+  - task: "Rondines — Sesión + Puntos de Control feature"
+    implemented: true
+    working: false
+    file: "/app/backend/rondines_routes.py"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: true
+    status_history:
+      - working: false
+        agent: "testing"
+        comment: |
+          Tested all scenarios from review_request against the new feature in
+          /app/backend/rondines_routes.py via /app/backend_test.py (41 assertions).
+
+          ✅ PASSING (34/41) — full feature shape is correct:
+            1. PuntoControl CRUD (admin agsprotect): list, POST missing fields → 400,
+               POST invalid cliente_id → 400 "Cliente inválido", POST valid (empresa_id
+               auto-set), PUT updates nombre+descripcion, GET qr-payload returns the
+               exact string "SX:PC:<empresa>:<id>", PATCH toggle flips habilitado,
+               DELETE soft-deletes and the punto disappears from list.
+            2. RBAC: agente_seguridad GET allowed (200), POST/PUT/DELETE all return 403.
+            3. Multi-tenant isolation: super_admin sees agsprotect's punto + qr-payload OK.
+            4. Sesión flow happy path:
+                - GET /rondines/sesion/activa → null when no open session
+                - POST iniciar (without asignación) → 400 "No tiene una asignación
+                  activa para hoy" (verified with guard 352)
+                - Seeded asignación for guard 269; POST iniciar → 200, estado=en_curso,
+                  fecha_operativa correctly populated
+                - POST iniciar twice → 409 "Ya tiene un rondín en curso"
+                - POST sesion/{id}/punto with valid SX:PC QR → 200, punto resolved
+                  (punto_id + nombre_punto populated)
+                - POST punto with QR of OTHER empresa → 400 "Este QR pertenece a
+                  otra empresa"
+                - POST punto with SX:PC:<myempresa>:fake-id → 404 "Punto de control
+                  no registrado"
+                - POST punto with free text → 200, punto_id=null, nombre_punto=null
+                - POST foto with foto_base64 → 200; without foto_base64 → 400
+            5. List /rondines/sesiones light projection: confirmed fotos.foto_base64
+               is excluded from the list payload (light projection works).
+            6. Admin GET /rondines/sesiones returns guard's session (tenant-wide).
+
+          ❌ CRITICAL BUG (1 root cause causing 5 cascading failures):
+            **finalizar_sesion() raises 500 Internal Server Error** —
+            /app/backend/rondines_routes.py:392:
+              `TypeError: can't subtract offset-naive and offset-aware datetimes`
+
+            ROOT CAUSE: `_now()` returns a tz-aware datetime (`datetime.now(timezone.utc)`),
+            but Motor/MongoDB returns `fecha_inicio` from the DB as a tz-NAIVE datetime
+            (Motor strips tzinfo on read by default). Line 392 subtracts them:
+              `duracion_min = round((fecha_fin - fecha_inicio).total_seconds() / 60.0, 2)`
+            → TypeError 500.
+
+            The `if isinstance(fecha_inicio, str)` branch at line 387 is dead code because
+            Motor returns a `datetime`, not a string, so the normalization path never runs.
+
+            Cascading failures (all stem from the 500):
+              - "POST finalizar → 200 with duracion_min"   → 500 instead of 200
+              - "POST punto on closed session → 404"      → 200 (session never closed)
+              - "POST foto on closed session → 404"       → 200 (session never closed)
+              - "POST finalizar on closed session → 404"  → 500 again
+              - "GET sesion/activa after finalizar → null" → returns the session (estado=en_curso)
+
+            SUGGESTED FIX (3 lines, in finalizar_sesion before line 392):
+              ```python
+              if isinstance(fecha_inicio, datetime) and fecha_inicio.tzinfo is None:
+                  fecha_inicio = fecha_inicio.replace(tzinfo=timezone.utc)
+              ```
+
+          Note: test cleaned up the dangling en_curso session via direct Mongo update
+          so subsequent runs start clean.
+
+          Test file: /app/backend_test.py (run: `python /app/backend_test.py`).
+
 metadata:
   created_by: "main_agent"
-  version: "6.2"
-  test_sequence: 8
+  version: "6.3"
+  test_sequence: 9
   run_ui: false
 
 test_plan:
   current_focus:
-    - "Empleados — Update email field bug fix"
+    - "Rondines — Sesión + Puntos de Control feature"
   stuck_tasks: []
   test_all: false
   test_priority: "high_first"
@@ -367,3 +440,30 @@ agent_communication:
         • PUT role: agente_seguridad → supervisor updates correctly
       Email is correctly normalized to lowercase. Test file at /app/backend_test.py.
       No regression issues observed. Ready to close.
+  - agent: "testing"
+    message: |
+      Rondines Sesión + Puntos de Control — FOCUSED TEST done (41 assertions in /app/backend_test.py).
+      34/41 PASS. All PuntoControl CRUD + RBAC + multi-tenant + QR payload work perfectly.
+      Sesión flow: iniciar, punto (valid SX:PC, foreign empresa→400, fake punto→404, free text→200),
+      foto (with/without base64), iniciar twice→409, sin asignación→400 — ALL pass.
+
+      ❌ 1 CRITICAL BUG (causes 5 cascading failures):
+      `POST /rondines/sesion/{id}/finalizar` returns **500 Internal Server Error**.
+      File: /app/backend/rondines_routes.py line 392
+      Error: `TypeError: can't subtract offset-naive and offset-aware datetimes`
+      Cause: `_now()` is tz-aware UTC, but Motor returns `fecha_inicio` from MongoDB as
+      tz-NAIVE. The `isinstance(fecha_inicio, str)` branch is dead code (Motor returns
+      datetime, never str). Subtraction at line 392 raises.
+
+      Fix (3 lines before line 392):
+        from datetime import timezone
+        if isinstance(fecha_inicio, datetime) and fecha_inicio.tzinfo is None:
+            fecha_inicio = fecha_inicio.replace(tzinfo=timezone.utc)
+
+      Impact: sessions cannot be closed at all → guard cannot ever finalize a rondín
+      in production. This blocks the entire feature. Cleanup of dangling en_curso session
+      was done via Mongo directly.
+
+      Please apply the fix and re-run /app/backend_test.py. After the fix all 7 remaining
+      assertions (finalizar+closed-session 404s + sesion/activa→null + list totals + detail
+      photos) should pass too.

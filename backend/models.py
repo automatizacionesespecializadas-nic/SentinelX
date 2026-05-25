@@ -322,3 +322,70 @@ class TrasladoValor(BaseModel):
     habilitado: bool = True
     created_at: datetime = Field(default_factory=_now)
     deleted_at: Optional[datetime] = None
+
+
+# ======================== RONDINES (Patrol sessions) ========================
+class PuntoControl(BaseModel):
+    """Catalog of QR-tagged control points placed at an objetivo.
+    The QR encodes "SX:PC:<empresa_id>:<id>" so guards can only scan points
+    belonging to their tenant.
+    """
+    id: str = Field(default_factory=_uuid)
+    empresa_id: str
+    cliente_id: str
+    objetivo_id: str
+    nombre: str  # ej. "Entrada principal", "Garita Norte", "Bodega 3"
+    descripcion: Optional[str] = None
+    ubicacion_referencia: Optional[str] = None  # texto libre
+    lat: Optional[float] = None  # opcional — coord física del punto
+    lng: Optional[float] = None
+    habilitado: bool = True
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: Optional[datetime] = None
+    deleted_at: Optional[datetime] = None
+
+
+class RondinPunto(BaseModel):
+    """One QR scan event inside a Rondín session."""
+    punto_id: Optional[str] = None  # may be None if QR not recognized
+    qr_codigo: str  # raw scanned text
+    nombre_punto: Optional[str] = None  # denormalized for fast display
+    leido_at: datetime = Field(default_factory=_now)
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+
+
+class RondinFoto(BaseModel):
+    """One documentation photo inside a Rondín session."""
+    foto_base64: str
+    tomada_at: datetime = Field(default_factory=_now)
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+    nota: Optional[str] = None
+
+
+class RondinSesion(BaseModel):
+    """A patrol round session. Guard opens it, scans N control points, takes
+    photos, and finalizes it. Only one 'en_curso' per officer at any time.
+    """
+    id: str = Field(default_factory=_uuid)
+    empresa_id: str
+    empleado_id: str
+    asignacion_id: Optional[str] = None
+    puesto_id: Optional[str] = None
+    objetivo_id: Optional[str] = None
+    cliente_id: Optional[str] = None
+    fecha_operativa: str  # YYYY-MM-DD — derived from assignment
+    fecha_inicio: datetime = Field(default_factory=_now)
+    fecha_fin: Optional[datetime] = None
+    estado: str = "en_curso"  # en_curso | finalizado
+    lat_inicio: Optional[float] = None
+    lng_inicio: Optional[float] = None
+    lat_fin: Optional[float] = None
+    lng_fin: Optional[float] = None
+    puntos_leidos: List[RondinPunto] = Field(default_factory=list)
+    fotos: List[RondinFoto] = Field(default_factory=list)
+    duracion_min: Optional[float] = None  # set on finalize
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: Optional[datetime] = None
+    deleted_at: Optional[datetime] = None
