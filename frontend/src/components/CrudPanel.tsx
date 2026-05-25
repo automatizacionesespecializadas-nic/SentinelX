@@ -19,13 +19,14 @@ import {
   Image,
 } from "react-native";
 import * as ImagePicker from "expo-image-picker";
-import { Plus, Edit3, Trash2, X, Power, AlertTriangle, Image as ImageIcon, Camera, FolderOpen, ChevronDown, Search, Check } from "lucide-react-native";
+import { Plus, Edit3, Trash2, X, Power, AlertTriangle, Image as ImageIcon, Camera, FolderOpen, ChevronDown, Search, Check, QrCode } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 import { formatDateTime } from "@/src/utils/datetime";
 import { FieldDef, ResourceDef, RESOURCES } from "@/src/resources";
 import { colors, spacing, radius, typography } from "@/src/theme";
 import { createThemedStyles } from "@/src/utils/themedStyles";
+import PuntoControlQRModal from "@/src/components/PuntoControlQRModal";
 
 type Props = { resource: ResourceDef };
 
@@ -48,6 +49,8 @@ export default function CrudPanel({ resource }: Props) {
   const [refs, setRefs] = useState<Record<string, any[]>>({});
   // Search filter (text-based, matches against text/select/ref labels)
   const [search, setSearch] = useState("");
+  // QR modal (only used when resource.name === "puntos-control")
+  const [qrPunto, setQrPunto] = useState<any | null>(null);
 
   const refResources = useMemo(
     () => [...new Set(resource.fields.filter((f) => f.type === "ref" && f.refResource).map((f) => f.refResource as string))],
@@ -277,6 +280,15 @@ export default function CrudPanel({ resource }: Props) {
                       { width: ACTIONS_WIDTH, flexDirection: "row", justifyContent: "flex-end", gap: spacing.xs },
                     ]}
                   >
+                    {resource.name === "puntos-control" && (
+                      <TouchableOpacity
+                        onPress={() => setQrPunto(item)}
+                        style={styles.actionBtn}
+                        testID={`crud-${resource.name}-qr-${item.id}`}
+                      >
+                        <QrCode size={16} color={colors.tactical.warning} />
+                      </TouchableOpacity>
+                    )}
                     <TouchableOpacity
                       onPress={() => {
                         setEditing(item);
@@ -427,6 +439,18 @@ export default function CrudPanel({ resource }: Props) {
           )}
         </View>
       </Modal>
+
+      {/* QR preview & print modal — only used by puntos-control */}
+      {resource.name === "puntos-control" && (
+        <PuntoControlQRModal
+          visible={!!qrPunto}
+          punto={qrPunto}
+          clientes={refs.clientes}
+          objetivos={refs.objetivos}
+          empresa={empresa}
+          onClose={() => setQrPunto(null)}
+        />
+      )}
     </View>
   );
 }

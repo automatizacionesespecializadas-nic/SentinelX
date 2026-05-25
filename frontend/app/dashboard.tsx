@@ -154,6 +154,7 @@ const ADMIN_TABS: TabDef[] = [
   { key: "vendedores", label: "Vendedores", icon: Users, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
   { key: "turnos", label: "Turnos", icon: Calendar, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
   { key: "puestos", label: "Puestos", icon: MapPin, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
+  { key: "puntos-control", label: "Puntos de Control", icon: QrCode, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
   { key: "tipos-incidencia", label: "Tipos Incidencia", icon: Tag, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
   { key: "capacitaciones", label: "Capacitaciones", icon: GraduationCap, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
   { key: "cap-empleado", label: "Capac. por Empleado", icon: UserCircle2, group: "catalogos", roles: ["super_admin", "admin_empresa"] },

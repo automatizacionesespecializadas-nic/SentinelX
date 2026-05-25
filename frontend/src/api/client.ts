@@ -77,6 +77,9 @@ export const api = {
       true,
     ),
   dashboardStats: () => request<Record<string, number>>("GET", "/dashboard/stats", undefined, true),
+  // Generic helpers for ad-hoc endpoints not covered by list/create/update/etc.
+  get: <T = any>(path: string) => request<T>("GET", path, undefined, true),
+  post: <T = any>(path: string, body?: object) => request<T>("POST", path, body, true),
 
   // FASE 3 — Guard operations
   turnoActual: () =>

@@ -165,6 +165,20 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
     ],
   },
+  "puntos-control": {
+    name: "puntos-control",
+    label: "Puntos de Control",
+    fields: [
+      { key: "nombre", label: "Nombre", type: "text", required: true, placeholder: "Garita Norte" },
+      { key: "cliente_id", label: "Cliente", type: "ref", refResource: "clientes", refLabelKey: "nombre", required: true },
+      { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre", required: true },
+      { key: "descripcion", label: "Descripción", type: "text", placeholder: "Punto a inspeccionar cada ronda" },
+      { key: "ubicacion_referencia", label: "Ubicación de referencia", type: "text", placeholder: "Pasillo bodega 3, esquina NE" },
+      { key: "habilitado", label: "Habilitado", type: "boolean" },
+      { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
+      { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
+    ],
+  },
   asignaciones: {
     name: "asignaciones",
     label: "Asignaciones",
