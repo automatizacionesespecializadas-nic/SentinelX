@@ -40,7 +40,9 @@ import {
   Building2,
   Phone,
   Clock,
+  LogOut,
 } from "lucide-react-native";
+import { useRouter } from "expo-router";
 import * as ImagePicker from "expo-image-picker";
 import { Audio } from "expo-av";
 import { CameraView, useCameraPermissions } from "expo-camera";
@@ -364,11 +366,31 @@ function HomeTab({
   setConfirmPanic: (v: boolean) => void;
 }) {
   const [sendingPanic, setSendingPanic] = useState(false);
+  const { logout, empresa } = useAuth();
+  const router = useRouter();
   // Operational flags derived from the assigned puesto (with legacy objetivo fallback).
   // Centralized here so the sub-component is self-contained for these props.
   const _puesto = (turno as any)?.puesto;
   const _objetivo = turno?.objetivo;
   const showRondinQr = !!(_puesto?.realiza_rondin ?? _objetivo?.requiere_rondin_qr);
+
+  const onLogout = () => {
+    Alert.alert(
+      "Cerrar sesión",
+      `¿Desea cerrar sesión de ${empresa?.nombre || "este tenant"}?`,
+      [
+        { text: "Cancelar", style: "cancel" },
+        {
+          text: "Cerrar sesión",
+          style: "destructive",
+          onPress: async () => {
+            await logout();
+            router.replace("/tenant-access");
+          },
+        },
+      ],
+    );
+  };
 
   const triggerPanic = async () => {
     setSendingPanic(true);
@@ -414,6 +436,14 @@ function HomeTab({
   return (
     <ScrollView contentContainerStyle={styles.tabContent}>
       <View style={styles.heroCard}>
+        <TouchableOpacity
+          onPress={onLogout}
+          style={styles.homeLogoutBtn}
+          testID="guard-logout"
+          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+        >
+          <LogOut size={18} color={colors.text.muted} />
+        </TouchableOpacity>
         <Text style={styles.heroLabel}>FECHA OPERATIVA</Text>
         <Text style={styles.heroValue}>{turno.fecha_operativa}</Text>
         <View style={styles.divider2} />
@@ -1297,6 +1327,7 @@ const styles = StyleSheet.create({
   addText: { color: colors.bg.obsidian, fontWeight: "700" },
   empty: { color: colors.text.muted, textAlign: "center", marginTop: 60 },
   heroCard: { backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border, borderRadius: radius.lg, padding: spacing.lg, gap: spacing.xs },
+  homeLogoutBtn: { position: "absolute", top: 10, right: 10, padding: 6, borderRadius: 6, zIndex: 2 },
   heroLabel: { color: colors.text.secondary, fontSize: 10, letterSpacing: 1.5, fontWeight: "700" },
   heroValue: { color: colors.text.primary, fontSize: 22, fontWeight: "800" },
   heroSmall: { color: colors.text.muted, fontSize: 12 },
