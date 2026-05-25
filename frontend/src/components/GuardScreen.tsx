@@ -225,6 +225,7 @@ export default function GuardScreen() {
 
   return (
     <View style={styles.container} testID="guard-screen">
+      <TopHeader />
       <NetStatusBar pending={pending} online={online} />
       {gpsActive && (
         <View style={styles.gpsBar} testID="gps-active-banner">
@@ -329,6 +330,50 @@ function BottomTabs({ tab, setTab, showRondin, showProduccion, showMortandad }: 
 }
 
 // ============== Network status ==============
+// =============== Top header (tenant brand + logout) ===============
+function TopHeader() {
+  const { empresa, user, logout } = useAuth();
+  const router = useRouter();
+  if (!empresa) return null;
+  const onLogout = () => {
+    Alert.alert(
+      "Cerrar sesión",
+      `¿Realmente desea cerrar sesión de ${empresa.nombre}?`,
+      [
+        { text: "Cancelar", style: "cancel" },
+        {
+          text: "Cerrar sesión",
+          style: "destructive",
+          onPress: async () => {
+            await logout();
+            router.replace("/tenant-access");
+          },
+        },
+      ],
+    );
+  };
+  return (
+    <View style={styles.topHeader}>
+      {empresa.logo_url ? (
+        <Image source={{ uri: empresa.logo_url }} style={styles.topHeaderLogo} resizeMode="contain" />
+      ) : (
+        <View style={[styles.topHeaderLogo, { backgroundColor: colors.surface.elevated || colors.surface.card, alignItems: "center", justifyContent: "center" }]}>
+          <Building2 size={18} color={colors.text.muted} />
+        </View>
+      )}
+      <View style={{ flex: 1 }}>
+        <Text style={styles.topHeaderTenant} numberOfLines={1}>{empresa.nombre}</Text>
+        <Text style={styles.topHeaderUser} numberOfLines={1}>
+          {user?.nombre || ""}{user?.codigo_empleado ? ` · ${user.codigo_empleado}` : ""}
+        </Text>
+      </View>
+      <TouchableOpacity onPress={onLogout} style={styles.topHeaderLogout} testID="guard-logout" hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
+        <LogOut size={18} color={colors.text.secondary} />
+      </TouchableOpacity>
+    </View>
+  );
+}
+
 // =============== Net status bar ===============
 
 function NetStatusBar({ pending, online }: { pending: number; online: boolean }) {  if (online && pending === 0) return null;
@@ -366,31 +411,11 @@ function HomeTab({
   setConfirmPanic: (v: boolean) => void;
 }) {
   const [sendingPanic, setSendingPanic] = useState(false);
-  const { logout, empresa } = useAuth();
-  const router = useRouter();
   // Operational flags derived from the assigned puesto (with legacy objetivo fallback).
   // Centralized here so the sub-component is self-contained for these props.
   const _puesto = (turno as any)?.puesto;
   const _objetivo = turno?.objetivo;
   const showRondinQr = !!(_puesto?.realiza_rondin ?? _objetivo?.requiere_rondin_qr);
-
-  const onLogout = () => {
-    Alert.alert(
-      "Cerrar sesión",
-      `¿Desea cerrar sesión de ${empresa?.nombre || "este tenant"}?`,
-      [
-        { text: "Cancelar", style: "cancel" },
-        {
-          text: "Cerrar sesión",
-          style: "destructive",
-          onPress: async () => {
-            await logout();
-            router.replace("/tenant-access");
-          },
-        },
-      ],
-    );
-  };
 
   const triggerPanic = async () => {
     setSendingPanic(true);
@@ -1297,6 +1322,20 @@ function Disabled({ text }: { text: string }) {
 }
 
 const styles = StyleSheet.create({
+  topHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.surface.border,
+    backgroundColor: colors.surface.card,
+  },
+  topHeaderLogo: { width: 32, height: 32, borderRadius: 6 },
+  topHeaderTenant: { color: colors.text.primary, fontSize: 14, fontWeight: "800", letterSpacing: 0.3 },
+  topHeaderUser: { color: colors.text.muted, fontSize: 11 },
+  topHeaderLogout: { padding: 8, borderRadius: 6 },
 
   container: { flex: 1, backgroundColor: colors.bg.obsidian },
   tabContent: { padding: spacing.md, gap: spacing.md },
@@ -1319,7 +1358,6 @@ const styles = StyleSheet.create({
   addText: { color: colors.bg.obsidian, fontWeight: "700" },
   empty: { color: colors.text.muted, textAlign: "center", marginTop: 60 },
   heroCard: { backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border, borderRadius: radius.lg, padding: spacing.lg, gap: spacing.xs },
-  homeLogoutBtn: { position: "absolute", top: 10, right: 10, padding: 6, borderRadius: 6, zIndex: 2 },
   heroLabel: { color: colors.text.secondary, fontSize: 10, letterSpacing: 1.5, fontWeight: "700" },
   heroValue: { color: colors.text.primary, fontSize: 22, fontWeight: "800" },
   heroSmall: { color: colors.text.muted, fontSize: 12 },
