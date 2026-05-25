@@ -53,6 +53,7 @@ import { useAuth } from "@/src/context/AuthContext";
 import { formatDateTime } from "@/src/utils/datetime";
 import { useMobileAutoRefresh } from "@/src/utils/useMobileAutoRefresh";
 import { offlineQueue } from "@/src/utils/offlineQueue";
+import RondinSession from "@/src/components/RondinSession";
 import { colors, spacing, radius, typography } from "@/src/theme";
 
 type Turno = {
@@ -441,6 +442,12 @@ function HomeTab({
         <Text style={styles.panicText}>PÁNICO</Text>
         <Text style={styles.panicSubtext}>Toque para activar alerta</Text>
       </TouchableOpacity>
+
+      {/* Rondín session block — only renders when puesto.realiza_rondin is true */}
+      <RondinSession
+        enabled={showRondinQr}
+        puestoName={(turno as any)?.puesto?.nombre}
+      />
 
       {/* Confirmation Modal */}
       <Modal visible={confirmPanic} transparent animationType="fade" onRequestClose={() => !sendingPanic && setConfirmPanic(false)}>
