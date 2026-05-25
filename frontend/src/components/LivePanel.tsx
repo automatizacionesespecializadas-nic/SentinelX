@@ -160,15 +160,20 @@ export function LivePanel() {
     };
     if (objetivoId) params.objetivo_id = objetivoId;
     if (clienteId) params.cliente_id = clienteId;
+    // Build query string for the new rondines/sesiones endpoint (uses desde/hasta)
+    const rondQs = new URLSearchParams();
+    if (range.desde) rondQs.set("desde", range.desde);
+    if (range.hasta) rondQs.set("hasta", range.hasta);
+    if (objetivoId) rondQs.set("objetivo_id", objetivoId);
     const [b, i, r] = await Promise.all([
       api.list<Item>("bitacora", params),
       api.list<Item>("incidencias", params),
-      api.list<Item>("rondines", params),
+      api.get<any[]>(`/rondines/sesiones${rondQs.toString() ? "?" + rondQs.toString() : ""}`),
     ]);
     setItems({
       bitacora: b.ok ? b.data : [],
       incidencias: i.ok ? i.data : [],
-      rondines: r.ok ? r.data : [],
+      rondines: r.ok ? (r.data as any) : [],
     });
     setLastUpdate(new Date());
     setLoading(false);
@@ -184,7 +189,9 @@ export function LivePanel() {
 
   // Resolve names from refs (fallback when snapshot fields missing — bitacora doesn't snapshot).
   const enrich = useCallback((it: Item) => {
-    const oficial = refs.empleados.find((e) => e.id === it.oficial_id);
+    // Sessions use `empleado_id` instead of `oficial_id`
+    const officerId = it.oficial_id || (it as any).empleado_id;
+    const oficial = refs.empleados.find((e) => e.id === officerId);
     const obj = refs.objetivos.find((o) => o.id === it.objetivo_id);
     const cli = refs.clientes.find((c) => c.id === it.cliente_id || c.id === obj?.cliente_id);
     return {
@@ -327,6 +334,59 @@ export function LivePanel() {
             const e = enrich(it);
             const isInci = tab === "incidencias";
             const isRond = tab === "rondines";
+            // For rondines tab, items are SESSIONS — render specialized card.
+            if (isRond) {
+              const sesion: any = it;
+              const fIni = formatDateTime(sesion.fecha_inicio, tz);
+              const fFin = sesion.fecha_fin ? formatDateTime(sesion.fecha_fin, tz) : null;
+              const enCurso = sesion.estado === "en_curso";
+              const dur = sesion.duracion_min;
+              return (
+                <View
+                  key={sesion.id}
+                  style={[
+                    styles.card,
+                    { borderLeftWidth: 3, borderLeftColor: enCurso ? colors.tactical.safe : colors.tactical.telemetry },
+                  ]}
+                >
+                  <View style={styles.cardHeader}>
+                    <Text style={styles.cardTime}>{fIni}{fFin ? ` → ${fFin}` : " · en curso"}</Text>
+                    <QrCode size={12} color={enCurso ? colors.tactical.safe : colors.tactical.telemetry} />
+                    <View style={[styles.tipoPill, enCurso && { backgroundColor: colors.tactical.safe + "30" }]}>
+                      <Text style={styles.tipoPillTxt} numberOfLines={1}>
+                        {enCurso ? "EN CURSO" : "FINALIZADO"}
+                      </Text>
+                    </View>
+                  </View>
+                  <Text style={styles.cardSnapshot} numberOfLines={1}>
+                    {e.objetivo_nombre} · {e.cliente_nombre}
+                  </Text>
+                  <Text style={styles.cardSnapshot2} numberOfLines={1}>
+                    {e.oficial_nombre}
+                    {e.oficial_codigo ? ` · ${e.oficial_codigo}` : ""}
+                  </Text>
+                  <Text style={styles.cardBody}>
+                    📍 {sesion.total_puntos ?? (sesion.puntos_leidos?.length || 0)} puntos
+                    {" · "}📸 {sesion.total_fotos ?? (sesion.fotos?.length || 0)} fotos
+                    {typeof dur === "number" ? `  ·  ⏱ ${dur} min` : ""}
+                  </Text>
+                  {Array.isArray(sesion.puntos_leidos) && sesion.puntos_leidos.length > 0 ? (
+                    <View style={{ marginTop: 6, gap: 2 }}>
+                      {sesion.puntos_leidos.slice(0, 6).map((p: any, idx: number) => (
+                        <Text key={idx} style={styles.cardBody} numberOfLines={1}>
+                          • {p.nombre_punto || "QR"} — {formatDateTime(p.leido_at, tz)}
+                        </Text>
+                      ))}
+                      {sesion.puntos_leidos.length > 6 ? (
+                        <Text style={[styles.cardBody, { fontStyle: "italic" }]}>
+                          …y {sesion.puntos_leidos.length - 6} más
+                        </Text>
+                      ) : null}
+                    </View>
+                  ) : null}
+                </View>
+              );
+            }
             return (
               <View
                 key={it.id}

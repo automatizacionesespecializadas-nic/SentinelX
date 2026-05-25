@@ -336,6 +336,11 @@ function HomeTab({
   setConfirmPanic: (v: boolean) => void;
 }) {
   const [sendingPanic, setSendingPanic] = useState(false);
+  // Operational flags derived from the assigned puesto (with legacy objetivo fallback).
+  // Centralized here so the sub-component is self-contained for these props.
+  const _puesto = (turno as any)?.puesto;
+  const _objetivo = turno?.objetivo;
+  const showRondinQr = !!(_puesto?.realiza_rondin ?? _objetivo?.requiere_rondin_qr);
 
   const triggerPanic = async () => {
     setSendingPanic(true);
