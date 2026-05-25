@@ -108,6 +108,25 @@ function AdminLoginForm({
     onSuccess(res.data.access_token, res.data.user, res.data.empresa);
   };
 
+  // Wrapper: on web, render inputs inside a native <form> element so that
+  // corporate Chrome policies (PasswordManager, Web Filter, AutoFill) recognize
+  // the form context and don't block keyboard input on the fields.
+  const FormWrapper: any = isWeb
+    ? ({ children }: any) =>
+        React.createElement(
+          "form",
+          {
+            onSubmit: (e: any) => {
+              e.preventDefault();
+              submit();
+            },
+            autoComplete: "on",
+            style: { display: "contents" },
+          },
+          children,
+        )
+    : ({ children }: any) => <>{children}</>;
+
   return (
     <View style={[styles.flex1, isWeb && stylesWeb.webContainer]}>
       {isWeb && <Image source={{ uri: media.webLoginBg }} style={stylesWeb.webBg} pointerEvents="none" />}
@@ -135,6 +154,7 @@ function AdminLoginForm({
         <Text style={styles.bigTitle}>Acceso Institucional</Text>
         <Text style={styles.bigSubtitle}>Administradores y Supervisores</Text>
 
+        <FormWrapper>
         <Text style={styles.label}>CORREO ELECTRÓNICO</Text>
         <View style={styles.inputContainer}>
           <Mail size={18} color={colors.text.muted} />
@@ -152,6 +172,7 @@ function AdminLoginForm({
             autoCorrect={false}
             autoComplete="email"
             textContentType="emailAddress"
+            {...(isWeb ? ({ name: "email", id: "admin-email" } as any) : {})}
             testID="admin-email-input"
           />
         </View>
@@ -171,6 +192,7 @@ function AdminLoginForm({
             secureTextEntry
             autoComplete="current-password"
             textContentType="password"
+            {...(isWeb ? ({ name: "password", id: "admin-password" } as any) : {})}
             testID="admin-password-input"
           />
         </View>
@@ -187,6 +209,7 @@ function AdminLoginForm({
           disabled={loading || !email || !password}
           testID="admin-login-submit"
           activeOpacity={0.85}
+          {...(isWeb ? ({ accessibilityRole: "button" } as any) : {})}
         >
           {loading ? (
             <ActivityIndicator color={colors.bg.obsidian} />
@@ -197,6 +220,16 @@ function AdminLoginForm({
             </>
           )}
         </TouchableOpacity>
+        {/* Hidden submit input so pressing Enter inside the form triggers submit on web */}
+        {isWeb
+          ? React.createElement("button", {
+              type: "submit",
+              style: { display: "none" },
+              "aria-hidden": true,
+              tabIndex: -1,
+            })
+          : null}
+        </FormWrapper>
 
         <Text style={styles.footerSmall}>
           Acceso para Super Administrador, Administrador de Empresa y Supervisor.
