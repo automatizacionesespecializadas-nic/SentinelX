@@ -389,6 +389,9 @@ async def finalizar_sesion(
             fecha_inicio = datetime.fromisoformat(fecha_inicio.replace("Z", "+00:00"))
         except Exception:
             fecha_inicio = fecha_fin
+    # Motor returns datetimes as tz-naive (UTC). Normalize to tz-aware for the subtraction.
+    if isinstance(fecha_inicio, datetime) and fecha_inicio.tzinfo is None:
+        fecha_inicio = fecha_inicio.replace(tzinfo=timezone.utc)
     duracion_min = round((fecha_fin - fecha_inicio).total_seconds() / 60.0, 2)
 
     await db.rondines_sesiones.update_one(
