@@ -178,9 +178,15 @@ export default function GuardScreen() {
 
   // GPS tracking toggle (foreground every 30s)
   const toggleGps = async () => {
-    if (gpsActive) {
-      if (gpsIntervalRef.current) clearInterval(gpsIntervalRef.current);
+    // ALWAYS clear any existing interval first, regardless of state.
+    // This protects against orphan setInterval handles that can accumulate
+    // if the toggle fires twice in quick succession or after a hot reload —
+    // exactly the bug that kept pings flowing after the user had tapped OFF.
+    if (gpsIntervalRef.current) {
+      clearInterval(gpsIntervalRef.current);
       gpsIntervalRef.current = null;
+    }
+    if (gpsActive) {
       setGpsActive(false);
       // Tell the backend immediately so the admin's live map drops this
       // officer right away (without waiting for the 15-min stale window).
@@ -201,16 +207,24 @@ export default function GuardScreen() {
           text: "Aceptar",
           onPress: async () => {
             const sendOnce = async () => {
+              // Defensive: stop pinging if the interval was nulled while
+              // we were awaiting the location read (toggle was hit OFF).
+              if (!gpsIntervalRef.current) return;
               try {
                 const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+                if (!gpsIntervalRef.current) return; // race-check after await
                 await api.gpsPing(loc.coords.latitude, loc.coords.longitude, {
                   precision: loc.coords.accuracy,
                   velocidad: loc.coords.speed,
                 });
               } catch {}
             };
-            await sendOnce();
+            // Guard: another tap may have created an interval already.
+            if (gpsIntervalRef.current) clearInterval(gpsIntervalRef.current);
             gpsIntervalRef.current = setInterval(sendOnce, 30_000);
+            // Fire one immediate ping AFTER the ref is set so the race-check
+            // above passes and pings start showing in the live map.
+            sendOnce();
             setGpsActive(true);
           },
         },
