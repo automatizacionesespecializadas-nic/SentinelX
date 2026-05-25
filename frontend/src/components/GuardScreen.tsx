@@ -436,14 +436,6 @@ function HomeTab({
   return (
     <ScrollView contentContainerStyle={styles.tabContent}>
       <View style={styles.heroCard}>
-        <TouchableOpacity
-          onPress={onLogout}
-          style={styles.homeLogoutBtn}
-          testID="guard-logout"
-          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-        >
-          <LogOut size={18} color={colors.text.muted} />
-        </TouchableOpacity>
         <Text style={styles.heroLabel}>FECHA OPERATIVA</Text>
         <Text style={styles.heroValue}>{turno.fecha_operativa}</Text>
         <View style={styles.divider2} />
