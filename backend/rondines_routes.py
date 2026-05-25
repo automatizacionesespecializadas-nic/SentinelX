@@ -86,12 +86,15 @@ async def _active_assignment(db, user: CurrentUser, fecha: str) -> Optional[dict
 @rondines_router.get("/puntos-control")
 async def list_puntos_control(
     request: Request,
+    puesto_id: Optional[str] = None,
     objetivo_id: Optional[str] = None,
     cliente_id: Optional[str] = None,
     user: CurrentUser = Depends(get_current_user),
 ):
     db = request.app.state.db
     q = _scope(user)
+    if puesto_id:
+        q["puesto_id"] = puesto_id
     if objetivo_id:
         q["objetivo_id"] = objetivo_id
     if cliente_id:
@@ -107,22 +110,20 @@ async def create_punto_control(
     user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
 ):
     db = request.app.state.db
-    for f in ("nombre", "cliente_id", "objetivo_id"):
+    for f in ("nombre", "puesto_id"):
         if not payload.get(f):
             raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
-    # Validate that cliente/objetivo belong to the tenant
-    cli = await db.clientes.find_one({"id": payload["cliente_id"], "deleted_at": None})
-    if not cli or (user.role != "super_admin" and cli.get("empresa_id") != user.empresa_id):
-        raise HTTPException(status_code=400, detail="Cliente inválido")
-    obj = await db.objetivos.find_one({"id": payload["objetivo_id"], "deleted_at": None})
-    if not obj or (user.role != "super_admin" and obj.get("empresa_id") != user.empresa_id):
-        raise HTTPException(status_code=400, detail="Objetivo inválido")
+    # Validate puesto belongs to tenant and derive cliente/objetivo
+    puesto = await db.puestos.find_one({"id": payload["puesto_id"], "deleted_at": None})
+    if not puesto or (user.role != "super_admin" and puesto.get("empresa_id") != user.empresa_id):
+        raise HTTPException(status_code=400, detail="Puesto inválido")
+    objetivo = await db.objetivos.find_one({"id": puesto["objetivo_id"], "deleted_at": None}) or {}
 
-    target_empresa = user.empresa_id if user.role != "super_admin" else (obj.get("empresa_id") or user.empresa_id)
     doc = PuntoControl(
-        empresa_id=target_empresa,
-        cliente_id=payload["cliente_id"],
-        objetivo_id=payload["objetivo_id"],
+        empresa_id=puesto["empresa_id"],
+        puesto_id=puesto["id"],
+        cliente_id=objetivo.get("cliente_id"),
+        objetivo_id=puesto["objetivo_id"],
         nombre=payload["nombre"].strip(),
         descripcion=payload.get("descripcion"),
         ubicacion_referencia=payload.get("ubicacion_referencia"),
@@ -144,9 +145,18 @@ async def update_punto_control(
 ):
     db = request.app.state.db
     updates: Dict[str, Any] = {}
-    for k in ("nombre", "descripcion", "ubicacion_referencia", "lat", "lng", "habilitado", "cliente_id", "objetivo_id"):
+    for k in ("nombre", "descripcion", "ubicacion_referencia", "lat", "lng", "habilitado"):
         if k in payload:
             updates[k] = payload[k]
+    # If puesto changes, re-derive cliente/objetivo
+    if "puesto_id" in payload and payload["puesto_id"]:
+        puesto = await db.puestos.find_one({"id": payload["puesto_id"], "deleted_at": None})
+        if not puesto or (user.role != "super_admin" and puesto.get("empresa_id") != user.empresa_id):
+            raise HTTPException(status_code=400, detail="Puesto inválido")
+        objetivo = await db.objetivos.find_one({"id": puesto["objetivo_id"], "deleted_at": None}) or {}
+        updates["puesto_id"] = puesto["id"]
+        updates["objetivo_id"] = puesto["objetivo_id"]
+        updates["cliente_id"] = objetivo.get("cliente_id")
     if not updates:
         raise HTTPException(status_code=400, detail="Nada que actualizar")
     updates["updated_at"] = _now()
@@ -240,6 +250,15 @@ async def iniciar_sesion(
     if user.role == "agente_seguridad" and not asign:
         raise HTTPException(status_code=400, detail="No tiene una asignación activa para hoy.")
 
+    # Validate the assigned puesto requires rondines
+    if asign and asign.get("puesto_id"):
+        puesto = await db.puestos.find_one({"id": asign["puesto_id"], "deleted_at": None})
+        if puesto and not puesto.get("realiza_rondin", False):
+            raise HTTPException(
+                status_code=400,
+                detail="Este puesto no tiene rondines configurados. Contacte a su supervisor.",
+            )
+
     # Reject if another session is open
     existing = await db.rondines_sesiones.find_one({
         "empresa_id": user.empresa_id,
@@ -307,6 +326,12 @@ async def registrar_punto(
             raise HTTPException(status_code=404, detail="Punto de control no registrado")
         if not pc.get("habilitado", True):
             raise HTTPException(status_code=400, detail="Punto de control deshabilitado")
+        # Validate the punto belongs to the puesto of this session
+        if sesion.get("puesto_id") and pc.get("puesto_id") and pc["puesto_id"] != sesion["puesto_id"]:
+            raise HTTPException(
+                status_code=400,
+                detail="Este QR no pertenece a su puesto asignado.",
+            )
         punto_id = pc["id"]
         nombre_punto = pc["nombre"]
 
@@ -462,3 +487,39 @@ async def get_sesion(
     if not doc:
         raise HTTPException(status_code=404, detail="No encontrada")
     return doc
+
+
+@rondines_router.get("/rondines/sesion/{sesion_id}/puntos-esperados")
+async def puntos_esperados_sesion(
+    sesion_id: str,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Returns the list of control points the guard should scan during this session,
+    plus which ones are already scanned. Used by mobile to render progress (3/5).
+    """
+    db = request.app.state.db
+    q = _scope(user, {"id": sesion_id})
+    if user.role == "agente_seguridad":
+        q["empleado_id"] = user.user_id
+    sesion = await db.rondines_sesiones.find_one(q, {"_id": 0})
+    if not sesion:
+        raise HTTPException(status_code=404, detail="Sesión no encontrada")
+
+    puesto_id = sesion.get("puesto_id")
+    if not puesto_id:
+        return {"esperados": [], "leidos_ids": [], "completados": 0, "total": 0}
+
+    cursor = db.puntos_control.find(
+        {"empresa_id": user.empresa_id, "puesto_id": puesto_id, "habilitado": True, "deleted_at": None},
+        {"_id": 0, "id": 1, "nombre": 1, "ubicacion_referencia": 1, "descripcion": 1},
+    ).sort("nombre", 1)
+    esperados: List[dict] = [doc async for doc in cursor]
+    leidos_ids = list({p.get("punto_id") for p in (sesion.get("puntos_leidos") or []) if p.get("punto_id")})
+    return {
+        "esperados": esperados,
+        "leidos_ids": leidos_ids,
+        "completados": sum(1 for e in esperados if e["id"] in leidos_ids),
+        "total": len(esperados),
+    }
+

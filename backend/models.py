@@ -186,14 +186,18 @@ class Objetivo(BaseModel):
 class Puesto(BaseModel):
     """Catalog of named positions/posts under an Objetivo (ej. "Garita Norte").
     Per-objetivo scope: each plantel has its own posts.
+    `realiza_rondin` flag: if True, the guard assigned to this puesto must do
+    a rondín session and scan that puesto's puntos_control during their shift.
     """
     id: str = Field(default_factory=_uuid)
     empresa_id: str
     objetivo_id: str
     nombre: str
     descripcion: Optional[str] = None
+    realiza_rondin: bool = False
     habilitado: bool = True
     created_at: datetime = Field(default_factory=_now)
+    updated_at: Optional[datetime] = None
     deleted_at: Optional[datetime] = None
 
 
@@ -326,18 +330,20 @@ class TrasladoValor(BaseModel):
 
 # ======================== RONDINES (Patrol sessions) ========================
 class PuntoControl(BaseModel):
-    """Catalog of QR-tagged control points placed at an objetivo.
-    The QR encodes "SX:PC:<empresa_id>:<id>" so guards can only scan points
-    belonging to their tenant.
+    """Catalog of QR-tagged control points belonging to a PUESTO.
+    The cliente_id and objetivo_id are derived from the puesto at creation
+    time and stored denormalized for fast filtering and reports.
+    QR format: "SX:PC:<empresa_id>:<id>".
     """
     id: str = Field(default_factory=_uuid)
     empresa_id: str
-    cliente_id: str
-    objetivo_id: str
-    nombre: str  # ej. "Entrada principal", "Garita Norte", "Bodega 3"
+    puesto_id: str  # primary link: a punto belongs to a puesto
+    cliente_id: Optional[str] = None  # derived from puesto's objetivo
+    objetivo_id: Optional[str] = None  # derived from puesto
+    nombre: str  # ej. "Bodega 3", "Esquina NE"
     descripcion: Optional[str] = None
-    ubicacion_referencia: Optional[str] = None  # texto libre
-    lat: Optional[float] = None  # opcional — coord física del punto
+    ubicacion_referencia: Optional[str] = None
+    lat: Optional[float] = None
     lng: Optional[float] = None
     habilitado: bool = True
     created_at: datetime = Field(default_factory=_now)
