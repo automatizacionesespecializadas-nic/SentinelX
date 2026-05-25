@@ -54,7 +54,8 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         const stored = await AsyncStorage.getItem(STORAGE_KEY);
-        const m: ThemeMode = stored === "dark" ? "dark" : stored === "light" ? "light" : "light";
+        // Default to DARK on web (institutional tactical UI). Users can switch to light explicitly.
+        const m: ThemeMode = stored === "light" ? "light" : "dark";
         setPalette(m);
         rebuildAllStyles();
         applyWebClass(m);
