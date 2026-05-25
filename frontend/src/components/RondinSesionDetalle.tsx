@@ -72,10 +72,10 @@ export default function RondinSesionDetalle({ visible, sesionId, tz, refs, onClo
 
   if (!visible) return null;
 
-  const ofic = sesion ? refs.empleados.find((u) => u.id === sesion.empleado_id) : null;
-  const obj = sesion ? refs.objetivos.find((o) => o.id === sesion.objetivo_id) : null;
-  const cli = sesion ? refs.clientes.find((c) => c.id === sesion.cliente_id) : null;
-  const puesto = sesion ? refs.puestos.find((p) => p.id === sesion.puesto_id) : null;
+  const ofic = sesion ? (refs.empleados || []).find((u) => u.id === sesion.empleado_id) : null;
+  const obj = sesion ? (refs.objetivos || []).find((o) => o.id === sesion.objetivo_id) : null;
+  const cli = sesion ? (refs.clientes || []).find((c) => c.id === sesion.cliente_id) : null;
+  const puesto = sesion ? (refs.puestos || []).find((p) => p.id === sesion.puesto_id) : null;
   const enCurso = sesion?.estado === "en_curso";
   const totalPts = sesion?.puntos_leidos?.length || 0;
   const totalEsperados = expected?.total || 0;

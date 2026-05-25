@@ -108,8 +108,8 @@ export function LivePanel() {
   });
   const [loading, setLoading] = useState(true);
   const [lastUpdate, setLastUpdate] = useState<Date | null>(null);
-  const [refs, setRefs] = useState<{ clientes: any[]; objetivos: any[]; empleados: any[] }>({
-    clientes: [], objetivos: [], empleados: [],
+  const [refs, setRefs] = useState<{ clientes: any[]; objetivos: any[]; empleados: any[]; puestos: any[] }>({
+    clientes: [], objetivos: [], empleados: [], puestos: [],
   });
 
   const range = useMemo(() => {
@@ -126,15 +126,17 @@ export function LivePanel() {
   // Load reference data once
   useEffect(() => {
     (async () => {
-      const [cli, obj, emp] = await Promise.all([
+      const [cli, obj, emp, pst] = await Promise.all([
         api.list<any>("clientes"),
         api.list<any>("objetivos"),
         api.list<any>("empleados"),
+        api.list<any>("puestos"),
       ]);
       setRefs({
         clientes: cli.ok ? cli.data : [],
         objetivos: obj.ok ? obj.data : [],
         empleados: emp.ok ? emp.data : [],
+        puestos: pst.ok ? pst.data : [],
       });
     })();
   }, []);
