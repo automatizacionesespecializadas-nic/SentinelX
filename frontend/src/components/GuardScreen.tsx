@@ -217,11 +217,13 @@ export default function GuardScreen() {
 
   const objetivo = turno?.objetivo;
   const puesto = (turno as any)?.puesto;
-  // Operational flags moved from Objetivo → Puesto. Keep Objetivo fallback for
-  // legacy data with no puesto yet (will be removed once all tenants migrate).
-  const showProduccion = !!puesto?.reporta_produccion || !!objetivo?.requiere_produccion;
-  const showMortandad = !!puesto?.reporta_mortandad || !!objetivo?.requiere_mortandad;
-  const showRondinQr = !!puesto?.realiza_rondin || !!objetivo?.requiere_rondin_qr;
+  // Operational flags live ONLY on Puesto (source of truth). The legacy
+  // Objetivo-level flags were retired — relying on them caused old
+  // objetivos (e.g. PLANTEL SAN ANTONIO with `requiere_produccion=true`)
+  // to override the explicit OFF setting on a specific puesto.
+  const showProduccion = !!puesto?.reporta_produccion;
+  const showMortandad = !!puesto?.reporta_mortandad;
+  const showRondinQr = !!puesto?.realiza_rondin;
 
   return (
     <View style={styles.container} testID="guard-screen">
@@ -411,11 +413,9 @@ function HomeTab({
   setConfirmPanic: (v: boolean) => void;
 }) {
   const [sendingPanic, setSendingPanic] = useState(false);
-  // Operational flags derived from the assigned puesto (with legacy objetivo fallback).
-  // Centralized here so the sub-component is self-contained for these props.
+  // Operational flag — sourced ONLY from the assigned puesto.
   const _puesto = (turno as any)?.puesto;
-  const _objetivo = turno?.objetivo;
-  const showRondinQr = !!(_puesto?.realiza_rondin ?? _objetivo?.requiere_rondin_qr);
+  const showRondinQr = !!_puesto?.realiza_rondin;
 
   const triggerPanic = async () => {
     setSendingPanic(true);
