@@ -26,39 +26,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     (async () => {
       const token = await storage.secureGet<string>(TOKEN_KEY, "");
-      const cachedTenant = await storage.getItem<string>(TENANT_KEY, "");
-      let initialEmpresa: EmpresaPublic | null = null;
-      if (cachedTenant) {
-        try {
-          initialEmpresa = JSON.parse(cachedTenant);
-          // Show cached version immediately so UI doesn't flash, but it will
-          // be refreshed against the DB below.
-          setEmpresa(initialEmpresa);
-        } catch {}
-      }
       if (token) {
+        // Active session — load empresa from the server (source of truth),
+        // never from local cache to prevent showing stale/cross-tenant data.
         const res = await api.me();
         if (res.ok) {
           setUser(res.data.user);
           setEmpresa(res.data.empresa);
           await storage.setItem(TENANT_KEY, JSON.stringify(res.data.empresa));
         } else {
+          // Token invalid/expired — clear everything and force fresh start.
           await storage.secureRemove(TOKEN_KEY);
-        }
-      } else if (initialEmpresa?.dominio_empresa) {
-        // No active session, but we have a cached tenant from a previous
-        // visit. Re-resolve it against the DB so a renamed/logo-updated
-        // tenant shows fresh data, and a deleted tenant gets cleared.
-        const fresh = await api.resolveTenant(initialEmpresa.dominio_empresa);
-        if (fresh.ok) {
-          setEmpresa(fresh.data);
-          await storage.setItem(TENANT_KEY, JSON.stringify(fresh.data));
-        } else {
-          // Tenant no longer exists / was disabled → clear cache to force
-          // the user back to the domain entry screen.
-          setEmpresa(null);
           await storage.removeItem(TENANT_KEY);
         }
+      } else {
+        // CRITICAL multi-tenant safety: with NO active session, never load the
+        // cached tenant. Otherwise the splash/login would expose one tenant's
+        // branding (logo, name, colors) to a user about to log into a DIFFERENT
+        // tenant on the same device. The user must re-enter the domain.
+        await storage.removeItem(TENANT_KEY);
+        setEmpresa(null);
       }
       setLoading(false);
     })();
@@ -80,9 +67,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const logout = async () => {
+    // CRITICAL multi-tenant safety: clear BOTH token and tenant cache.
+    // Keeping the empresa cached after logout would expose one tenant's
+    // branding to a user about to log into a different tenant on the same
+    // device/browser. Force them back to the domain entry screen.
     await storage.secureRemove(TOKEN_KEY);
+    await storage.removeItem(TENANT_KEY);
     setUser(null);
-    // keep empresa cached so login screen has branding
+    setEmpresa(null);
   };
 
   return (
