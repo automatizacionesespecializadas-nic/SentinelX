@@ -3,7 +3,7 @@
  * Manual domain entry (QR scanning is a placeholder for Fase 1, will be enabled
  * when expo-camera is added). Resolves tenant by domain, then routes to /login.
  */
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import {
   View,
   Text,
@@ -29,12 +29,27 @@ import { createThemedStyles } from "@/src/utils/themedStyles";
 
 export default function TenantAccess() {
   const router = useRouter();
-  const { setTenant } = useAuth();
+  const { setTenant, logout } = useAuth();
   const [domain, setDomain] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [scanning, setScanning] = useState(false);
   const [perm, requestPerm] = useCameraPermissions();
+
+  // CRITICAL multi-tenant safety: reaching this screen means the user wants to
+  // start fresh. Wipe any cached token + tenant so the next login is clean and
+  // there is zero chance of showing stale branding from a previous tenant.
+  useEffect(() => {
+    (async () => {
+      try {
+        await logout();
+      } catch {
+        /* no-op */
+      }
+    })();
+    // We intentionally run once on mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const resolveAndGo = async (d: string) => {
     setLoading(true);
