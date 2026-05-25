@@ -2,6 +2,7 @@
  * Sentinel X — Auth context with token persistence.
  */
 import React, { createContext, useContext, useEffect, useState, ReactNode } from "react";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { storage } from "@/src/utils/storage";
 import { api, TOKEN_KEY, TENANT_KEY, EmpresaPublic, UsuarioPublic } from "@/src/api/client";
 import { offlineQueue } from "@/src/utils/offlineQueue";
@@ -17,6 +18,13 @@ type AuthState = {
 
 const AuthCtx = createContext<AuthState | null>(null);
 
+// First-launch marker — lives in AsyncStorage which IS wiped on app
+// uninstall (unlike SecureStore/Keychain on iOS, which can survive a
+// reinstall and silently log the user back into a stale tenant).
+// If this key is missing on boot we treat it as a fresh install and
+// proactively wipe any orphaned token sitting in the OS keychain.
+const INSTALL_MARKER_KEY = "sentinelx_install_marker";
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<UsuarioPublic | null>(null);
   const [empresa, setEmpresa] = useState<EmpresaPublic | null>(null);
@@ -25,6 +33,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // bootstrap: read token, hydrate session
   useEffect(() => {
     (async () => {
+      // Detect fresh installs (iOS Keychain can survive uninstall). If the
+      // install marker is missing, this is the first boot after a reinstall
+      // or a profile reset — wipe any token that may have leaked through
+      // the OS keychain so the user starts clean.
+      try {
+        const marker = await AsyncStorage.getItem(INSTALL_MARKER_KEY);
+        if (!marker) {
+          await storage.secureRemove(TOKEN_KEY);
+          await storage.removeItem(TENANT_KEY);
+          await AsyncStorage.setItem(INSTALL_MARKER_KEY, String(Date.now()));
+        }
+      } catch {
+        /* best-effort; never block boot */
+      }
+
       const token = await storage.secureGet<string>(TOKEN_KEY, "");
       if (token) {
         // Active session — load empresa from the server (source of truth),
@@ -35,7 +58,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setEmpresa(res.data.empresa);
           await storage.setItem(TENANT_KEY, JSON.stringify(res.data.empresa));
         } else {
-          // Token invalid/expired — clear everything and force fresh start.
+          // Token invalid/expired or its tenant was deleted — clear
+          // everything and force fresh start so the next screen renders
+          // with clean state instead of a stale cached tenant.
           await storage.secureRemove(TOKEN_KEY);
           await storage.removeItem(TENANT_KEY);
         }

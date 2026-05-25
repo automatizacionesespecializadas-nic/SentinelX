@@ -39,7 +39,17 @@ async def ensure_seed(db) -> None:
         ).model_dump()
         await db.usuarios.insert_one(super_user)
 
-    # 3) Demo tenant AGSPROTECT
+    # 3) Demo tenant AGSPROTECT — DISABLED (production tenants only).
+    # The agsprotect tenant was a development demo. It was deleted along
+    # with all its data in May 2026 once the real tenant (ultranic) was
+    # provisioned. We intentionally STOP recreating it here so that
+    # legacy JWT tokens still cached on user devices (Keychain on iOS,
+    # localStorage on Web, etc.) cannot resolve back to a stale AGS PROTECT
+    # session via /auth/me. To re-enable the demo tenant, set the env
+    # variable SEED_DEMO_AGSPROTECT=1.
+    if os.environ.get("SEED_DEMO_AGSPROTECT") != "1":
+        return
+
     demo = await db.empresas.find_one(
         {"dominio_empresa": "agsprotect", "deleted_at": None}, {"_id": 0}
     )
