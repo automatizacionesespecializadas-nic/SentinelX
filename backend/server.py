@@ -243,6 +243,9 @@ app.include_router(empresas_router)
 from rondines_routes import rondines_router  # noqa: E402
 app.include_router(rondines_router)
 
+from bajas_routes import bajas_router  # noqa: E402
+app.include_router(bajas_router)
+
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,

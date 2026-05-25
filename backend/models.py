@@ -399,3 +399,33 @@ class RondinSesion(BaseModel):
     created_at: datetime = Field(default_factory=_now)
     updated_at: Optional[datetime] = None
     deleted_at: Optional[datetime] = None
+
+
+# ======================== BAJAS DE EMPLEADOS ========================
+class BajaEmpleado(BaseModel):
+    """Record of an employee deactivation event with its reason.
+    History is preserved — reactivation does NOT delete the record, it
+    sets `reactivado_at` so the audit trail is intact.
+    Allowed motivos (enforced at API layer):
+      despido | renuncia | abandono | maternidad | fin_de_contrato |
+      jubilacion | fallecimiento | otro
+    """
+    id: str = Field(default_factory=_uuid)
+    empresa_id: str
+    empleado_id: str
+    empleado_nombre: Optional[str] = None  # snapshot
+    empleado_codigo: Optional[str] = None  # snapshot
+    cargo_id: Optional[str] = None         # snapshot
+    cargo_nombre: Optional[str] = None     # snapshot
+    fecha_baja: str                         # YYYY-MM-DD
+    motivo: str
+    descripcion: Optional[str] = None
+    registrado_por_id: str
+    registrado_por_nombre: Optional[str] = None
+    reactivado_at: Optional[datetime] = None
+    reactivado_por_id: Optional[str] = None
+    reactivado_por_nombre: Optional[str] = None
+    reactivado_motivo: Optional[str] = None  # optional note when reactivating
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: Optional[datetime] = None
+    deleted_at: Optional[datetime] = None

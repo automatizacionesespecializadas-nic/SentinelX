@@ -412,10 +412,45 @@ frontend:
           Backend logs confirm `POST /finalizar HTTP/1.1 200 OK` after reload (was 500 before).
           Bug fix verified — feature is fully functional. Marking task working: true.
 
+  - task: "Bajas de Empleados — deactivation history endpoints"
+    implemented: true
+    working: true
+    file: "/app/backend/bajas_routes.py"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: false
+    status_history:
+      - working: true
+        agent: "testing"
+        comment: |
+          End-to-end tested via /app/backend_test.py — 22/22 assertions PASS.
+          Verified flow:
+            1. ✅ GET /api/v1/empleados → 6 total / 6 active; Miguel(269), Cristobal(352), Wilberth(110) present
+            2. ✅ PATCH /empleados/{miguel}/toggle on active employee → 400 with detail containing
+               "dar-de-baja" (toggle correctly refuses deactivation and forces use of dedicated endpoint)
+            3. ✅ POST /empleados/{miguel}/dar-de-baja {"motivo":"despido","descripcion":"Test E2E"}
+               → 200 with baja id; subsequent GET /empleados shows Miguel is_active=false
+            4. ✅ POST dar-de-baja again → 400 "El empleado ya está dado de baja"
+            5. ✅ POST dar-de-baja Cristobal motivo="invalido" → 400 "Motivo inválido" (lists allowed motivos)
+            6. ✅ POST /empleados/{miguel}/reactivar {"motivo":"regreso solicitado"} → 200;
+               Miguel is_active=true; baja record's reactivado_at is populated
+            7. ✅ GET /bajas → Miguel baja present with reactivado_at, motivo=despido,
+               empleado_nombre starts with "Miguel", empleado_codigo=269
+            8. ✅ GET /bajas?motivo=despido → contains Miguel baja
+            9. ✅ GET /bajas?incluir_reactivadas=false → excludes Miguel's reactivated baja
+           10. ✅ Cross-motivo: dar-de-baja Cristobal (renuncia) + Wilberth (maternidad) both 200;
+               GET /bajas lists all 3 baja records
+           11. ✅ Tenant isolation: super_admin sentinelx sees ultranic's bajas cross-tenant;
+               no-token dar-de-baja → 401 (auth required)
+           12. ✅ Exports: GET /export/bajas.xlsx → 200 spreadsheetml + PK magic (5448B);
+               GET /export/bajas.pdf → 200 application/pdf + %PDF magic (5274B);
+               GET /export/bajas.xlsx?motivo=renuncia → 200 valid xlsx (5284B)
+           Cleanup: Cristobal + Wilberth reactivated at end; DB returned to clean state.
+
 metadata:
   created_by: "main_agent"
-  version: "6.3"
-  test_sequence: 9
+  version: "6.4"
+  test_sequence: 10
   run_ui: false
 
 test_plan:

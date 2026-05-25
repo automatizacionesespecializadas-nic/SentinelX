@@ -28,14 +28,26 @@ import { colors, spacing, radius, typography } from "@/src/theme";
 import { createThemedStyles } from "@/src/utils/themedStyles";
 import PuntoControlQRModal from "@/src/components/PuntoControlQRModal";
 
-type Props = { resource: ResourceDef };
+type Props = {
+  resource: ResourceDef;
+  /** Optional hook to intercept the toggle action.
+   * Return true to PROCEED with the default backend toggle, or false to
+   * SKIP it (e.g. when the parent handled it via a custom workflow).
+   * Receives the current item so the parent knows whether it is being
+   * deactivated or reactivated.
+   */
+  onToggleIntercept?: (item: any) => Promise<boolean>;
+  /** Fired after a successful CRUD operation (create / update / toggle /
+   * delete). Lets the parent refresh sibling data such as a Bajas tab. */
+  onChanged?: () => void;
+};
 
 type ConfirmState = {
   type: "delete" | "toggle";
   item: any;
 } | null;
 
-export default function CrudPanel({ resource }: Props) {
+export default function CrudPanel({ resource, onToggleIntercept, onChanged }: Props) {
   const { user, empresa } = useAuth();
   const tz = empresa?.timezone || null;
   const [items, setItems] = useState<any[]>([]);
@@ -95,7 +107,18 @@ export default function CrudPanel({ resource }: Props) {
   };
 
   const onDelete = (item: any) => setConfirm({ type: "delete", item });
-  const onToggle = (item: any) => setConfirm({ type: "toggle", item });
+  const onToggle = async (item: any) => {
+    if (onToggleIntercept) {
+      const proceed = await onToggleIntercept(item);
+      if (!proceed) {
+        // Parent handled this transition itself. Refresh to pick up changes.
+        await load();
+        if (onChanged) onChanged();
+        return;
+      }
+    }
+    setConfirm({ type: "toggle", item });
+  };
 
   const runConfirm = async () => {
     if (!confirm) return;
@@ -111,6 +134,7 @@ export default function CrudPanel({ resource }: Props) {
       }
       setConfirm(null);
       await load();
+      if (onChanged) onChanged();
     } finally {
       setConfirmBusy(false);
     }

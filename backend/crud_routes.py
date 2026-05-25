@@ -371,18 +371,47 @@ async def toggle_empleado(
     request: Request,
     user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
 ):
+    """Toggle empleado active state.
+
+    Deactivation must be done via POST /empleados/{id}/dar-de-baja which
+    captures the motivo (despido, renuncia, abandono, etc.) so the HR
+    history is preserved. This endpoint now only handles the
+    deactivation→active transition (re-enabling without a recorded baja).
+    """
     db = request.app.state.db
     doc = await db.usuarios.find_one(
         _tenant_query(user, {"id": item_id}), {"_id": 0}
     )
     if not doc:
         raise HTTPException(status_code=404, detail="No encontrado")
-    new_val = not doc.get("is_active", True)
+    currently_active = doc.get("is_active", True)
+    if currently_active:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Para desactivar un empleado registre la baja indicando el motivo "
+                "(POST /empleados/{id}/dar-de-baja)."
+            ),
+        )
+    # Re-activate: also close any open baja record.
     await db.usuarios.update_one(
         _tenant_query(user, {"id": item_id}),
-        {"$set": {"is_active": new_val}},
+        {"$set": {"is_active": True}},
     )
-    return {"id": item_id, "is_active": new_val}
+    await db.bajas_empleados.update_many(
+        _tenant_query(
+            user,
+            {"empleado_id": item_id, "reactivado_at": None},
+        ),
+        {
+            "$set": {
+                "reactivado_at": _now(),
+                "reactivado_por_id": user.user_id,
+                "updated_at": _now(),
+            }
+        },
+    )
+    return {"id": item_id, "is_active": True}
 
 
 # ---------------- PUESTOS (catálogo per Objetivo) ----------------

@@ -66,6 +66,7 @@ import { GpsMapPanel, PanicAlertsPanel } from "@/src/components/RealtimePanels";
 import { ExecutivePanel, AuditPanel, ReportsPanel } from "@/src/components/ExecutivePanels";
 import { LivePanel } from "@/src/components/LivePanel";
 import { CapacitacionesPorEmpleado } from "@/src/components/CapacitacionesPorEmpleado";
+import EmpleadosPanel from "@/src/components/EmpleadosPanel";
 
 const isWeb = Platform.OS === "web";
 
@@ -265,6 +266,8 @@ function AdminTabsView({ role }: { role: string }) {
           <ReportsPanel />
         ) : tab === "cap-empleado" ? (
           <CapacitacionesPorEmpleado />
+        ) : tab === "empleados" ? (
+          <EmpleadosPanel />
         ) : RESOURCES[tab] ? (
           <CrudPanel resource={RESOURCES[tab]} />
         ) : (
