@@ -33,7 +33,10 @@ export function GpsMapPanel() {
   const [autoRefresh, setAutoRefresh] = useState(true);
 
   const load = useCallback(async () => {
-    const r = await api.gpsActive(15);
+    // 5-minute window — short enough for stale markers to drop quickly when
+    // the device dies/crashes/loses signal, long enough to absorb a brief
+    // network blip between pings (officers ping every 30s).
+    const r = await api.gpsActive(5);
     if (r.ok) setItems(r.data);
     setLoading(false);
   }, []);
@@ -54,7 +57,7 @@ export function GpsMapPanel() {
     <View style={styles.container} testID="gps-map-panel">
       <View style={styles.toolbar}>
         <MapPin size={18} color={colors.tactical.telemetry} />
-        <Text style={styles.title}>Mapa GPS · {items.length} activos (últ. 15 min)</Text>
+        <Text style={styles.title}>Mapa GPS · {items.length} activos (últ. 5 min)</Text>
         <View style={{ flex: 1 }} />
         <TouchableOpacity onPress={() => setAutoRefresh((v) => !v)} style={styles.smallBtn}>
           <Text style={{ color: autoRefresh ? colors.tactical.safe : colors.text.muted, fontSize: 12 }}>
