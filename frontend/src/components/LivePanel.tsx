@@ -44,6 +44,7 @@ import { colors, spacing, radius } from "@/src/theme";
 import { createThemedStyles } from "@/src/utils/themedStyles";
 import { storage } from "@/src/utils/storage";
 import { TOKEN_KEY } from "@/src/api/client";
+import RondinSesionDetalle from "@/src/components/RondinSesionDetalle";
 
 type Item = { id: string; created_at: string; descripcion?: string; texto?: string;
   qr_contenido?: string; oficial_id?: string; objetivo_id?: string; cliente_id?: string;
@@ -95,6 +96,8 @@ export function LivePanel() {
   const { empresa } = useAuth();
   const tz = empresa?.timezone || null;
   const [tab, setTab] = useState<"bitacora" | "incidencias" | "rondines">("bitacora");
+  // For Rondines tab: open this session in the detail modal when clicked
+  const [openSesionId, setOpenSesionId] = useState<string | null>(null);
   const [preset, setPreset] = useState<DatePreset>("hoy");
   const [customDesde, setCustomDesde] = useState("");
   const [customHasta, setCustomHasta] = useState("");
@@ -342,8 +345,11 @@ export function LivePanel() {
               const enCurso = sesion.estado === "en_curso";
               const dur = sesion.duracion_min;
               return (
-                <View
+                <TouchableOpacity
                   key={sesion.id}
+                  onPress={() => setOpenSesionId(sesion.id)}
+                  activeOpacity={0.7}
+                  testID={`rondin-card-${sesion.id}`}
                   style={[
                     styles.card,
                     { borderLeftWidth: 3, borderLeftColor: enCurso ? colors.tactical.safe : colors.tactical.telemetry },
@@ -384,7 +390,10 @@ export function LivePanel() {
                       ) : null}
                     </View>
                   ) : null}
-                </View>
+                  <Text style={[styles.cardBody, { textAlign: "right", marginTop: 4, color: colors.tactical.telemetry, fontSize: 11 }]}>
+                    Ver detalle →
+                  </Text>
+                </TouchableOpacity>
               );
             }
             return (
@@ -431,6 +440,15 @@ export function LivePanel() {
           })}
         </ScrollView>
       )}
+
+      {/* Rondín session detail modal */}
+      <RondinSesionDetalle
+        visible={!!openSesionId}
+        sesionId={openSesionId}
+        tz={tz}
+        refs={refs}
+        onClose={() => setOpenSesionId(null)}
+      />
     </View>
   );
 }

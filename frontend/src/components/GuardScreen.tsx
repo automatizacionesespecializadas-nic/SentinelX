@@ -261,6 +261,7 @@ export default function GuardScreen() {
       <BottomTabs
         tab={tab}
         setTab={setTab}
+        showRondin={showRondinQr}
         showProduccion={showProduccion}
         showMortandad={showMortandad}
       />
@@ -269,29 +270,55 @@ export default function GuardScreen() {
 }
 
 // ============== Bottom Tabs ==============
-function BottomTabs({ tab, setTab, showProduccion, showMortandad }: any) {
+function BottomTabs({ tab, setTab, showRondin, showProduccion, showMortandad }: any) {
+  // All operational tabs are ALWAYS visible, but they become "disabled" (greyed,
+  // not clickable) when the assigned puesto doesn't have the corresponding flag.
+  // This gives the guard a clear visual map of their responsibilities.
   const items: any[] = [
-    { key: "home", label: "Inicio", icon: Home },
-    { key: "bitacora", label: "Bitácora", icon: ClipboardList },
-    { key: "incidencias", label: "Incidencia", icon: AlertTriangle },
-    { key: "rondines", label: "Rondín", icon: QrCode },
+    { key: "home", label: "Inicio", icon: Home, enabled: true },
+    { key: "bitacora", label: "Bitácora", icon: ClipboardList, enabled: true },
+    { key: "incidencias", label: "Incidencia", icon: AlertTriangle, enabled: true },
+    { key: "rondines", label: "Rondín", icon: QrCode, enabled: !!showRondin },
+    { key: "produccion", label: "Producción", icon: Egg, enabled: !!showProduccion },
+    { key: "mortandad", label: "Mortandad", icon: Skull, enabled: !!showMortandad },
   ];
-  if (showProduccion) items.push({ key: "produccion", label: "Producción", icon: Egg });
-  if (showMortandad) items.push({ key: "mortandad", label: "Mortandad", icon: Skull });
   return (
     <View style={styles.bottomBar} testID="guard-bottom-tabs">
       {items.map((it) => {
         const Icon = it.icon;
         const active = tab === it.key;
+        const disabled = !it.enabled;
         return (
           <TouchableOpacity
             key={it.key}
-            onPress={() => setTab(it.key)}
-            style={[styles.bottomItem, active && styles.bottomItemActive]}
+            onPress={() => !disabled && setTab(it.key)}
+            disabled={disabled}
+            style={[
+              styles.bottomItem,
+              active && styles.bottomItemActive,
+              disabled && { opacity: 0.35 },
+            ]}
             testID={`guard-tab-${it.key}`}
           >
-            <Icon size={22} color={active ? colors.tactical.telemetry : colors.text.secondary} />
-            <Text style={[styles.bottomLabel, active && styles.bottomLabelActive]}>{it.label}</Text>
+            <Icon
+              size={22}
+              color={
+                disabled
+                  ? colors.text.muted
+                  : active
+                  ? colors.tactical.telemetry
+                  : colors.text.secondary
+              }
+            />
+            <Text
+              style={[
+                styles.bottomLabel,
+                active && styles.bottomLabelActive,
+                disabled && { color: colors.text.muted },
+              ]}
+            >
+              {it.label}
+            </Text>
           </TouchableOpacity>
         );
       })}
@@ -1217,15 +1244,17 @@ function SectionHeader({ title, onAdd, disabled, iconAdd, addLabel }: any) {
   return (
     <View style={styles.sectionHeader}>
       <Text style={styles.sectionTitle}>{title}</Text>
-      <TouchableOpacity
-        onPress={onAdd}
-        disabled={disabled}
-        style={[styles.addBtn, disabled && { opacity: 0.4 }]}
-        testID="section-add"
-      >
-        <Icon size={18} color={colors.bg.obsidian} />
-        <Text style={styles.addText}>{addLabel || "Nuevo"}</Text>
-      </TouchableOpacity>
+      {onAdd ? (
+        <TouchableOpacity
+          onPress={onAdd}
+          disabled={disabled}
+          style={[styles.addBtn, disabled && { opacity: 0.4 }]}
+          testID="section-add"
+        >
+          <Icon size={18} color={colors.bg.obsidian} />
+          <Text style={styles.addText}>{addLabel || "Nuevo"}</Text>
+        </TouchableOpacity>
+      ) : null}
     </View>
   );
 }

@@ -37,7 +37,24 @@ async function request<T>(
       data = { detail: text };
     }
     if (!res.ok) {
-      return { ok: false, error: data?.detail || "Error desconocido", status: res.status };
+      // FastAPI returns validation errors as detail = [{type, loc, msg, input, ctx}, ...]
+      // Normalize to a string so screens can safely render it inside <Text>.
+      let errMsg: string = "Error desconocido";
+      const detail = data?.detail;
+      if (typeof detail === "string") {
+        errMsg = detail;
+      } else if (Array.isArray(detail)) {
+        errMsg = detail
+          .map((d: any) => {
+            if (typeof d === "string") return d;
+            const loc = Array.isArray(d?.loc) ? d.loc.slice(1).join(".") : "";
+            return `${loc ? loc + ": " : ""}${d?.msg || JSON.stringify(d)}`;
+          })
+          .join(" · ");
+      } else if (detail && typeof detail === "object") {
+        errMsg = detail.msg || JSON.stringify(detail);
+      }
+      return { ok: false, error: errMsg, status: res.status };
     }
     return { ok: true, data: data as T };
   } catch (e: any) {

@@ -27,9 +27,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     (async () => {
       const token = await storage.secureGet<string>(TOKEN_KEY, "");
       const cachedTenant = await storage.getItem<string>(TENANT_KEY, "");
+      let initialEmpresa: EmpresaPublic | null = null;
       if (cachedTenant) {
         try {
-          setEmpresa(JSON.parse(cachedTenant));
+          initialEmpresa = JSON.parse(cachedTenant);
+          // Show cached version immediately so UI doesn't flash, but it will
+          // be refreshed against the DB below.
+          setEmpresa(initialEmpresa);
         } catch {}
       }
       if (token) {
@@ -37,8 +41,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (res.ok) {
           setUser(res.data.user);
           setEmpresa(res.data.empresa);
+          await storage.setItem(TENANT_KEY, JSON.stringify(res.data.empresa));
         } else {
           await storage.secureRemove(TOKEN_KEY);
+        }
+      } else if (initialEmpresa?.dominio_empresa) {
+        // No active session, but we have a cached tenant from a previous
+        // visit. Re-resolve it against the DB so a renamed/logo-updated
+        // tenant shows fresh data, and a deleted tenant gets cleared.
+        const fresh = await api.resolveTenant(initialEmpresa.dominio_empresa);
+        if (fresh.ok) {
+          setEmpresa(fresh.data);
+          await storage.setItem(TENANT_KEY, JSON.stringify(fresh.data));
+        } else {
+          // Tenant no longer exists / was disabled → clear cache to force
+          // the user back to the domain entry screen.
+          setEmpresa(null);
+          await storage.removeItem(TENANT_KEY);
         }
       }
       setLoading(false);
