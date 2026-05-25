@@ -159,8 +159,15 @@ data.forEach(p=>{L.marker([p.lat,p.lng],{icon}).addTo(m).bindPopup('<b>'+p.name+
 if(data.length>1){m.fitBounds(data.map(p=>[p.lat,p.lng]),{padding:[40,40]})}
 </script></body></html>`;
   return (
+    // Force the iframe to remount whenever the marker set changes (different
+    // officers, positions, or empty → non-empty). This is necessary because
+    // browsers do not reliably reload an iframe when its `srcDoc` attribute
+    // changes in place. Without the key, turning GPS off in the mobile app
+    // would leave the previous marker rendered until the user manually
+    // refreshed the page.
     // @ts-ignore — react-native-web allows raw HTML in View with dangerouslySetInnerHTML via web
     <iframe
+      key={points.map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)},${p.code}`).join("|") || "empty"}
       // @ts-ignore
       srcDoc={html}
       style={{ width: "100%", height: 360, border: "1px solid " + colors.surface.border, borderRadius: 8 }}
