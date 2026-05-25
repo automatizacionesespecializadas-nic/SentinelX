@@ -108,8 +108,33 @@ export default function Dashboard() {
   }
 
   const onLogout = async () => {
-    await logout();
-    router.replace("/login");
+    const empresaNombre = empresa?.nombre || "este tenant";
+    if (Platform.OS === "web") {
+      // RN Alert.alert on web does not show modals on some browsers — use confirm().
+      // @ts-ignore — window is web-only
+      const ok = typeof window !== "undefined" && window.confirm
+        ? window.confirm(`¿Realmente desea cerrar sesión de ${empresaNombre}?`)
+        : true;
+      if (!ok) return;
+      await logout();
+      router.replace("/tenant-access");
+      return;
+    }
+    Alert.alert(
+      "Cerrar sesión",
+      `¿Realmente desea cerrar sesión de ${empresaNombre}?`,
+      [
+        { text: "Cancelar", style: "cancel" },
+        {
+          text: "Cerrar sesión",
+          style: "destructive",
+          onPress: async () => {
+            await logout();
+            router.replace("/tenant-access");
+          },
+        },
+      ],
+    );
   };
 
   const isAdminLike = ["super_admin", "admin_empresa", "supervisor"].includes(user.role);
