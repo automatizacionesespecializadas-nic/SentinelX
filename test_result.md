@@ -273,15 +273,56 @@ frontend:
           Verificado por screenshot 23/05/2026: header muestra "TZ America/Managua" y la entrada
           que el usuario creó a las 13:48 NIC ahora se renderiza como "22/05/2026, 13:48:38".
 
+  - task: "Empleados — Update email field bug fix"
+    implemented: true
+    working: true
+    file: "/app/backend/crud_routes.py"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: false
+    status_history:
+      - working: "NA"
+        agent: "main"
+        comment: |
+          Bug: PUT /api/v1/empleados/{id} no incluía 'email' ni 'role' en los campos
+          actualizables, así que los cambios al correo electrónico se ignoraban silenciosamente
+          (response 200 OK pero el email NO se modificaba en DB).
+          Fix:
+          1. update_empleado: Agregado 'email', 'role', 'codigo_empleado' a updateable fields.
+             - Email se normaliza a lowercase, valida unicidad por empresa (excluyendo el propio doc)
+             - codigo_empleado también valida unicidad por empresa
+             - Se setea updated_at automáticamente
+          2. create_empleado: Acepta 'email' en payload, valida unicidad antes de insertar.
+          Por favor verificar:
+          - PUT con email nuevo actualiza en DB y retorna en GET subsiguiente
+          - PUT con email duplicado en otro empleado de la misma empresa → 400
+          - PUT sin tocar email no rompe (back compat)
+          - PUT con email '' o null → guarda null (limpiar correo)
+          - Multi-tenant: admin de empresa A no puede actualizar empleado de empresa B
+          - super_admin puede actualizar empleados cross-tenant
+          Credenciales: agsprotect / admin@agsprotect.com / Admin123
+      - working: true
+        agent: "testing"
+        comment: |
+          All 9 targeted backend tests PASSED (see /app/backend_test.py):
+          1. Admin PUT new email → response & list/GET confirm persistence ✅
+          2. Admin PUT email="" → cleared to null ✅
+          3. Super_admin lists 11 empleados across 2 empresas; cross-tenant PUT email persists ✅
+          4. Duplicate email same empresa → 400 "Correo ya registrado para otro usuario" ✅
+          5. Multi-tenant isolation: admin agsprotect PUT empleado of sentinelx → 404 ✅
+          6. Back-compat: PUT with only nombre keeps existing email unchanged ✅
+          7. PUT role: agente_seguridad → supervisor updates correctly (then reverted) ✅
+          Email is normalized to lowercase as expected. Bug fix confirmed working.
+
 metadata:
   created_by: "main_agent"
-  version: "6.1"
-  test_sequence: 7
+  version: "6.2"
+  test_sequence: 8
   run_ui: false
 
 test_plan:
   current_focus:
-    - "Fase 6 — Audit log infrastructure"
+    - "Empleados — Update email field bug fix"
   stuck_tasks: []
   test_all: false
   test_priority: "high_first"
@@ -313,4 +354,16 @@ agent_communication:
         detalladas en status_history de la tarea "Fase 6 — Audit log infrastructure".
 
       Tests guardados en /app/backend/tests/test_fase6_executive.py.
-      Tras aplicar el fix, re-correr SOLO: pytest backend/tests/test_fase6_executive.py::TestAuditAutoWrite::test_field_login_creates_audit_row
+  - agent: "testing"
+    message: |
+      Empleados email update bug fix — VERIFIED. All 9 scenarios pass against
+      /api/v1/empleados/{id}:
+        • Admin agsprotect: PUT email → persists in DB & GET/list confirms
+        • Admin: PUT email="" → cleared to null
+        • Super admin sentinelx: cross-tenant PUT email works (11 empleados across 2 empresas)
+        • Duplicate email same empresa → 400 "Correo ya registrado para otro usuario"
+        • Multi-tenant isolation: agsprotect admin → sentinelx empleado returns 404
+        • Back-compat: PUT {nombre} only leaves email unchanged
+        • PUT role: agente_seguridad → supervisor updates correctly
+      Email is correctly normalized to lowercase. Test file at /app/backend_test.py.
+      No regression issues observed. Ready to close.

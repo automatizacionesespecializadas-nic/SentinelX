@@ -256,6 +256,17 @@ async def create_empleado(
     if existing:
         raise HTTPException(status_code=400, detail="Código de empleado ya existe")
 
+    # Check unique email if provided (admin/supervisor login uses email)
+    email_val = (payload.get("email") or "").strip().lower() or None
+    if email_val:
+        dup_email = await db.usuarios.find_one({
+            "empresa_id": user.empresa_id,
+            "email": email_val,
+            "deleted_at": None,
+        })
+        if dup_email:
+            raise HTTPException(status_code=400, detail="Correo ya registrado para otro usuario")
+
     cedula_digits = "".join(c for c in payload["cedula"] if c.isdigit())
     if len(cedula_digits) < 5:
         raise HTTPException(status_code=400, detail="Cédula debe tener al menos 5 dígitos")
@@ -268,6 +279,7 @@ async def create_empleado(
         codigo_empleado=payload["codigo_empleado"],
         cedula=payload["cedula"],
         telefono=payload.get("telefono"),
+        email=email_val,
         cargo_id=payload.get("cargo_id"),
         foto_url=payload.get("foto_url"),
         pin_hash=hash_secret(pin),
@@ -289,10 +301,36 @@ async def update_empleado(
     from auth import hash_secret
 
     db = request.app.state.db
-    updates = {}
-    for k in ("nombre", "telefono", "cargo_id", "foto_url", "is_active"):
+    updates: Dict[str, Any] = {}
+    for k in ("nombre", "telefono", "cargo_id", "foto_url", "is_active", "role", "codigo_empleado"):
         if k in payload:
             updates[k] = payload[k]
+
+    # Email: normalize, validate uniqueness within tenant
+    if "email" in payload:
+        email_val = (payload.get("email") or "").strip().lower() or None
+        if email_val:
+            dup = await db.usuarios.find_one({
+                "empresa_id": user.empresa_id,
+                "email": email_val,
+                "id": {"$ne": item_id},
+                "deleted_at": None,
+            })
+            if dup:
+                raise HTTPException(status_code=400, detail="Correo ya registrado para otro usuario")
+        updates["email"] = email_val
+
+    # codigo_empleado: validate uniqueness within tenant
+    if "codigo_empleado" in payload and payload["codigo_empleado"]:
+        dup_code = await db.usuarios.find_one({
+            "empresa_id": user.empresa_id,
+            "codigo_empleado": payload["codigo_empleado"],
+            "id": {"$ne": item_id},
+            "deleted_at": None,
+        })
+        if dup_code:
+            raise HTTPException(status_code=400, detail="Código de empleado ya está en uso")
+
     if "cedula" in payload and payload["cedula"]:
         cedula_digits = "".join(c for c in payload["cedula"] if c.isdigit())
         if len(cedula_digits) < 5:
@@ -302,6 +340,9 @@ async def update_empleado(
 
     if not updates:
         raise HTTPException(status_code=400, detail="Nada que actualizar")
+
+    from datetime import datetime, timezone
+    updates["updated_at"] = datetime.now(timezone.utc)
 
     result = await db.usuarios.update_one(
         _tenant_query(user, {"id": item_id}),
