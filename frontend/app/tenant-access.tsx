@@ -145,6 +145,7 @@ export default function TenantAccess() {
               }}
               autoCapitalize="none"
               autoCorrect={false}
+              autoComplete="organization"
               testID="tenant-domain-input"
             />
           </View>

@@ -110,8 +110,8 @@ function AdminLoginForm({
 
   return (
     <View style={[styles.flex1, isWeb && stylesWeb.webContainer]}>
-      {isWeb && <Image source={{ uri: media.webLoginBg }} style={stylesWeb.webBg} />}
-      {isWeb && <View style={stylesWeb.webOverlay} />}
+      {isWeb && <Image source={{ uri: media.webLoginBg }} style={stylesWeb.webBg} pointerEvents="none" />}
+      {isWeb && <View style={stylesWeb.webOverlay} pointerEvents="none" />}
 
       <ScrollView
         contentContainerStyle={[styles.scrollContent, isWeb && stylesWeb.webCard]}
@@ -150,6 +150,8 @@ function AdminLoginForm({
             keyboardType="email-address"
             autoCapitalize="none"
             autoCorrect={false}
+            autoComplete="email"
+            textContentType="emailAddress"
             testID="admin-email-input"
           />
         </View>
@@ -167,6 +169,8 @@ function AdminLoginForm({
               setError("");
             }}
             secureTextEntry
+            autoComplete="current-password"
+            textContentType="password"
             testID="admin-password-input"
           />
         </View>
