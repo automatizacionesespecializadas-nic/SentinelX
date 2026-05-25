@@ -107,13 +107,36 @@ async def gps_ping(
     return {"ok": True, "id": doc["id"], "timestamp": doc["timestamp"].isoformat()}
 
 
+@rt_router.post("/gps/off")
+async def gps_off(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Officer stops sharing GPS. Inserts a marker so the live map drops
+    them right away instead of waiting for the 15-min window to expire.
+    """
+    db = request.app.state.db
+    await db.gps_pings.insert_one({
+        "id": _uuid(),
+        "empresa_id": user.empresa_id,
+        "user_id": user.user_id,
+        "role": user.role,
+        "off": True,
+        "timestamp": _now(),
+    })
+    return {"ok": True}
+
+
 @rt_router.get("/gps/active")
 async def gps_active(
     request: Request,
     minutes: int = 10,
     user: CurrentUser = Depends(get_current_user),
 ):
-    """Admin view: latest position for each officer within last N minutes."""
+    """Admin view: latest position for each officer within last N minutes.
+    Officers whose *latest* event is a `gps/off` marker are excluded so the
+    map updates immediately when they toggle their location off.
+    """
     db = request.app.state.db
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=minutes)
     match: Dict[str, Any] = {"timestamp": {"$gte": cutoff}}
@@ -133,6 +156,9 @@ async def gps_active(
     async for row in db.gps_pings.aggregate(pipeline):
         last = row["last"]
         last.pop("_id", None)
+        # Drop officers whose latest record is an "off" marker.
+        if last.get("off") is True:
+            continue
         # enrich with officer name
         u = await db.usuarios.find_one({"id": last["user_id"]}, {"_id": 0, "nombre": 1, "codigo_empleado": 1})
         if u:

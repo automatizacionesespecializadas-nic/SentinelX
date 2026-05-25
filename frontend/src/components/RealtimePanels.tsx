@@ -116,12 +116,40 @@ function LeafletMap({ center, markers }: { center: { lat: number; lng: number; z
   const zoom = center.zoom ?? 8;
   const html = `<!DOCTYPE html><html><head>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-<style>html,body,#map{margin:0;padding:0;height:100%;background:#050505;}</style>
+<style>
+html,body,#map{margin:0;padding:0;height:100%;background:#050505;}
+.leaflet-control-layers{background:#0f1418 !important;color:#e6edf3 !important;border:1px solid #1f2933 !important;}
+.leaflet-control-layers-expanded{padding:8px 12px !important;}
+.leaflet-control-layers label{color:#e6edf3 !important;font-family:system-ui,-apple-system,sans-serif;font-size:12px;}
+</style>
 </head><body><div id="map"></div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 const m = L.map('map').setView([${center.lat}, ${center.lng}], ${zoom});
-L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',{attribution:'© OSM · CARTO',maxZoom:19}).addTo(m);
+
+// Base layers — user can switch between dark street map and satellite imagery.
+const streetLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',{
+  attribution:'© OSM · CARTO',
+  maxZoom:19,
+});
+const satelliteLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{
+  attribution:'Tiles © Esri',
+  maxZoom:19,
+});
+const hybridLabels = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',{
+  attribution:'Labels © Esri',
+  maxZoom:19,
+  opacity:0.85,
+});
+const satelliteHybrid = L.layerGroup([satelliteLayer, hybridLabels]);
+streetLayer.addTo(m);
+
+L.control.layers(
+  { 'Mapa': streetLayer, 'Satélite': satelliteHybrid },
+  null,
+  { position: 'topright', collapsed: false }
+).addTo(m);
+
 const data = ${JSON.stringify(points)};
 const icon = L.divIcon({className:'',html:'<div style="width:14px;height:14px;border-radius:50%;background:#00E5FF;border:2px solid #050505;box-shadow:0 0 8px #00E5FF"></div>'});
 data.forEach(p=>{L.marker([p.lat,p.lng],{icon}).addTo(m).bindPopup('<b>'+p.name+'</b><br>#'+p.code);});

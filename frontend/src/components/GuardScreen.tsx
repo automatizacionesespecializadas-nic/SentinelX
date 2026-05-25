@@ -182,6 +182,9 @@ export default function GuardScreen() {
       if (gpsIntervalRef.current) clearInterval(gpsIntervalRef.current);
       gpsIntervalRef.current = null;
       setGpsActive(false);
+      // Tell the backend immediately so the admin's live map drops this
+      // officer right away (without waiting for the 15-min stale window).
+      try { await api.gpsOff(); } catch {}
       return;
     }
     const perm = await Location.requestForegroundPermissionsAsync();
