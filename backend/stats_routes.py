@@ -1,5 +1,15 @@
-"""Sentinel X — Dashboard stats aggregator (Fase 5.5 — quick fix).
+"""Sentinel X — Dashboard stats aggregator.
 Returns real KPI counts for the dashboard overview cards.
+
+Notes
+-----
+- `rondines_hoy` reads from the **session-based** collection
+  `rondines_sesiones` (the legacy `rondines` collection is stale data
+  from the pre-refactor model and is no longer written to).
+- `gps_activos` uses the same logic as `GET /gps/active`: latest event
+  per officer in the last 5 minutes, excluding officers whose latest
+  event is an `off` marker (so toggling GPS off in the mobile app
+  removes them from this count immediately).
 """
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any
@@ -11,6 +21,10 @@ from auth import CurrentUser, get_current_user
 
 stats_router = APIRouter(prefix="/api/v1")
 
+# 5 minutes matches the live-map window so the dashboard "GPS activos"
+# tile and the Mapa GPS panel always agree.
+GPS_ACTIVE_WINDOW_MIN = 5
+
 
 def _scope(user: CurrentUser, base: dict | None = None) -> dict:
     q = dict(base or {})
@@ -20,6 +34,24 @@ def _scope(user: CurrentUser, base: dict | None = None) -> dict:
     return q
 
 
+async def _gps_active_count(db, user: CurrentUser) -> int:
+    """Latest event per officer in the last N minutes — exclude offs."""
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=GPS_ACTIVE_WINDOW_MIN)
+    match: Dict[str, Any] = {"timestamp": {"$gte": cutoff}}
+    if user.role != "super_admin":
+        match["empresa_id"] = user.empresa_id
+    pipeline = [
+        {"$match": match},
+        {"$sort": {"timestamp": -1}},
+        {"$group": {"_id": "$user_id", "last": {"$first": "$$ROOT"}}},
+        {"$match": {"last.off": {"$ne": True}}},
+        {"$count": "n"},
+    ]
+    async for row in db.gps_pings.aggregate(pipeline):
+        return int(row.get("n") or 0)
+    return 0
+
+
 @stats_router.get("/dashboard/stats")
 async def dashboard_stats(
     request: Request,
@@ -27,7 +59,6 @@ async def dashboard_stats(
 ) -> Dict[str, Any]:
     db = request.app.state.db
     now = datetime.now(timezone.utc)
-    cutoff_gps = now - timedelta(minutes=15)
     today_iso = now.date().isoformat()
 
     async def count(col: str, extra: dict | None = None) -> int:
@@ -51,17 +82,15 @@ async def dashboard_stats(
         "nylon_total": await count("nylon"),
         "traslados_activos": await count("traslados", {"estado": {"$in": ["programado", "en_ruta"]}}),
         "bitacora_hoy": await count("bitacora", {"fecha_operativa": today_iso}),
-        "rondines_hoy": await count("rondines", {"fecha_operativa": today_iso}),
+        # Session-based patrols (post-refactor). The legacy `rondines`
+        # collection is not written to anymore — keep this in sync with
+        # the Rondines module / live panel.
+        "rondines_hoy": await count("rondines_sesiones", {"fecha_operativa": today_iso}),
         "produccion_hoy": await count("produccion", {"fecha_operativa": today_iso}),
         "mortandad_hoy": await count("mortandad", {"fecha_operativa": today_iso}),
         "alertas_activas": await count("alertas_panico", {"estado": "activa"}),
         "alertas_total": await count("alertas_panico"),
     }
-    # GPS activos: distinct users con ping reciente
-    gps_match = {"timestamp": {"$gte": cutoff_gps}}
-    if user.role != "super_admin":
-        gps_match["empresa_id"] = user.empresa_id
-    gps_active = await db.gps_pings.distinct("user_id", gps_match)
-    out["gps_activos"] = len(gps_active)
+    out["gps_activos"] = await _gps_active_count(db, user)
     out["usuarios_totales"] = await count("usuarios", {"is_active": True})
     return out
