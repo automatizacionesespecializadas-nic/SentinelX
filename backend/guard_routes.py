@@ -528,6 +528,12 @@ async def turno_actual(
             turno = await db.turnos.find_one({"id": asign["turno_id"], "deleted_at": None}, {"_id": 0})
         if asign.get("puesto_id"):
             puesto = await db.puestos.find_one({"id": asign["puesto_id"], "deleted_at": None}, {"_id": 0})
+            # Normalize operational flags so legacy puestos (where these
+            # fields were missing/NULL) return deterministic booleans for
+            # the mobile UI tab gating.
+            if puesto:
+                for _f in ("realiza_rondin", "reporta_mortandad", "reporta_produccion"):
+                    puesto[_f] = bool(puesto.get(_f))
         if asign.get("relevo_id"):
             relevo = await db.usuarios.find_one(
                 {"id": asign["relevo_id"]},

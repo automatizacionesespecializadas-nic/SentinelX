@@ -415,6 +415,23 @@ async def toggle_empleado(
 
 
 # ---------------- PUESTOS (catálogo per Objetivo) ----------------
+_PUESTO_FLAGS = ("realiza_rondin", "reporta_mortandad", "reporta_produccion")
+
+
+def _normalize_puesto_flags(doc: dict) -> dict:
+    """Force the boolean operational flags to actual `True`/`False`.
+    Legacy puestos (created before these fields existed in the model)
+    have `None` for these keys which collides with the truthy/falsy
+    coercion in the mobile UI. We coerce them here so every consumer
+    receives a deterministic value.
+    """
+    if not doc:
+        return doc
+    for f in _PUESTO_FLAGS:
+        doc[f] = bool(doc.get(f))
+    return doc
+
+
 @crud_router.get("/puestos")
 async def list_puestos(
     request: Request,
@@ -422,7 +439,8 @@ async def list_puestos(
     user: CurrentUser = Depends(get_current_user),
 ):
     extra = {"objetivo_id": objetivo_id} if objetivo_id else None
-    return await _list(request.app.state.db, "puestos", user, extra)
+    items = await _list(request.app.state.db, "puestos", user, extra)
+    return [_normalize_puesto_flags(it) for it in items]
 
 
 @crud_router.post("/puestos")
@@ -434,7 +452,10 @@ async def create_puesto(
     for f in ("nombre", "objetivo_id"):
         if not payload.get(f):
             raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
-    return await _create(request.app.state.db, "puestos", Puesto, payload, user)
+    for f in _PUESTO_FLAGS:
+        payload[f] = bool(payload.get(f))
+    doc = await _create(request.app.state.db, "puestos", Puesto, payload, user)
+    return _normalize_puesto_flags(doc)
 
 
 @crud_router.put("/puestos/{item_id}")
@@ -444,7 +465,11 @@ async def update_puesto(
     request: Request,
     user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
 ):
-    return await _update(request.app.state.db, "puestos", item_id, payload, user)
+    for f in _PUESTO_FLAGS:
+        if f in payload:
+            payload[f] = bool(payload[f])
+    doc = await _update(request.app.state.db, "puestos", item_id, payload, user)
+    return _normalize_puesto_flags(doc)
 
 
 @crud_router.delete("/puestos/{item_id}")
