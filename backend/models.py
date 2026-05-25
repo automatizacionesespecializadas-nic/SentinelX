@@ -171,9 +171,6 @@ class Objetivo(BaseModel):
     telefono: Optional[str] = None
     correo: Optional[str] = None
     tipo: str = "industrial"  # avicola | industrial | residencial
-    requiere_produccion: bool = False
-    requiere_mortandad: bool = False
-    requiere_rondin_qr: bool = True
     habilitado: bool = True
     created_at: datetime = Field(default_factory=_now)
     deleted_at: Optional[datetime] = None
@@ -186,8 +183,13 @@ class Objetivo(BaseModel):
 class Puesto(BaseModel):
     """Catalog of named positions/posts under an Objetivo (ej. "Garita Norte").
     Per-objetivo scope: each plantel has its own posts.
-    `realiza_rondin` flag: if True, the guard assigned to this puesto must do
-    a rondín session and scan that puesto's puntos_control during their shift.
+
+    Operational flags — drive what the guard at this puesto must do:
+      - realiza_rondin: must scan this puesto's puntos_control during shift
+      - reporta_mortandad: must enter mortality counts (avícola, ganadera)
+      - reporta_produccion: must enter production counts (eggs, output)
+    These were previously on Objetivo (`requiere_*`) but moved here so multiple
+    puestos under the same objetivo can have different responsibilities.
     """
     id: str = Field(default_factory=_uuid)
     empresa_id: str
@@ -195,6 +197,8 @@ class Puesto(BaseModel):
     nombre: str
     descripcion: Optional[str] = None
     realiza_rondin: bool = False
+    reporta_mortandad: bool = False
+    reporta_produccion: bool = False
     habilitado: bool = True
     created_at: datetime = Field(default_factory=_now)
     updated_at: Optional[datetime] = None

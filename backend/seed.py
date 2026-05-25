@@ -162,27 +162,22 @@ async def ensure_seed(db) -> None:
             await db.clientes.insert_one(obj)
             cliente_ids[c["nombre"]] = obj["id"]
 
-    # Objetivos
+    # Objetivos (operational flags now live on Puesto)
     objetivos_seed = [
         {
             "nombre": "PLANTEL SAN ANTONIO",
             "cliente_id": cliente_ids.get("AVICOLA LA BARRANCA", ""),
             "tipo": "avicola",
-            "requiere_produccion": True,
-            "requiere_mortandad": True,
-            "requiere_rondin_qr": False,
         },
         {
             "nombre": "PLANTA DE ALIMENTO",
             "cliente_id": cliente_ids.get("AVICOLA LA BARRANCA", ""),
             "tipo": "industrial",
-            "requiere_rondin_qr": True,
         },
         {
             "nombre": "SERTRASA",
             "cliente_id": cliente_ids.get("SERTRASA", ""),
             "tipo": "industrial",
-            "requiere_rondin_qr": True,
         },
     ]
     for o in objetivos_seed:

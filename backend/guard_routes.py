@@ -382,11 +382,13 @@ async def create_produccion(
     objetivo_id = (asign or {}).get("objetivo_id") or payload.get("objetivo_id")
     if not objetivo_id:
         raise HTTPException(status_code=400, detail="objetivo_id requerido")
-    obj = await db.objetivos.find_one(
-        {"id": objetivo_id, "empresa_id": user.empresa_id, "deleted_at": None}, {"_id": 0}
-    )
-    if not obj or not obj.get("requiere_produccion"):
-        raise HTTPException(status_code=400, detail="El objetivo no requiere producción")
+    # Validate the puesto (not objetivo) requires production reporting
+    puesto_id = (asign or {}).get("puesto_id")
+    puesto = await db.puestos.find_one(
+        {"id": puesto_id, "deleted_at": None}, {"_id": 0}
+    ) if puesto_id else None
+    if user.role == "agente_seguridad" and (not puesto or not puesto.get("reporta_produccion")):
+        raise HTTPException(status_code=400, detail="Su puesto no reporta producción")
 
     galera = payload.get("galera")
     blanco = int(payload.get("cantidad_huevo_blanco") or 0)
@@ -444,11 +446,13 @@ async def create_mortandad(
     objetivo_id = (asign or {}).get("objetivo_id") or payload.get("objetivo_id")
     if not objetivo_id:
         raise HTTPException(status_code=400, detail="objetivo_id requerido")
-    obj = await db.objetivos.find_one(
-        {"id": objetivo_id, "empresa_id": user.empresa_id, "deleted_at": None}, {"_id": 0}
-    )
-    if not obj or not obj.get("requiere_mortandad"):
-        raise HTTPException(status_code=400, detail="El objetivo no requiere mortandad")
+    # Validate the puesto (not objetivo) requires mortality reporting
+    puesto_id = (asign or {}).get("puesto_id")
+    puesto = await db.puestos.find_one(
+        {"id": puesto_id, "deleted_at": None}, {"_id": 0}
+    ) if puesto_id else None
+    if user.role == "agente_seguridad" and (not puesto or not puesto.get("reporta_mortandad")):
+        raise HTTPException(status_code=400, detail="Su puesto no reporta mortandad")
 
     cantidad = int(payload.get("cantidad_aves_muertas") or 0)
     if cantidad < 0:

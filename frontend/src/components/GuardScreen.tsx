@@ -213,9 +213,12 @@ export default function GuardScreen() {
   };
 
   const objetivo = turno?.objetivo;
-  const showProduccion = !!objetivo?.requiere_produccion;
-  const showMortandad = !!objetivo?.requiere_mortandad;
-  const showRondinQr = !!objetivo?.requiere_rondin_qr;
+  const puesto = (turno as any)?.puesto;
+  // Operational flags moved from Objetivo → Puesto. Keep Objetivo fallback for
+  // legacy data with no puesto yet (will be removed once all tenants migrate).
+  const showProduccion = !!puesto?.reporta_produccion || !!objetivo?.requiere_produccion;
+  const showMortandad = !!puesto?.reporta_mortandad || !!objetivo?.requiere_mortandad;
+  const showRondinQr = !!puesto?.realiza_rondin || !!objetivo?.requiere_rondin_qr;
 
   return (
     <View style={styles.container} testID="guard-screen">

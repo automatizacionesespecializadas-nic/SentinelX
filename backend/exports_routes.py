@@ -300,11 +300,15 @@ def _build_pdf(
     col_widths: List[float],
     filename: str,
     jornada: Optional[Dict[str, Any]] = None,
+    extra_sections: Optional[List[Dict[str, Any]]] = None,
 ) -> StreamingResponse:
-    """Landscape PDF with three sections:
+    """Landscape PDF with sections:
       1) Branding header (empresa logo + nombre) → Cliente logo + nombre + Objetivo
       2) Personal asignado (oficial, código, puesto)
       3) Data table (bitácora / incidencias / rondines)
+      4) Optional extra_sections — list of {title, headers, rows_data, col_widths}
+         appended after the main table (used by bitacora.pdf to attach
+         Rondines / Mortandad / Producción summaries).
     Footer: generation timestamp.
     """
     buf = io.BytesIO()
@@ -414,6 +418,37 @@ def _build_pdf(
             ("BOTTOMPADDING", (0, 0), (-1, 0), 6),
         ]))
         story.append(tbl)
+
+    # --- (5) Extra sections (rondines / mortandad / producción summaries) ---
+    if extra_sections:
+        for section in extra_sections:
+            sec_title = section.get("title", "")
+            sec_headers = section.get("headers", [])
+            sec_rows = section.get("rows_data", [])
+            sec_widths = section.get("col_widths")
+            sec_note = section.get("note")
+            story.append(Spacer(1, 5 * mm))
+            story.append(Paragraph(sec_title, section_title))
+            if sec_note:
+                story.append(Paragraph(sec_note, body_st))
+                story.append(Spacer(1, 2 * mm))
+            if not sec_rows:
+                story.append(Paragraph("Sin registros en el período.", body_st))
+            else:
+                sdata = [sec_headers] + sec_rows
+                stbl = Table(sdata, repeatRows=1, colWidths=sec_widths)
+                stbl.setStyle(TableStyle([
+                    ("BACKGROUND", (0, 0), (-1, 0), rl_colors.HexColor("#0F0F13")),
+                    ("TEXTCOLOR", (0, 0), (-1, 0), rl_colors.white),
+                    ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                    ("FONTSIZE", (0, 0), (-1, 0), 9),
+                    ("FONTSIZE", (0, 1), (-1, -1), 8),
+                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [rl_colors.HexColor("#F7F7F7"), rl_colors.white]),
+                    ("GRID", (0, 0), (-1, -1), 0.25, rl_colors.HexColor("#CCCCCC")),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("BOTTOMPADDING", (0, 0), (-1, 0), 6),
+                ]))
+                story.append(stbl)
 
     story.append(Spacer(1, 5 * mm))
     story.append(Paragraph(f"Total: {len(rows_data)} registro(s)", footer_st))
@@ -653,6 +688,128 @@ async def export_bitacora_pdf(
             Paragraph((r.get("descripcion") or "")[:400], styles["Normal"]),
         ])
 
+    # --- Extra sections: include Rondines/Mortandad/Producción when the assigned
+    #     puestos in the period have those flags enabled. ---
+    extra_sections: List[Dict[str, Any]] = []
+
+    # Build set of puestos active in the period
+    puesto_q = _scope(user, {"fecha": {"$gte": start, "$lte": end}})
+    if objetivo_id:
+        puesto_q["objetivo_id"] = objetivo_id
+    if cliente_id:
+        puesto_q["cliente_id"] = cliente_id
+    puesto_ids = set()
+    async for a in db.asignaciones.find(puesto_q, {"_id": 0, "puesto_id": 1}):
+        if a.get("puesto_id"):
+            puesto_ids.add(a["puesto_id"])
+    puestos_docs: Dict[str, dict] = {}
+    if puesto_ids:
+        async for p in db.puestos.find(
+            {"id": {"$in": list(puesto_ids)}, "deleted_at": None},
+            {"_id": 0},
+        ):
+            puestos_docs[p["id"]] = p
+    any_rondin = any(p.get("realiza_rondin") for p in puestos_docs.values())
+    any_mortandad = any(p.get("reporta_mortandad") for p in puestos_docs.values())
+    any_produccion = any(p.get("reporta_produccion") for p in puestos_docs.values())
+
+    # RONDINES — sessions in range (compact summary table)
+    if any_rondin:
+        rond_q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
+        if objetivo_id:
+            rond_q["objetivo_id"] = objetivo_id
+        if cliente_id:
+            rond_q["cliente_id"] = cliente_id
+        sesiones = [d async for d in db.rondines_sesiones.find(rond_q, {"_id": 0, "fotos.foto_base64": 0}).sort("fecha_inicio", -1).limit(200)]
+        rond_rows: List[List[Any]] = []
+        for s in sesiones:
+            fi_d, fi_t = _fmt_dt(s.get("fecha_inicio"), tz)
+            ff_d, ff_t = _fmt_dt(s.get("fecha_fin"), tz) if s.get("fecha_fin") else ("—", "—")
+            officer = oficiales.get(s.get("empleado_id"), "—")
+            puesto_doc = puestos_docs.get(s.get("puesto_id") or "")
+            obj_name = objetivos.get(s.get("objetivo_id"), "—")
+            total_pts = len(s.get("puntos_leidos") or [])
+            total_fts = len(s.get("fotos") or [])
+            dur = s.get("duracion_min")
+            dur_txt = f"{dur:g} min" if isinstance(dur, (int, float)) else "—"
+            estado = s.get("estado", "—")
+            rond_rows.append([
+                f"{fi_d} {fi_t}",
+                f"{ff_d} {ff_t}" if s.get("fecha_fin") else "En curso",
+                officer,
+                f"{(puesto_doc or {}).get('nombre','—')} · {obj_name}",
+                str(total_pts),
+                str(total_fts),
+                dur_txt,
+                estado,
+            ])
+        extra_sections.append({
+            "title": "Rondines",
+            "headers": ["Inicio", "Fin", "Oficial", "Puesto / Objetivo", "Puntos", "Fotos", "Duración", "Estado"],
+            "rows_data": rond_rows,
+            "col_widths": [28*mm, 28*mm, 38*mm, 80*mm, 16*mm, 16*mm, 22*mm, 22*mm],
+        })
+
+    # MORTANDAD
+    if any_mortandad:
+        m_q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
+        if objetivo_id:
+            m_q["objetivo_id"] = objetivo_id
+        morts = [d async for d in db.mortandad.find(m_q, {"_id": 0}).sort("created_at", -1).limit(500)]
+        m_rows: List[List[Any]] = []
+        total_aves = 0
+        for m in morts:
+            fecha, hora = _fmt_dt(m.get("created_at"), tz)
+            cant = int(m.get("cantidad_aves_muertas") or 0)
+            total_aves += cant
+            m_rows.append([
+                f"{fecha} {hora}",
+                objetivos.get(m.get("objetivo_id"), "—"),
+                oficiales.get(m.get("oficial_id"), "—"),
+                str(m.get("galera") or "—"),
+                str(cant),
+                Paragraph((m.get("observaciones") or "")[:300], styles["Normal"]),
+            ])
+        extra_sections.append({
+            "title": "Mortandad",
+            "headers": ["Fecha y hora", "Objetivo", "Oficial", "Galera", "Aves muertas", "Observaciones"],
+            "rows_data": m_rows,
+            "col_widths": [30*mm, 50*mm, 40*mm, 25*mm, 25*mm, 80*mm],
+            "note": f"Total de aves muertas en el período: <b>{total_aves}</b>" if m_rows else None,
+        })
+
+    # PRODUCCIÓN
+    if any_produccion:
+        p_q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
+        if objetivo_id:
+            p_q["objetivo_id"] = objetivo_id
+        prods = [d async for d in db.produccion.find(p_q, {"_id": 0}).sort("created_at", -1).limit(500)]
+        p_rows: List[List[Any]] = []
+        total_blanco = 0
+        total_rojo = 0
+        for p in prods:
+            fecha, hora = _fmt_dt(p.get("created_at"), tz)
+            b = int(p.get("cantidad_huevo_blanco") or 0)
+            r2 = int(p.get("cantidad_huevo_rojo") or 0)
+            total_blanco += b
+            total_rojo += r2
+            p_rows.append([
+                f"{fecha} {hora}",
+                objetivos.get(p.get("objetivo_id"), "—"),
+                oficiales.get(p.get("oficial_id"), "—"),
+                str(p.get("galera") or "—"),
+                str(b),
+                str(r2),
+                str(b + r2),
+            ])
+        extra_sections.append({
+            "title": "Producción",
+            "headers": ["Fecha y hora", "Objetivo", "Oficial", "Galera", "Blancos", "Rojos", "Total"],
+            "rows_data": p_rows,
+            "col_widths": [30*mm, 55*mm, 45*mm, 25*mm, 25*mm, 25*mm, 25*mm],
+            "note": f"Total blancos: <b>{total_blanco}</b> · Total rojos: <b>{total_rojo}</b> · Total general: <b>{total_blanco + total_rojo}</b>" if p_rows else None,
+        })
+
     return _build_pdf(
         title="Bitácora Digital",
         empresa_nombre=empresa_nombre, empresa_logo=empresa_logo,
@@ -665,6 +822,7 @@ async def export_bitacora_pdf(
         rows_data=rows_data,
         col_widths=[38 * mm, 50 * mm, 45 * mm, 134 * mm],
         filename=f"bitacora_{start}_{end}.pdf",
+        extra_sections=extra_sections,
     )
 
 
