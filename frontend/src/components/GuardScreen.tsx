@@ -448,12 +448,6 @@ function HomeTab({
         <Text style={styles.panicSubtext}>Toque para activar alerta</Text>
       </TouchableOpacity>
 
-      {/* Rondín session block — only renders when puesto.realiza_rondin is true */}
-      <RondinSession
-        enabled={showRondinQr}
-        puestoName={(turno as any)?.puesto?.nombre}
-      />
-
       {/* Confirmation Modal */}
       <Modal visible={confirmPanic} transparent animationType="fade" onRequestClose={() => !sendingPanic && setConfirmPanic(false)}>
         <View style={styles.confirmOverlay}>
@@ -1026,85 +1020,19 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
 
 // ============== Rondines QR ==============
 function RondinesTab({ turno, enabled }: { turno: Turno | null; enabled: boolean }) {
-  const { empresa } = useAuth();
-  const tz = empresa?.timezone || null;
-  const [items, setItems] = useState<any[]>([]);
-  const [scanning, setScanning] = useState(false);
-  const [perm, requestPerm] = useCameraPermissions();
-
-  const fecha = turno?.fecha_operativa;
-  const load = useCallback(async () => {
-    if (!fecha) { setItems([]); return; }
-    const res = await api.list<any>("rondines", { fecha });
-    if (res.ok) setItems(res.data);
-  }, [fecha]);
-  useEffect(() => { load(); }, [load]);
-
-  if (!enabled) return <Disabled text="Este objetivo no requiere rondines QR." />;
+  // New session-based rondín flow. The RondinSession component handles:
+  //  - idle state with "INICIAR RONDÍN" button
+  //  - active state with QR scan, photo capture, finalize
+  //  - persistence via /rondines/sesion/activa
+  if (!enabled) return <Disabled text="Su puesto no realiza rondines." />;
   if (!turno?.asignacion) return <Disabled text="Sin asignación activa." />;
-
-  const onScan = async (data: string) => {
-    setScanning(false);
-    if (offlineQueue.isOnline()) {
-      const res = await api.create("rondines", { qr_contenido: data });
-      if (!res.ok) await offlineQueue.enqueue("/rondines", { qr_contenido: data });
-    } else {
-      await offlineQueue.enqueue("/rondines", { qr_contenido: data });
-    }
-    load();
-  };
-
-  const startScan = async () => {
-    if (Platform.OS === "web") {
-      Alert.alert("Solo móvil", "El escaneo QR está disponible en la app móvil.");
-      return;
-    }
-    if (!perm?.granted) {
-      const p = await requestPerm();
-      if (!p.granted) {
-        Alert.alert("Permiso requerido", "Habilite la cámara en Ajustes.");
-        return;
-      }
-    }
-    setScanning(true);
-  };
-
+  const puestoName = (turno as any)?.puesto?.nombre;
   return (
     <View style={{ flex: 1 }}>
-      <SectionHeader title="Rondines QR" onAdd={startScan} iconAdd={QrCode} addLabel="Escanear" />
-      {items.length === 0 ? (
-        <Empty text="Sin escaneos. Toque Escanear." />
-      ) : (
-        <ScrollView contentContainerStyle={styles.tabContent}>
-          {items.map((it) => (
-            <View key={it.id} style={styles.entryCard}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.xs }}>
-                <CheckCircle2 size={14} color={colors.tactical.safe} />
-                <Text style={styles.entryMeta}>{formatDateTime(it.created_at, tz)}</Text>
-              </View>
-              <Text style={styles.entryText} numberOfLines={2}>{it.qr_contenido}</Text>
-            </View>
-          ))}
-        </ScrollView>
-      )}
-      {scanning && Platform.OS !== "web" ? (
-        <Modal visible animationType="fade" onRequestClose={() => setScanning(false)}>
-          <View style={{ flex: 1, backgroundColor: "#000" }}>
-            <CameraView
-              style={{ flex: 1 }}
-              facing="back"
-              barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
-              onBarcodeScanned={({ data }) => onScan(data)}
-            />
-            <TouchableOpacity
-              style={[styles.submitBtn, { margin: spacing.lg, backgroundColor: colors.tactical.panic }]}
-              onPress={() => setScanning(false)}
-            >
-              <Text style={[styles.submitText, { color: "#fff" }]}>Cancelar</Text>
-            </TouchableOpacity>
-          </View>
-        </Modal>
-      ) : null}
+      <SectionHeader title="Rondines QR" />
+      <ScrollView contentContainerStyle={styles.tabContent}>
+        <RondinSession enabled={enabled} puestoName={puestoName} />
+      </ScrollView>
     </View>
   );
 }
