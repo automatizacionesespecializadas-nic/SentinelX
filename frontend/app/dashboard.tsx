@@ -233,6 +233,9 @@ function AdminTabsView({ role }: { role: string }) {
 
   // Manual refresh trigger for the Refresh button next to the logout.
   const [refreshing, setRefreshing] = useState(false);
+  // When navigating to the LivePanel via an Incidencias/Rondines KPI, we
+  // also want to open the matching sub-tab inside it.
+  const [liveInitialTab, setLiveInitialTab] = useState<"bitacora" | "incidencias" | "rondines">("bitacora");
   const refreshAll = async () => {
     setRefreshing(true);
     try {
@@ -247,6 +250,22 @@ function AdminTabsView({ role }: { role: string }) {
   //  - clicking a KPI card on the overview
   //  - clicking a notification banner chip
   const navigateToTab = (target: string) => {
+    // Special targets: deep-link inside LivePanel.
+    if (target === "live-incidencias") {
+      setLiveInitialTab("incidencias");
+      setGroup("operaciones");
+      setTab("live");
+      return;
+    }
+    if (target === "live-rondines") {
+      setLiveInitialTab("rondines");
+      setGroup("operaciones");
+      setTab("live");
+      return;
+    }
+    if (target === "live") {
+      setLiveInitialTab("bitacora");
+    }
     const t = ADMIN_TABS.find((x) => x.key === target);
     if (t) {
       setGroup(t.group);
@@ -303,8 +322,10 @@ function AdminTabsView({ role }: { role: string }) {
       <View style={{ flex: 1 }}>
         {tab === "overview" ? (
           <ScrollView contentContainerStyle={styles.content}>
-            <DashboardNotifications onNavigate={navigateToTab} />
-            <View style={styles.refreshRow}>
+            <View style={styles.topRow}>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <DashboardNotifications onNavigate={navigateToTab} />
+              </View>
               <TouchableOpacity
                 onPress={refreshAll}
                 disabled={refreshing}
@@ -321,7 +342,7 @@ function AdminTabsView({ role }: { role: string }) {
             {role === "supervisor" && <SupervisorPanel stats={stats} onNavigate={navigateToTab} />}
           </ScrollView>
         ) : tab === "live" ? (
-          <LivePanel />
+          <LivePanel initialTab={liveInitialTab} />
         ) : tab === "gps-map" ? (
           <GpsMapPanel />
         ) : tab === "panico" ? (
@@ -463,8 +484,8 @@ function SuperAdminPanel({ stats, onNavigate }: { stats: Record<string, number>;
         <StatCard icon={Crosshair} label="Armas asignadas" value={v("armas_asignadas")} color={colors.tactical.warning} testID="stat-armas" onPress={go("armas")} />
         <StatCard icon={Truck} label="Traslados activos" value={v("traslados_activos")} color={colors.tactical.telemetry} testID="stat-traslados" onPress={go("traslados")} />
         <StatCard icon={ClipboardList} label="Bitácora hoy" value={v("bitacora_hoy")} color={colors.text.secondary} testID="stat-bitacora" onPress={go("live")} />
-        <StatCard icon={ClipboardList} label="Rondines hoy" value={v("rondines_hoy")} color={colors.tactical.warning} testID="stat-rondines" onPress={go("live")} />
-        <StatCard icon={AlertTriangle} label="Incidencias total" value={v("incidencias_total")} color={colors.tactical.panic} testID="stat-incidencias" onPress={go("live")} />
+        <StatCard icon={ClipboardList} label="Rondines hoy" value={v("rondines_hoy")} color={colors.tactical.warning} testID="stat-rondines" onPress={go("live-rondines")} />
+        <StatCard icon={AlertTriangle} label="Incidencias total" value={v("incidencias_total")} color={colors.tactical.panic} testID="stat-incidencias" onPress={go("live-incidencias")} />
         <StatCard icon={GraduationCap} label="Capacitaciones" value={v("capacitaciones")} color={colors.tactical.telemetry} testID="stat-capacitaciones" onPress={go("capacitaciones")} />
       </View>
     </>
@@ -479,13 +500,13 @@ function AdminPanel({ stats, onNavigate }: { stats: Record<string, number>; onNa
       <SectionTitle title="Panel Administrativo" subtitle="Operaciones de su empresa" />
       <View style={styles.grid}>
         <StatCard icon={UserCircle2} label="Empleados" value={v("empleados")} color={colors.tactical.safe} testID="stat-empleados" onPress={go("empleados")} />
-        <StatCard icon={AlertTriangle} label="Incidencias total" value={v("incidencias_total")} color={colors.tactical.panic} testID="stat-incidencias" onPress={go("live")} />
+        <StatCard icon={AlertTriangle} label="Incidencias total" value={v("incidencias_total")} color={colors.tactical.panic} testID="stat-incidencias" onPress={go("live-incidencias")} />
         <StatCard icon={MapPin} label="Puestos" value={v("puestos")} color={colors.tactical.telemetry} testID="stat-puestos" onPress={go("puestos")} />
         <StatCard icon={GraduationCap} label="Capacitaciones" value={v("capacitaciones")} color={colors.tactical.warning} testID="stat-capacitaciones" onPress={go("capacitaciones")} />
         <StatCard icon={Users} label="Oficiales activos" value={v("oficiales_activos")} color={colors.tactical.safe} testID="stat-oficiales" onPress={go("empleados")} />
         <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.safe} testID="stat-asignaciones" onPress={go("asignaciones")} />
         <StatCard icon={ClipboardList} label="Bitácora hoy" value={v("bitacora_hoy")} color={colors.text.secondary} testID="stat-bitacora" onPress={go("live")} />
-        <StatCard icon={ClipboardList} label="Rondines hoy" value={v("rondines_hoy")} color={colors.tactical.warning} testID="stat-rondines" onPress={go("live")} />
+        <StatCard icon={ClipboardList} label="Rondines hoy" value={v("rondines_hoy")} color={colors.tactical.warning} testID="stat-rondines" onPress={go("live-rondines")} />
         <StatCard icon={Crosshair} label="Armas asignadas" value={v("armas_asignadas")} color={colors.tactical.warning} testID="stat-armas" onPress={go("armas")} />
         <StatCard icon={Truck} label="Traslados activos" value={v("traslados_activos")} color={colors.tactical.telemetry} testID="stat-traslados" onPress={go("traslados")} />
         <StatCard icon={Activity} label="GPS activos" value={v("gps_activos")} color={colors.tactical.telemetry} testID="stat-gps" onPress={go("gps-map")} />
@@ -632,7 +653,7 @@ const makeStyles = (c: typeof colors) => StyleSheet.create({
   headerRole: { ...typography.small, color: colors.text.muted, letterSpacing: 0.5 },
   iconBtn: { padding: spacing.sm },
   content: { padding: spacing.lg, gap: spacing.md, maxWidth: 1200, alignSelf: "center", width: "100%" },
-  refreshRow: { flexDirection: "row", justifyContent: "flex-end", marginTop: -8, marginBottom: 4 },
+  topRow: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginBottom: -4 },
   refreshBtn: {
     flexDirection: "row",
     alignItems: "center",
@@ -643,6 +664,7 @@ const makeStyles = (c: typeof colors) => StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.surface.border,
     borderRadius: radius.md,
+    flexShrink: 0,
   },
   refreshBtnText: { color: colors.text.primary, fontSize: 12, fontWeight: "700", letterSpacing: 0.3 },
   sectionTitle: { marginBottom: spacing.sm },

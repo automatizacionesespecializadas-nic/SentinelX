@@ -92,10 +92,16 @@ function presetRange(p: DatePreset, tz: string): { desde: string; hasta: string;
   return { desde: dateOnlyInTz(s, tz), hasta: hoy, label: "Últimos 30 días" };
 }
 
-export function LivePanel() {
+export function LivePanel({ initialTab }: { initialTab?: "bitacora" | "incidencias" | "rondines" } = {}) {
   const { empresa } = useAuth();
   const tz = empresa?.timezone || null;
-  const [tab, setTab] = useState<"bitacora" | "incidencias" | "rondines">("bitacora");
+  const [tab, setTab] = useState<"bitacora" | "incidencias" | "rondines">(initialTab || "bitacora");
+  // Allow the parent to switch sub-tab without remounting (e.g. when the
+  // user re-clicks a different KPI on the dashboard).
+  useEffect(() => {
+    if (initialTab && initialTab !== tab) setTab(initialTab);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialTab]);
   // For Rondines tab: open this session in the detail modal when clicked
   const [openSesionId, setOpenSesionId] = useState<string | null>(null);
   const [preset, setPreset] = useState<DatePreset>("hoy");
