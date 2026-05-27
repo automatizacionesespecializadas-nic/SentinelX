@@ -247,7 +247,7 @@ function AdminTabsView({ role }: { role: string }) {
   //  - clicking a KPI card on the overview
   //  - clicking a notification banner chip
   const navigateToTab = (target: string) => {
-    const t = TABS.find((x) => x.key === target);
+    const t = ADMIN_TABS.find((x) => x.key === target);
     if (t) {
       setGroup(t.group);
       setTab(t.key);
