@@ -52,6 +52,7 @@ import {
   Monitor,
   Database,
   GraduationCap,
+  RefreshCw,
 } from "lucide-react-native";
 import { useAuth } from "@/src/context/AuthContext";
 import { useTheme } from "@/src/context/ThemeContext";
@@ -229,6 +230,29 @@ function AdminTabsView({ role }: { role: string }) {
     const id = setInterval(load, intervalMs);
     return () => { active = false; clearInterval(id); };
   }, []);
+
+  // Manual refresh trigger for the Refresh button next to the logout.
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshAll = async () => {
+    setRefreshing(true);
+    try {
+      const r = await api.dashboardStats();
+      if (r.ok) setStats(r.data);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  // Navigate to a specific tab (and parent group). Used by:
+  //  - clicking a KPI card on the overview
+  //  - clicking a notification banner chip
+  const navigateToTab = (target: string) => {
+    const t = TABS.find((x) => x.key === target);
+    if (t) {
+      setGroup(t.group);
+      setTab(t.key);
+    }
+  };
   return (
     <View style={{ flex: 1 }}>
       {/* Top-level group nav */}
@@ -279,18 +303,22 @@ function AdminTabsView({ role }: { role: string }) {
       <View style={{ flex: 1 }}>
         {tab === "overview" ? (
           <ScrollView contentContainerStyle={styles.content}>
-            <DashboardNotifications
-              onNavigate={(target) => {
-                const t = TABS.find((x) => x.key === target);
-                if (t) {
-                  setGroup(t.group);
-                  setTab(t.key);
-                }
-              }}
-            />
-            {role === "super_admin" && <SuperAdminPanel stats={stats} />}
-            {role === "admin_empresa" && <AdminPanel stats={stats} />}
-            {role === "supervisor" && <SupervisorPanel stats={stats} />}
+            <DashboardNotifications onNavigate={navigateToTab} />
+            <View style={styles.refreshRow}>
+              <TouchableOpacity
+                onPress={refreshAll}
+                disabled={refreshing}
+                style={styles.refreshBtn}
+                testID="dashboard-refresh"
+                activeOpacity={0.7}
+              >
+                <RefreshCw size={14} color={colors.text.primary} style={refreshing ? { opacity: 0.5 } : undefined} />
+                <Text style={styles.refreshBtnText}>{refreshing ? "Actualizando…" : "Refrescar"}</Text>
+              </TouchableOpacity>
+            </View>
+            {role === "super_admin" && <SuperAdminPanel stats={stats} onNavigate={navigateToTab} />}
+            {role === "admin_empresa" && <AdminPanel stats={stats} onNavigate={navigateToTab} />}
+            {role === "supervisor" && <SupervisorPanel stats={stats} onNavigate={navigateToTab} />}
           </ScrollView>
         ) : tab === "live" ? (
           <LivePanel />
@@ -411,70 +439,73 @@ function roleLabel(r: string) {
 }
 
 // ---------------- Panels ----------------
-function SuperAdminPanel({ stats }: { stats: Record<string, number> }) {
+function SuperAdminPanel({ stats, onNavigate }: { stats: Record<string, number>; onNavigate?: (key: string) => void }) {
   const v = (k: string) => (stats[k] != null ? String(stats[k]) : "—");
+  const go = (k: string) => onNavigate ? () => onNavigate(k) : undefined;
   return (
     <>
       <SectionTitle title="Control Global SaaS" subtitle="Métricas y administración multi-tenant" />
       <View style={styles.grid}>
-        <StatCard icon={Building2} label="Empresas activas" value={v("empresas_activas")} color={colors.tactical.telemetry} testID="stat-empresas" />
-        <StatCard icon={Users} label="Usuarios totales" value={v("usuarios_totales")} color={colors.tactical.safe} testID="stat-usuarios" />
-        <StatCard icon={Activity} label="GPS activos" value={v("gps_activos")} color={colors.tactical.warning} testID="stat-gps" />
-        <StatCard icon={AlertTriangle} label="Alertas activas" value={v("alertas_activas")} color={colors.tactical.panic} testID="stat-alertas" />
+        <StatCard icon={Building2} label="Empresas activas" value={v("empresas_activas")} color={colors.tactical.telemetry} testID="stat-empresas" onPress={go("empresas")} />
+        <StatCard icon={Users} label="Usuarios totales" value={v("usuarios_totales")} color={colors.tactical.safe} testID="stat-usuarios" onPress={go("empleados")} />
+        <StatCard icon={Activity} label="GPS activos" value={v("gps_activos")} color={colors.tactical.warning} testID="stat-gps" onPress={go("gps-map")} />
+        <StatCard icon={AlertTriangle} label="Alertas activas" value={v("alertas_activas")} color={colors.tactical.panic} testID="stat-alertas" onPress={go("panico")} />
       </View>
 
       <SectionTitle title="Operación consolidada" subtitle="Indicadores agregados de todos los tenants" />
       <View style={styles.grid}>
-        <StatCard icon={UserCircle2} label="Empleados" value={v("empleados")} color={colors.tactical.safe} testID="stat-empleados" />
-        <StatCard icon={Users} label="Oficiales activos" value={v("oficiales_activos")} color={colors.tactical.telemetry} testID="stat-oficiales" />
-        <StatCard icon={Building2} label="Clientes" value={v("clientes")} color={colors.tactical.telemetry} testID="stat-clientes" />
-        <StatCard icon={MapPin} label="Objetivos" value={v("objetivos")} color={colors.tactical.safe} testID="stat-objetivos" />
-        <StatCard icon={MapPin} label="Puestos" value={v("puestos")} color={colors.tactical.warning} testID="stat-puestos" />
-        <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.safe} testID="stat-asignaciones" />
-        <StatCard icon={Crosshair} label="Armas asignadas" value={v("armas_asignadas")} color={colors.tactical.warning} testID="stat-armas" />
-        <StatCard icon={Truck} label="Traslados activos" value={v("traslados_activos")} color={colors.tactical.telemetry} testID="stat-traslados" />
-        <StatCard icon={ClipboardList} label="Bitácora hoy" value={v("bitacora_hoy")} color={colors.text.secondary} testID="stat-bitacora" />
-        <StatCard icon={ClipboardList} label="Rondines hoy" value={v("rondines_hoy")} color={colors.tactical.warning} testID="stat-rondines" />
-        <StatCard icon={AlertTriangle} label="Incidencias total" value={v("incidencias_total")} color={colors.tactical.panic} testID="stat-incidencias" />
-        <StatCard icon={GraduationCap} label="Capacitaciones" value={v("capacitaciones")} color={colors.tactical.telemetry} testID="stat-capacitaciones" />
+        <StatCard icon={UserCircle2} label="Empleados" value={v("empleados")} color={colors.tactical.safe} testID="stat-empleados" onPress={go("empleados")} />
+        <StatCard icon={Users} label="Oficiales activos" value={v("oficiales_activos")} color={colors.tactical.telemetry} testID="stat-oficiales" onPress={go("empleados")} />
+        <StatCard icon={Building2} label="Clientes" value={v("clientes")} color={colors.tactical.telemetry} testID="stat-clientes" onPress={go("clientes")} />
+        <StatCard icon={MapPin} label="Objetivos" value={v("objetivos")} color={colors.tactical.safe} testID="stat-objetivos" onPress={go("objetivos")} />
+        <StatCard icon={MapPin} label="Puestos" value={v("puestos")} color={colors.tactical.warning} testID="stat-puestos" onPress={go("puestos")} />
+        <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.safe} testID="stat-asignaciones" onPress={go("asignaciones")} />
+        <StatCard icon={Crosshair} label="Armas asignadas" value={v("armas_asignadas")} color={colors.tactical.warning} testID="stat-armas" onPress={go("armas")} />
+        <StatCard icon={Truck} label="Traslados activos" value={v("traslados_activos")} color={colors.tactical.telemetry} testID="stat-traslados" onPress={go("traslados")} />
+        <StatCard icon={ClipboardList} label="Bitácora hoy" value={v("bitacora_hoy")} color={colors.text.secondary} testID="stat-bitacora" onPress={go("live")} />
+        <StatCard icon={ClipboardList} label="Rondines hoy" value={v("rondines_hoy")} color={colors.tactical.warning} testID="stat-rondines" onPress={go("live")} />
+        <StatCard icon={AlertTriangle} label="Incidencias total" value={v("incidencias_total")} color={colors.tactical.panic} testID="stat-incidencias" onPress={go("live")} />
+        <StatCard icon={GraduationCap} label="Capacitaciones" value={v("capacitaciones")} color={colors.tactical.telemetry} testID="stat-capacitaciones" onPress={go("capacitaciones")} />
       </View>
     </>
   );
 }
 
-function AdminPanel({ stats }: { stats: Record<string, number> }) {
+function AdminPanel({ stats, onNavigate }: { stats: Record<string, number>; onNavigate?: (key: string) => void }) {
   const v = (k: string) => (stats[k] != null ? String(stats[k]) : "—");
+  const go = (k: string) => onNavigate ? () => onNavigate(k) : undefined;
   return (
     <>
       <SectionTitle title="Panel Administrativo" subtitle="Operaciones de su empresa" />
       <View style={styles.grid}>
-        <StatCard icon={UserCircle2} label="Empleados" value={v("empleados")} color={colors.tactical.safe} testID="stat-empleados" />
-        <StatCard icon={AlertTriangle} label="Incidencias total" value={v("incidencias_total")} color={colors.tactical.panic} testID="stat-incidencias" />
-        <StatCard icon={MapPin} label="Puestos" value={v("puestos")} color={colors.tactical.telemetry} testID="stat-puestos" />
-        <StatCard icon={GraduationCap} label="Capacitaciones" value={v("capacitaciones")} color={colors.tactical.warning} testID="stat-capacitaciones" />
-        <StatCard icon={Users} label="Oficiales activos" value={v("oficiales_activos")} color={colors.tactical.safe} testID="stat-oficiales" />
-        <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.safe} testID="stat-asignaciones" />
-        <StatCard icon={ClipboardList} label="Bitácora hoy" value={v("bitacora_hoy")} color={colors.text.secondary} testID="stat-bitacora" />
-        <StatCard icon={ClipboardList} label="Rondines hoy" value={v("rondines_hoy")} color={colors.tactical.warning} testID="stat-rondines" />
-        <StatCard icon={Crosshair} label="Armas asignadas" value={v("armas_asignadas")} color={colors.tactical.warning} testID="stat-armas" />
-        <StatCard icon={Truck} label="Traslados activos" value={v("traslados_activos")} color={colors.tactical.telemetry} testID="stat-traslados" />
-        <StatCard icon={Activity} label="GPS activos" value={v("gps_activos")} color={colors.tactical.telemetry} testID="stat-gps" />
-        <StatCard icon={Siren} label="Alertas activas" value={v("alertas_activas")} color={colors.tactical.panic} testID="stat-alertas" />
+        <StatCard icon={UserCircle2} label="Empleados" value={v("empleados")} color={colors.tactical.safe} testID="stat-empleados" onPress={go("empleados")} />
+        <StatCard icon={AlertTriangle} label="Incidencias total" value={v("incidencias_total")} color={colors.tactical.panic} testID="stat-incidencias" onPress={go("live")} />
+        <StatCard icon={MapPin} label="Puestos" value={v("puestos")} color={colors.tactical.telemetry} testID="stat-puestos" onPress={go("puestos")} />
+        <StatCard icon={GraduationCap} label="Capacitaciones" value={v("capacitaciones")} color={colors.tactical.warning} testID="stat-capacitaciones" onPress={go("capacitaciones")} />
+        <StatCard icon={Users} label="Oficiales activos" value={v("oficiales_activos")} color={colors.tactical.safe} testID="stat-oficiales" onPress={go("empleados")} />
+        <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.safe} testID="stat-asignaciones" onPress={go("asignaciones")} />
+        <StatCard icon={ClipboardList} label="Bitácora hoy" value={v("bitacora_hoy")} color={colors.text.secondary} testID="stat-bitacora" onPress={go("live")} />
+        <StatCard icon={ClipboardList} label="Rondines hoy" value={v("rondines_hoy")} color={colors.tactical.warning} testID="stat-rondines" onPress={go("live")} />
+        <StatCard icon={Crosshair} label="Armas asignadas" value={v("armas_asignadas")} color={colors.tactical.warning} testID="stat-armas" onPress={go("armas")} />
+        <StatCard icon={Truck} label="Traslados activos" value={v("traslados_activos")} color={colors.tactical.telemetry} testID="stat-traslados" onPress={go("traslados")} />
+        <StatCard icon={Activity} label="GPS activos" value={v("gps_activos")} color={colors.tactical.telemetry} testID="stat-gps" onPress={go("gps-map")} />
+        <StatCard icon={Siren} label="Alertas activas" value={v("alertas_activas")} color={colors.tactical.panic} testID="stat-alertas" onPress={go("panico")} />
       </View>
     </>
   );
 }
 
-function SupervisorPanel({ stats }: { stats: Record<string, number> }) {
+function SupervisorPanel({ stats, onNavigate }: { stats: Record<string, number>; onNavigate?: (key: string) => void }) {
   const v = (k: string) => (stats[k] != null ? String(stats[k]) : "—");
+  const go = (k: string) => onNavigate ? () => onNavigate(k) : undefined;
   return (
     <>
       <SectionTitle title="Panel de Supervisión" subtitle="Control de su zona" />
       <View style={styles.grid}>
-        <StatCard icon={Users} label="Oficiales en zona" value={v("oficiales_activos")} color={colors.tactical.safe} testID="stat-oficiales" />
-        <StatCard icon={AlertTriangle} label="Alertas activas" value={v("alertas_activas")} color={colors.tactical.warning} testID="stat-incidencias" />
-        <StatCard icon={MapPin} label="GPS en línea" value={v("gps_activos")} color={colors.tactical.telemetry} testID="stat-gps" />
-        <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.warning} testID="stat-asignaciones" />
+        <StatCard icon={Users} label="Oficiales en zona" value={v("oficiales_activos")} color={colors.tactical.safe} testID="stat-oficiales" onPress={go("empleados")} />
+        <StatCard icon={AlertTriangle} label="Alertas activas" value={v("alertas_activas")} color={colors.tactical.warning} testID="stat-incidencias" onPress={go("panico")} />
+        <StatCard icon={MapPin} label="GPS en línea" value={v("gps_activos")} color={colors.tactical.telemetry} testID="stat-gps" onPress={go("gps-map")} />
+        <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.warning} testID="stat-asignaciones" onPress={go("asignaciones")} />
       </View>
     </>
   );
@@ -531,14 +562,26 @@ function SectionTitle({ title, subtitle }: { title: string; subtitle: string }) 
   );
 }
 
-function StatCard({ icon: Icon, label, value, color, testID }: any) {
-  return (
-    <View style={styles.statCard} testID={testID}>
+function StatCard({ icon: Icon, label, value, color, testID, onPress }: any) {
+  const content = (
+    <>
       <View style={[styles.statIconBox, { backgroundColor: color + "20", borderColor: color }]}>
         <Icon size={20} color={color} strokeWidth={2} />
       </View>
       <Text style={styles.statValue}>{value}</Text>
       <Text style={styles.statLabel}>{label}</Text>
+    </>
+  );
+  if (onPress) {
+    return (
+      <TouchableOpacity style={styles.statCard} testID={testID} onPress={onPress} activeOpacity={0.7}>
+        {content}
+      </TouchableOpacity>
+    );
+  }
+  return (
+    <View style={styles.statCard} testID={testID}>
+      {content}
     </View>
   );
 }
@@ -589,6 +632,19 @@ const makeStyles = (c: typeof colors) => StyleSheet.create({
   headerRole: { ...typography.small, color: colors.text.muted, letterSpacing: 0.5 },
   iconBtn: { padding: spacing.sm },
   content: { padding: spacing.lg, gap: spacing.md, maxWidth: 1200, alignSelf: "center", width: "100%" },
+  refreshRow: { flexDirection: "row", justifyContent: "flex-end", marginTop: -8, marginBottom: 4 },
+  refreshBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    backgroundColor: colors.surface.card,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: radius.md,
+  },
+  refreshBtnText: { color: colors.text.primary, fontSize: 12, fontWeight: "700", letterSpacing: 0.3 },
   sectionTitle: { marginBottom: spacing.sm },
   sectionTitleText: { ...typography.h2, color: colors.text.primary },
   sectionSubtitle: { ...typography.small, color: colors.text.secondary, marginTop: 2 },
