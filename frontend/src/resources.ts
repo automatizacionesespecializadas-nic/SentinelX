@@ -17,6 +17,8 @@ export type FieldDef = {
   hidden?: boolean;       // hide from form (still shown in list)
   formOnly?: boolean;     // show in form but not in list
   listOnly?: boolean;     // show in list but not in form
+  maxLength?: number;     // for text inputs: hard cap on character count
+  help?: string;          // small caption rendered below the field
 };
 
 export type ResourceDef = {
@@ -76,7 +78,7 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "foto_url", label: "Foto", type: "image", formOnly: true },
       { key: "nombre", label: "Nombre", type: "text", required: true },
       { key: "codigo_empleado", label: "Código", type: "text", required: true },
-      { key: "cedula", label: "Cédula (PIN = últimos 5 dígitos)", type: "text", required: true },
+      { key: "cedula", label: "Cédula", type: "text", required: true, maxLength: 18, help: "Hasta 18 caracteres, sin máscara." },
       { key: "telefono", label: "Teléfono", type: "text" },
       { key: "email", label: "Correo", type: "text" },
       { key: "cargo_id", label: "Cargo", type: "ref", refResource: "cargos", refLabelKey: "nombre" },

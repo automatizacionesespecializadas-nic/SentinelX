@@ -34,6 +34,9 @@ import {
   FileText,
   Check,
   ChevronDown,
+  KeyRound,
+  Lock,
+  Copy,
 } from "lucide-react-native";
 import CrudPanel from "@/src/components/CrudPanel";
 import { RESOURCES } from "@/src/resources";
@@ -67,12 +70,34 @@ type BajaModalState =
   | { mode: "reactivar"; empleado: any }
   | null;
 
+// Credential reveal — shown ONCE after a guard's PIN is generated/regenerated
+// or after a user's password is reset to the domain name. The plaintext lives
+// in memory only and is wiped when the modal is dismissed.
+type CredentialModalState =
+  | {
+      kind: "pin";
+      empleado_nombre: string;
+      codigo_empleado: string | null;
+      value: string;
+      title: string;
+    }
+  | {
+      kind: "password";
+      empleado_nombre: string;
+      email: string | null;
+      value: string;
+      title: string;
+    }
+  | null;
+
 export default function EmpleadosPanel() {
   const { empresa } = useAuth();
   const [innerTab, setInnerTab] = useState<"activos" | "bajas">("activos");
   const [modal, setModal] = useState<BajaModalState>(null);
   // Counter to force-refresh the bajas tab after baja/reactivar actions.
   const [bajasReloadKey, setBajasReloadKey] = useState(0);
+  const [credModal, setCredModal] = useState<CredentialModalState>(null);
+  const [actionBusy, setActionBusy] = useState<string | null>(null);
 
   // Intercept toggle on CrudPanel for empleados.
   const onToggleIntercept = useCallback(async (item: any): Promise<boolean> => {
@@ -87,6 +112,114 @@ export default function EmpleadosPanel() {
     // Tell CrudPanel to NOT call the default toggle endpoint.
     return false;
   }, []);
+
+  // When a new empleado is created, the backend returns a PIN for guards.
+  // Surface it once in the credentials modal so the admin can deliver it.
+  const onAfterSave = useCallback((item: any, isCreate: boolean) => {
+    if (!isCreate) return;
+    if (item?.pin_plaintext && item?.role === "agente_seguridad") {
+      setCredModal({
+        kind: "pin",
+        empleado_nombre: item.nombre || "—",
+        codigo_empleado: item.codigo_empleado || null,
+        value: item.pin_plaintext,
+        title: "PIN generado",
+      });
+    } else if (item?.role && item.role !== "agente_seguridad") {
+      // Non-guard: notify the admin that initial password = tenant domain.
+      setCredModal({
+        kind: "password",
+        empleado_nombre: item.nombre || "—",
+        email: item.email || null,
+        value: (empresa?.dominio_empresa || "").toLowerCase(),
+        title: "Contraseña inicial",
+      });
+    }
+  }, [empresa?.dominio_empresa]);
+
+  // PIN regen — only for guards.
+  const onRegenPin = useCallback(async (item: any) => {
+    setActionBusy(item.id);
+    const res = await api.regenerarPin(item.id);
+    setActionBusy(null);
+    if (!res.ok) {
+      Alert.alert("Error", res.error);
+      return;
+    }
+    setCredModal({
+      kind: "pin",
+      empleado_nombre: item.nombre || "—",
+      codigo_empleado: item.codigo_empleado || null,
+      value: res.data.pin_plaintext,
+      title: "PIN regenerado",
+    });
+  }, []);
+
+  // Password reset — only for non-guards.
+  const onResetPassword = useCallback(async (item: any) => {
+    const confirmMsg = `¿Resetear la contraseña de ${item.nombre}?\n\nLa nueva contraseña será el nombre del dominio en minúsculas. El usuario deberá cambiarla en el próximo inicio de sesión.`;
+    const proceed = Platform.OS === "web"
+      // @ts-ignore — window only in web
+      ? window.confirm(confirmMsg)
+      : await new Promise<boolean>((resolve) => {
+          Alert.alert("Resetear contraseña", confirmMsg, [
+            { text: "Cancelar", style: "cancel", onPress: () => resolve(false) },
+            { text: "Resetear", style: "destructive", onPress: () => resolve(true) },
+          ]);
+        });
+    if (!proceed) return;
+    setActionBusy(item.id);
+    const res = await api.resetPasswordToDomain(item.id);
+    setActionBusy(null);
+    if (!res.ok) {
+      Alert.alert("Error", res.error);
+      return;
+    }
+    setCredModal({
+      kind: "password",
+      empleado_nombre: item.nombre || "—",
+      email: item.email || null,
+      value: res.data.new_password,
+      title: "Contraseña reseteada",
+    });
+  }, []);
+
+  // Per-row extra action buttons — depend on the employee's role.
+  const renderExtraActions = useCallback((item: any) => {
+    const isGuard = item.role === "agente_seguridad";
+    const busy = actionBusy === item.id;
+    return (
+      <>
+        {isGuard ? (
+          <TouchableOpacity
+            onPress={() => !busy && onRegenPin(item)}
+            disabled={busy}
+            style={[styles.extraActionBtn, busy && { opacity: 0.5 }]}
+            testID={`empleado-regenerar-pin-${item.id}`}
+          >
+            {busy ? (
+              <ActivityIndicator size="small" color={colors.tactical.warning} />
+            ) : (
+              <KeyRound size={16} color={colors.tactical.warning} />
+            )}
+          </TouchableOpacity>
+        ) : (
+          <TouchableOpacity
+            onPress={() => !busy && onResetPassword(item)}
+            disabled={busy}
+            style={[styles.extraActionBtn, busy && { opacity: 0.5 }]}
+            testID={`empleado-reset-password-${item.id}`}
+          >
+            {busy ? (
+              <ActivityIndicator size="small" color={colors.tactical.warning} />
+            ) : (
+              <Lock size={16} color={colors.tactical.warning} />
+            )}
+          </TouchableOpacity>
+        )}
+      </>
+    );
+  }, [actionBusy, onRegenPin, onResetPassword]);
 
   return (
     <View style={{ flex: 1 }}>
@@ -121,6 +254,8 @@ export default function EmpleadosPanel() {
           resource={RESOURCES.empleados}
           onToggleIntercept={onToggleIntercept}
           onChanged={() => setBajasReloadKey((k) => k + 1)}
+          onAfterSave={onAfterSave}
+          extraRowActions={renderExtraActions}
         />
       ) : (
         <BajasTab reloadKey={bajasReloadKey} />
@@ -135,7 +270,92 @@ export default function EmpleadosPanel() {
           setBajasReloadKey((k) => k + 1);
         }}
       />
+
+      {/* Modal: shown ONCE to reveal a freshly generated PIN or reset password */}
+      <CredentialRevealModal
+        state={credModal}
+        onClose={() => setCredModal(null)}
+      />
     </View>
+  );
+}
+
+// ============================================================================
+// MODAL: reveal generated PIN / reset password (one-time)
+// ============================================================================
+function CredentialRevealModal({
+  state,
+  onClose,
+}: {
+  state: CredentialModalState;
+  onClose: () => void;
+}) {
+  if (!state) return null;
+  const isPin = state.kind === "pin";
+
+  const copyValue = async () => {
+    try {
+      if (Platform.OS === "web") {
+        // @ts-ignore — navigator only in web
+        await navigator.clipboard.writeText(state.value);
+        Alert.alert("Copiado", "Valor copiado al portapapeles.");
+      } else {
+        // expo-clipboard would be required for native; fallback alert.
+        Alert.alert("Valor", state.value);
+      }
+    } catch {
+      Alert.alert("Valor", state.value);
+    }
+  };
+
+  return (
+    <Modal visible transparent animationType="fade" onRequestClose={onClose}>
+      <View style={styles.modalOverlay}>
+        <View style={styles.modalCard}>
+          <View style={styles.modalHeader}>
+            <Text style={styles.modalTitle}>{state.title}</Text>
+            <TouchableOpacity onPress={onClose} testID="cred-reveal-close">
+              <X size={20} color={colors.text.secondary} />
+            </TouchableOpacity>
+          </View>
+
+          <Text style={styles.modalEmpleado}>{state.empleado_nombre}</Text>
+          {isPin && state.codigo_empleado ? (
+            <Text style={styles.credSubLabel}>Código: {state.codigo_empleado}</Text>
+          ) : null}
+          {!isPin && (state as any).email ? (
+            <Text style={styles.credSubLabel}>Correo: {(state as any).email}</Text>
+          ) : null}
+
+          <Text style={styles.credCaption}>
+            {isPin
+              ? "Comparta este PIN con el guarda. Por seguridad solo se mostrará una vez."
+              : "Entregue esta contraseña al usuario. Deberá cambiarla obligatoriamente al iniciar sesión."}
+          </Text>
+
+          <View style={styles.credValueBox} testID="cred-reveal-value">
+            <Text style={styles.credValueText} selectable>
+              {state.value}
+            </Text>
+            <TouchableOpacity onPress={copyValue} style={styles.credCopyBtn} testID="cred-reveal-copy">
+              <Copy size={16} color={colors.tactical.telemetry} />
+            </TouchableOpacity>
+          </View>
+
+          <View style={styles.modalActions}>
+            <TouchableOpacity
+              style={[styles.btnPrimary, { backgroundColor: colors.tactical.telemetry }]}
+              onPress={onClose}
+              testID="cred-reveal-done"
+            >
+              <Text style={[styles.btnPrimaryText, { color: colors.bg.obsidian }]}>
+                Entendido
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </View>
+    </Modal>
   );
 }
 
@@ -775,4 +995,48 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
   estadoBaja: { backgroundColor: "#B91C1C" },
   estadoOk: { backgroundColor: "#15803D" },
   estadoChipText: { color: "#fff", fontSize: 11, fontWeight: "700" },
+
+  // Extra row actions & credential reveal modal
+  extraActionBtn: {
+    padding: 6,
+    borderRadius: radius.sm,
+    backgroundColor: colors.tactical.warning + "15",
+    borderWidth: 1,
+    borderColor: colors.tactical.warning + "40",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  credSubLabel: { color: colors.text.secondary, fontSize: 12, marginTop: 2 },
+  credCaption: {
+    color: colors.text.secondary,
+    fontSize: 12,
+    lineHeight: 18,
+    marginTop: spacing.md,
+    marginBottom: spacing.sm,
+  },
+  credValueBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    backgroundColor: colors.bg.charcoal,
+    borderWidth: 2,
+    borderColor: colors.tactical.telemetry,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+    marginTop: spacing.sm,
+  },
+  credValueText: {
+    color: colors.tactical.telemetry,
+    fontSize: 28,
+    fontWeight: "800",
+    letterSpacing: 4,
+    fontVariant: ["tabular-nums"],
+    flex: 1,
+    textAlign: "center",
+  },
+  credCopyBtn: {
+    padding: 8,
+    borderRadius: radius.sm,
+  },
 }));

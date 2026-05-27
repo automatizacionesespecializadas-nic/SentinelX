@@ -98,6 +98,45 @@ export const api = {
   get: <T = any>(path: string) => request<T>("GET", path, undefined, true),
   post: <T = any>(path: string, body?: object) => request<T>("POST", path, body, true),
 
+  // ---------- Password management ----------
+  // Public: change password from login screen (no auth required).
+  changePasswordPublic: (
+    tenant_code: string,
+    email: string,
+    current_password: string,
+    new_password: string,
+  ) =>
+    request<{ ok: boolean }>("POST", "/auth/change-password", {
+      tenant_code,
+      email,
+      current_password,
+      new_password,
+    }),
+  // Authenticated: change password while logged in (force-change modal etc.)
+  changePassword: (current_password: string, new_password: string) =>
+    request<{ ok: boolean }>(
+      "POST",
+      "/auth/change-password-auth",
+      { current_password, new_password },
+      true,
+    ),
+  // Admin: reset a user's password to the tenant domain (lowercase).
+  resetPasswordToDomain: (user_id: string) =>
+    request<{ ok: boolean; new_password: string; must_change_password: boolean }>(
+      "POST",
+      `/auth/reset-password/${user_id}`,
+      undefined,
+      true,
+    ),
+  // Admin: regenerate a guard's 5-digit PIN.
+  regenerarPin: (empleado_id: string) =>
+    request<{ ok: boolean; pin_plaintext: string }>(
+      "POST",
+      `/empleados/${empleado_id}/regenerar-pin`,
+      undefined,
+      true,
+    ),
+
   // FASE 3 — Guard operations
   turnoActual: () =>
     request<{ fecha_operativa: string; asignacion: any; objetivo: any; cliente: any }>(
@@ -228,6 +267,7 @@ export type UsuarioPublic = {
   email: string | null;
   codigo_empleado: string | null;
   foto_url: string | null;
+  must_change_password?: boolean;
 };
 
 export type TokenResponse = {

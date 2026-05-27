@@ -75,6 +75,7 @@ def _user_public(u: dict) -> UsuarioPublic:
         email=u.get("email"),
         codigo_empleado=u.get("codigo_empleado"),
         foto_url=u.get("foto_url"),
+        must_change_password=bool(u.get("must_change_password", False)),
     )
 
 
@@ -270,6 +271,9 @@ app.include_router(rondines_router)
 
 from bajas_routes import bajas_router  # noqa: E402
 app.include_router(bajas_router)
+
+from password_routes import password_router  # noqa: E402
+app.include_router(password_router)
 
 app.add_middleware(
     CORSMiddleware,

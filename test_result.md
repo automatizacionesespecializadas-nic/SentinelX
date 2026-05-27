@@ -108,6 +108,48 @@ user_problem_statement: |
   Fase 6 is now in progress: Executive Dashboard + Audit Log + Excel/PDF exports.
 
 backend:
+  - task: "Auth: PIN auto-generation, regenerate PIN, password change/reset"
+    implemented: true
+    working: true
+    file: "/app/backend/password_routes.py, /app/backend/crud_routes.py"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: true
+    status_history:
+      - working: true
+        agent: "main"
+        comment: |
+          ## What changed
+          1) Guard PIN no longer derived from cédula. On POST /empleados:
+             - role=agente_seguridad → random 5-digit PIN generated server-side,
+               returned ONCE in response as `pin_plaintext`.
+             - role=supervisor / admin_empresa → no PIN. password_hash is
+               initialized to the tenant's domain (lowercase) and
+               `must_change_password=true`.
+          2) Cédula validation: required, up to 18 chars, no mask. PIN is
+             independent of cedula now (update_empleado no longer regenerates
+             pin_hash when cedula changes).
+          3) New endpoint POST /empleados/{id}/regenerar-pin (admin only,
+             guards only) → returns {ok, pin_plaintext}.
+          4) New module password_routes.py exposes:
+             - POST /auth/change-password           (public; tenant+email+current)
+             - POST /auth/change-password-auth      (authenticated)
+             - POST /auth/reset-password/{user_id}  (admin; resets to domain lc)
+          5) Usuario / UsuarioPublic gained `must_change_password: bool=False`.
+             _user_public exposes it so the FE can show the force-change modal.
+          6) Password policy: ≥8 chars, ≥1 uppercase, ≥1 digit. Same value as
+             current rejected.
+          ## Smoke tests already executed manually (curl/python):
+          - LOGIN 200, must_change_password=False
+          - WRONG CURRENT → 400 "Contraseña actual incorrecta"
+          - POLICY FAIL (short) → 400 with policy detail
+          - CREATE GUARD returns pin_plaintext (e.g. "07745")
+          - REGENERATE PIN → 200 with new pin_plaintext (e.g. "38969")
+          - RESET PASSWORD admin → 200 {new_password: 'ultraseguridad', must_change_password: true}
+          - FORCE FLOW e2e via UI: supervisor logs in with reset pwd, modal
+            shown, change-password-auth + /auth/me → flag cleared, dashboard
+            unblocked.
+
   - task: "Fase 6 — Audit log infrastructure"
     implemented: true
     working: false

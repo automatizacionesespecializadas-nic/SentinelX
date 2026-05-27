@@ -40,6 +40,13 @@ type Props = {
   /** Fired after a successful CRUD operation (create / update / toggle /
    * delete). Lets the parent refresh sibling data such as a Bajas tab. */
   onChanged?: () => void;
+  /** Optional hook fired immediately after a create/update succeeds so the
+   * parent can react (e.g. show the auto-generated PIN). Receives the
+   * server response and whether this was a creation. */
+  onAfterSave?: (item: any, isCreate: boolean) => void;
+  /** Optional extra action buttons rendered at the start of each row's
+   * action cell. Receives the row item; returns null to render nothing. */
+  extraRowActions?: (item: any) => React.ReactNode;
 };
 
 type ConfirmState = {
@@ -47,7 +54,7 @@ type ConfirmState = {
   item: any;
 } | null;
 
-export default function CrudPanel({ resource, onToggleIntercept, onChanged }: Props) {
+export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAfterSave, extraRowActions }: Props) {
   const { user, empresa } = useAuth();
   const tz = empresa?.timezone || null;
   const [items, setItems] = useState<any[]>([]);
@@ -93,6 +100,7 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged }: Pr
   }, [load, loadRefs]);
 
   const onSave = async (data: Record<string, any>) => {
+    const isCreate = !editing?.id;
     const op = editing?.id
       ? api.update(resource.name, editing.id, data)
       : api.create(resource.name, data);
@@ -104,6 +112,8 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged }: Pr
     setShowForm(false);
     setEditing(null);
     await load();
+    if (onAfterSave) onAfterSave(res.data, isCreate);
+    if (onChanged) onChanged();
   };
 
   const onDelete = (item: any) => setConfirm({ type: "delete", item });
@@ -190,7 +200,7 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged }: Pr
     if (f.key === "nombre" || f.key === "descripcion") return { width: 200 };
     return { width: 150 };
   };
-  const ACTIONS_WIDTH = 140;
+  const ACTIONS_WIDTH = extraRowActions ? 200 : 140;
 
   const renderCell = (item: any, field: FieldDef): string => {
     const v = item[field.key];
@@ -304,6 +314,7 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged }: Pr
                       { width: ACTIONS_WIDTH, flexDirection: "row", justifyContent: "flex-end", gap: spacing.xs },
                     ]}
                   >
+                    {extraRowActions ? extraRowActions(item) : null}
                     {resource.name === "puntos-control" && (
                       <TouchableOpacity
                         onPress={() => setQrPunto(item)}
@@ -639,12 +650,14 @@ function FormField({
         <TextInput
           style={styles.input}
           value={value == null ? "" : String(value)}
-          onChangeText={onChange}
+          onChangeText={(t) => onChange(field.maxLength ? t.slice(0, field.maxLength) : t)}
           placeholder={field.placeholder || ""}
           placeholderTextColor={colors.text.muted}
+          maxLength={field.maxLength}
           testID={`form-${field.key}`}
         />
       )}
+      {field.help ? <Text style={styles.fieldHelp}>{field.help}</Text> : null}
     </View>
   );
 }
@@ -1283,6 +1296,7 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
   submitText: { color: colors.bg.obsidian, fontWeight: "700" },
   field: { marginBottom: spacing.md },
   fieldLabel: { color: colors.text.secondary, fontSize: 12, marginBottom: 6, letterSpacing: 0.5, fontWeight: "700" },
+  fieldHelp: { color: colors.text.muted, fontSize: 11, marginTop: 4 },
   input: {
     backgroundColor: colors.bg.obsidian,
     borderWidth: 1,

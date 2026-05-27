@@ -54,10 +54,11 @@ class Usuario(BaseModel):
     # Admin/Supervisor auth
     email: Optional[EmailStr] = None
     password_hash: Optional[str] = None
+    must_change_password: bool = False  # forces password change on next login
     # Oficial auth
     codigo_empleado: Optional[str] = None
     pin_hash: Optional[str] = None
-    cedula: Optional[str] = None  # last 5 = PIN
+    cedula: Optional[str] = None  # up to 18 chars; PIN is random for guards
     telefono: Optional[str] = None
     foto_url: Optional[str] = None
     cargo_id: Optional[str] = None
@@ -74,6 +75,7 @@ class UsuarioPublic(BaseModel):
     email: Optional[EmailStr] = None
     codigo_empleado: Optional[str] = None
     foto_url: Optional[str] = None
+    must_change_password: bool = False
 
 
 # ======================== AUTH PAYLOADS ========================

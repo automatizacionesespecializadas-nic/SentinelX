@@ -14,6 +14,7 @@ type AuthState = {
   setSession: (token: string, user: UsuarioPublic, empresa: EmpresaPublic) => Promise<void>;
   setTenant: (empresa: EmpresaPublic) => Promise<void>;
   logout: () => Promise<void>;
+  refreshUser: () => Promise<void>;
 };
 
 const AuthCtx = createContext<AuthState | null>(null);
@@ -102,8 +103,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setEmpresa(null);
   };
 
+  const refreshUser = async () => {
+    // Re-pull /auth/me so any server-side flag changes (must_change_password
+    // toggled off, etc.) propagate to the rest of the UI immediately.
+    const res = await api.me();
+    if (res.ok) {
+      setUser(res.data.user);
+      setEmpresa(res.data.empresa);
+    }
+  };
+
   return (
-    <AuthCtx.Provider value={{ user, empresa, loading, setSession, setTenant, logout }}>
+    <AuthCtx.Provider value={{ user, empresa, loading, setSession, setTenant, logout, refreshUser }}>
       {children}
     </AuthCtx.Provider>
   );

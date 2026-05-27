@@ -91,6 +91,7 @@ function AdminLoginForm({
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [showChangePwd, setShowChangePwd] = useState(false);
 
   const submit = async () => {
     if (!email || !password) {
@@ -200,10 +201,195 @@ function AdminLoginForm({
           )}
         </TouchableOpacity>
 
+        <TouchableOpacity
+          style={styles.changePwdLink}
+          onPress={() => setShowChangePwd(true)}
+          testID="change-password-link"
+        >
+          <Text style={styles.changePwdLinkText}>¿Cambiar contraseña?</Text>
+        </TouchableOpacity>
+
         <Text style={styles.footerSmall}>
           Acceso para Super Administrador, Administrador de Empresa y Supervisor.
         </Text>
       </ScrollView>
+
+      <ChangePasswordModal
+        visible={showChangePwd}
+        tenantCode={empresa.dominio_empresa}
+        initialEmail={email}
+        onClose={() => setShowChangePwd(false)}
+      />
+    </View>
+  );
+}
+
+// ====================== CHANGE PASSWORD MODAL ======================
+function ChangePasswordModal({
+  visible,
+  tenantCode,
+  initialEmail,
+  onClose,
+}: {
+  visible: boolean;
+  tenantCode: string;
+  initialEmail: string;
+  onClose: () => void;
+}) {
+  const [email, setEmail] = useState(initialEmail);
+  const [currentPwd, setCurrentPwd] = useState("");
+  const [newPwd, setNewPwd] = useState("");
+  const [confirmPwd, setConfirmPwd] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState(false);
+
+  // Keep email in sync if the parent's input changes while the modal is closed
+  useEffect(() => {
+    if (visible) {
+      setEmail(initialEmail);
+      setCurrentPwd("");
+      setNewPwd("");
+      setConfirmPwd("");
+      setError("");
+      setSuccess(false);
+    }
+  }, [visible, initialEmail]);
+
+  const submit = async () => {
+    if (!email || !currentPwd || !newPwd || !confirmPwd) {
+      setError("Complete todos los campos");
+      return;
+    }
+    if (newPwd !== confirmPwd) {
+      setError("La nueva contraseña y su repetición no coinciden");
+      return;
+    }
+    if (newPwd.length < 8) {
+      setError("La nueva contraseña debe tener al menos 8 caracteres");
+      return;
+    }
+    if (!/[A-Z]/.test(newPwd)) {
+      setError("La nueva contraseña debe contener al menos una mayúscula");
+      return;
+    }
+    if (!/[0-9]/.test(newPwd)) {
+      setError("La nueva contraseña debe contener al menos un número");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    const res = await api.changePasswordPublic(tenantCode, email.trim(), currentPwd, newPwd);
+    setBusy(false);
+    if (!res.ok) {
+      setError(res.error);
+      return;
+    }
+    setSuccess(true);
+  };
+
+  if (!visible) return null;
+
+  return (
+    <View style={changePwdStyles.overlay}>
+      <View style={changePwdStyles.card}>
+        <View style={changePwdStyles.header}>
+          <Text style={changePwdStyles.title}>Cambiar contraseña</Text>
+          <TouchableOpacity onPress={onClose} disabled={busy} testID="change-pwd-close">
+            <ArrowLeft size={20} color={colors.text.secondary} />
+          </TouchableOpacity>
+        </View>
+
+        {success ? (
+          <View style={{ alignItems: "center", paddingVertical: spacing.xl }}>
+            <Text style={changePwdStyles.successTitle}>¡Contraseña actualizada!</Text>
+            <Text style={changePwdStyles.successCaption}>
+              Ya puede iniciar sesión con la nueva contraseña.
+            </Text>
+            <TouchableOpacity
+              style={[styles.primaryBtn, { marginTop: spacing.lg, alignSelf: "stretch" }]}
+              onPress={onClose}
+              testID="change-pwd-done"
+            >
+              <Text style={styles.primaryBtnText}>Volver al inicio de sesión</Text>
+            </TouchableOpacity>
+          </View>
+        ) : (
+          <>
+            <Text style={changePwdStyles.caption}>
+              Confirme su correo, ingrese la contraseña actual y elija una nueva.
+              Mínimo 8 caracteres, al menos 1 mayúscula y 1 número.
+            </Text>
+
+            <Text style={changePwdStyles.label}>CORREO</Text>
+            <TextInput
+              style={changePwdStyles.input}
+              value={email}
+              onChangeText={(t) => { setEmail(t); setError(""); }}
+              placeholder="usuario@empresa.com"
+              placeholderTextColor={colors.text.muted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              keyboardType="email-address"
+              autoComplete="email"
+              testID="change-pwd-email"
+            />
+
+            <Text style={changePwdStyles.label}>CONTRASEÑA ACTUAL</Text>
+            <TextInput
+              style={changePwdStyles.input}
+              value={currentPwd}
+              onChangeText={(t) => { setCurrentPwd(t); setError(""); }}
+              placeholder="••••••••"
+              placeholderTextColor={colors.text.muted}
+              secureTextEntry
+              autoComplete="current-password"
+              testID="change-pwd-current"
+            />
+
+            <Text style={changePwdStyles.label}>NUEVA CONTRASEÑA</Text>
+            <TextInput
+              style={changePwdStyles.input}
+              value={newPwd}
+              onChangeText={(t) => { setNewPwd(t); setError(""); }}
+              placeholder="••••••••"
+              placeholderTextColor={colors.text.muted}
+              secureTextEntry
+              autoComplete="new-password"
+              testID="change-pwd-new"
+            />
+
+            <Text style={changePwdStyles.label}>REPETIR NUEVA CONTRASEÑA</Text>
+            <TextInput
+              style={changePwdStyles.input}
+              value={confirmPwd}
+              onChangeText={(t) => { setConfirmPwd(t); setError(""); }}
+              placeholder="••••••••"
+              placeholderTextColor={colors.text.muted}
+              secureTextEntry
+              autoComplete="new-password"
+              onSubmitEditing={submit}
+              returnKeyType="go"
+              testID="change-pwd-confirm"
+            />
+
+            {error ? <Text style={changePwdStyles.error} testID="change-pwd-error">{error}</Text> : null}
+
+            <TouchableOpacity
+              style={[styles.primaryBtn, busy && styles.btnDisabled, { marginTop: spacing.lg }]}
+              onPress={submit}
+              disabled={busy}
+              testID="change-pwd-submit"
+            >
+              {busy ? (
+                <ActivityIndicator color={colors.bg.obsidian} />
+              ) : (
+                <Text style={styles.primaryBtnText}>Cambiar contraseña</Text>
+              )}
+            </TouchableOpacity>
+          </>
+        )}
+      </View>
     </View>
   );
 }
@@ -482,6 +668,47 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
   numKeyText: { color: colors.text.primary, fontSize: 28, fontWeight: "600" },
   adminLink: { alignSelf: "center", padding: spacing.md, marginTop: spacing.sm },
   adminLinkText: { color: colors.tactical.telemetry, fontSize: 13, fontWeight: "600" },
+
+  changePwdLink: { alignSelf: "center", paddingVertical: spacing.sm, marginTop: spacing.xs },
+  changePwdLinkText: { color: colors.tactical.telemetry, fontSize: 13, fontWeight: "600", textDecorationLine: "underline" },
+}));
+
+const changePwdStyles: any = createThemedStyles(() => StyleSheet.create({
+  overlay: {
+    position: "absolute",
+    top: 0, left: 0, right: 0, bottom: 0,
+    backgroundColor: "rgba(0,0,0,0.85)",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: spacing.lg,
+    zIndex: 100,
+  },
+  card: {
+    width: "100%",
+    maxWidth: 460,
+    backgroundColor: colors.surface.card,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: radius.lg,
+    padding: spacing.lg,
+  },
+  header: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: spacing.sm },
+  title: { fontSize: 18, fontWeight: "800", color: colors.text.primary },
+  caption: { color: colors.text.secondary, fontSize: 12, lineHeight: 18, marginBottom: spacing.md },
+  label: { color: colors.text.secondary, fontSize: 11, letterSpacing: 1.2, fontWeight: "700", marginTop: spacing.sm, marginBottom: 4 },
+  input: {
+    backgroundColor: colors.bg.charcoal,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 12,
+    color: colors.text.primary,
+    fontSize: 15,
+  },
+  error: { color: colors.tactical.panic, fontSize: 13, marginTop: spacing.sm },
+  successTitle: { color: colors.tactical.safe, fontSize: 18, fontWeight: "800" },
+  successCaption: { color: colors.text.secondary, fontSize: 13, marginTop: spacing.sm, textAlign: "center" },
 }));
 
 const stylesWeb: any = createThemedStyles(() => StyleSheet.create({

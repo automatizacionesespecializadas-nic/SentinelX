@@ -19,6 +19,7 @@ import {
   Alert,
   ActivityIndicator,
   Modal,
+  TextInput,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter, Redirect } from "expo-router";
@@ -53,6 +54,8 @@ import {
   Database,
   GraduationCap,
   RefreshCw,
+  Lock,
+  KeyRound,
 } from "lucide-react-native";
 import { useAuth } from "@/src/context/AuthContext";
 import { useTheme } from "@/src/context/ThemeContext";
@@ -146,6 +149,11 @@ export default function Dashboard() {
 
   const isAdminLike = ["super_admin", "admin_empresa", "supervisor"].includes(user.role);
 
+  // Force the user to change their password if the backend flagged them
+  // (admin reset to domain name). Modal cannot be dismissed without a
+  // successful change.
+  const forceChangePwd = !!user.must_change_password && isAdminLike;
+
   return (
     <SafeAreaView style={styles.container} testID={`dashboard-${user.role}`}>
       <Header empresa={empresa} user={user} onLogout={onLogout} />
@@ -154,9 +162,193 @@ export default function Dashboard() {
       ) : (
         <GuardScreen />
       )}
+      {forceChangePwd ? <ForceChangePasswordModal onLogout={onLogout} /> : null}
     </SafeAreaView>
   );
 }
+
+// ============================================================================
+// FORCE CHANGE PASSWORD MODAL
+// Shown blocking the dashboard when user.must_change_password === true,
+// typically right after an admin reset to the tenant domain.
+// User cannot dismiss it without changing the password OR logging out.
+// ============================================================================
+function ForceChangePasswordModal({ onLogout }: { onLogout: () => void }) {
+  const { refreshUser } = useAuth();
+  const [currentPwd, setCurrentPwd] = useState("");
+  const [newPwd, setNewPwd] = useState("");
+  const [confirmPwd, setConfirmPwd] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const submit = async () => {
+    if (!currentPwd || !newPwd || !confirmPwd) {
+      setError("Complete todos los campos");
+      return;
+    }
+    if (newPwd !== confirmPwd) {
+      setError("La nueva contraseña y su repetición no coinciden");
+      return;
+    }
+    if (newPwd.length < 8) {
+      setError("Mínimo 8 caracteres");
+      return;
+    }
+    if (!/[A-Z]/.test(newPwd)) {
+      setError("Debe contener al menos una mayúscula");
+      return;
+    }
+    if (!/[0-9]/.test(newPwd)) {
+      setError("Debe contener al menos un número");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    const res = await api.changePassword(currentPwd, newPwd);
+    setBusy(false);
+    if (!res.ok) {
+      setError(res.error);
+      return;
+    }
+    await refreshUser();
+  };
+
+  return (
+    <Modal visible transparent animationType="fade" onRequestClose={() => { /* cannot dismiss */ }}>
+      <View style={forcePwdStyles.overlay}>
+        <View style={forcePwdStyles.card}>
+          <View style={forcePwdStyles.iconWrap}>
+            <KeyRound size={28} color={colors.tactical.warning} />
+          </View>
+          <Text style={forcePwdStyles.title}>Debe cambiar su contraseña</Text>
+          <Text style={forcePwdStyles.caption}>
+            Su contraseña fue restablecida por un administrador. Por seguridad debe
+            elegir una nueva contraseña antes de continuar.
+          </Text>
+
+          <Text style={forcePwdStyles.label}>CONTRASEÑA ACTUAL</Text>
+          <View style={forcePwdStyles.inputRow}>
+            <Lock size={16} color={colors.text.muted} />
+            <TextInput
+              style={forcePwdStyles.input}
+              value={currentPwd}
+              onChangeText={(t) => { setCurrentPwd(t); setError(""); }}
+              placeholder="Contraseña asignada por el admin"
+              placeholderTextColor={colors.text.muted}
+              secureTextEntry
+              testID="force-change-current"
+            />
+          </View>
+
+          <Text style={forcePwdStyles.label}>NUEVA CONTRASEÑA</Text>
+          <View style={forcePwdStyles.inputRow}>
+            <Lock size={16} color={colors.text.muted} />
+            <TextInput
+              style={forcePwdStyles.input}
+              value={newPwd}
+              onChangeText={(t) => { setNewPwd(t); setError(""); }}
+              placeholder="Min. 8 caracteres, 1 mayúscula, 1 número"
+              placeholderTextColor={colors.text.muted}
+              secureTextEntry
+              testID="force-change-new"
+            />
+          </View>
+
+          <Text style={forcePwdStyles.label}>REPETIR NUEVA CONTRASEÑA</Text>
+          <View style={forcePwdStyles.inputRow}>
+            <Lock size={16} color={colors.text.muted} />
+            <TextInput
+              style={forcePwdStyles.input}
+              value={confirmPwd}
+              onChangeText={(t) => { setConfirmPwd(t); setError(""); }}
+              placeholder="Repita la contraseña"
+              placeholderTextColor={colors.text.muted}
+              secureTextEntry
+              onSubmitEditing={submit}
+              returnKeyType="go"
+              testID="force-change-confirm"
+            />
+          </View>
+
+          {error ? <Text style={forcePwdStyles.error} testID="force-change-error">{error}</Text> : null}
+
+          <TouchableOpacity
+            style={[forcePwdStyles.primary, busy && { opacity: 0.5 }]}
+            onPress={submit}
+            disabled={busy}
+            testID="force-change-submit"
+          >
+            {busy ? (
+              <ActivityIndicator color={colors.bg.obsidian} />
+            ) : (
+              <Text style={forcePwdStyles.primaryText}>Cambiar contraseña</Text>
+            )}
+          </TouchableOpacity>
+
+          <TouchableOpacity onPress={onLogout} style={forcePwdStyles.logoutLink} testID="force-change-logout">
+            <Text style={forcePwdStyles.logoutText}>Cerrar sesión</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+const forcePwdStyles: any = createThemedStyles(() => StyleSheet.create({
+  overlay: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.92)",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: spacing.lg,
+  },
+  card: {
+    width: "100%",
+    maxWidth: 460,
+    backgroundColor: colors.surface.card,
+    borderWidth: 1,
+    borderColor: colors.tactical.warning + "60",
+    borderRadius: radius.lg,
+    padding: spacing.lg,
+    alignItems: "stretch",
+  },
+  iconWrap: {
+    alignSelf: "center",
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: colors.tactical.warning + "20",
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: spacing.md,
+  },
+  title: { color: colors.text.primary, fontSize: 18, fontWeight: "800", textAlign: "center" },
+  caption: { color: colors.text.secondary, fontSize: 13, lineHeight: 19, textAlign: "center", marginTop: spacing.sm, marginBottom: spacing.md },
+  label: { color: colors.text.secondary, fontSize: 11, letterSpacing: 1.2, fontWeight: "700", marginTop: spacing.sm, marginBottom: 4 },
+  inputRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    backgroundColor: colors.bg.charcoal,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.md,
+    minHeight: 48,
+  },
+  input: { flex: 1, color: colors.text.primary, fontSize: 15 },
+  error: { color: colors.tactical.panic, fontSize: 13, marginTop: spacing.sm, textAlign: "center" },
+  primary: {
+    backgroundColor: colors.tactical.telemetry,
+    paddingVertical: spacing.md,
+    borderRadius: radius.md,
+    alignItems: "center",
+    marginTop: spacing.lg,
+  },
+  primaryText: { color: colors.bg.obsidian, fontSize: 15, fontWeight: "800", letterSpacing: 0.5 },
+  logoutLink: { alignSelf: "center", padding: spacing.sm, marginTop: spacing.sm },
+  logoutText: { color: colors.text.muted, fontSize: 12, textDecorationLine: "underline" },
+}));
 
 // ---------------- Admin tabs (Web + Mobile) ----------------
 type TabDef = { key: string; label: string; icon: any; roles?: string[]; group: string };

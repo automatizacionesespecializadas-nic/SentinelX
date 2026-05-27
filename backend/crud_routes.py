@@ -237,13 +237,33 @@ async def create_empleado(
     request: Request,
     user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
 ):
-    """Create an officer (agente_seguridad). PIN is auto-derived from last 5 digits of cedula."""
+    """Create an employee.
+
+    PIN policy:
+      - role=agente_seguridad → system generates a random 5-digit PIN.
+        Returned in the response as `pin_plaintext` so the admin can hand
+        it to the guard. Never logged or echoed elsewhere.
+      - role=supervisor / admin_empresa → no PIN. They authenticate with
+        email + password. Initial password = tenant domain in lowercase,
+        and `must_change_password=True` so they are forced to change it on
+        the first login. Admin can also reset it later from the UI.
+
+    Cedula: required, up to 18 alphanumeric characters, no mask required.
+    """
+    import secrets
     from auth import hash_secret
     from models import Usuario
 
     for f in ("nombre", "codigo_empleado", "cedula"):
         if not payload.get(f):
             raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
+
+    cedula_raw = str(payload["cedula"]).strip()
+    if len(cedula_raw) > 18:
+        raise HTTPException(
+            status_code=400,
+            detail="La cédula no puede exceder 18 caracteres",
+        )
 
     db = request.app.state.db
 
@@ -256,7 +276,7 @@ async def create_empleado(
     if existing:
         raise HTTPException(status_code=400, detail="Código de empleado ya existe")
 
-    # Check unique email if provided (admin/supervisor login uses email)
+    # Check unique email if provided
     email_val = (payload.get("email") or "").strip().lower() or None
     if email_val:
         dup_email = await db.usuarios.find_one({
@@ -267,27 +287,48 @@ async def create_empleado(
         if dup_email:
             raise HTTPException(status_code=400, detail="Correo ya registrado para otro usuario")
 
-    cedula_digits = "".join(c for c in payload["cedula"] if c.isdigit())
-    if len(cedula_digits) < 5:
-        raise HTTPException(status_code=400, detail="Cédula debe tener al menos 5 dígitos")
-    pin = cedula_digits[-5:]
+    role = payload.get("role", "agente_seguridad")
+    pin_plaintext: Optional[str] = None
+    pin_hash_val: Optional[str] = None
+    password_hash_val: Optional[str] = None
+    must_change_pwd = False
+
+    if role == "agente_seguridad":
+        # Random 5-digit PIN, leading zeros preserved.
+        pin_plaintext = f"{secrets.randbelow(100000):05d}"
+        pin_hash_val = hash_secret(pin_plaintext)
+    else:
+        # Non-guard: initial password is the tenant's domain (lowercase).
+        emp = await db.empresas.find_one(
+            {"id": user.empresa_id, "deleted_at": None}, {"_id": 0}
+        )
+        domain = (emp.get("dominio_empresa") if emp else "") or ""
+        if not domain:
+            raise HTTPException(status_code=400, detail="Dominio de empresa inválido")
+        password_hash_val = hash_secret(domain.lower())
+        must_change_pwd = True
 
     obj = Usuario(
         empresa_id=user.empresa_id,
         nombre=payload["nombre"],
-        role=payload.get("role", "agente_seguridad"),
+        role=role,
         codigo_empleado=payload["codigo_empleado"],
-        cedula=payload["cedula"],
+        cedula=cedula_raw,
         telefono=payload.get("telefono"),
         email=email_val,
         cargo_id=payload.get("cargo_id"),
         foto_url=payload.get("foto_url"),
-        pin_hash=hash_secret(pin),
+        pin_hash=pin_hash_val,
+        password_hash=password_hash_val,
+        must_change_password=must_change_pwd,
     ).model_dump()
     await db.usuarios.insert_one(obj)
     obj.pop("password_hash", None)
     obj.pop("pin_hash", None)
-    return _strip(obj)
+    out = _strip(obj)
+    if pin_plaintext:
+        out["pin_plaintext"] = pin_plaintext
+    return out
 
 
 @crud_router.put("/empleados/{item_id}")
@@ -332,11 +373,15 @@ async def update_empleado(
             raise HTTPException(status_code=400, detail="Código de empleado ya está en uso")
 
     if "cedula" in payload and payload["cedula"]:
-        cedula_digits = "".join(c for c in payload["cedula"] if c.isdigit())
-        if len(cedula_digits) < 5:
-            raise HTTPException(status_code=400, detail="Cédula inválida")
-        updates["cedula"] = payload["cedula"]
-        updates["pin_hash"] = hash_secret(cedula_digits[-5:])
+        cedula_raw = str(payload["cedula"]).strip()
+        if len(cedula_raw) > 18:
+            raise HTTPException(
+                status_code=400,
+                detail="La cédula no puede exceder 18 caracteres",
+            )
+        updates["cedula"] = cedula_raw
+        # NOTE: changing cedula no longer regenerates the PIN. PIN is
+        # random and managed via POST /empleados/{id}/regenerar-pin.
 
     if not updates:
         raise HTTPException(status_code=400, detail="Nada que actualizar")
@@ -412,6 +457,44 @@ async def toggle_empleado(
         },
     )
     return {"id": item_id, "is_active": True}
+
+
+@crud_router.post("/empleados/{item_id}/regenerar-pin")
+async def regenerar_pin_empleado(
+    item_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    """Generate a brand-new random 5-digit PIN for an `agente_seguridad`.
+    Returns the plaintext PIN ONCE so the admin can deliver it to the
+    guard. After this response the PIN is only stored as a bcrypt hash.
+    """
+    import secrets
+    from auth import hash_secret
+
+    db = request.app.state.db
+    doc = await db.usuarios.find_one(
+        _tenant_query(user, {"id": item_id}), {"_id": 0}
+    )
+    if not doc:
+        raise HTTPException(status_code=404, detail="Empleado no encontrado")
+    if doc.get("role") != "agente_seguridad":
+        raise HTTPException(
+            status_code=400,
+            detail="Solo los guardas (rol oficial) usan PIN.",
+        )
+
+    new_pin = f"{secrets.randbelow(100000):05d}"
+    await db.usuarios.update_one(
+        {"id": item_id},
+        {
+            "$set": {
+                "pin_hash": hash_secret(new_pin),
+                "updated_at": _now(),
+            }
+        },
+    )
+    return {"ok": True, "pin_plaintext": new_pin}
 
 
 # ---------------- PUESTOS (catálogo per Objetivo) ----------------
