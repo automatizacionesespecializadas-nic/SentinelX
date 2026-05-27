@@ -216,6 +216,44 @@ async def list_incidencias(
 
 
 # ---------------- WHISPER transcription ----------------
+def _capitalize_transcript(text: str, proper_nouns: list[str]) -> str:
+    """Light post-processing for Spanish transcripts.
+
+    Rules applied (no LLM, sub-millisecond):
+      1. Capitalise the first letter of the whole text.
+      2. Capitalise the first letter after sentence terminators ``. ! ?``.
+      3. For each proper noun from the tenant catalogues (employees,
+         clients, objetivos) replace every case-insensitive occurrence
+         with its canonical capitalised form (e.g. ``miguel espinoza``
+         → ``Miguel Espinoza``).
+    """
+    import re
+    if not text:
+        return text
+    s = text.strip()
+    # 1) first letter
+    if s:
+        s = s[0].upper() + s[1:]
+    # 2) after sentence terminator
+    s = re.sub(r"([\.!?]\s+)([a-záéíóúñ])", lambda m: m.group(1) + m.group(2).upper(), s)
+    # 3) proper noun list — sorted desc by length so multi-word names are
+    # matched before their parts (e.g. "Miguel Espinoza" before "Miguel").
+    for pn in sorted(set(proper_nouns), key=lambda x: -len(x)):
+        if len(pn) < 2:
+            continue
+        # Build a case-insensitive whole-word regex; preserve canonical form.
+        # We rebuild proper title-case to avoid quirks if catalogue has the
+        # name fully lowercase or fully uppercase.
+        canonical = " ".join(w.capitalize() for w in pn.split())
+        s = re.sub(
+            r"\b" + re.escape(pn) + r"\b",
+            canonical,
+            s,
+            flags=re.IGNORECASE,
+        )
+    return s
+
+
 @guard_router.post("/bitacora/transcribe")
 async def transcribe_audio(
     request: Request,
@@ -246,6 +284,38 @@ async def transcribe_audio(
     if file.filename and "." in file.filename:
         suffix = "." + file.filename.rsplit(".", 1)[-1]
 
+    # Pull tenant proper nouns so the model + post-processor can keep them
+    # capitalized (empleados, clientes, objetivos). Cheap query, runs once
+    # per transcription. Falls back silently to an empty list if anything
+    # goes wrong — never blocks the transcription itself.
+    db = request.app.state.db
+    proper_nouns: list[str] = []
+    try:
+        scope = {"deleted_at": None}
+        if user.role != "super_admin":
+            scope["empresa_id"] = user.empresa_id
+        async for u in db.usuarios.find(scope, {"_id": 0, "nombre": 1}):
+            n = (u.get("nombre") or "").strip()
+            if n: proper_nouns.extend(n.split())
+        async for c in db.clientes.find(scope, {"_id": 0, "nombre": 1}):
+            n = (c.get("nombre") or "").strip()
+            if n: proper_nouns.append(n)
+        async for o in db.objetivos.find(scope, {"_id": 0, "nombre": 1}):
+            n = (o.get("nombre") or "").strip()
+            if n: proper_nouns.append(n)
+    except Exception:
+        proper_nouns = []
+    # De-dup, keep words with length ≥ 2 (avoid noise like "El"/"La" articles)
+    proper_nouns = sorted({w for w in proper_nouns if len(w) >= 2}, key=lambda s: -len(s))[:120]
+    hint = ", ".join(proper_nouns[:60]) if proper_nouns else ""
+    bias_prompt = (
+        "Bitácora de seguridad en español de Nicaragua. "
+        "Capitalizar nombres propios, apellidos, lugares y empresas. "
+        "Puntuación normal con mayúsculas iniciales en cada oración."
+    )
+    if hint:
+        bias_prompt += f" Nombres frecuentes: {hint}."
+
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
     try:
         tmp.write(data)
@@ -257,22 +327,41 @@ async def transcribe_audio(
         litellm.api_key = os.environ["EMERGENT_LLM_KEY"]
         litellm.api_base = "https://integrations.emergentagent.com/llm"
 
+        # Try the newer, faster transcribe model first; gracefully fall back
+        # to whisper-1 if the Emergent gateway doesn't expose it yet.
+        model_used = "gpt-4o-mini-transcribe"
         with open(tmp.name, "rb") as audio_f:
             try:
                 resp = litellm.transcription(
-                    model="whisper-1",
+                    model=model_used,
                     file=audio_f,
                     language=language,
-                    response_format="text",  # raw text — avoids JSON parsing & verbose timestamps
-                    temperature=0,            # deterministic, faster than default 0.2 sampling
+                    response_format="text",
+                    temperature=0,
+                    prompt=bias_prompt,
                     api_key=os.environ["EMERGENT_LLM_KEY"],
                     api_base="https://integrations.emergentagent.com/llm",
                 )
-            except Exception as e:
-                raise HTTPException(
-                    status_code=502,
-                    detail=f"Transcripción no disponible: {str(e)[:200]}",
-                )
+            except Exception as _e1:
+                # Reset file pointer and retry with whisper-1
+                audio_f.seek(0)
+                model_used = "whisper-1"
+                try:
+                    resp = litellm.transcription(
+                        model=model_used,
+                        file=audio_f,
+                        language=language,
+                        response_format="text",
+                        temperature=0,
+                        prompt=bias_prompt,
+                        api_key=os.environ["EMERGENT_LLM_KEY"],
+                        api_base="https://integrations.emergentagent.com/llm",
+                    )
+                except Exception as e:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"Transcripción no disponible: {str(e)[:200]}",
+                    )
         t_whisper = time.time()
 
         if isinstance(resp, str):
@@ -282,18 +371,21 @@ async def transcribe_audio(
         else:
             text = getattr(resp, "text", "") or str(resp)
 
+        # ---- Post-processing: rule-based capitalization. Cheap, no LLM.
+        text = _capitalize_transcript(text or "", proper_nouns)
+
         # Diagnostic timing log (helps debug perceived slowness)
         try:
             import logging
             kb = len(data) // 1024
             logging.info(
-                f"[whisper] {kb}KB recv={t_recv-t0:.2f}s write={t_write-t_recv:.2f}s "
+                f"[transcribe model={model_used}] {kb}KB recv={t_recv-t0:.2f}s write={t_write-t_recv:.2f}s "
                 f"api={t_whisper-t_write:.2f}s total={time.time()-t0:.2f}s"
             )
         except Exception:
             pass
 
-        return {"text": text.strip(), "language": language}
+        return {"text": text.strip(), "language": language, "model": model_used}
     finally:
         try:
             os.unlink(tmp.name)
