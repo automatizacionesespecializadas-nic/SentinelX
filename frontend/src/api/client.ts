@@ -137,6 +137,8 @@ export const api = {
   gpsPing: (lat: number, lng: number, extra: Record<string, any> = {}) =>
     request<{ ok: boolean; id: string; timestamp: string }>("POST", "/gps/ping", { lat, lng, ...extra }, true),
   gpsOff: () => request<{ ok: boolean }>("POST", "/gps/off", {}, true),
+  // Guard taps Cerrar sesión → writes the "Finaliza turno" attendance line.
+  fieldLogout: () => request<{ ok: boolean }>("POST", "/auth/field-logout", {}, true),
   gpsActive: (minutes = 10) =>
     request<any[]>("GET", `/gps/active?minutes=${minutes}`, undefined, true),
   panico: (lat?: number, lng?: number, observaciones?: string) =>

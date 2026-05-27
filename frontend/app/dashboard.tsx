@@ -67,6 +67,7 @@ import { ExecutivePanel, AuditPanel, ReportsPanel } from "@/src/components/Execu
 import { LivePanel } from "@/src/components/LivePanel";
 import { CapacitacionesPorEmpleado } from "@/src/components/CapacitacionesPorEmpleado";
 import EmpleadosPanel from "@/src/components/EmpleadosPanel";
+import DashboardNotifications from "@/src/components/DashboardNotifications";
 
 const isWeb = Platform.OS === "web";
 
@@ -129,6 +130,11 @@ export default function Dashboard() {
           text: "Cerrar sesión",
           style: "destructive",
           onPress: async () => {
+            // For guards: write the "Finaliza turno" attendance line
+            // before discarding the token. Silent best-effort.
+            if (user?.role === "agente_seguridad") {
+              try { await api.fieldLogout(); } catch {}
+            }
             await logout();
             router.replace("/tenant-access");
           },
@@ -273,6 +279,15 @@ function AdminTabsView({ role }: { role: string }) {
       <View style={{ flex: 1 }}>
         {tab === "overview" ? (
           <ScrollView contentContainerStyle={styles.content}>
+            <DashboardNotifications
+              onNavigate={(target) => {
+                const t = TABS.find((x) => x.key === target);
+                if (t) {
+                  setGroup(t.group);
+                  setTab(t.key);
+                }
+              }}
+            />
             {role === "super_admin" && <SuperAdminPanel stats={stats} />}
             {role === "admin_empresa" && <AdminPanel stats={stats} />}
             {role === "supervisor" && <SupervisorPanel stats={stats} />}

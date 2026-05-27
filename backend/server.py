@@ -186,11 +186,36 @@ async def field_login(payload: FieldLoginRequest, request: Request):
                 user_nombre=user.get("nombre"),
                 ip=request.client.host if request.client else None,
                 extra={"channel": "field"})
+    # Auto-attendance: write "Inicia turno …" once per asignación.
+    try:
+        from attendance import mark_shift_start
+        await mark_shift_start(db, user)
+    except Exception:
+        pass  # never block login on auxiliary failures
     return TokenResponse(
         access_token=token,
         user=_user_public(user),
         empresa=_empresa_public(emp),
     )
+
+
+# ---------------- Officer logout (writes "Finaliza turno") ----------------
+@api.post("/auth/field-logout")
+async def field_logout(request: Request, current: CurrentUser = Depends(get_current_user)):
+    """Called by the mobile app when the guard taps Cerrar sesión so the
+    attendance line "Finaliza turno …" is recorded once per asignación."""
+    db = request.app.state.db
+    if current.role != "agente_seguridad":
+        return {"ok": True}  # no-op for non-guards
+    user = await db.usuarios.find_one({"id": current.user_id, "deleted_at": None}, {"_id": 0})
+    if not user:
+        return {"ok": True}
+    try:
+        from attendance import mark_shift_end
+        await mark_shift_end(db, user)
+    except Exception:
+        pass
+    return {"ok": True}
 
 
 # ---------------- Who am I ----------------

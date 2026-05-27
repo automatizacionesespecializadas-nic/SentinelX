@@ -94,3 +94,54 @@ async def dashboard_stats(
     out["gps_activos"] = await _gps_active_count(db, user)
     out["usuarios_totales"] = await count("usuarios", {"is_active": True})
     return out
+
+
+# ======================================================================
+# DASHBOARD NOTIFICATIONS — banners for the admin home screen.
+# Thresholds (fixed): capacitaciones vencidas, ≤7 días, ≤30 días.
+# Plus: pánico activo + asignaciones faltantes hoy.
+# ======================================================================
+@stats_router.get("/dashboard/notifications")
+async def dashboard_notifications(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+) -> Dict[str, Any]:
+    db = request.app.state.db
+    today = datetime.now(timezone.utc).date()
+    today_iso = today.isoformat()
+    in_7 = (today + timedelta(days=7)).isoformat()
+    in_30 = (today + timedelta(days=30)).isoformat()
+
+    scope: dict = {"deleted_at": None}
+    if user.role != "super_admin":
+        scope["empresa_id"] = user.empresa_id
+
+    # --- Capacitaciones ---
+    cap_scope = {**scope, "habilitado": True, "fecha_vencimiento": {"$ne": None}}
+    cap_vencidas = await db.capacitaciones.count_documents(
+        {**cap_scope, "fecha_vencimiento": {"$lt": today_iso}}
+    )
+    cap_7 = await db.capacitaciones.count_documents(
+        {**cap_scope, "fecha_vencimiento": {"$gte": today_iso, "$lte": in_7}}
+    )
+    cap_30 = await db.capacitaciones.count_documents(
+        {**cap_scope, "fecha_vencimiento": {"$gt": in_7, "$lte": in_30}}
+    )
+
+    # --- Alertas de pánico activas (no atendidas) ---
+    panic_activas = await db.alertas_panico.count_documents({**scope, "estado": "activa"})
+
+    # --- Asignaciones faltantes hoy: puestos habilitados sin asignación de hoy ---
+    puestos_habilitados = await db.puestos.count_documents({**scope, "habilitado": True})
+    asign_hoy = await db.asignaciones.count_documents(
+        {**scope, "fecha": today_iso, "habilitado": True}
+    )
+    puestos_sin_asignacion = max(puestos_habilitados - asign_hoy, 0)
+
+    return {
+        "capacitaciones_vencidas": cap_vencidas,
+        "capacitaciones_7d": cap_7,
+        "capacitaciones_30d": cap_30,
+        "panico_activas": panic_activas,
+        "puestos_sin_asignacion_hoy": puestos_sin_asignacion,
+    }
