@@ -38,7 +38,7 @@ import {
   Lock,
   Copy,
 } from "lucide-react-native";
-import CrudPanel from "@/src/components/CrudPanel";
+import CrudPanel, { DateTimePickerField } from "@/src/components/CrudPanel";
 import { RESOURCES } from "@/src/resources";
 import { api, TOKEN_KEY } from "@/src/api/client";
 import { storage } from "@/src/utils/storage";
@@ -616,30 +616,35 @@ function BajasTab({ reloadKey }: { reloadKey: number }) {
   return (
     <View style={{ flex: 1 }}>
       {/* Filters */}
-      <View style={styles.filtersBar}>
+      <View style={[styles.filtersBar, { zIndex: 50, position: "relative" }]}>
         <View style={styles.filterGroup}>
           <Text style={styles.filterLabel}>DESDE</Text>
-          <TextInput
-            style={styles.filterInput}
-            value={desde}
-            onChangeText={setDesde}
-            placeholder="YYYY-MM-DD"
-            placeholderTextColor={colors.text.muted}
-            testID="bajas-desde"
-          />
+          <View style={{ minWidth: 150 }}>
+            <DateTimePickerField
+              value={desde || null}
+              onChange={(v) => setDesde((v || "").slice(0, 10))}
+              mode="date"
+              placeholder="Fecha inicial"
+            />
+          </View>
         </View>
         <View style={styles.filterGroup}>
           <Text style={styles.filterLabel}>HASTA</Text>
-          <TextInput
-            style={styles.filterInput}
-            value={hasta}
-            onChangeText={setHasta}
-            placeholder="YYYY-MM-DD"
-            placeholderTextColor={colors.text.muted}
-            testID="bajas-hasta"
-          />
+          <View style={{ minWidth: 150 }}>
+            <DateTimePickerField
+              value={hasta || null}
+              onChange={(v) => setHasta((v || "").slice(0, 10))}
+              mode="date"
+              placeholder="Fecha final"
+            />
+          </View>
         </View>
-        <View style={[styles.filterGroup, { minWidth: 160 }]}>
+        <View
+          style={[
+            styles.filterGroup,
+            { minWidth: 160, zIndex: 1000, position: "relative", elevation: 20 },
+          ]}
+        >
           <Text style={styles.filterLabel}>MOTIVO</Text>
           <TouchableOpacity
             style={styles.filterSelect}
@@ -659,6 +664,7 @@ function BajasTab({ reloadKey }: { reloadKey: number }) {
                   setMotivo("");
                   setShowMotivos(false);
                 }}
+                testID="bajas-motivo-opt-todos"
               >
                 <Text style={styles.selectOptionText}>Todos</Text>
               </TouchableOpacity>
@@ -670,6 +676,7 @@ function BajasTab({ reloadKey }: { reloadKey: number }) {
                     setMotivo(m.value);
                     setShowMotivos(false);
                   }}
+                  testID={`bajas-motivo-opt-${m.value}`}
                 >
                   <Text style={styles.selectOptionText}>{m.label}</Text>
                 </TouchableOpacity>
@@ -922,12 +929,16 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
     top: 56,
     left: 0,
     right: 0,
-    zIndex: 5,
+    zIndex: 9999,
+    elevation: 30,
     backgroundColor: colors.surface.card,
     borderWidth: 1,
     borderColor: colors.surface.border,
     borderRadius: radius.sm,
-    maxHeight: 240,
+    maxHeight: 280,
+    // Web: ensure dropdown floats over the table
+    // @ts-ignore
+    boxShadow: "0 8px 24px rgba(0,0,0,0.45)",
   },
   toggleChip: {
     flexDirection: "row",

@@ -1025,7 +1025,7 @@ function ImagePickerField({ value, onChange, label }: { value: string | null; on
 
 
 // ============== DateTimePickerField (web: input, native: modal picker) ==============
-function DateTimePickerField({
+export function DateTimePickerField({
   value, onChange, mode = "datetime", placeholder,
 }: { value: string | null; onChange: (v: string | null) => void; mode?: "date" | "datetime"; placeholder?: string }) {
   const { empresa } = useAuth();
