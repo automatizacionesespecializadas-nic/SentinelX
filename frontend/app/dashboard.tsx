@@ -515,10 +515,13 @@ function AdminTabsView({ role }: { role: string }) {
       <View style={{ flex: 1 }}>
         {tab === "overview" ? (
           <ScrollView contentContainerStyle={styles.content}>
-            <View style={styles.topRow}>
-              <View style={{ flex: 1, minWidth: 0 }}>
-                <DashboardNotifications onNavigate={navigateToTab} />
-              </View>
+            <View style={styles.adminHeaderRow}>
+              <View style={styles.adminHeaderSpacer} />
+              <Text style={styles.adminHeaderTitle} testID="dashboard-title">
+                {role === "super_admin" ? "Control Global SaaS"
+                  : role === "supervisor" ? "Panel de Supervisión"
+                  : "Panel Administrativo"}
+              </Text>
               <TouchableOpacity
                 onPress={refreshAll}
                 disabled={refreshing}
@@ -530,6 +533,7 @@ function AdminTabsView({ role }: { role: string }) {
                 <Text style={styles.refreshBtnText}>{refreshing ? "Actualizando…" : "Refrescar"}</Text>
               </TouchableOpacity>
             </View>
+            <DashboardNotifications onNavigate={navigateToTab} />
             {role === "super_admin" && <SuperAdminPanel stats={stats} onNavigate={navigateToTab} />}
             {role === "admin_empresa" && <AdminPanel stats={stats} onNavigate={navigateToTab} />}
             {role === "supervisor" && <SupervisorPanel stats={stats} onNavigate={navigateToTab} />}
@@ -658,7 +662,6 @@ function SuperAdminPanel({ stats, onNavigate }: { stats: Record<string, number>;
   const go = (k: string) => onNavigate ? () => onNavigate(k) : undefined;
   return (
     <>
-      <SectionTitle title="Control Global SaaS" subtitle="Métricas y administración multi-tenant" />
       <View style={styles.grid}>
         <StatCard icon={Building2} label="Empresas activas" value={v("empresas_activas")} color={colors.tactical.telemetry} testID="stat-empresas" onPress={go("empresas")} />
         <StatCard icon={Users} label="Usuarios totales" value={v("usuarios_totales")} color={colors.tactical.safe} testID="stat-usuarios" onPress={go("empleados")} />
@@ -690,7 +693,6 @@ function AdminPanel({ stats, onNavigate }: { stats: Record<string, number>; onNa
   const go = (k: string) => onNavigate ? () => onNavigate(k) : undefined;
   return (
     <>
-      <SectionTitle title="Panel Administrativo" subtitle="Operaciones de su empresa" />
       <View style={styles.grid}>
         <StatCard icon={UserCircle2} label="Empleados" value={v("empleados")} color={colors.tactical.safe} testID="stat-empleados" onPress={go("empleados")} />
         <StatCard icon={AlertTriangle} label="Incidencias total" value={v("incidencias_total")} color={colors.tactical.panic} testID="stat-incidencias" onPress={go("live-incidencias")} />
@@ -714,7 +716,6 @@ function SupervisorPanel({ stats, onNavigate }: { stats: Record<string, number>;
   const go = (k: string) => onNavigate ? () => onNavigate(k) : undefined;
   return (
     <>
-      <SectionTitle title="Panel de Supervisión" subtitle="Control de su zona" />
       <View style={styles.grid}>
         <StatCard icon={Users} label="Oficiales en zona" value={v("oficiales_activos")} color={colors.tactical.safe} testID="stat-oficiales" onPress={go("empleados")} />
         <StatCard icon={AlertTriangle} label="Alertas activas" value={v("alertas_activas")} color={colors.tactical.warning} testID="stat-incidencias" onPress={go("panico")} />
@@ -847,6 +848,26 @@ const makeStyles = (c: typeof colors) => StyleSheet.create({
   iconBtn: { padding: spacing.sm },
   content: { padding: spacing.lg, gap: spacing.md, maxWidth: 1200, alignSelf: "center", width: "100%" },
   topRow: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginBottom: -4 },
+  adminHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: spacing.md,
+    paddingTop: spacing.md,
+    paddingBottom: spacing.sm,
+  },
+  adminHeaderTitle: {
+    color: colors.text.primary,
+    fontSize: 18,
+    fontWeight: "800",
+    letterSpacing: 0.3,
+    textAlign: "center",
+  },
+  adminHeaderSpacer: {
+    // Visual placeholder that matches the refreshBtn width so the title
+    // remains visually centered between the two ends.
+    width: 110,
+  },
   refreshBtn: {
     flexDirection: "row",
     alignItems: "center",
