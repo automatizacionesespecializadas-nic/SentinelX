@@ -343,9 +343,15 @@ async def update_empleado(
 
     db = request.app.state.db
     updates: Dict[str, Any] = {}
-    for k in ("nombre", "telefono", "cargo_id", "foto_url", "is_active", "role", "codigo_empleado"):
+    for k in ("nombre", "telefono", "cargo_id", "foto_url", "is_active", "role", "codigo_empleado",
+              "daem", "daem_foto_base64", "daem_fecha_emision", "daem_fecha_vencimiento"):
         if k in payload:
             updates[k] = payload[k]
+    # If DAEM was unchecked, also wipe its dependent fields to avoid stale data.
+    if "daem" in payload and payload.get("daem") is False:
+        updates["daem_foto_base64"] = None
+        updates["daem_fecha_emision"] = None
+        updates["daem_fecha_vencimiento"] = None
 
     # Email: normalize, validate uniqueness within tenant
     if "email" in payload:

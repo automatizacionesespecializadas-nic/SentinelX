@@ -63,6 +63,12 @@ class Usuario(BaseModel):
     foto_url: Optional[str] = None
     cargo_id: Optional[str] = None
     is_active: bool = True
+    # DAEM (Diploma / certificación de armas). The boolean gates the other 3
+    # values — the form will only render them when daem=True.
+    daem: bool = False
+    daem_foto_base64: Optional[str] = None
+    daem_fecha_emision: Optional[str] = None       # YYYY-MM-DD
+    daem_fecha_vencimiento: Optional[str] = None   # YYYY-MM-DD
     created_at: datetime = Field(default_factory=_now)
     deleted_at: Optional[datetime] = None
 

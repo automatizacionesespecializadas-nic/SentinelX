@@ -19,6 +19,10 @@ export type FieldDef = {
   listOnly?: boolean;     // show in list but not in form
   maxLength?: number;     // for text inputs: hard cap on character count
   help?: string;          // small caption rendered below the field
+  /** Conditionally render this field in the FORM (not the list) based on
+   * another field's current value. Useful for master-toggle patterns like
+   * "tiene DAEM" enabling its photo + dates fields. */
+  showWhen?: { key: string; equals: any };
 };
 
 export type ResourceDef = {
@@ -94,6 +98,11 @@ export const RESOURCES: Record<string, ResourceDef> = {
       },
       { key: "role", label: "Rol", type: "text", listOnly: true },
       { key: "is_active", label: "Activo", type: "boolean" },
+      // DAEM — master toggle gates the next 3 conditional fields
+      { key: "daem", label: "DAEM", type: "boolean", formOnly: true, help: "Habilita los campos de DAEM debajo." },
+      { key: "daem_foto_base64", label: "Foto DAEM", type: "image", formOnly: true, showWhen: { key: "daem", equals: true } },
+      { key: "daem_fecha_emision", label: "Emisión DAEM", type: "date", formOnly: true, showWhen: { key: "daem", equals: true } },
+      { key: "daem_fecha_vencimiento", label: "Vencimiento DAEM", type: "date", formOnly: true, showWhen: { key: "daem", equals: true } },
       { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
       { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
     ],

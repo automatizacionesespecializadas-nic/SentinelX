@@ -527,9 +527,17 @@ function CrudForm({
       </View>
 
       <ScrollView style={{ maxHeight: 520 }} contentContainerStyle={{ paddingVertical: spacing.sm }}>
-        {formFields.map((f) => (
-          <FormField key={f.key} field={f} value={data[f.key]} onChange={(v) => setField(f.key, v)} refs={refs} />
-        ))}
+        {formFields.map((f) => {
+          // Honor conditional visibility (e.g. DAEM master toggle gating its
+          // photo / dates fields).
+          if (f.showWhen) {
+            const dep = data[f.showWhen.key];
+            if (dep !== f.showWhen.equals) return null;
+          }
+          return (
+            <FormField key={f.key} field={f} value={data[f.key]} onChange={(v) => setField(f.key, v)} refs={refs} />
+          );
+        })}
       </ScrollView>
 
       <View style={styles.modalActions}>
