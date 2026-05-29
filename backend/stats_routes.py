@@ -147,6 +147,20 @@ async def dashboard_notifications(
         {**arma_scope, "fecha_vencimiento_portacion": {"$gte": today_iso, "$lte": in_30}}
     )
 
+    # --- DAEM por vencer (solo empleados activos con daem=true y fecha) ---
+    daem_scope = {
+        **scope,
+        "is_active": True,
+        "daem": True,
+        "daem_fecha_vencimiento": {"$ne": None},
+    }
+    daem_vencidas = await db.usuarios.count_documents(
+        {**daem_scope, "daem_fecha_vencimiento": {"$lt": today_iso}}
+    )
+    daem_30d = await db.usuarios.count_documents(
+        {**daem_scope, "daem_fecha_vencimiento": {"$gte": today_iso, "$lte": in_30}}
+    )
+
     return {
         "capacitaciones_vencidas": cap_vencidas,
         "capacitaciones_7d": cap_7,
@@ -155,4 +169,6 @@ async def dashboard_notifications(
         "puestos_sin_asignacion_hoy": puestos_sin_asignacion,
         "portaciones_vencidas": portaciones_vencidas,
         "portaciones_30d": portaciones_30d,
+        "daem_vencidas": daem_vencidas,
+        "daem_30d": daem_30d,
     }
