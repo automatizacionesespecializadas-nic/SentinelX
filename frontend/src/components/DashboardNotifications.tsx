@@ -120,9 +120,9 @@ const styles = StyleSheet.create({
     borderColor: colors.surface.border,
     borderLeftWidth: 4,
     borderRadius: radius.md,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
   },
-  chipCount: { fontSize: 17, fontWeight: "800", lineHeight: 19 },
-  chipLabel: { color: colors.text.secondary, fontSize: 10, fontWeight: "600", letterSpacing: 0.2 },
+  chipCount: { fontSize: 19, fontWeight: "800", lineHeight: 22 },
+  chipLabel: { color: colors.text.secondary, fontSize: 11, fontWeight: "600", letterSpacing: 0.3 },
 });
