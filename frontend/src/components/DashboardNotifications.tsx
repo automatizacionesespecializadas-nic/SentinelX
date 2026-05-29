@@ -104,14 +104,12 @@ const styles = StyleSheet.create({
   gridWrap: {
     flexDirection: "row",
     flexWrap: "wrap",
-    paddingHorizontal: spacing.md,
-    paddingTop: spacing.sm,
-    paddingBottom: spacing.xs,
-    gap: spacing.sm,
+    paddingHorizontal: spacing.sm,
+    paddingTop: 0,
+    paddingBottom: 4,
+    gap: 6,
   },
   chip: {
-    // 4 columns: each chip takes ~25% minus the gap. The `flexBasis` keeps
-    // the grid responsive while preventing wraps to a 5th item on wide views.
     flexBasis: "23.5%",
     flexGrow: 1,
     minWidth: 200,
@@ -122,9 +120,9 @@ const styles = StyleSheet.create({
     borderColor: colors.surface.border,
     borderLeftWidth: 4,
     borderRadius: radius.md,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
   },
-  chipCount: { fontSize: 20, fontWeight: "800", lineHeight: 22 },
-  chipLabel: { color: colors.text.secondary, fontSize: 11, fontWeight: "600", letterSpacing: 0.3 },
+  chipCount: { fontSize: 17, fontWeight: "800", lineHeight: 19 },
+  chipLabel: { color: colors.text.secondary, fontSize: 10, fontWeight: "600", letterSpacing: 0.2 },
 });
