@@ -69,7 +69,7 @@ async def dashboard_stats(
         "clientes": await count("clientes", {"habilitado": True}),
         "objetivos": await count("objetivos", {"habilitado": True}),
         "puestos": await count("puestos", {"habilitado": True}),
-        "empleados": await count("usuarios", {"role": {"$in": ["agente_seguridad", "supervisor"]}, "is_active": True}),
+        "empleados": await count("usuarios", {"role": {"$in": ["admin_empresa", "supervisor", "agente_seguridad"]}, "is_active": True}),
         "incidencias_total": await count("incidencias"),
         "incidencias_hoy": await count("incidencias", {"fecha_operativa": today_iso}),
         "capacitaciones": await count("capacitaciones", {"habilitado": True}),
