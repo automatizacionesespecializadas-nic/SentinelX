@@ -138,10 +138,21 @@ async def dashboard_notifications(
     )
     puestos_sin_asignacion = max(puestos_habilitados - asign_hoy, 0)
 
+    # --- Portaciones de armas por vencer ---
+    arma_scope = {**scope, "habilitado": True, "fecha_vencimiento_portacion": {"$ne": None}}
+    portaciones_vencidas = await db.armas.count_documents(
+        {**arma_scope, "fecha_vencimiento_portacion": {"$lt": today_iso}}
+    )
+    portaciones_30d = await db.armas.count_documents(
+        {**arma_scope, "fecha_vencimiento_portacion": {"$gte": today_iso, "$lte": in_30}}
+    )
+
     return {
         "capacitaciones_vencidas": cap_vencidas,
         "capacitaciones_7d": cap_7,
         "capacitaciones_30d": cap_30,
         "panico_activas": panic_activas,
         "puestos_sin_asignacion_hoy": puestos_sin_asignacion,
+        "portaciones_vencidas": portaciones_vencidas,
+        "portaciones_30d": portaciones_30d,
     }

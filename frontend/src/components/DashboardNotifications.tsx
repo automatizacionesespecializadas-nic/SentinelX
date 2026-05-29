@@ -10,7 +10,7 @@
  */
 import React, { useCallback, useEffect, useState } from "react";
 import { View, Text, TouchableOpacity, ScrollView, StyleSheet } from "react-native";
-import { AlertTriangle, BookOpen, Clock, CalendarClock, UserX } from "lucide-react-native";
+import { AlertTriangle, BookOpen, Clock, CalendarClock, UserX, Crosshair, ShieldAlert } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { colors, spacing, radius } from "@/src/theme";
 
@@ -20,6 +20,8 @@ type Notif = {
   capacitaciones_30d: number;
   panico_activas: number;
   puestos_sin_asignacion_hoy: number;
+  portaciones_vencidas?: number;
+  portaciones_30d?: number;
 };
 
 const POLL_MS = 60_000; // 1 min
@@ -59,6 +61,14 @@ export default function DashboardNotifications({ onNavigate }: { onNavigate?: (t
   if (data.puestos_sin_asignacion_hoy > 0) items.push({
     key: "asg", n: data.puestos_sin_asignacion_hoy, label: "Puestos sin asignación hoy",
     color: "#1D4ED8", Icon: UserX, target: "asignaciones",
+  });
+  if ((data.portaciones_vencidas ?? 0) > 0) items.push({
+    key: "port_v", n: data.portaciones_vencidas!, label: "Portaciones vencidas",
+    color: "#7F1D1D", Icon: ShieldAlert, target: "armas",
+  });
+  if ((data.portaciones_30d ?? 0) > 0) items.push({
+    key: "port_30", n: data.portaciones_30d!, label: "Portaciones vencen ≤ 30 días",
+    color: "#92400E", Icon: Crosshair, target: "armas",
   });
 
   if (items.length === 0) return null;

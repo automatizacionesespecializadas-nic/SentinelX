@@ -11,13 +11,71 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from auth import CurrentUser, get_current_user, require_roles
 from crud_routes import _list, _get, _create, _update, _delete, _toggle, _tenant_query, ADMIN_ROLES
-from models import Arma, AsignacionArma, Nylon, AsignacionNylon, TrasladoValor, _now, _uuid
+from models import Arma, AsignacionArma, Nylon, AsignacionNylon, TipoArma, TrasladoValor, _now, _uuid
 
 
 assets_router = APIRouter(prefix="/api/v1")
 VALID_ARMA_ESTADOS = {"disponible", "asignada", "mantenimiento", "inactiva"}
 VALID_NYLON_ESTADOS = {"disponible", "asignado", "deteriorado", "reemplazado"}
 VALID_TRASLADO_ESTADOS = {"programado", "en_ruta", "finalizado", "cancelado", "incidente"}
+
+
+# ============== TIPOS DE ARMA (catalog) ==============
+@assets_router.get("/tipos-arma")
+async def list_tipos_arma(request: Request, user: CurrentUser = Depends(get_current_user)):
+    return await _list(request.app.state.db, "tipos_arma", user)
+
+
+@assets_router.post("/tipos-arma")
+async def create_tipo_arma(
+    payload: Dict[str, Any],
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    nombre = (payload.get("nombre") or "").strip()
+    if not nombre:
+        raise HTTPException(status_code=400, detail="Campo requerido: nombre")
+    db = request.app.state.db
+    # Unique nombre per empresa (case-insensitive)
+    dup = await db.tipos_arma.find_one(
+        {"empresa_id": user.empresa_id, "nombre": {"$regex": f"^{nombre}$", "$options": "i"}, "deleted_at": None},
+        {"_id": 0},
+    )
+    if dup:
+        raise HTTPException(status_code=400, detail="Tipo de arma ya existe")
+    payload["nombre"] = nombre
+    return await _create(db, "tipos_arma", TipoArma, payload, user)
+
+
+@assets_router.put("/tipos-arma/{item_id}")
+async def update_tipo_arma(
+    item_id: str,
+    payload: Dict[str, Any],
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    if "nombre" in payload and payload["nombre"]:
+        payload["nombre"] = str(payload["nombre"]).strip()
+    return await _update(request.app.state.db, "tipos_arma", item_id, payload, user)
+
+
+@assets_router.delete("/tipos-arma/{item_id}")
+async def delete_tipo_arma(
+    item_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    # Soft-delete; we don't cascade — existing armas keep the stored display name.
+    return await _delete(request.app.state.db, "tipos_arma", item_id, user)
+
+
+@assets_router.patch("/tipos-arma/{item_id}/toggle")
+async def toggle_tipo_arma(
+    item_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    return await _toggle(request.app.state.db, "tipos_arma", item_id, user)
 
 
 # ============== ARMAS ==============

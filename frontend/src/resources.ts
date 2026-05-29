@@ -200,13 +200,7 @@ export const RESOURCES: Record<string, ResourceDef> = {
     name: "armas",
     label: "Armas",
     fields: [
-      { key: "tipo_arma", label: "Tipo", type: "select", required: true, options: [
-        { value: "pistola", label: "Pistola" },
-        { value: "revolver", label: "Revólver" },
-        { value: "escopeta", label: "Escopeta" },
-        { value: "fusil", label: "Fusil" },
-        { value: "subfusil", label: "Subfusil" },
-      ] },
+      { key: "tipo_arma", label: "Tipo", type: "ref", required: true, refResource: "tipos-arma", refLabelKey: "nombre" },
       { key: "marca", label: "Marca", type: "text" },
       { key: "modelo", label: "Modelo", type: "text" },
       { key: "calibre", label: "Calibre", type: "text" },
@@ -218,9 +212,22 @@ export const RESOURCES: Record<string, ResourceDef> = {
         { value: "inactiva", label: "Inactiva" },
       ] },
       { key: "ubicacion_actual", label: "Ubicación", type: "text" },
+      { key: "fecha_emision_portacion", label: "Emisión portación", type: "date" },
+      { key: "fecha_vencimiento_portacion", label: "Vence portación", type: "date", help: "Aviso en dashboard a 30 días." },
+      { key: "foto_portacion_base64", label: "Foto portación", type: "image", formOnly: true },
       { key: "habilitado", label: "Habilitado", type: "boolean" },
       { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
       { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
+    ],
+  },
+  "tipos-arma": {
+    name: "tipos-arma",
+    label: "Tipos de Arma",
+    fields: [
+      { key: "nombre", label: "Nombre", type: "text", required: true },
+      { key: "descripcion", label: "Descripción", type: "text" },
+      { key: "habilitado", label: "Habilitado", type: "boolean" },
+      { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
     ],
   },
   nylon: {

@@ -247,7 +247,7 @@ class Asignacion(BaseModel):
 class Arma(BaseModel):
     id: str = Field(default_factory=_uuid)
     empresa_id: str
-    tipo_arma: str
+    tipo_arma: str  # display name; sourced from tipos_arma catalog
     marca: Optional[str] = None
     modelo: Optional[str] = None
     calibre: Optional[str] = None
@@ -255,6 +255,22 @@ class Arma(BaseModel):
     estado: str = "disponible"
     ubicacion_actual: Optional[str] = None
     observaciones: Optional[str] = None
+    # Permiso de portación (carry permit)
+    fecha_emision_portacion: Optional[str] = None      # YYYY-MM-DD
+    fecha_vencimiento_portacion: Optional[str] = None  # YYYY-MM-DD; drives dashboard 30-day alert
+    foto_portacion_base64: Optional[str] = None        # data:image/...;base64,...
+    habilitado: bool = True
+    created_at: datetime = Field(default_factory=_now)
+    deleted_at: Optional[datetime] = None
+
+
+class TipoArma(BaseModel):
+    """Tenant-scoped catalog of weapon types (e.g. Pistola, Revólver, ...).
+    Replaces the previous hard-coded select in armas.tipo_arma."""
+    id: str = Field(default_factory=_uuid)
+    empresa_id: str
+    nombre: str
+    descripcion: Optional[str] = None
     habilitado: bool = True
     created_at: datetime = Field(default_factory=_now)
     deleted_at: Optional[datetime] = None
