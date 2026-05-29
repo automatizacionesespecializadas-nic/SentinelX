@@ -148,15 +148,15 @@ async def export_bitacora_xlsx(
     off_ids = {r.get("oficial_id") for r in rows if r.get("oficial_id")}
     objetivos = {
         d["id"]: d["nombre"]
-        async for d in db.objetivos.find({"id": {"$in": list(obj_ids)}}, {"_id": 0, "id": 1, "nombre": 1})
+        async for d in db.objetivos.find(_scope(user, {"id": {"$in": list(obj_ids)}}), {"_id": 0, "id": 1, "nombre": 1})
     }
     clientes = {
         d["id"]: d["nombre"]
-        async for d in db.clientes.find({"id": {"$in": list(cli_ids)}}, {"_id": 0, "id": 1, "nombre": 1})
+        async for d in db.clientes.find(_scope(user, {"id": {"$in": list(cli_ids)}}), {"_id": 0, "id": 1, "nombre": 1})
     }
     oficiales = {
         d["id"]: d["nombre"]
-        async for d in db.usuarios.find({"id": {"$in": list(off_ids)}}, {"_id": 0, "id": 1, "nombre": 1})
+        async for d in db.usuarios.find(_scope(user, {"id": {"$in": list(off_ids)}}), {"_id": 0, "id": 1, "nombre": 1})
     }
 
     wb = Workbook()
@@ -194,10 +194,10 @@ async def export_asignaciones_xlsx(
     q = _scope(user, {"fecha": fecha, "habilitado": True})
     rows = [d async for d in db.asignaciones.find(q, {"_id": 0})]
 
-    objetivos = {d["id"]: d["nombre"] async for d in db.objetivos.find({}, {"_id": 0, "id": 1, "nombre": 1})}
-    clientes = {d["id"]: d["nombre"] async for d in db.clientes.find({}, {"_id": 0, "id": 1, "nombre": 1})}
+    objetivos = {d["id"]: d["nombre"] async for d in db.objetivos.find(_scope(user, {}), {"_id": 0, "id": 1, "nombre": 1})}
+    clientes = {d["id"]: d["nombre"] async for d in db.clientes.find(_scope(user, {}), {"_id": 0, "id": 1, "nombre": 1})}
     oficiales = {d["id"]: {"nombre": d["nombre"], "codigo": d.get("codigo_empleado")}
-                 async for d in db.usuarios.find({"role": "agente_seguridad"}, {"_id": 0, "id": 1, "nombre": 1, "codigo_empleado": 1})}
+                 async for d in db.usuarios.find(_scope(user, {"role": "agente_seguridad"}), {"_id": 0, "id": 1, "nombre": 1, "codigo_empleado": 1})}
 
     wb = Workbook()
     ws = wb.active
@@ -482,7 +482,7 @@ async def _resolve_branding(
 
     if cliente_id:
         cli = await db.clientes.find_one(
-            {"id": cliente_id}, {"_id": 0, "nombre": 1, "logo_url": 1}
+            _scope(user, {"id": cliente_id}), {"_id": 0, "nombre": 1, "logo_url": 1}
         )
         cliente_nombre = cli["nombre"] if cli else "—"
         cliente_logo = (cli or {}).get("logo_url")
@@ -492,7 +492,7 @@ async def _resolve_branding(
 
     objetivo_nombre = None
     if objetivo_id:
-        obj = await db.objetivos.find_one({"id": objetivo_id}, {"_id": 0, "nombre": 1})
+        obj = await db.objetivos.find_one(_scope(user, {"id": objetivo_id}), {"_id": 0, "nombre": 1})
         objetivo_nombre = obj["nombre"] if obj else None
 
     return empresa_nombre, empresa_logo, cliente_nombre, cliente_logo, objetivo_nombre
@@ -538,13 +538,13 @@ async def _personal_assigned(
     pue_ids = list({a.get("puesto_id") for a in asignaciones if a.get("puesto_id")})
     oficiales = {
         d["id"]: d async for d in db.usuarios.find(
-            {"id": {"$in": off_ids}},
+            _scope(user, {"id": {"$in": off_ids}}),
             {"_id": 0, "id": 1, "nombre": 1, "codigo_empleado": 1},
         )
     }
     puestos = {
         d["id"]: d["nombre"] async for d in db.puestos.find(
-            {"id": {"$in": pue_ids}}, {"_id": 0, "id": 1, "nombre": 1}
+            _scope(user, {"id": {"$in": pue_ids}}), {"_id": 0, "id": 1, "nombre": 1}
         )
     }
 
@@ -612,7 +612,7 @@ async def _resolve_jornada(
     turno_id = asig.get("turno_id")
     turno = None
     if turno_id:
-        turno = await db.turnos.find_one({"id": turno_id}, {"_id": 0})
+        turno = await db.turnos.find_one(_scope(user, {"id": turno_id}), {"_id": 0})
 
     fecha_ini = asig.get("fecha")
     hora_ini = (turno or {}).get("hora_inicio") or "00:00"
@@ -668,8 +668,8 @@ async def export_bitacora_pdf(
 
     obj_ids = list({r.get("objetivo_id") for r in rows if r.get("objetivo_id")})
     off_ids = list({r.get("oficial_id") for r in rows if r.get("oficial_id")})
-    objetivos = {d["id"]: d["nombre"] async for d in db.objetivos.find({"id": {"$in": obj_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
-    oficiales = {d["id"]: d["nombre"] async for d in db.usuarios.find({"id": {"$in": off_ids}}, {"_id": 0, "id": 1, "nombre": 1})}
+    objetivos = {d["id"]: d["nombre"] async for d in db.objetivos.find(_scope(user, {"id": {"$in": obj_ids}}), {"_id": 0, "id": 1, "nombre": 1})}
+    oficiales = {d["id"]: d["nombre"] async for d in db.usuarios.find(_scope(user, {"id": {"$in": off_ids}}), {"_id": 0, "id": 1, "nombre": 1})}
     empresa_nombre, empresa_logo, cliente_nombre, cliente_logo, objetivo_nombre = await _resolve_branding(db, user, cliente_id, objetivo_id)
     personal_rows = await _personal_assigned(db, user, cliente_id, objetivo_id, start, end)
     jornada = await _resolve_jornada(db, user, cliente_id, objetivo_id, start, end)

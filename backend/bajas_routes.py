@@ -99,14 +99,15 @@ async def dar_de_baja(
     cargo_nombre = None
     if emp.get("cargo_id"):
         cargo = await db.cargos.find_one(
-            {"id": emp["cargo_id"], "deleted_at": None}, {"_id": 0, "nombre": 1}
+            {"id": emp["cargo_id"], "empresa_id": emp["empresa_id"], "deleted_at": None},
+            {"_id": 0, "nombre": 1},
         )
         if cargo:
             cargo_nombre = cargo.get("nombre")
 
     # resolve registrante
     reg = await db.usuarios.find_one(
-        {"id": user.user_id}, {"_id": 0, "nombre": 1}
+        {"id": user.user_id, "empresa_id": emp["empresa_id"]}, {"_id": 0, "nombre": 1}
     )
 
     baja = BajaEmpleado(
@@ -126,13 +127,13 @@ async def dar_de_baja(
 
     # Disable employee
     await db.usuarios.update_one(
-        {"id": empleado_id},
+        {"id": empleado_id, "empresa_id": emp["empresa_id"]},
         {"$set": {"is_active": False, "updated_at": _now()}},
     )
 
     # Disable any active asignaciones (so they don't appear in operational queries)
     await db.asignaciones.update_many(
-        {"oficial_id": empleado_id, "deleted_at": None, "habilitado": True},
+        {"oficial_id": empleado_id, "empresa_id": emp["empresa_id"], "deleted_at": None, "habilitado": True},
         {"$set": {"habilitado": False, "updated_at": _now()}},
     )
 
@@ -173,10 +174,10 @@ async def reactivar_empleado(
     )
     if activa:
         reg = await db.usuarios.find_one(
-            {"id": user.user_id}, {"_id": 0, "nombre": 1}
+            {"id": user.user_id, "empresa_id": emp["empresa_id"]}, {"_id": 0, "nombre": 1}
         )
         await db.bajas_empleados.update_one(
-            {"id": activa["id"]},
+            {"id": activa["id"], "empresa_id": emp["empresa_id"]},
             {
                 "$set": {
                     "reactivado_at": _now(),
@@ -189,7 +190,7 @@ async def reactivar_empleado(
         )
 
     await db.usuarios.update_one(
-        {"id": empleado_id},
+        {"id": empleado_id, "empresa_id": emp["empresa_id"]},
         {"$set": {"is_active": True, "updated_at": _now()}},
     )
 
@@ -202,7 +203,9 @@ async def reactivar_empleado(
             "nota": payload.motivo,
         },
     )
-    updated = await db.usuarios.find_one({"id": empleado_id}, {"_id": 0})
+    updated = await db.usuarios.find_one(
+        {"id": empleado_id, "empresa_id": emp["empresa_id"]}, {"_id": 0}
+    )
     return _strip(updated)
 
 

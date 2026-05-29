@@ -402,7 +402,7 @@ async def update_empleado(
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="No encontrado")
     doc = await db.usuarios.find_one(
-        {"id": item_id}, {"_id": 0, "password_hash": 0, "pin_hash": 0}
+        _tenant_query(user, {"id": item_id}), {"_id": 0, "password_hash": 0, "pin_hash": 0}
     )
     return doc
 
@@ -492,7 +492,7 @@ async def regenerar_pin_empleado(
 
     new_pin = f"{secrets.randbelow(100000):05d}"
     await db.usuarios.update_one(
-        {"id": item_id},
+        _tenant_query(user, {"id": item_id}),
         {
             "$set": {
                 "pin_hash": hash_secret(new_pin),

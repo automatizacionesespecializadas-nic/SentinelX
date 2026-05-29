@@ -29,10 +29,13 @@ async def _find_today_asignacion(db, empresa_id: str, oficial_id: str, fecha: st
     )
 
 
-async def _turno_nombre(db, turno_id: Optional[str]) -> str:
+async def _turno_nombre(db, empresa_id: str, turno_id: Optional[str]) -> str:
     if not turno_id:
         return ""
-    t = await db.turnos.find_one({"id": turno_id, "deleted_at": None}, {"_id": 0, "nombre": 1})
+    t = await db.turnos.find_one(
+        {"id": turno_id, "empresa_id": empresa_id, "deleted_at": None},
+        {"_id": 0, "nombre": 1},
+    )
     return (t or {}).get("nombre") or ""
 
 
@@ -92,7 +95,7 @@ async def mark_shift_start(db, user_doc: Dict[str, Any]) -> None:
     if not asign:
         return
     nombre_guardia = user_doc.get("nombre") or user_doc.get("codigo_empleado") or "guardia"
-    turno = await _turno_nombre(db, asign.get("turno_id"))
+    turno = await _turno_nombre(db, empresa_id, asign.get("turno_id"))
     desc = f"Inicia turno {turno} - {nombre_guardia}".strip().replace("  ", " ")
     # Use a prefix that is the canonical first part of the line so admins
     # can still rename the rest without breaking idempotency the same day.
@@ -116,7 +119,7 @@ async def mark_shift_end(db, user_doc: Dict[str, Any]) -> None:
     if not asign:
         return
     nombre_guardia = user_doc.get("nombre") or user_doc.get("codigo_empleado") or "guardia"
-    turno = await _turno_nombre(db, asign.get("turno_id"))
+    turno = await _turno_nombre(db, empresa_id, asign.get("turno_id"))
     desc = f"Finaliza turno {turno} - {nombre_guardia}".strip().replace("  ", " ")
     if await _bitacora_exists(db, empresa_id, user_doc["id"], fecha_op, "Finaliza turno"):
         return

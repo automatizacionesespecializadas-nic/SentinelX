@@ -137,20 +137,22 @@ async def create_incidencia(
         raise HTTPException(status_code=400, detail="La descripción es obligatoria")
 
     # Resolve referenced entities for snapshot (single round-trip each).
+    # All lookups MUST be scoped to the caller's empresa_id; a malicious
+    # client could otherwise submit IDs from another tenant.
     oficial = await db.usuarios.find_one(
-        {"id": user.user_id}, {"_id": 0, "nombre": 1, "codigo_empleado": 1}
+        {"id": user.user_id, "empresa_id": user.empresa_id}, {"_id": 0, "nombre": 1, "codigo_empleado": 1}
     ) or {}
     objetivo_id = (asign or {}).get("objetivo_id") or payload.get("objetivo_id")
     cliente_id = (asign or {}).get("cliente_id") or payload.get("cliente_id")
     objetivo = await db.objetivos.find_one(
-        {"id": objetivo_id}, {"_id": 0, "nombre": 1, "contacto": 1, "telefono": 1}
+        {"id": objetivo_id, "empresa_id": user.empresa_id}, {"_id": 0, "nombre": 1, "contacto": 1, "telefono": 1}
     ) if objetivo_id else None
     cliente = await db.clientes.find_one(
-        {"id": cliente_id}, {"_id": 0, "nombre": 1, "contacto": 1}
+        {"id": cliente_id, "empresa_id": user.empresa_id}, {"_id": 0, "nombre": 1, "contacto": 1}
     ) if cliente_id else None
     tipo_id = payload.get("tipo_incidencia_id")
     tipo = await db.tipos_incidencia.find_one(
-        {"id": tipo_id}, {"_id": 0, "nombre": 1}
+        {"id": tipo_id, "empresa_id": user.empresa_id}, {"_id": 0, "nombre": 1}
     ) if tipo_id else None
 
     doc = {
@@ -452,9 +454,10 @@ async def list_rondines(
     # Rondines don't store cliente_id directly, but objetivo links to cliente.
     # For cliente filter, resolve objetivos belonging to that cliente.
     if cliente_id and not objetivo_id:
-        obj_ids = [o["id"] async for o in db.objetivos.find(
-            {"cliente_id": cliente_id, "deleted_at": None}, {"_id": 0, "id": 1}
-        )]
+        obj_scope: Dict[str, Any] = {"cliente_id": cliente_id, "deleted_at": None}
+        if user.role != "super_admin":
+            obj_scope["empresa_id"] = user.empresa_id
+        obj_ids = [o["id"] async for o in db.objetivos.find(obj_scope, {"_id": 0, "id": 1})]
         q["objetivo_id"] = {"$in": obj_ids} if obj_ids else "__none__"
     cursor = db.rondines.find(q, {"_id": 0}).sort("created_at", -1).limit(500)
     return [doc async for doc in cursor]
