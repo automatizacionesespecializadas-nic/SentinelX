@@ -23,11 +23,18 @@ export type FieldDef = {
    * another field's current value. Useful for master-toggle patterns like
    * "tiene DAEM" enabling its photo + dates fields. */
   showWhen?: { key: string; equals: any };
+  /** Cascade-filter the dropdown options of a `ref` field by a value held
+   * in another field. Example: objetivo_id scoped to chosen cliente_id →
+   * `filterBy: { source: "cliente_id", refKey: "cliente_id" }`. */
+  filterBy?: { source: string; refKey: string };
 };
 
 export type ResourceDef = {
   name: string;       // backend path segment
   label: string;      // tab label
+  /** Optional singular label used by the form header ("Nuevo · X").
+   * If absent, CrudPanel falls back to a Spanish-aware singularizer. */
+  singular?: string;
   fields: FieldDef[];
   // displayed in list table (overrides fields if set)
   listColumns?: string[];
@@ -192,13 +199,14 @@ export const RESOURCES: Record<string, ResourceDef> = {
   asignaciones: {
     name: "asignaciones",
     label: "Asignaciones",
+    singular: "Asignación",
     fields: [
       { key: "fecha", label: "Fecha operativa", type: "date", required: true },
       { key: "oficial_id", label: "Oficial", type: "ref", refResource: "empleados", refLabelKey: "nombre", required: true },
       { key: "cliente_id", label: "Cliente", type: "ref", refResource: "clientes", refLabelKey: "nombre", required: true },
-      { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre", required: true },
+      { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre", required: true, filterBy: { source: "cliente_id", refKey: "cliente_id" } },
       { key: "turno_id", label: "Turno", type: "ref", refResource: "turnos", refLabelKey: "nombre" },
-      { key: "puesto_id", label: "Puesto", type: "ref", refResource: "puestos", refLabelKey: "nombre" },
+      { key: "puesto_id", label: "Puesto", type: "ref", refResource: "puestos", refLabelKey: "nombre", filterBy: { source: "objetivo_id", refKey: "objetivo_id" } },
       { key: "relevo_id", label: "Relevo (oficial)", type: "ref", refResource: "empleados", refLabelKey: "nombre" },
       { key: "habilitado", label: "Habilitado", type: "boolean" },
       { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },

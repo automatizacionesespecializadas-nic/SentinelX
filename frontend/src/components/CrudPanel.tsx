@@ -513,13 +513,36 @@ function CrudForm({
     setSubmitting(false);
   };
 
-  const setField = (k: string, v: any) => setData((d) => ({ ...d, [k]: v }));
+  // Cascade-clear: when a parent field with dependent ref children changes,
+  // wipe any descendant `ref` value that is no longer valid for the new
+  // parent (avoids submitting stale FK ids like a puesto from another objetivo).
+  const setField = (k: string, v: any) => {
+    setData((d) => {
+      const next = { ...d, [k]: v };
+      for (const f of resource.fields) {
+        if (f.type === "ref" && f.filterBy?.source === k && next[f.key]) {
+          // Decide whether the existing value still belongs to the new parent.
+          const list = refs[f.refResource || ""] || [];
+          const cur = list.find((r) => r.id === next[f.key]);
+          if (!cur || cur[f.filterBy.refKey] !== v) next[f.key] = null;
+        }
+      }
+      return next;
+    });
+  };
 
   return (
     <View>
       <View style={styles.modalHeader}>
         <Text style={styles.modalTitle}>
-          {initial?.id ? "Editar" : "Nuevo"} · {resource.label.endsWith("s") ? resource.label.slice(0, -1) : resource.label}
+          {initial?.id ? "Editar" : "Nuevo"} · {
+            resource.singular
+              ?? (resource.label.endsWith("iones")
+                  ? resource.label.replace(/iones$/, "ión")
+                  : resource.label.endsWith("s")
+                    ? resource.label.slice(0, -1)
+                    : resource.label)
+          }
         </Text>
         <TouchableOpacity onPress={onCancel}>
           <X size={20} color={colors.text.secondary} />
@@ -535,7 +558,7 @@ function CrudForm({
             if (dep !== f.showWhen.equals) return null;
           }
           return (
-            <FormField key={f.key} field={f} value={data[f.key]} onChange={(v) => setField(f.key, v)} refs={refs} />
+            <FormField key={f.key} field={f} value={data[f.key]} onChange={(v) => setField(f.key, v)} refs={refs} data={data} />
           );
         })}
       </ScrollView>
@@ -566,11 +589,13 @@ function FormField({
   value,
   onChange,
   refs,
+  data,
 }: {
   field: FieldDef;
   value: any;
   onChange: (v: any) => void;
   refs: Record<string, any[]>;
+  data?: Record<string, any>;
 }) {
   return (
     <View style={styles.field}>
@@ -606,9 +631,23 @@ function FormField({
       ) : field.type === "ref" && field.refResource ? (
         <SearchableRefSelect
           value={value}
-          options={refs[field.refResource] || []}
+          options={
+            field.filterBy
+              ? (refs[field.refResource] || []).filter((r) => {
+                  // Cascade-filter: only include refs whose `refKey` matches
+                  // the value currently held by the source field.
+                  const src = (data || {})[field.filterBy!.source];
+                  if (!src) return false; // no parent → no options
+                  return r[field.filterBy!.refKey] === src;
+                })
+              : refs[field.refResource] || []
+          }
           labelKey={field.refLabelKey || "nombre"}
-          placeholder={`Buscar ${field.label.toLowerCase()}…`}
+          placeholder={
+            field.filterBy && !((data || {})[field.filterBy.source])
+              ? `Seleccione primero ${field.filterBy.source.replace(/_id$/, "")}…`
+              : `Buscar ${field.label.toLowerCase()}…`
+          }
           testID={`form-${field.key}`}
           onChange={onChange}
         />
