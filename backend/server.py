@@ -53,6 +53,17 @@ async def shutdown_event():
     app.state.mongo.close()
 
 
+# ---------------- Lightweight health probes ----------------
+# These are deliberately registered on the APP (not under /api/v1) so that
+# Kubernetes liveness/readiness probes succeed immediately without depending
+# on DB connectivity. Hitting `/api/health` or `/health` returns 200 even
+# before MongoDB is reachable, preventing restart loops in production.
+@app.get("/health")
+@app.get("/api/health")
+async def health_probe():
+    return {"status": "ok", "service": "sentinel-x"}
+
+
 # ---------------- Helpers ----------------
 def _empresa_public(emp: dict) -> EmpresaPublic:
     return EmpresaPublic(
