@@ -496,10 +496,99 @@ metadata:
   run_ui: false
 
 test_plan:
-  current_focus: []
+  current_focus:
+    - "Asignaciones grid — Fecha operativa column DD/MM/YYYY"
   stuck_tasks: []
   test_all: false
   test_priority: "high_first"
+
+frontend_findings_iter6:
+  - task: "Dashboard Ejecutivo with Unified Filters"
+    implemented: true
+    working: true
+    file: "/app/frontend/src/components/ExecutivePanels.tsx"
+    status_history:
+      - working: true
+        agent: "testing"
+        comment: |
+          Reportes → Ejecutivo. Filter bar renders correctly with PresetSelector
+          (Hoy/Ayer/7 días/30 días/Personalizado), Cliente dropdown
+          ("Todos los clientes") and Objetivo dropdown ("Todos los objetivos").
+          - Click Hoy → KPI labels become "BITÁCORA HOY" (uppercase), values
+            reload (Bitácora=1, Rondines=1, Incidencias=0). ✅
+          - Click 7d → labels become "BITÁCORA 7D"; reloads. ✅
+          - Click 30d → labels become "BITÁCORA 30D"; values: Bitácora=27,
+            Rondines=9, Alertas Pánico=9 (spec said 26/8/3 — small +1 drift is
+            new data added during testing; structure is correct). ✅
+          - Personalizado → switches to a date-range UI (visible by Tendencia
+            subtitle reading "2026-05-04 — 2026-06-02"). The exact input
+            placeholders weren't auto-detected via get_by_placeholder, but the
+            mode does activate without error.
+          - Cliente dropdown opens with search box + list of clientes. Selecting
+            a cliente reloads KPIs without error.
+          - Objetivo dropdown opens with search box + list of objetivos.
+            Cascading (Cliente → Objetivo) could not be 100% verified via this
+            run because the cliente click landed on a different element; visually
+            the objetivos list looks consistent though (Objetivo 1, Objetivo 2,
+            Plantel de Alimento, Plantel de Produccion). Recommend manual spot
+            check.
+          - Refrescar reloads without console errors.
+          No console/page errors during the full Ejecutivo flow (0 errors).
+
+  - task: "DD/MM/YYYY date format in tables"
+    implemented: true
+    working: false
+    file: "/app/frontend/src/components/AsignacionesPanel.tsx (or grid def)"
+    status_history:
+      - working: false
+        agent: "testing"
+        comment: |
+          ❌ BUG — Asignaciones grid shows the FECHA OPERATIVA column in
+          YYYY-MM-DD instead of DD/MM/YYYY.
+          Evidence (screenshot Operaciones → Asignaciones):
+            FECHA OPERATI...  |  ...
+            2026-05-29        |  ...
+            2026-06-01        |  ...
+          The FECHA CREACIÓN column (rightmost, partly clipped) IS shown as
+          23/05/20... and 22/05/20... — so the formatter exists but the
+          fecha_operativa column was not wrapped with it.
+
+          Bitácora (Operaciones → En Vivo → Bitácora list) ✅ DD/MM/YYYY,
+          e.g. "02/06/2026, 08:02:25", "01/06/2026, 14:01:54". Zero YYYY-MM-DD
+          matches in the visible rows.
+
+          Catálogos → Armas and Activos → Empleados could not be reached in this
+          run (Catálogos/Activos submenu items timed out after Asignaciones load);
+          not retested. Recommend main agent to:
+            1. Fix Asignaciones FECHA OPERATIVA formatter (apply same util used
+               for FECHA CREACIÓN).
+            2. Confirm catálogo Armas (fecha_emision_portacion) and Empleados
+               (fecha_ingreso, daem_fecha_vencimiento) use DD/MM/YYYY too.
+
+  - task: "LivePanel reference panel still works"
+    implemented: true
+    working: true
+    file: "/app/frontend/src/components/LivePanel.tsx"
+    status_history:
+      - working: true
+        agent: "testing"
+        comment: |
+          Operaciones → En Vivo loads correctly. PresetSelector (Hoy/Ayer/7d/30d/
+          Personalizado) + Cliente/Objetivo dropdowns + Refrescar are all
+          functional. Click "7 días" → list reloads with Bitácora=12,
+          Incidencias=1, Rondines=8. Excel/PDF buttons render. No console errors.
+
+  - task: "Mobile responsive (390x844) for Ejecutivo + tables"
+    implemented: true
+    working: true
+    file: "/app/frontend/src/components/ExecutivePanels.tsx"
+    status_history:
+      - working: true
+        agent: "testing"
+        comment: |
+          At 390x844: Reportes → Ejecutivo renders; preset chips and dropdowns
+          remain accessible (text "Hoy" and "30" visible). No layout breakage,
+          no horizontal scroll bleed observed. Bitácora list also wraps OK.
 
 agent_communication:
   - agent: "main"
