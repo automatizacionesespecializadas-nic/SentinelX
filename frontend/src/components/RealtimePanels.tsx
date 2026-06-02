@@ -145,13 +145,24 @@ const hybridLabels = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/se
   opacity:0.85,
 });
 const satelliteHybrid = L.layerGroup([satelliteLayer, hybridLabels]);
-streetLayer.addTo(m);
+// Restore the last layer the user chose. Default to dark map. We persist
+// inside localStorage (iframe srcDoc inherits the parent origin, so this
+// key survives map remounts caused by data refreshes).
+let savedLayer = 'street';
+try { savedLayer = localStorage.getItem('sx_gps_layer') || 'street'; } catch(_) {}
+const baseLayers = { 'Mapa': streetLayer, 'Satélite': satelliteHybrid };
+(savedLayer === 'satellite' ? satelliteHybrid : streetLayer).addTo(m);
 
 L.control.layers(
-  { 'Mapa': streetLayer, 'Satélite': satelliteHybrid },
+  baseLayers,
   null,
   { position: 'topright', collapsed: false }
 ).addTo(m);
+
+// Persist any subsequent change so the choice survives the next refresh.
+m.on('baselayerchange', function(e){
+  try { localStorage.setItem('sx_gps_layer', e.name === 'Satélite' ? 'satellite' : 'street'); } catch(_) {}
+});
 
 const data = ${JSON.stringify(points)};
 const icon = L.divIcon({className:'',html:'<div style="width:14px;height:14px;border-radius:50%;background:#00E5FF;border:2px solid #050505;box-shadow:0 0 8px #00E5FF"></div>'});
