@@ -34,11 +34,31 @@ async def list_empresas(
     db = request.app.state.db
     cursor = db.empresas.find({"deleted_at": None}, {"_id": 0}).sort("created_at", -1)
     items = [doc async for doc in cursor]
-    # Enrich with counts
+    # Enrich with counts + first admin (so the EDIT form can pre-fill name/email).
     for it in items:
         eid = it["id"]
         it["usuarios_count"] = await db.usuarios.count_documents({"empresa_id": eid, "deleted_at": None})
+        admin = await db.usuarios.find_one(
+            {"empresa_id": eid, "role": "admin_empresa", "deleted_at": None},
+            {"_id": 0, "id": 1, "nombre": 1, "email": 1},
+            sort=[("created_at", 1)],
+        )
+        if admin:
+            it["admin_id"] = admin.get("id")
+            it["admin_nombre"] = admin.get("nombre", "")
+            it["admin_email"] = admin.get("email", "")
     return items
+
+
+async def _first_admin(db, empresa_id: str) -> Optional[dict]:
+    """Return the first (oldest) admin_empresa user of the tenant, or None.
+    Used by GET /empresas/{id} to populate admin fields on edit, and by the
+    PUT handler to know which user to update when admin_* fields change."""
+    return await db.usuarios.find_one(
+        {"empresa_id": empresa_id, "role": "admin_empresa", "deleted_at": None},
+        {"_id": 0},
+        sort=[("created_at", 1)],
+    )
 
 
 @empresas_router.get("/empresas/{empresa_id}")
@@ -51,6 +71,14 @@ async def get_empresa(
     doc = await db.empresas.find_one({"id": empresa_id, "deleted_at": None}, {"_id": 0})
     if not doc:
         raise HTTPException(status_code=404, detail="Empresa no encontrada")
+    # Hydrate admin info so the edit form can pre-fill name and email.
+    # Password is intentionally NOT echoed (would be a hash anyway); admins
+    # leave the field blank if they don't want to change it.
+    admin = await _first_admin(db, empresa_id)
+    if admin:
+        doc["admin_nombre"] = admin.get("nombre", "")
+        doc["admin_email"] = admin.get("email", "")
+        doc["admin_id"] = admin.get("id")
     return doc
 
 
@@ -146,11 +174,15 @@ async def update_empresa(
     payload.pop("id", None)
     payload.pop("created_at", None)
     payload.pop("deleted_at", None)
-    # Admin provisioning fields are only valid on CREATE — ignore on update.
-    payload.pop("admin_nombre", None)
-    payload.pop("admin_email", None)
-    payload.pop("admin_password", None)
     payload.pop("admin_created", None)
+    payload.pop("admin_id", None)
+
+    # Extract admin provisioning/update fields (handled separately from the
+    # empresa document). Empty strings are treated as "no change".
+    admin_nombre_new = (payload.pop("admin_nombre", "") or "").strip()
+    admin_email_new = (payload.pop("admin_email", "") or "").strip().lower()
+    admin_password_new = payload.pop("admin_password", "") or ""
+
     if "dominio_empresa" in payload:
         payload["dominio_empresa"] = str(payload["dominio_empresa"]).strip().lower()
         # Check uniqueness across other empresas
@@ -171,6 +203,79 @@ async def update_empresa(
     await audit(db, user, action="update", resource="empresas", resource_id=empresa_id,
                 before={k: (before or {}).get(k) for k in payload.keys()},
                 after={k: (after or {}).get(k) for k in payload.keys()})
+
+    # ---- Handle admin (gerente) update on the same PUT call ----
+    # Find the existing admin_empresa user. If none exists yet (e.g. legacy
+    # empresa created before this feature), we can provision one now if all
+    # three admin_* fields are provided.
+    admin = await _first_admin(db, empresa_id)
+    user_updates: Dict[str, Any] = {}
+
+    if admin_nombre_new and (not admin or admin.get("nombre") != admin_nombre_new):
+        user_updates["nombre"] = admin_nombre_new
+
+    if admin_email_new and (not admin or (admin.get("email") or "").lower() != admin_email_new):
+        # email uniqueness across all users (auth identifier)
+        dup_mail = await db.usuarios.find_one(
+            {"email": admin_email_new, "deleted_at": None,
+             "id": {"$ne": (admin or {}).get("id", "")}},
+            {"_id": 0, "id": 1},
+        )
+        if dup_mail:
+            raise HTTPException(status_code=409, detail="El email del administrador ya está en uso")
+        user_updates["email"] = admin_email_new
+
+    if admin_password_new:
+        from password_routes import validate_password_policy  # late import
+        from auth import hash_secret  # late import
+        validate_password_policy(admin_password_new)
+        user_updates["password_hash"] = hash_secret(admin_password_new)
+        # New password set by super_admin => force change on first login.
+        user_updates["must_change_password"] = True
+
+    if user_updates:
+        if admin:
+            user_updates["updated_at"] = datetime.now(timezone.utc).isoformat()
+            await db.usuarios.update_one({"id": admin["id"]}, {"$set": user_updates})
+            await audit(db, user, action="update", resource="usuarios", resource_id=admin["id"],
+                        after={k: v for k, v in user_updates.items() if k != "password_hash"})
+            after["admin_updated"] = {"id": admin["id"], **{k: v for k, v in user_updates.items() if k not in ("password_hash",)}}
+        else:
+            # No admin exists yet → provision one. Require all three fields
+            # in that case (can't create a user without name+email+password).
+            if not (admin_nombre_new and admin_email_new and admin_password_new):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Para crear el administrador, ingrese nombre, email y contraseña",
+                )
+            from auth import hash_secret  # late import
+            from models import Usuario  # late import
+            from password_routes import validate_password_policy  # late import
+            validate_password_policy(admin_password_new)
+            new_admin = Usuario(
+                empresa_id=empresa_id,
+                nombre=admin_nombre_new,
+                role="admin_empresa",
+                email=admin_email_new,
+                password_hash=hash_secret(admin_password_new),
+                must_change_password=True,
+            ).model_dump()
+            await db.usuarios.insert_one(new_admin)
+            await audit(db, user, action="create", resource="usuarios", resource_id=new_admin["id"],
+                        after={"nombre": admin_nombre_new, "email": admin_email_new,
+                               "role": "admin_empresa", "empresa_id": empresa_id,
+                               "must_change_password": True})
+            after["admin_created"] = {
+                "id": new_admin["id"], "nombre": admin_nombre_new, "email": admin_email_new,
+                "must_change_password": True,
+            }
+
+    # Hydrate response so the form can refresh and reflect the new admin info.
+    if admin and not user_updates:
+        after["admin_nombre"] = admin.get("nombre", "")
+        after["admin_email"] = admin.get("email", "")
+        after["admin_id"] = admin.get("id")
+
     return after  # type: ignore
 
 

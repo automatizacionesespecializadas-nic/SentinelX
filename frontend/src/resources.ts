@@ -311,7 +311,6 @@ export const RESOURCES: Record<string, ResourceDef> = {
     fields: [
       { key: "nombre", label: "Nombre", type: "text", required: true, placeholder: "Mi Empresa S.A." },
       { key: "dominio_empresa", label: "Dominio", type: "text", required: true, placeholder: "miempresa" },
-      { key: "email", label: "Email", type: "text", placeholder: "admin@miempresa.com" },
       { key: "telefono", label: "Teléfono", type: "text" },
       { key: "direccion", label: "Dirección", type: "text", formOnly: true },
       { key: "color_primario", label: "Color primario", type: "text", placeholder: "#00E5FF", formOnly: true },
@@ -319,17 +318,17 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "hora_inicio_turno", label: "Hora inicio turno", type: "text", placeholder: "06:00", formOnly: true },
       { key: "hora_fin_turno", label: "Hora fin turno", type: "text", placeholder: "06:00", formOnly: true },
       { key: "timezone", label: "Zona horaria", type: "timezone", placeholder: "America/Panama" },
-      // ---- Initial admin (only shown on CREATE; provisions the admin_empresa user) ----
+      // ---- Admin (gerente) — shown on CREATE and on EDIT (provisions or updates the admin_empresa user) ----
       { key: "admin_nombre", label: "Nombre del administrador", type: "text",
         placeholder: "Nombre completo del gerente / administrador",
-        formOnly: true, createOnly: true },
+        formOnly: true },
       { key: "admin_email", label: "Email del administrador", type: "text",
         placeholder: "admin@miempresa.com",
-        formOnly: true, createOnly: true },
+        formOnly: true },
       { key: "admin_password", label: "Contraseña inicial", type: "password",
         placeholder: "Mín 8 caracteres, 1 mayúscula, 1 número",
-        formOnly: true, createOnly: true,
-        help: "Se exigirá cambiarla al primer inicio de sesión." },
+        formOnly: true,
+        help: "Se exigirá cambiarla al primer inicio de sesión. Déjelo vacío al editar para no cambiar la contraseña actual." },
       { key: "usuarios_count", label: "Usuarios", type: "text", listOnly: true },
       {
         key: "estado",
