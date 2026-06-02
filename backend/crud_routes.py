@@ -267,10 +267,16 @@ async def create_empleado(
 
     db = request.app.state.db
 
-    # check unique codigo_empleado in this empresa
+    # Normalize codigo_empleado: trim whitespace and validate non-empty.
+    codigo_raw = str(payload["codigo_empleado"]).strip()
+    if not codigo_raw:
+        raise HTTPException(status_code=400, detail="Código de empleado inválido")
+
+    # check unique codigo_empleado in this empresa (active employees only;
+    # codes of soft-deleted employees can be reused).
     existing = await db.usuarios.find_one({
         "empresa_id": user.empresa_id,
-        "codigo_empleado": payload["codigo_empleado"],
+        "codigo_empleado": codigo_raw,
         "deleted_at": None,
     })
     if existing:
@@ -312,7 +318,7 @@ async def create_empleado(
         empresa_id=user.empresa_id,
         nombre=payload["nombre"],
         role=role,
-        codigo_empleado=payload["codigo_empleado"],
+        codigo_empleado=codigo_raw,
         cedula=cedula_raw,
         telefono=payload.get("telefono"),
         email=email_val,
@@ -374,16 +380,20 @@ async def update_empleado(
                 raise HTTPException(status_code=400, detail="Correo ya registrado para otro usuario")
         updates["email"] = email_val
 
-    # codigo_empleado: validate uniqueness within tenant
+    # codigo_empleado: trim and validate uniqueness within tenant
     if "codigo_empleado" in payload and payload["codigo_empleado"]:
+        codigo_raw = str(payload["codigo_empleado"]).strip()
+        if not codigo_raw:
+            raise HTTPException(status_code=400, detail="Código de empleado inválido")
         dup_code = await db.usuarios.find_one({
             "empresa_id": user.empresa_id,
-            "codigo_empleado": payload["codigo_empleado"],
+            "codigo_empleado": codigo_raw,
             "id": {"$ne": item_id},
             "deleted_at": None,
         })
         if dup_code:
             raise HTTPException(status_code=400, detail="Código de empleado ya está en uso")
+        updates["codigo_empleado"] = codigo_raw
 
     if "cedula" in payload and payload["cedula"]:
         cedula_raw = str(payload["cedula"]).strip()

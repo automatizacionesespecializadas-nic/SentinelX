@@ -160,10 +160,14 @@ async def field_login(payload: FieldLoginRequest, request: Request):
             status_code=429, detail="Demasiados intentos. Intente en 5 minutos."
         )
 
+    # Match codigo_empleado after trimming to be symmetric with how it's
+    # stored (CRUD endpoints trim on save). Prevents login failures caused
+    # by accidental leading/trailing whitespace in the input field.
+    codigo_input = (payload.codigo_empleado or "").strip()
     user = await db.usuarios.find_one(
         {
             "empresa_id": emp["id"],
-            "codigo_empleado": payload.codigo_empleado,
+            "codigo_empleado": codigo_input,
             "deleted_at": None,
         },
         {"_id": 0},

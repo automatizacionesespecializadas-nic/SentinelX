@@ -304,6 +304,122 @@ backend:
           satisfied. The ONLY mutation path for pin_hash is POST
           /empleados/{id}/regenerar-pin.
 
+  - task: "codigo_empleado uniqueness within tenant (Sentinel X)"
+    implemented: true
+    working: false
+    file: "/app/backend/crud_routes.py (create_empleado L234-, update_empleado L340-), /app/backend/server.py (field_login)"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: false
+    status_history:
+      - working: false
+        agent: "testing"
+        comment: |
+          End-to-end validation executed via /app/backend_test.py against the
+          public preview URL with tenant=ultraseguridad /
+          admin@ultraseguridad.com / Admin123. Result: 23/24 PASS, 1 critical
+          DATA-INTEGRITY BUG identified.
+
+          CREATE (POST /api/v1/empleados):
+            C1 codigo "TST-UNIQ-001"                          → 200 ✅
+            C2 duplicate "TST-UNIQ-001"                       → 400 "Código de
+                                                                empleado ya
+                                                                existe" ✅
+            C3 padded duplicate "  TST-UNIQ-001  "            → 400 "ya existe"
+                                                                (trim works) ✅
+            C4 whitespace only "   "                          → 400 "Código de
+                                                                empleado
+                                                                inválido" ✅
+            C5 different codigo "TST-UNIQ-002"                → 200 ✅
+            C6 cross-tenant SKIP — agsprotect tenant was removed per
+               /app/memory/test_credentials.md; only one operational tenant.
+               Scoping validated via MT1 below instead. NOT a regression.
+
+          UPDATE (PUT /api/v1/empleados/{id}):
+            U1 change C5 → "TST-UNIQ-003"                     → 200 + persisted ✅
+            U2 update C5 to C1's "TST-UNIQ-001"               → 400 "Código de
+                                                                empleado ya está
+                                                                en uso" ✅
+            U3 padded "  TST-UNIQ-001  "                      → 400 "ya está en
+                                                                uso" ✅
+            U4 self-code "TST-UNIQ-003"                       → 200 (no false
+                                                                positive) ✅
+            U5a empty string ""                               → 200 BUT codigo
+                                                                got OVERWRITTEN
+                                                                to "" ❌ BUG
+            U5b whitespace "   "                              → 400 "inválido" ✅
+                                                                (but state was
+                                                                already corrupted
+                                                                by U5a)
+
+          SOFT-DELETE → REUSE:
+            S1 DELETE /empleados/{c1_id}                      → 200, deleted_at
+                                                                stamped ✅
+            S2 POST same codigo "TST-UNIQ-001"                → 200 (reuse OK) ✅
+            S3 exactly 1 ACTIVE with that codigo in tenant    → count=1 ✅
+
+          FIELD-LOGIN trim symmetry:
+            L1 POST /empleados/{guard 269}/regenerar-pin      → 200, pin minted ✅
+            L2 POST /auth/field-login codigo " 269 " + PIN    → 200 (server.py
+                                                                strips input) ✅
+
+          MULTI-TENANT isolation MT1:
+            • Direct-DB inserted a sentinelx-tenant user with codigo
+              "TST-UNIQ-001" while an ultraseguridad-tenant user with the same
+              codigo also exists. Aggregation confirms BOTH coexist in 2
+              distinct empresa_ids ✅ (uniqueness is per-tenant, not global).
+            • GET /empleados as ultraseguridad admin does NOT include the
+              sentinelx user ✅ (tenant list isolation).
+            • Repeating the duplicate-create within ultraseguridad still
+              returns 400 "ya existe" ✅ (the constraint still applies inside
+              the tenant even when another tenant has the same codigo).
+            • Cleanup of the cross-tenant temp doc verified.
+
+          --- CRITICAL BUG (U5a) ---
+          Endpoint: PUT /api/v1/empleados/{id}
+          Payload : {"codigo_empleado": ""}
+          Observed: 200 OK; DB now has codigo_empleado="" overwriting the
+                    previous "TST-UNIQ-003".
+          Expected: either reject with 400 OR silently ignore (keep prior
+                    value intact). The review spec required NOT to modify.
+
+          Root cause — /app/backend/crud_routes.py lines 359-396 in
+          update_empleado:
+            359  for k in ("nombre","telefono","cargo_id","foto_url",
+            360            "is_active","role","codigo_empleado","daem",...):
+            361      if k in payload:
+            362          updates[k] = payload[k]            # ← copies "" too
+            ...
+            384  if "codigo_empleado" in payload and payload["codigo_empleado"]:
+            385      codigo_raw = str(payload["codigo_empleado"]).strip()
+            386      if not codigo_raw:
+            387          raise HTTPException(400, "Código de empleado inválido")
+            388      ... uniqueness check ...
+            396      updates["codigo_empleado"] = codigo_raw
+
+          When payload["codigo_empleado"] is "" the truthiness guard at L384
+          skips the validate-and-trim block — but L361-362 has ALREADY set
+          updates["codigo_empleado"] = "". The final $set on L417 then
+          overwrites the column with empty string. Result: silent data
+          corruption that breaks subsequent uniqueness checks AND lets
+          field-login fail because the guard now has no codigo.
+
+          Minimal fix (one line): remove "codigo_empleado" from the L359-360
+          bulk-copy tuple and rely solely on the dedicated L384 block to
+          assign it. (Optional symmetric tightening for "cedula" / "role" is
+          out of scope here, but worth noting that "role" has no validation
+          path at all.)
+
+          Side-channel: U5b whitespace path is correctly 400 because "   "
+          is truthy and the explicit strip→empty check at L386-387 fires.
+
+          Cleanup performed: all 3 created empleados hard-deleted from DB;
+          cross-tenant temp deleted; bajas_empleados cleaned. Leftover count
+          for the three test codigos = 0. Field-login regeneration left the
+          seeded guard (codigo "269") with a fresh PIN — this is normal
+          behaviour of regenerar-pin and self-recoverable; if main wishes,
+          re-run the daily PIN re-seed.
+
 frontend:
   - task: "Fase 6 — ExecutivePanel (KPI + line chart + bar chart + heatmap)"
     implemented: true
@@ -552,7 +668,7 @@ metadata:
 
 test_plan:
   current_focus:
-    - "Asignaciones grid — Fecha operativa column DD/MM/YYYY"
+    - "codigo_empleado uniqueness within tenant (Sentinel X)"
   stuck_tasks: []
   test_all: false
   test_priority: "high_first"
@@ -748,6 +864,75 @@ agent_communication:
         from datetime import timezone
         if isinstance(fecha_inicio, datetime) and fecha_inicio.tzinfo is None:
             fecha_inicio = fecha_inicio.replace(tzinfo=timezone.utc)
+
+
+  - agent: "testing"
+    message: |
+      codigo_empleado uniqueness within tenant — 23/24 PASS, 1 CRITICAL BUG.
+
+      Test suite: /app/backend_test.py (overwritten) executed against
+      https://sentinel-mobile-1.preview.emergentagent.com with
+      tenant=ultraseguridad / admin@ultraseguridad.com / Admin123. All test
+      records cleaned up at the end (hard-deleted from db.usuarios; leftover
+      count for the three test codigos = 0).
+
+      Coverage summary:
+        CREATE     C1✅ C2✅ C3✅ C4✅ C5✅  C6 SKIP (only one operational
+                                                  tenant after agsprotect
+                                                  removal — validated via
+                                                  MT1 instead)
+        UPDATE     U1✅ U2✅ U3✅ U4✅ U5b✅   U5a❌  ← BUG
+        SOFT-DEL   S1✅ S2✅ S3✅
+        FIELD-LGN  L1✅ L2✅                  (trim symmetry works,
+                                              " 269 " + fresh PIN → 200)
+        MULTI-TNT  MT1 all three sub-checks ✅ (per-tenant scoping confirmed
+                                              via direct-DB insert into the
+                                              sentinelx tenant and isolation
+                                              check on GET /empleados)
+
+      ❌ U5a — DATA INTEGRITY BUG in update_empleado
+      ----------------------------------------------------------
+      Request:   PUT /api/v1/empleados/{id}
+      Payload:   {"codigo_empleado": ""}
+      Response:  200 OK
+      Side-eff:  db.usuarios.{id}.codigo_empleado was OVERWRITTEN from
+                 "TST-UNIQ-003" to "" (empty string).
+
+      Expected per review spec: "current code requires truthy value to enter
+      the block, so empty/whitespace should NOT modify codigo_empleado,
+      leaving the old one intact." Either reject with 400 OR silently ignore.
+
+      Root cause: /app/backend/crud_routes.py lines 359-396. The bulk-copy
+      loop at L359-362 already places updates["codigo_empleado"] = "" into
+      the final $set; the truthiness guard at L384 only protects the
+      validate/trim/dup-check block, not the assignment itself.
+
+      Minimal one-line fix: drop "codigo_empleado" from the tuple at L359-
+      L360; the dedicated block at L384-L396 already owns its assignment.
+
+      Optional follow-up (out of scope but worth noting): "role" is also in
+      the L359 bulk-copy tuple without any validation — an admin can PUT
+      {"role": "anything"} and have it persisted unchanged. Worth a guard.
+
+      Other observations:
+        • C3/U3 trim works (padded " TST-UNIQ-001 " is correctly detected
+          as duplicate).
+        • C4 "   " on CREATE returns 400 "Código de empleado inválido" — the
+          dedicated trim block on CREATE is wired correctly (so the bug is
+          ONLY in UPDATE).
+        • L2 confirms server.py field_login trims the incoming codigo before
+          lookup → " 269 " + correct PIN → 200.
+        • Soft-delete reuse path works: deleted_at-stamped record is excluded
+          from the uniqueness query, allowing the same codigo to be assigned
+          again on the same tenant.
+        • Multi-tenant scoping: the same codigo "TST-UNIQ-001" was made to
+          coexist in two empresa_ids without violating the constraint, and
+          GET /empleados as ultraseguridad admin does not leak the sentinelx
+          tenant's user.
+
+      Recommendation: main agent applies the single-line fix at
+      crud_routes.py:359 and re-runs U5a (and ideally re-runs the whole
+      suite — it's idempotent and self-cleaning).
 
       Impact: sessions cannot be closed at all → guard cannot ever finalize a rondín
       in production. This blocks the entire feature. Cleanup of dangling en_curso session
