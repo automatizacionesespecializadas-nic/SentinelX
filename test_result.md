@@ -1207,3 +1207,90 @@ agent_communication:
       implemented in /app/backend/exports_routes.py for both Excel and PDF
       bitácora endpoints, and all other exports are unaffected. Main agent
       can close this iteration.
+
+
+  - task: "Auto-attendance bitácora gating (mark_shift_start / mark_shift_end)"
+    implemented: true
+    working: true
+    file: "attendance.py, server.py (field-login/field-logout)"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: false
+    status_history:
+      - working: true
+        agent: "testing"
+        comment: |
+          User-reported bug ("guards without asignación are getting bitácora
+          records on field-login") is NOT REPRODUCIBLE. Full 8-step suite
+          PASSED 22/22 in /app/backend_test.py against tenant ultraseguridad.
+
+          Setup: created fresh guard BUG_TEST_GUARD / BUGTEST001 / BT-000-000
+          (role agente_seguridad) via POST /api/v1/empleados, captured
+          pin_plaintext. Verified db.asignaciones count = 0 for that guard /
+          fecha_op=2026-06-02 / habilitado=True / deleted_at=None.
+
+          STEP 2-3 (NEGATIVE — no asignación):
+            • POST /auth/field-login   → 200 OK
+            • db.bitacora count_documents({oficial_id,fecha_op,deleted_at:None})
+              == 0  ✅ — attendance.mark_shift_start correctly skipped.
+          STEP 4 (NEGATIVE — no asignación, logout):
+            • POST /auth/field-logout  → 200 OK
+            • db.bitacora count == 0  ✅ — mark_shift_end correctly skipped.
+
+          STEP 5 (POSITIVE — with asignación):
+            • Created asignación {fecha=today, oficial_id=guard, cliente_id,
+              objetivo_id, puesto_id, turno_id, habilitado=True} → 200.
+            • Regenerated PIN (200) and field-login (200).
+            • db.bitacora count == 1, descripción = "Inicia turno Turno
+              Diurno 12 X 12 - BUG_TEST_GUARD"  ✅
+            • field-logout (200) → count == 2 with both "Inicia turno …" +
+              "Finaliza turno …" lines  ✅
+
+          STEP 6 (IDEMPOTENCY):
+            • 2nd field-login same day → 200; bitácora count still == 2.
+              No duplicate "Inicia turno" written.  ✅
+
+          STEP 7 (habilitado=False edge case):
+            • Deleted existing 2 rows, PATCH /asignaciones/{id}/toggle to
+              habilitado=False (verified in DB), then field-login → 200.
+              db.bitacora count == 0 — gate correctly enforces habilitado
+              filter.  ✅  field-logout → count still 0.  ✅
+
+          STEP 8: cleanup OK (u=0 a=0 b=0).
+
+          CONCLUSION: The auto-attendance gating logic in
+          attendance.mark_shift_start / mark_shift_end is working CORRECTLY.
+          A bitácora "Inicia turno"/"Finaliza turno" row is written ONLY
+          when the guard has an asignación matching {fecha=fecha_operativa,
+          habilitado=True, deleted_at=None}. The user-observed records most
+          likely come from a PRIOR day when the guard DID have an active
+          asignación (the bitácora row persists), or from an asignación that
+          was later disabled/deleted (bitácora row remains because it is a
+          historical event, not a live join). No code fix needed.
+
+
+metadata_update_2026_06_02_attendance:
+  agent: "testing"
+  test_sequence_added: 1
+
+agent_communication:
+  - agent: "testing"
+    message: |
+      Auto-attendance bitácora gating VERIFIED (22/22). User-reported bug
+      ("guards without asignación get bitácora on field-login") is NOT
+      reproducible. attendance.mark_shift_start and mark_shift_end correctly
+      gate on {fecha=today_fecha_op, habilitado=True, deleted_at=None} —
+      with no asignación the bitácora insert is skipped, with an active
+      asignación exactly one "Inicia turno" + one "Finaliza turno" line is
+      written per asignación per day (idempotent on re-login), and a
+      habilitado=False asignación blocks the write.
+
+      Likely explanation for what the user is seeing: stale bitácora rows
+      from a previous day when an asignación was active, or from an
+      asignación that was later deleted/disabled (the historical row stays
+      because bitácora is an append-only ledger, not a live join). Suggest
+      the user query db.bitacora for the suspect guard and check
+      fecha_operativa + created_at on the records — they will likely match
+      a day when the guard DID have an active asignación.
+
+      No code change required. Suite at /app/backend_test.py.

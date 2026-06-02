@@ -1,405 +1,328 @@
-"""Backend test — Bitácora export refactor (Sentinel X).
+"""Sentinel X — Auto-attendance bitácora verification.
 
-Validates that the Bitácora export (PDF + XLSX) now exposes ONLY 3 columns:
-Fecha, Hora, Descripción. Regression checks for Asignaciones, Audit and
-Incidencias exports also included.
+Verifies that attendance.mark_shift_start / mark_shift_end only write a
+bitácora line when the guard has an active asignación for today.
 
-Run:  python /app/backend_test.py
+Run: python /app/backend_test.py
 """
-import io
-import re
+import os
 import sys
-import traceback
-from typing import List, Tuple
-
+import time
+import asyncio
+from datetime import datetime, timezone, timedelta
 import requests
-from openpyxl import load_workbook
-from pypdf import PdfReader
+from motor.motor_asyncio import AsyncIOMotorClient
 
 BASE = "https://sentinel-mobile-1.preview.emergentagent.com/api/v1"
+MONGO_URL = "mongodb://localhost:27017"
+DB_NAME = "sentinelx"
+
 TENANT = "ultraseguridad"
-EMAIL = "admin@ultraseguridad.com"
-PASSWORD = "Admin123"
+ADMIN_EMAIL = "admin@ultraseguridad.com"
+ADMIN_PASSWORD = "Admin123"
+
+GUARD_NOMBRE = "BUG_TEST_GUARD"
+GUARD_CODIGO = "BUGTEST001"
+GUARD_CEDULA = "BT-000-000"
+
+results = []  # list of (label, passed_bool, detail)
 
 
-RESULTS: List[Tuple[str, bool, str]] = []
+def record(label, ok, detail=""):
+    mark = "✅" if ok else "❌"
+    print(f"  {mark} {label}{(' — ' + detail) if detail else ''}")
+    results.append((label, ok, detail))
 
 
-def record(name: str, ok: bool, msg: str = ""):
-    RESULTS.append((name, ok, msg))
-    sym = "✅" if ok else "❌"
-    print(f"{sym} {name} — {msg}" if msg else f"{sym} {name}")
-
-
-def login() -> str:
-    r = requests.post(
-        f"{BASE}/auth/admin-login",
-        json={"tenant_code": TENANT, "email": EMAIL, "password": PASSWORD},
-        timeout=30,
-    )
+def admin_login():
+    r = requests.post(f"{BASE}/auth/admin-login", json={
+        "tenant_code": TENANT,
+        "email": ADMIN_EMAIL,
+        "password": ADMIN_PASSWORD,
+    }, timeout=30)
     r.raise_for_status()
-    return r.json()["access_token"]
+    data = r.json()
+    return data["access_token"], data["empresa"]["id"]
 
 
-def authed_get(token: str, path: str, **kwargs) -> requests.Response:
-    headers = kwargs.pop("headers", {}) or {}
-    headers["Authorization"] = f"Bearer {token}"
-    return requests.get(f"{BASE}{path}", headers=headers, timeout=120, **kwargs)
-
-
-def pdf_extract_text(content: bytes) -> str:
+async def compute_fecha_op(db, empresa_id):
+    emp = await db.empresas.find_one({"id": empresa_id, "deleted_at": None}, {"_id": 0})
+    tz_name = (emp or {}).get("timezone") or "America/Panama"
+    hora = (emp or {}).get("hora_inicio_turno", "06:00")
     try:
-        reader = PdfReader(io.BytesIO(content))
-        return "\n".join((p.extract_text() or "") for p in reader.pages)
-    except Exception as e:
-        return f"<<extract error: {e}>>"
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        tz = timezone.utc
+    now_local = datetime.now(timezone.utc).astimezone(tz)
+    h, m = [int(x) for x in hora.split(":")]
+    cutoff = now_local.replace(hour=h, minute=m, second=0, microsecond=0)
+    fecha_dt = now_local if now_local >= cutoff else (now_local - timedelta(days=1))
+    return fecha_dt.strftime("%Y-%m-%d")
 
 
-# ---------------- E1: bitacora.xlsx ----------------
-def test_bitacora_xlsx_e1(token: str):
-    r = authed_get(token, "/export/bitacora.xlsx?days=30")
+async def main():
+    print("\n========== Sentinel X — Auto-attendance bitácora verification ==========\n")
+
+    mongo = AsyncIOMotorClient(MONGO_URL)
+    db = mongo[DB_NAME]
+
+    print("[setup] admin-login")
+    token, empresa_id = admin_login()
+    admin_headers = {"Authorization": f"Bearer {token}"}
+    fecha_op_today = await compute_fecha_op(db, empresa_id)
+    print(f"  fecha_operativa hoy = {fecha_op_today}  empresa_id={empresa_id}")
+
+    print("\n[setup] cleanup any prior test guard / asignación / bitácora")
+    prior_guard = await db.usuarios.find_one({
+        "empresa_id": empresa_id,
+        "codigo_empleado": GUARD_CODIGO,
+    })
+    if prior_guard:
+        prior_id = prior_guard["id"]
+        await db.bitacora.delete_many({"oficial_id": prior_id})
+        await db.asignaciones.delete_many({"oficial_id": prior_id})
+        await db.usuarios.delete_one({"id": prior_id})
+        print(f"  cleaned prior test guard {prior_id}")
+
+    print("\n[STEP 1] Create guard without asignación")
+    r = requests.post(f"{BASE}/empleados", headers=admin_headers, json={
+        "nombre": GUARD_NOMBRE,
+        "codigo_empleado": GUARD_CODIGO,
+        "cedula": GUARD_CEDULA,
+        "role": "agente_seguridad",
+    }, timeout=30)
     if r.status_code != 200:
-        record("E1.status_200", False, f"got {r.status_code}: {r.text[:200]}")
-        return
-    content = r.content
-    if content[:2] != b"PK":
-        record("E1.pk_magic", False, f"first bytes: {content[:8]!r}")
-        return
-    record("E1.pk_magic", True, f"{len(content)} bytes")
+        print(f"  FATAL: create empleado failed: {r.status_code} {r.text}")
+        return False
+    created = r.json()
+    guard_id = created["id"]
+    pin = created.get("pin_plaintext")
+    record("guard creation returns pin_plaintext", bool(pin), f"id={guard_id} pin={pin}")
+    assigned_count = await db.asignaciones.count_documents({
+        "oficial_id": guard_id,
+        "fecha": fecha_op_today,
+        "habilitado": True,
+        "deleted_at": None,
+    })
+    record("no active asignación for guard today", assigned_count == 0,
+           f"count={assigned_count}")
 
-    try:
-        wb = load_workbook(io.BytesIO(content), data_only=True)
-    except Exception as e:
-        record("E1.openpyxl_open", False, str(e))
-        return
-    ws = wb.active
+    print("\n[STEP 2] field-login without asignación")
+    r = requests.post(f"{BASE}/auth/field-login", json={
+        "tenant_code": TENANT,
+        "codigo_empleado": GUARD_CODIGO,
+        "pin": pin,
+    }, timeout=30)
+    record("field-login → 200", r.status_code == 200,
+           f"status={r.status_code} body={r.text[:150]}")
+    guard_token = r.json().get("access_token") if r.status_code == 200 else None
+    await asyncio.sleep(0.5)
 
-    row1 = [ws.cell(row=1, column=c).value for c in range(1, 10)]
-    headers = [c for c in row1 if c is not None and str(c).strip() != ""]
-    expected = ["Fecha", "Hora", "Descripción"]
-    record(
-        "E1.headers_exact_3",
-        headers == expected,
-        f"got {headers}, expected {expected}",
-    )
+    print("\n[STEP 3] verify NO bitácora record (no asignación gate)")
+    count = await db.bitacora.count_documents({
+        "oficial_id": guard_id,
+        "fecha_operativa": fecha_op_today,
+        "deleted_at": None,
+    })
+    if count > 0:
+        rows = await db.bitacora.find({
+            "oficial_id": guard_id,
+            "fecha_operativa": fecha_op_today,
+            "deleted_at": None,
+        }, {"_id": 0}).to_list(length=20)
+        print(f"  !!! BUG: found {count} bitácora row(s): {rows}")
+    record("bitácora count == 0 after field-login without asignación", count == 0,
+           f"count={count}")
 
-    forbidden = {"Cliente", "Objetivo", "Oficial", "Tipo"}
-    found_forbidden = [h for h in row1 if h in forbidden]
-    record(
-        "E1.no_forbidden_cols",
-        not found_forbidden,
-        f"found_forbidden={found_forbidden}",
-    )
-
-    max_row = ws.max_row
-    bad_rows = []
-    sample_pass = 0
-    re_fecha = re.compile(r"^\d{2}/\d{2}/\d{4}$")
-    re_hora = re.compile(r"^\d{2}:\d{2}:\d{2}$")
-    for ridx in range(2, max_row + 1):
-        a = ws.cell(row=ridx, column=1).value
-        b = ws.cell(row=ridx, column=2).value
-        c = ws.cell(row=ridx, column=3).value
-        extras = [ws.cell(row=ridx, column=col).value for col in range(4, 9)]
-        if any(x not in (None, "") for x in extras):
-            bad_rows.append((ridx, "extra cols populated", extras))
-            continue
-        if a is None or not re_fecha.match(str(a)):
-            bad_rows.append((ridx, "Fecha not DD/MM/YYYY", a))
-            continue
-        if b is None or not re_hora.match(str(b)):
-            bad_rows.append((ridx, "Hora not HH:MM:SS", b))
-            continue
-        if c is None or not isinstance(c, str):
-            bad_rows.append((ridx, "Descripción not str", c))
-            continue
-        if len(c) > 500:
-            bad_rows.append((ridx, "Descripción >500", len(c)))
-            continue
-        sample_pass += 1
-
-    total_rows = max_row - 1
-    record("E1.has_data_rows", total_rows > 0, f"{total_rows} data rows")
-    record(
-        "E1.row_shape_strict_3cols",
-        not bad_rows,
-        f"{sample_pass}/{total_rows} good; first bad={bad_rows[:3]}"
-        + (f"; sample A={ws.cell(2,1).value!r} B={ws.cell(2,2).value!r} C(80)={(ws.cell(2,3).value or '')[:80]!r}" if total_rows else ""),
-    )
-
-
-# ---------------- P1: bitacora.pdf ----------------
-def test_bitacora_pdf_p1(token: str):
-    r = authed_get(token, "/export/bitacora.pdf?days=30")
-    if r.status_code != 200:
-        record("P1.status_200", False, f"got {r.status_code}: {r.text[:200]}")
-        return
-    content = r.content
-    if not content.startswith(b"%PDF"):
-        record("P1.pdf_magic", False, f"first bytes={content[:8]!r}")
-        return
-    record("P1.pdf_magic", True, f"{len(content)} bytes")
-
-    text = pdf_extract_text(content)
-    snippet = text[:600].replace("\n", " | ")
-    print(f"   [P1] text snippet: {snippet[:400]}")
-
-    record("P1.has_Fecha_literal", "Fecha" in text)
-    record("P1.has_Hora_literal", "Hora" in text)
-    record(
-        "P1.has_Descripcion_literal",
-        ("Descripción" in text) or ("Descripcion" in text),
-    )
-
-    # Find main table boundary. "Bitácora Digital" appears twice in the PDF:
-    # once in the document subtitle ("Reporte: Bitácora Digital") and once as
-    # the section title right before the data table. We want the LAST
-    # occurrence (= section title) so that we correctly exclude the
-    # "Personal asignado" sub-section (which legitimately has an "Oficial"
-    # column unrelated to the main bitácora table).
-    if "Bitácora Digital" in text:
-        i_main = text.rfind("Bitácora Digital")
+    print("\n[STEP 4] field-logout without asignación")
+    if guard_token:
+        r = requests.post(f"{BASE}/auth/field-logout",
+                          headers={"Authorization": f"Bearer {guard_token}"}, timeout=30)
+        record("field-logout → 200", r.status_code == 200, f"status={r.status_code}")
     else:
-        i_main = 0
-    candidates = [
-        text.find(s, i_main + len("Bitácora Digital"))
-        for s in ("Rondines", "Mortandad", "Producción")
-    ]
-    candidates = [c for c in candidates if c > 0]
-    next_idx = min(candidates) if candidates else len(text)
-    main_block = text[i_main:next_idx]
+        record("field-logout → 200", False, "no guard_token (login failed)")
+    await asyncio.sleep(0.5)
+    count = await db.bitacora.count_documents({
+        "oficial_id": guard_id,
+        "fecha_operativa": fecha_op_today,
+        "deleted_at": None,
+    })
+    record("bitácora count == 0 after field-logout without asignación", count == 0,
+           f"count={count}")
 
-    # Main table must NOT have "Fecha y hora" header.
-    record(
-        "P1.no_fecha_y_hora_main",
-        "Fecha y hora" not in main_block,
-        f"main block size={len(main_block)} chars",
-    )
-    # Main table must NOT use "Objetivo" / "Oficial" as a header column.
-    # (Note: these words may legitimately appear in the report header section
-    # — e.g. "Objetivo: Todos los objetivos" — so we only check the *main_block*
-    # AFTER the section title.)
-    record(
-        "P1.main_block_no_Objetivo_header",
-        "Objetivo" not in main_block,
-        f"main_block contains 'Objetivo'? {'Objetivo' in main_block}",
-    )
-    record(
-        "P1.main_block_no_Oficial_header",
-        "Oficial" not in main_block,
-        f"main_block contains 'Oficial'? {'Oficial' in main_block}",
-    )
+    print("\n[STEP 5] positive control — create asignación then field-login/logout")
+    cliente = await db.clientes.find_one({"empresa_id": empresa_id, "deleted_at": None}, {"_id": 0})
+    objetivo = await db.objetivos.find_one({"empresa_id": empresa_id, "deleted_at": None}, {"_id": 0})
+    puesto = await db.puestos.find_one({"empresa_id": empresa_id, "deleted_at": None}, {"_id": 0})
+    turno = await db.turnos.find_one({"empresa_id": empresa_id, "deleted_at": None}, {"_id": 0})
+    if not (cliente and objetivo):
+        record("seed has cliente+objetivo", False, "missing reference data, aborting")
+        return False
 
-    dd = re.search(r"\d{2}/\d{2}/\d{4}", text)
-    hh = re.search(r"\d{2}:\d{2}:\d{2}", text)
-    record("P1.has_DDMMYYYY_sample", bool(dd), dd.group(0) if dd else "")
-    record("P1.has_HHMMSS_sample", bool(hh), hh.group(0) if hh else "")
-
-
-# ---------------- P2: filtered PDFs ----------------
-def test_bitacora_pdf_p2(token: str):
-    r1 = authed_get(token, "/clientes")
-    cliente_id = None
-    if r1.status_code == 200:
-        data = r1.json()
-        items = data if isinstance(data, list) else (data.get("items") or data.get("data") or [])
-        if items:
-            cliente_id = items[0].get("id")
-
-    r2 = authed_get(token, "/objetivos")
-    objetivo_id = None
-    if r2.status_code == 200:
-        data = r2.json()
-        items = data if isinstance(data, list) else (data.get("items") or data.get("data") or [])
-        if items:
-            objetivo_id = items[0].get("id")
-
-    if cliente_id:
-        r = authed_get(token, f"/export/bitacora.pdf?days=7&cliente_id={cliente_id}")
-        record(
-            "P2.cliente_id_filter",
-            r.status_code == 200 and r.content.startswith(b"%PDF"),
-            f"status={r.status_code} cliente_id={cliente_id} size={len(r.content)}",
-        )
-    else:
-        record("P2.cliente_id_filter", False, "no cliente found")
-
-    if objetivo_id:
-        r = authed_get(token, f"/export/bitacora.pdf?days=7&objetivo_id={objetivo_id}")
-        record(
-            "P2.objetivo_id_filter",
-            r.status_code == 200 and r.content.startswith(b"%PDF"),
-            f"status={r.status_code} objetivo_id={objetivo_id} size={len(r.content)}",
-        )
-    else:
-        record("P2.objetivo_id_filter", False, "no objetivo found")
-
-
-# ---------------- P3: PDF with extra sections ----------------
-def test_bitacora_pdf_p3(token: str):
-    r = authed_get(token, "/export/bitacora.pdf?days=30")
-    if r.status_code != 200:
-        record("P3.status_200", False, str(r.status_code))
-        return
-    text = pdf_extract_text(r.content)
-
-    sections_seen = {
-        "Rondines": "Rondines" in text,
-        "Mortandad": "Mortandad" in text,
-        "Producción": "Producción" in text or "Produccion" in text,
+    asign_payload = {
+        "fecha": fecha_op_today,
+        "oficial_id": guard_id,
+        "cliente_id": cliente["id"],
+        "objetivo_id": objetivo["id"],
+        "puesto_id": puesto["id"] if puesto else None,
+        "turno_id": turno["id"] if turno else None,
+        "habilitado": True,
     }
-    record(
-        "P3.any_extra_section_present",
-        any(sections_seen.values()),
-        f"sections={sections_seen} (note: data-dependent — needs puestos with realiza_rondin/reporta_mortandad/reporta_produccion flags)",
-    )
-
-    if sections_seen["Rondines"]:
-        has_inicio = "Inicio" in text
-        has_fin = "Fin" in text
-        has_puntos = "Puntos" in text
-        record(
-            "P3.rondines_keeps_original_headers",
-            has_inicio and has_fin and has_puntos,
-            f"Inicio={has_inicio} Fin={has_fin} Puntos={has_puntos}",
-        )
-    else:
-        record("P3.rondines_keeps_original_headers", True, "no Rondines section in period — skipped")
-
-    if sections_seen["Mortandad"]:
-        has_galera = "Galera" in text
-        has_aves = ("Aves" in text) or ("muertas" in text)
-        record(
-            "P3.mortandad_keeps_original_headers",
-            has_galera or has_aves,
-            f"Galera={has_galera} Aves/muertas={has_aves}",
-        )
-    else:
-        record("P3.mortandad_keeps_original_headers", True, "no Mortandad section in period — skipped")
-
-
-# ---------------- R1: Asignaciones xlsx regression ----------------
-def test_asignaciones_xlsx_r1(token: str):
-    r = authed_get(token, "/export/asignaciones.xlsx")
+    r = requests.post(f"{BASE}/asignaciones", headers=admin_headers, json=asign_payload, timeout=30)
     if r.status_code != 200:
-        record("R1.status_200", False, str(r.status_code))
-        return
-    if not r.content.startswith(b"PK"):
-        record("R1.pk_magic", False)
-        return
-    record("R1.pk_magic", True, f"{len(r.content)} bytes")
-    wb = load_workbook(io.BytesIO(r.content), data_only=True)
-    ws = wb.active
-    row1 = [ws.cell(row=1, column=c).value for c in range(1, 10) if ws.cell(row=1, column=c).value is not None]
-    needed = {"Fecha", "Cliente", "Objetivo", "Oficial"}
-    record(
-        "R1.has_fecha_cliente_objetivo_oficial",
-        needed.issubset(set(row1)),
-        f"headers={row1}",
-    )
-    if ws.max_row >= 2:
-        sample = ws.cell(row=2, column=1).value
-        if sample is None:
-            record("R1.fecha_format_DDMMYYYY", True, "no data rows but file valid")
-        else:
-            ok = bool(re.match(r"^\d{2}/\d{2}/\d{4}$", str(sample)))
-            record("R1.fecha_format_DDMMYYYY", ok, f"sample={sample!r}")
-    else:
-        record("R1.fecha_format_DDMMYYYY", True, "no data rows")
+        print(f"  FATAL: create asignación failed: {r.status_code} {r.text}")
+        record("create asignación → 200", False, r.text[:200])
+        return False
+    asign = r.json()
+    asign_id = asign["id"]
+    record("create asignación → 200", True, f"asign_id={asign_id}")
 
+    r = requests.post(f"{BASE}/empleados/{guard_id}/regenerar-pin",
+                      headers=admin_headers, timeout=30)
+    record("regenerar-pin → 200", r.status_code == 200, f"status={r.status_code}")
+    pin = r.json().get("pin_plaintext")
 
-# ---------------- R2: Audit xlsx regression ----------------
-def test_audit_xlsx_r2(token: str):
-    r = authed_get(token, "/export/audit.xlsx?days=30")
-    if r.status_code != 200:
-        record("R2.status_200", False, str(r.status_code))
-        return
-    if not r.content.startswith(b"PK"):
-        record("R2.pk_magic", False)
-        return
-    record("R2.pk_magic", True, f"{len(r.content)} bytes")
-    wb = load_workbook(io.BytesIO(r.content), data_only=True)
-    ws = wb.active
-    row1 = [ws.cell(row=1, column=c).value for c in range(1, 12) if ws.cell(row=1, column=c).value is not None]
-    record(
-        "R2.has_Fecha_Hora_headers",
-        "Fecha" in row1 and "Hora" in row1,
-        f"headers={row1}",
-    )
-    if ws.max_row >= 2:
-        idx_fecha = row1.index("Fecha") + 1 if "Fecha" in row1 else None
-        idx_hora = row1.index("Hora") + 1 if "Hora" in row1 else None
-        sf = ws.cell(row=2, column=idx_fecha).value if idx_fecha else None
-        sh = ws.cell(row=2, column=idx_hora).value if idx_hora else None
-        f_ok = (not sf) or bool(re.match(r"^\d{2}/\d{2}/\d{4}$", str(sf)))
-        h_ok = (not sh) or bool(re.match(r"^\d{2}:\d{2}:\d{2}$", str(sh)))
-        record("R2.sample_row_format", f_ok and h_ok, f"Fecha={sf!r} Hora={sh!r}")
-    else:
-        record("R2.sample_row_format", True, "no rows")
+    r = requests.post(f"{BASE}/auth/field-login", json={
+        "tenant_code": TENANT,
+        "codigo_empleado": GUARD_CODIGO,
+        "pin": pin,
+    }, timeout=30)
+    record("field-login (with asignación) → 200", r.status_code == 200,
+           f"status={r.status_code}")
+    guard_token = r.json().get("access_token") if r.status_code == 200 else None
+    await asyncio.sleep(0.5)
 
+    count = await db.bitacora.count_documents({
+        "oficial_id": guard_id,
+        "fecha_operativa": fecha_op_today,
+        "deleted_at": None,
+    })
+    record("bitácora count == 1 after field-login with asignación", count == 1,
+           f"count={count}")
+    if count >= 1:
+        rows = await db.bitacora.find({
+            "oficial_id": guard_id,
+            "fecha_operativa": fecha_op_today,
+            "deleted_at": None,
+        }, {"_id": 0}).to_list(length=10)
+        first_desc = rows[0].get("descripcion", "")
+        record("descripción starts with 'Inicia turno'",
+               first_desc.startswith("Inicia turno"),
+               f"desc={first_desc!r}")
 
-# ---------------- R3: Incidencias PDF regression ----------------
-def test_incidencias_pdf_r3(token: str):
-    r = authed_get(token, "/export/incidencias.pdf?days=7")
-    if r.status_code != 200:
-        record("R3.status_200", False, str(r.status_code))
-        return
-    if not r.content.startswith(b"%PDF"):
-        record("R3.pdf_magic", False)
-        return
-    record("R3.pdf_magic", True, f"{len(r.content)} bytes")
-    text = pdf_extract_text(r.content)
-    record("R3.has_title", "Incidencias" in text, "title contains 'Incidencias'")
-    has_tipo = "Tipo" in text
-    has_obj = "Objetivo" in text
-    has_oficial = "Oficial" in text
-    record(
-        "R3.has_Tipo_Objetivo_Oficial",
-        has_tipo and has_obj and has_oficial,
-        f"Tipo={has_tipo} Objetivo={has_obj} Oficial={has_oficial}",
-    )
+    r = requests.post(f"{BASE}/auth/field-logout",
+                      headers={"Authorization": f"Bearer {guard_token}"}, timeout=30)
+    record("field-logout (with asignación) → 200", r.status_code == 200,
+           f"status={r.status_code}")
+    await asyncio.sleep(0.5)
 
+    count = await db.bitacora.count_documents({
+        "oficial_id": guard_id,
+        "fecha_operativa": fecha_op_today,
+        "deleted_at": None,
+    })
+    record("bitácora count == 2 after field-logout with asignación", count == 2,
+           f"count={count}")
+    if count >= 2:
+        rows = await db.bitacora.find({
+            "oficial_id": guard_id,
+            "fecha_operativa": fecha_op_today,
+            "deleted_at": None,
+        }, {"_id": 0}).sort("created_at", 1).to_list(length=10)
+        descs = [r.get("descripcion", "") for r in rows]
+        has_inicia = any(d.startswith("Inicia turno") for d in descs)
+        has_finaliza = any(d.startswith("Finaliza turno") for d in descs)
+        record("has both 'Inicia turno' and 'Finaliza turno' lines",
+               has_inicia and has_finaliza, f"descs={descs}")
 
-def main():
-    print("=" * 72)
-    print(f"Bitácora export refactor test — {BASE}")
-    print("=" * 72)
-    try:
-        token = login()
-        print(f"Login OK; token={token[:20]}…\n")
-    except Exception as e:
-        print(f"LOGIN FAILED: {e}")
-        sys.exit(2)
+    print("\n[STEP 6] idempotency — re-login should NOT add a new 'Inicia turno'")
+    r = requests.post(f"{BASE}/auth/field-login", json={
+        "tenant_code": TENANT,
+        "codigo_empleado": GUARD_CODIGO,
+        "pin": pin,
+    }, timeout=30)
+    record("field-login (2nd time same day) → 200", r.status_code == 200,
+           f"status={r.status_code} body={r.text[:150]}")
+    await asyncio.sleep(0.5)
+    count = await db.bitacora.count_documents({
+        "oficial_id": guard_id,
+        "fecha_operativa": fecha_op_today,
+        "deleted_at": None,
+    })
+    record("bitácora count still == 2 after 2nd field-login (idempotent)",
+           count == 2, f"count={count}")
 
-    for fn in (
-        test_bitacora_xlsx_e1,
-        test_bitacora_pdf_p1,
-        test_bitacora_pdf_p2,
-        test_bitacora_pdf_p3,
-        test_asignaciones_xlsx_r1,
-        test_audit_xlsx_r2,
-        test_incidencias_pdf_r3,
-    ):
-        print(f"--- {fn.__name__} ---")
-        try:
-            fn(token)
-        except Exception as e:
-            traceback.print_exc()
-            record(fn.__name__, False, f"exception: {e}")
-        print()
+    print("\n[STEP 7] disable asignación → new login should NOT add a record")
+    await db.bitacora.delete_many({
+        "oficial_id": guard_id,
+        "fecha_operativa": fecha_op_today,
+    })
+    r = requests.patch(f"{BASE}/asignaciones/{asign_id}/toggle",
+                       headers=admin_headers, timeout=30)
+    record("PATCH /asignaciones/{id}/toggle → 200", r.status_code == 200,
+           f"status={r.status_code}")
+    a = await db.asignaciones.find_one({"id": asign_id}, {"_id": 0})
+    record("asignación habilitado=False after toggle",
+           a and a.get("habilitado") is False, f"habilitado={a.get('habilitado') if a else None}")
 
-    print("=" * 72)
-    passed = sum(1 for _, ok, _ in RESULTS if ok)
-    total = len(RESULTS)
-    print(f"SUMMARY: {passed}/{total} pass")
-    failures = [(n, m) for n, ok, m in RESULTS if not ok]
-    if failures:
-        print("\nFAILURES:")
-        for n, m in failures:
-            print(f"  ❌ {n} — {m}")
-    print("=" * 72)
-    sys.exit(0 if passed == total else 1)
+    r = requests.post(f"{BASE}/auth/field-login", json={
+        "tenant_code": TENANT,
+        "codigo_empleado": GUARD_CODIGO,
+        "pin": pin,
+    }, timeout=30)
+    record("field-login (disabled asignación) → 200", r.status_code == 200,
+           f"status={r.status_code}")
+    guard_token = r.json().get("access_token") if r.status_code == 200 else None
+    await asyncio.sleep(0.5)
+    count = await db.bitacora.count_documents({
+        "oficial_id": guard_id,
+        "fecha_operativa": fecha_op_today,
+        "deleted_at": None,
+    })
+    record("bitácora count == 0 with habilitado=False asignación", count == 0,
+           f"count={count}")
+    if count > 0:
+        rows = await db.bitacora.find({
+            "oficial_id": guard_id,
+            "fecha_operativa": fecha_op_today,
+            "deleted_at": None,
+        }, {"_id": 0}).to_list(length=10)
+        print(f"  !!! BUG rows: {rows}")
+
+    if guard_token:
+        requests.post(f"{BASE}/auth/field-logout",
+                      headers={"Authorization": f"Bearer {guard_token}"}, timeout=30)
+    await asyncio.sleep(0.3)
+    count = await db.bitacora.count_documents({
+        "oficial_id": guard_id,
+        "fecha_operativa": fecha_op_today,
+        "deleted_at": None,
+    })
+    record("bitácora count == 0 after logout with habilitado=False", count == 0,
+           f"count={count}")
+
+    print("\n[STEP 8] cleanup")
+    await db.bitacora.delete_many({"oficial_id": guard_id})
+    await db.asignaciones.delete_many({"oficial_id": guard_id})
+    await db.usuarios.delete_one({"id": guard_id})
+    leftover_u = await db.usuarios.count_documents({"id": guard_id})
+    leftover_a = await db.asignaciones.count_documents({"oficial_id": guard_id})
+    leftover_b = await db.bitacora.count_documents({"oficial_id": guard_id})
+    record("cleanup OK",
+           leftover_u == 0 and leftover_a == 0 and leftover_b == 0,
+           f"u={leftover_u} a={leftover_a} b={leftover_b}")
+
+    print("\n========== SUMMARY ==========")
+    passed = sum(1 for _, ok, _ in results if ok)
+    total = len(results)
+    print(f"  {passed}/{total} PASS")
+    for label, ok, detail in results:
+        if not ok:
+            print(f"  FAIL {label}: {detail}")
+    return passed == total
 
 
 if __name__ == "__main__":
-    main()
+    ok = asyncio.run(main())
+    sys.exit(0 if ok else 1)
