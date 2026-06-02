@@ -356,7 +356,7 @@ async def update_empleado(
 
     db = request.app.state.db
     updates: Dict[str, Any] = {}
-    for k in ("nombre", "telefono", "cargo_id", "foto_url", "is_active", "role", "codigo_empleado",
+    for k in ("nombre", "telefono", "cargo_id", "foto_url", "is_active", "role",
               "daem", "daem_foto_base64", "daem_fecha_emision", "daem_fecha_vencimiento"):
         if k in payload:
             updates[k] = payload[k]

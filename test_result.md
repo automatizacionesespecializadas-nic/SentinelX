@@ -306,12 +306,32 @@ backend:
 
   - task: "codigo_empleado uniqueness within tenant (Sentinel X)"
     implemented: true
-    working: false
+    working: true
     file: "/app/backend/crud_routes.py (create_empleado L234-, update_empleado L340-), /app/backend/server.py (field_login)"
     stuck_count: 0
     priority: "high"
     needs_retesting: false
     status_history:
+      - working: true
+        agent: "testing"
+        comment: |
+          RE-TEST after main agent removed `codigo_empleado` from the
+          bulk-copy whitelist in crud_routes.py update_empleado (L359-360).
+          Re-ran /app/backend_test.py — 24/24 PASS, 0 FAIL.
+
+          U5a is now FIXED:
+            • PUT /api/v1/empleados/{id} with {"codigo_empleado": ""} → 400
+              "Código de empleado inválido"
+            • DB state preserved: before='TST-UNIQ-003' after='TST-UNIQ-003'
+              (no overwrite, no silent corruption)
+          U5b whitespace path still returns 400 with the same detail.
+
+          All other scenarios still pass (CREATE C1-C5, UPDATE U1-U4,
+          SOFT-DELETE S1-S3, FIELD-LOGIN trim L1-L2, MULTI-TENANT MT1).
+          Cleanup confirmed: leftover count for test codigos = 0.
+
+          Task fully verified — codigo_empleado uniqueness within tenant
+          works correctly and the data-integrity bug is resolved.
       - working: false
         agent: "testing"
         comment: |
@@ -667,8 +687,7 @@ metadata:
   run_ui: false
 
 test_plan:
-  current_focus:
-    - "codigo_empleado uniqueness within tenant (Sentinel X)"
+  current_focus: []
   stuck_tasks: []
   test_all: false
   test_priority: "high_first"
@@ -1029,6 +1048,28 @@ agent_communication:
         S5  PUT email                ✅ pin_hash unchanged
         S6  PUT role agente↔superv.  ✅ pin_hash unchanged on both transitions
         S7  PUT is_active false→true ✅ pin_hash unchanged
+  - agent: "testing"
+    message: |
+      codigo_empleado uniqueness re-test — 24/24 PASS, 0 FAIL.
+
+      Fix verified: removing `codigo_empleado` from the bulk-copy whitelist
+      in crud_routes.py update_empleado (L359-360) resolved the U5a data
+      integrity bug.
+
+      U5a (PUT /empleados/{id} with {"codigo_empleado": ""}):
+        • Response: 400 "Código de empleado inválido"
+        • DB state: before='TST-UNIQ-003' → after='TST-UNIQ-003' (preserved)
+        ✅ No silent overwrite, no data corruption.
+
+      All other scenarios continue to pass:
+        CREATE C1-C5 ✅ | UPDATE U1-U4 + U5b ✅ | SOFT-DELETE S1-S3 ✅
+        FIELD-LOGIN trim L1-L2 ✅ | MULTI-TENANT MT1 (3 sub-checks) ✅
+        AUTH-empresa ✅ | CLEANUP-no-leftover ✅
+
+      Test cleanup verified: leftover count for test codigos = 0. The task
+      "codigo_empleado uniqueness within tenant" is now fully working.
+      No further action required.
+
         S8  PUT daem + fecha_emision ✅ pin_hash unchanged
         S9  dar-de-baja + toggle     ✅ pin_hash unchanged
         S10 3× wrong-PIN field-login ✅ pin_hash unchanged (each 400)
