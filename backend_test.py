@@ -1,353 +1,405 @@
+"""Backend test — Bitácora export refactor (Sentinel X).
+
+Validates that the Bitácora export (PDF + XLSX) now exposes ONLY 3 columns:
+Fecha, Hora, Descripción. Regression checks for Asignaciones, Audit and
+Incidencias exports also included.
+
+Run:  python /app/backend_test.py
 """
-Sentinel X — Validate codigo_empleado uniqueness within tenant.
-
-Scenarios:
-  CREATE C1..C6, UPDATE U1..U5, SOFT-DELETE→REUSE S1..S3,
-  FIELD-LOGIN trim L1..L2, MULTI-TENANT isolation MT1.
-
-Cleanup at end. No leftover state.
-
-Tenant: ultraseguridad / admin@ultraseguridad.com / Admin123
-Backend: https://sentinel-mobile-1.preview.emergentagent.com/api/v1
-"""
-
+import io
+import re
 import sys
-import uuid
-import asyncio
-import datetime
+import traceback
+from typing import List, Tuple
 
-import httpx
-from motor.motor_asyncio import AsyncIOMotorClient
+import requests
+from openpyxl import load_workbook
+from pypdf import PdfReader
 
 BASE = "https://sentinel-mobile-1.preview.emergentagent.com/api/v1"
 TENANT = "ultraseguridad"
-ADMIN_EMAIL = "admin@ultraseguridad.com"
-ADMIN_PASSWORD = "Admin123"
-
-SUPER_TENANT = "sentinelx"
-SUPER_EMAIL = "hnavarro@sentinelx.com"
-SUPER_PASSWORD = "Admin123"
-
-MONGO_URL = "mongodb://localhost:27017"
-DB_NAME = "sentinelx"
-
-C1_CODE = "TST-UNIQ-001"
-C5_CODE = "TST-UNIQ-002"
-U1_CODE = "TST-UNIQ-003"
-
-PASS = []
-FAIL = []
+EMAIL = "admin@ultraseguridad.com"
+PASSWORD = "Admin123"
 
 
-def ok(label, cond, msg=""):
-    if cond:
-        PASS.append(label)
-        print(f"  PASS {label}" + (f" — {msg}" if msg else ""))
-    else:
-        FAIL.append((label, msg))
-        print(f"  FAIL {label} — {msg}")
+RESULTS: List[Tuple[str, bool, str]] = []
 
 
-async def admin_login(client: httpx.AsyncClient, tenant: str, email: str, pwd: str) -> str:
-    r = await client.post(
+def record(name: str, ok: bool, msg: str = ""):
+    RESULTS.append((name, ok, msg))
+    sym = "✅" if ok else "❌"
+    print(f"{sym} {name} — {msg}" if msg else f"{sym} {name}")
+
+
+def login() -> str:
+    r = requests.post(
         f"{BASE}/auth/admin-login",
-        json={"tenant_code": tenant, "email": email, "password": pwd},
+        json={"tenant_code": TENANT, "email": EMAIL, "password": PASSWORD},
         timeout=30,
     )
     r.raise_for_status()
     return r.json()["access_token"]
 
 
-async def main():
-    db = AsyncIOMotorClient(MONGO_URL)[DB_NAME]
-    created_ids = []
-    soft_deleted_ids = []
+def authed_get(token: str, path: str, **kwargs) -> requests.Response:
+    headers = kwargs.pop("headers", {}) or {}
+    headers["Authorization"] = f"Bearer {token}"
+    return requests.get(f"{BASE}{path}", headers=headers, timeout=120, **kwargs)
 
-    async with httpx.AsyncClient(timeout=30) as client:
-        print("\n[AUTH]")
-        admin_tok = await admin_login(client, TENANT, ADMIN_EMAIL, ADMIN_PASSWORD)
+
+def pdf_extract_text(content: bytes) -> str:
+    try:
+        reader = PdfReader(io.BytesIO(content))
+        return "\n".join((p.extract_text() or "") for p in reader.pages)
+    except Exception as e:
+        return f"<<extract error: {e}>>"
+
+
+# ---------------- E1: bitacora.xlsx ----------------
+def test_bitacora_xlsx_e1(token: str):
+    r = authed_get(token, "/export/bitacora.xlsx?days=30")
+    if r.status_code != 200:
+        record("E1.status_200", False, f"got {r.status_code}: {r.text[:200]}")
+        return
+    content = r.content
+    if content[:2] != b"PK":
+        record("E1.pk_magic", False, f"first bytes: {content[:8]!r}")
+        return
+    record("E1.pk_magic", True, f"{len(content)} bytes")
+
+    try:
+        wb = load_workbook(io.BytesIO(content), data_only=True)
+    except Exception as e:
+        record("E1.openpyxl_open", False, str(e))
+        return
+    ws = wb.active
+
+    row1 = [ws.cell(row=1, column=c).value for c in range(1, 10)]
+    headers = [c for c in row1 if c is not None and str(c).strip() != ""]
+    expected = ["Fecha", "Hora", "Descripción"]
+    record(
+        "E1.headers_exact_3",
+        headers == expected,
+        f"got {headers}, expected {expected}",
+    )
+
+    forbidden = {"Cliente", "Objetivo", "Oficial", "Tipo"}
+    found_forbidden = [h for h in row1 if h in forbidden]
+    record(
+        "E1.no_forbidden_cols",
+        not found_forbidden,
+        f"found_forbidden={found_forbidden}",
+    )
+
+    max_row = ws.max_row
+    bad_rows = []
+    sample_pass = 0
+    re_fecha = re.compile(r"^\d{2}/\d{2}/\d{4}$")
+    re_hora = re.compile(r"^\d{2}:\d{2}:\d{2}$")
+    for ridx in range(2, max_row + 1):
+        a = ws.cell(row=ridx, column=1).value
+        b = ws.cell(row=ridx, column=2).value
+        c = ws.cell(row=ridx, column=3).value
+        extras = [ws.cell(row=ridx, column=col).value for col in range(4, 9)]
+        if any(x not in (None, "") for x in extras):
+            bad_rows.append((ridx, "extra cols populated", extras))
+            continue
+        if a is None or not re_fecha.match(str(a)):
+            bad_rows.append((ridx, "Fecha not DD/MM/YYYY", a))
+            continue
+        if b is None or not re_hora.match(str(b)):
+            bad_rows.append((ridx, "Hora not HH:MM:SS", b))
+            continue
+        if c is None or not isinstance(c, str):
+            bad_rows.append((ridx, "Descripción not str", c))
+            continue
+        if len(c) > 500:
+            bad_rows.append((ridx, "Descripción >500", len(c)))
+            continue
+        sample_pass += 1
+
+    total_rows = max_row - 1
+    record("E1.has_data_rows", total_rows > 0, f"{total_rows} data rows")
+    record(
+        "E1.row_shape_strict_3cols",
+        not bad_rows,
+        f"{sample_pass}/{total_rows} good; first bad={bad_rows[:3]}"
+        + (f"; sample A={ws.cell(2,1).value!r} B={ws.cell(2,2).value!r} C(80)={(ws.cell(2,3).value or '')[:80]!r}" if total_rows else ""),
+    )
+
+
+# ---------------- P1: bitacora.pdf ----------------
+def test_bitacora_pdf_p1(token: str):
+    r = authed_get(token, "/export/bitacora.pdf?days=30")
+    if r.status_code != 200:
+        record("P1.status_200", False, f"got {r.status_code}: {r.text[:200]}")
+        return
+    content = r.content
+    if not content.startswith(b"%PDF"):
+        record("P1.pdf_magic", False, f"first bytes={content[:8]!r}")
+        return
+    record("P1.pdf_magic", True, f"{len(content)} bytes")
+
+    text = pdf_extract_text(content)
+    snippet = text[:600].replace("\n", " | ")
+    print(f"   [P1] text snippet: {snippet[:400]}")
+
+    record("P1.has_Fecha_literal", "Fecha" in text)
+    record("P1.has_Hora_literal", "Hora" in text)
+    record(
+        "P1.has_Descripcion_literal",
+        ("Descripción" in text) or ("Descripcion" in text),
+    )
+
+    # Find main table boundary. "Bitácora Digital" appears twice in the PDF:
+    # once in the document subtitle ("Reporte: Bitácora Digital") and once as
+    # the section title right before the data table. We want the LAST
+    # occurrence (= section title) so that we correctly exclude the
+    # "Personal asignado" sub-section (which legitimately has an "Oficial"
+    # column unrelated to the main bitácora table).
+    if "Bitácora Digital" in text:
+        i_main = text.rfind("Bitácora Digital")
+    else:
+        i_main = 0
+    candidates = [
+        text.find(s, i_main + len("Bitácora Digital"))
+        for s in ("Rondines", "Mortandad", "Producción")
+    ]
+    candidates = [c for c in candidates if c > 0]
+    next_idx = min(candidates) if candidates else len(text)
+    main_block = text[i_main:next_idx]
+
+    # Main table must NOT have "Fecha y hora" header.
+    record(
+        "P1.no_fecha_y_hora_main",
+        "Fecha y hora" not in main_block,
+        f"main block size={len(main_block)} chars",
+    )
+    # Main table must NOT use "Objetivo" / "Oficial" as a header column.
+    # (Note: these words may legitimately appear in the report header section
+    # — e.g. "Objetivo: Todos los objetivos" — so we only check the *main_block*
+    # AFTER the section title.)
+    record(
+        "P1.main_block_no_Objetivo_header",
+        "Objetivo" not in main_block,
+        f"main_block contains 'Objetivo'? {'Objetivo' in main_block}",
+    )
+    record(
+        "P1.main_block_no_Oficial_header",
+        "Oficial" not in main_block,
+        f"main_block contains 'Oficial'? {'Oficial' in main_block}",
+    )
+
+    dd = re.search(r"\d{2}/\d{2}/\d{4}", text)
+    hh = re.search(r"\d{2}:\d{2}:\d{2}", text)
+    record("P1.has_DDMMYYYY_sample", bool(dd), dd.group(0) if dd else "")
+    record("P1.has_HHMMSS_sample", bool(hh), hh.group(0) if hh else "")
+
+
+# ---------------- P2: filtered PDFs ----------------
+def test_bitacora_pdf_p2(token: str):
+    r1 = authed_get(token, "/clientes")
+    cliente_id = None
+    if r1.status_code == 200:
+        data = r1.json()
+        items = data if isinstance(data, list) else (data.get("items") or data.get("data") or [])
+        if items:
+            cliente_id = items[0].get("id")
+
+    r2 = authed_get(token, "/objetivos")
+    objetivo_id = None
+    if r2.status_code == 200:
+        data = r2.json()
+        items = data if isinstance(data, list) else (data.get("items") or data.get("data") or [])
+        if items:
+            objetivo_id = items[0].get("id")
+
+    if cliente_id:
+        r = authed_get(token, f"/export/bitacora.pdf?days=7&cliente_id={cliente_id}")
+        record(
+            "P2.cliente_id_filter",
+            r.status_code == 200 and r.content.startswith(b"%PDF"),
+            f"status={r.status_code} cliente_id={cliente_id} size={len(r.content)}",
+        )
+    else:
+        record("P2.cliente_id_filter", False, "no cliente found")
+
+    if objetivo_id:
+        r = authed_get(token, f"/export/bitacora.pdf?days=7&objetivo_id={objetivo_id}")
+        record(
+            "P2.objetivo_id_filter",
+            r.status_code == 200 and r.content.startswith(b"%PDF"),
+            f"status={r.status_code} objetivo_id={objetivo_id} size={len(r.content)}",
+        )
+    else:
+        record("P2.objetivo_id_filter", False, "no objetivo found")
+
+
+# ---------------- P3: PDF with extra sections ----------------
+def test_bitacora_pdf_p3(token: str):
+    r = authed_get(token, "/export/bitacora.pdf?days=30")
+    if r.status_code != 200:
+        record("P3.status_200", False, str(r.status_code))
+        return
+    text = pdf_extract_text(r.content)
+
+    sections_seen = {
+        "Rondines": "Rondines" in text,
+        "Mortandad": "Mortandad" in text,
+        "Producción": "Producción" in text or "Produccion" in text,
+    }
+    record(
+        "P3.any_extra_section_present",
+        any(sections_seen.values()),
+        f"sections={sections_seen} (note: data-dependent — needs puestos with realiza_rondin/reporta_mortandad/reporta_produccion flags)",
+    )
+
+    if sections_seen["Rondines"]:
+        has_inicio = "Inicio" in text
+        has_fin = "Fin" in text
+        has_puntos = "Puntos" in text
+        record(
+            "P3.rondines_keeps_original_headers",
+            has_inicio and has_fin and has_puntos,
+            f"Inicio={has_inicio} Fin={has_fin} Puntos={has_puntos}",
+        )
+    else:
+        record("P3.rondines_keeps_original_headers", True, "no Rondines section in period — skipped")
+
+    if sections_seen["Mortandad"]:
+        has_galera = "Galera" in text
+        has_aves = ("Aves" in text) or ("muertas" in text)
+        record(
+            "P3.mortandad_keeps_original_headers",
+            has_galera or has_aves,
+            f"Galera={has_galera} Aves/muertas={has_aves}",
+        )
+    else:
+        record("P3.mortandad_keeps_original_headers", True, "no Mortandad section in period — skipped")
+
+
+# ---------------- R1: Asignaciones xlsx regression ----------------
+def test_asignaciones_xlsx_r1(token: str):
+    r = authed_get(token, "/export/asignaciones.xlsx")
+    if r.status_code != 200:
+        record("R1.status_200", False, str(r.status_code))
+        return
+    if not r.content.startswith(b"PK"):
+        record("R1.pk_magic", False)
+        return
+    record("R1.pk_magic", True, f"{len(r.content)} bytes")
+    wb = load_workbook(io.BytesIO(r.content), data_only=True)
+    ws = wb.active
+    row1 = [ws.cell(row=1, column=c).value for c in range(1, 10) if ws.cell(row=1, column=c).value is not None]
+    needed = {"Fecha", "Cliente", "Objetivo", "Oficial"}
+    record(
+        "R1.has_fecha_cliente_objetivo_oficial",
+        needed.issubset(set(row1)),
+        f"headers={row1}",
+    )
+    if ws.max_row >= 2:
+        sample = ws.cell(row=2, column=1).value
+        if sample is None:
+            record("R1.fecha_format_DDMMYYYY", True, "no data rows but file valid")
+        else:
+            ok = bool(re.match(r"^\d{2}/\d{2}/\d{4}$", str(sample)))
+            record("R1.fecha_format_DDMMYYYY", ok, f"sample={sample!r}")
+    else:
+        record("R1.fecha_format_DDMMYYYY", True, "no data rows")
+
+
+# ---------------- R2: Audit xlsx regression ----------------
+def test_audit_xlsx_r2(token: str):
+    r = authed_get(token, "/export/audit.xlsx?days=30")
+    if r.status_code != 200:
+        record("R2.status_200", False, str(r.status_code))
+        return
+    if not r.content.startswith(b"PK"):
+        record("R2.pk_magic", False)
+        return
+    record("R2.pk_magic", True, f"{len(r.content)} bytes")
+    wb = load_workbook(io.BytesIO(r.content), data_only=True)
+    ws = wb.active
+    row1 = [ws.cell(row=1, column=c).value for c in range(1, 12) if ws.cell(row=1, column=c).value is not None]
+    record(
+        "R2.has_Fecha_Hora_headers",
+        "Fecha" in row1 and "Hora" in row1,
+        f"headers={row1}",
+    )
+    if ws.max_row >= 2:
+        idx_fecha = row1.index("Fecha") + 1 if "Fecha" in row1 else None
+        idx_hora = row1.index("Hora") + 1 if "Hora" in row1 else None
+        sf = ws.cell(row=2, column=idx_fecha).value if idx_fecha else None
+        sh = ws.cell(row=2, column=idx_hora).value if idx_hora else None
+        f_ok = (not sf) or bool(re.match(r"^\d{2}/\d{2}/\d{4}$", str(sf)))
+        h_ok = (not sh) or bool(re.match(r"^\d{2}:\d{2}:\d{2}$", str(sh)))
+        record("R2.sample_row_format", f_ok and h_ok, f"Fecha={sf!r} Hora={sh!r}")
+    else:
+        record("R2.sample_row_format", True, "no rows")
+
+
+# ---------------- R3: Incidencias PDF regression ----------------
+def test_incidencias_pdf_r3(token: str):
+    r = authed_get(token, "/export/incidencias.pdf?days=7")
+    if r.status_code != 200:
+        record("R3.status_200", False, str(r.status_code))
+        return
+    if not r.content.startswith(b"%PDF"):
+        record("R3.pdf_magic", False)
+        return
+    record("R3.pdf_magic", True, f"{len(r.content)} bytes")
+    text = pdf_extract_text(r.content)
+    record("R3.has_title", "Incidencias" in text, "title contains 'Incidencias'")
+    has_tipo = "Tipo" in text
+    has_obj = "Objetivo" in text
+    has_oficial = "Oficial" in text
+    record(
+        "R3.has_Tipo_Objetivo_Oficial",
+        has_tipo and has_obj and has_oficial,
+        f"Tipo={has_tipo} Objetivo={has_obj} Oficial={has_oficial}",
+    )
+
+
+def main():
+    print("=" * 72)
+    print(f"Bitácora export refactor test — {BASE}")
+    print("=" * 72)
+    try:
+        token = login()
+        print(f"Login OK; token={token[:20]}…\n")
+    except Exception as e:
+        print(f"LOGIN FAILED: {e}")
+        sys.exit(2)
+
+    for fn in (
+        test_bitacora_xlsx_e1,
+        test_bitacora_pdf_p1,
+        test_bitacora_pdf_p2,
+        test_bitacora_pdf_p3,
+        test_asignaciones_xlsx_r1,
+        test_audit_xlsx_r2,
+        test_incidencias_pdf_r3,
+    ):
+        print(f"--- {fn.__name__} ---")
         try:
-            super_tok = await admin_login(client, SUPER_TENANT, SUPER_EMAIL, SUPER_PASSWORD)
+            fn(token)
         except Exception as e:
-            super_tok = None
-            print(f"  super_admin login failed: {e}")
-        H = {"Authorization": f"Bearer {admin_tok}"}
+            traceback.print_exc()
+            record(fn.__name__, False, f"exception: {e}")
+        print()
 
-        emp = await db.empresas.find_one({"dominio_empresa": "ultraseguridad"}, {"_id": 0})
-        empresa_id_ultra = emp["id"] if emp else None
-        ok("AUTH-empresa", bool(empresa_id_ultra), f"empresa_id={empresa_id_ultra}")
-
-        # Pre-clean: in case of leftover from prior run
-        await db.usuarios.delete_many({
-            "codigo_empleado": {"$in": [C1_CODE, C5_CODE, U1_CODE, f"  {C1_CODE}  "]},
-        })
-
-        print("\n[CREATE]")
-        # C1
-        payload_c1 = {
-            "nombre": "Test UniqOne",
-            "codigo_empleado": C1_CODE,
-            "cedula": "TST001CED01",
-            "role": "agente_seguridad",
-        }
-        r = await client.post(f"{BASE}/empleados", json=payload_c1, headers=H)
-        ok("C1-create-original", r.status_code == 200, f"status={r.status_code} body={r.text[:200]}")
-        c1_id = r.json()["id"] if r.status_code == 200 else None
-        if c1_id:
-            created_ids.append(c1_id)
-
-        # C2 — duplicate
-        r = await client.post(f"{BASE}/empleados", json={
-            "nombre": "Test UniqDup",
-            "codigo_empleado": C1_CODE,
-            "cedula": "TST002CED02",
-            "role": "agente_seguridad",
-        }, headers=H)
-        detail = (r.json().get("detail", "") if r.headers.get("content-type", "").startswith("application/json") else "")
-        ok("C2-duplicate-400",
-           r.status_code == 400 and "ya existe" in detail.lower(),
-           f"status={r.status_code} detail={detail!r}")
-
-        # C3 — padded duplicate
-        r = await client.post(f"{BASE}/empleados", json={
-            "nombre": "Test UniqPad",
-            "codigo_empleado": f"  {C1_CODE}  ",
-            "cedula": "TST003CED03",
-            "role": "agente_seguridad",
-        }, headers=H)
-        detail = (r.json().get("detail", "") if r.headers.get("content-type", "").startswith("application/json") else "")
-        ok("C3-padded-duplicate-400",
-           r.status_code == 400 and "ya existe" in detail.lower(),
-           f"status={r.status_code} detail={detail!r}")
-
-        # C4 — whitespace only
-        r = await client.post(f"{BASE}/empleados", json={
-            "nombre": "Test UniqWS",
-            "codigo_empleado": "   ",
-            "cedula": "TST004CED04",
-            "role": "agente_seguridad",
-        }, headers=H)
-        detail = (r.json().get("detail", "") if r.headers.get("content-type", "").startswith("application/json") else "")
-        c4_ok = r.status_code == 400 and any(
-            kw in detail.lower() for kw in ("requerido", "inválido", "invalido")
-        )
-        ok("C4-whitespace-only-rejected", c4_ok, f"status={r.status_code} detail={detail!r}")
-
-        # C5 — different codigo
-        r = await client.post(f"{BASE}/empleados", json={
-            "nombre": "Test UniqTwo",
-            "codigo_empleado": C5_CODE,
-            "cedula": "TST005CED05",
-            "role": "agente_seguridad",
-        }, headers=H)
-        ok("C5-create-second", r.status_code == 200, f"status={r.status_code} body={r.text[:200]}")
-        c5_id = r.json()["id"] if r.status_code == 200 else None
-        if c5_id:
-            created_ids.append(c5_id)
-
-        # C6 — cross-tenant: only 1 operational tenant available; skip
-        print("\n[C6 cross-tenant — SKIPPED: agsprotect tenant was removed per "
-              "test_credentials.md; only ultraseguridad is operational. "
-              "Will validate per-tenant scoping via MT1.]")
-
-        assert c5_id, "C5 must succeed"
-
-        print("\n[UPDATE]")
-        # U1
-        r = await client.put(f"{BASE}/empleados/{c5_id}", json={"codigo_empleado": U1_CODE}, headers=H)
-        ok("U1-update-fresh-code", r.status_code == 200, f"status={r.status_code} body={r.text[:200]}")
-        doc = await db.usuarios.find_one({"id": c5_id})
-        ok("U1-db-persisted", doc and doc.get("codigo_empleado") == U1_CODE,
-           f"db={doc.get('codigo_empleado') if doc else None}")
-
-        # U2 — try C1's code
-        r = await client.put(f"{BASE}/empleados/{c5_id}", json={"codigo_empleado": C1_CODE}, headers=H)
-        detail = (r.json().get("detail", "") if r.headers.get("content-type", "").startswith("application/json") else "")
-        ok("U2-update-dup-400",
-           r.status_code == 400 and "ya está en uso" in detail.lower(),
-           f"status={r.status_code} detail={detail!r}")
-
-        # U3 — padded dup
-        r = await client.put(f"{BASE}/empleados/{c5_id}", json={"codigo_empleado": f"  {C1_CODE}  "}, headers=H)
-        detail = (r.json().get("detail", "") if r.headers.get("content-type", "").startswith("application/json") else "")
-        ok("U3-update-padded-dup-400",
-           r.status_code == 400 and "ya está en uso" in detail.lower(),
-           f"status={r.status_code} detail={detail!r}")
-
-        # U4 — own code
-        r = await client.put(f"{BASE}/empleados/{c5_id}", json={"codigo_empleado": U1_CODE}, headers=H)
-        ok("U4-self-code-no-conflict", r.status_code == 200, f"status={r.status_code} body={r.text[:200]}")
-
-        # U5 — empty/whitespace handled
-        before_doc = await db.usuarios.find_one({"id": c5_id})
-        before_code = before_doc.get("codigo_empleado")
-        # empty string
-        r = await client.put(f"{BASE}/empleados/{c5_id}", json={"codigo_empleado": ""}, headers=H)
-        after_doc = await db.usuarios.find_one({"id": c5_id})
-        u5a_ok = (r.status_code == 400) or (
-            r.status_code == 200 and after_doc.get("codigo_empleado") == before_code
-        )
-        ok("U5a-empty-string-handled",
-           u5a_ok,
-           f"status={r.status_code} before={before_code!r} after={after_doc.get('codigo_empleado')!r}")
-
-        # whitespace only
-        r = await client.put(f"{BASE}/empleados/{c5_id}", json={"codigo_empleado": "   "}, headers=H)
-        after_doc2 = await db.usuarios.find_one({"id": c5_id})
-        u5b_ok = (r.status_code == 400) or (
-            r.status_code == 200 and after_doc2.get("codigo_empleado") == before_code
-        )
-        detail = ""
-        try:
-            detail = r.json().get("detail", "")
-        except Exception:
-            pass
-        ok("U5b-whitespace-handled",
-           u5b_ok,
-           f"status={r.status_code} detail={detail!r} after={after_doc2.get('codigo_empleado')!r}")
-
-        print("\n[SOFT-DELETE / REUSE]")
-        r = await client.delete(f"{BASE}/empleados/{c1_id}", headers=H)
-        ok("S1-delete-c1", r.status_code == 200, f"status={r.status_code} body={r.text[:200]}")
-        if r.status_code == 200:
-            soft_deleted_ids.append(c1_id)
-            doc = await db.usuarios.find_one({"id": c1_id})
-            ok("S1-deleted_at-set", doc and doc.get("deleted_at") is not None,
-               f"deleted_at={doc.get('deleted_at') if doc else None}")
-
-        # S2 — recreate same code
-        r = await client.post(f"{BASE}/empleados", json={
-            "nombre": "Test UniqReuse",
-            "codigo_empleado": C1_CODE,
-            "cedula": "TST006CED06",
-            "role": "agente_seguridad",
-        }, headers=H)
-        ok("S2-reuse-after-softdelete", r.status_code == 200,
-           f"status={r.status_code} body={r.text[:200]}")
-        s2_id = r.json()["id"] if r.status_code == 200 else None
-        if s2_id:
-            created_ids.append(s2_id)
-
-        # S3 — exactly 1 active
-        count_active = await db.usuarios.count_documents({
-            "empresa_id": empresa_id_ultra,
-            "codigo_empleado": C1_CODE,
-            "deleted_at": None,
-        })
-        ok("S3-exactly-one-active", count_active == 1,
-           f"active count with codigo={C1_CODE!r}: {count_active}")
-
-        print("\n[FIELD-LOGIN trim]")
-        guard = await db.usuarios.find_one({
-            "empresa_id": empresa_id_ultra,
-            "codigo_empleado": "269",
-            "role": "agente_seguridad",
-            "deleted_at": None,
-        })
-        if not guard:
-            ok("L1-guard-found", False, "guard 269 not found")
-        else:
-            r = await client.post(f"{BASE}/empleados/{guard['id']}/regenerar-pin", headers=H)
-            ok("L1-regenerate-pin", r.status_code == 200,
-               f"status={r.status_code} body={r.text[:200]}")
-            pin = r.json().get("pin_plaintext") if r.status_code == 200 else None
-            ok("L1-pin-present", bool(pin), f"pin={pin}")
-
-            if pin:
-                r = await client.post(f"{BASE}/auth/field-login", json={
-                    "tenant_code": TENANT,
-                    "codigo_empleado": " 269 ",
-                    "pin": pin,
-                })
-                ok("L2-field-login-padded-codigo",
-                   r.status_code == 200,
-                   f"status={r.status_code} body={r.text[:200]}")
-
-        print("\n[MULTI-TENANT isolation MT1]")
-        # Direct DB sanity insert into sentinelx tenant with same codigo to validate scoping
-        emp_sx = await db.empresas.find_one({"dominio_empresa": "sentinelx"}, {"_id": 0})
-        if not emp_sx:
-            print("  WARN: sentinelx empresa not found")
-        else:
-            tmp_id = str(uuid.uuid4())
-            now = datetime.datetime.utcnow()
-            tmp_doc = {
-                "id": tmp_id,
-                "empresa_id": emp_sx["id"],
-                "nombre": "TST_MT1_TEMP",
-                "codigo_empleado": C1_CODE,
-                "cedula": "TSTMT1CED01",
-                "role": "agente_seguridad",
-                "is_active": True,
-                "deleted_at": None,
-                "pin_hash": None,
-                "password_hash": None,
-                "must_change_password": False,
-                "telefono": None,
-                "email": None,
-                "cargo_id": None,
-                "foto_url": None,
-                "created_at": now,
-                "updated_at": now,
-            }
-            await db.usuarios.insert_one(tmp_doc)
-            try:
-                pip2 = [
-                    {"$match": {"deleted_at": None, "codigo_empleado": C1_CODE}},
-                    {"$group": {"_id": None, "empresas": {"$addToSet": "$empresa_id"}}},
-                ]
-                rows = [d async for d in db.usuarios.aggregate(pip2)]
-                empresas_with_code = set(rows[0]["empresas"]) if rows else set()
-                ok("MT1-scoped-per-tenant",
-                   len(empresas_with_code) >= 2,
-                   f"codigo {C1_CODE!r} present in {len(empresas_with_code)} distinct empresas: {empresas_with_code}")
-
-                # ultraseguridad admin's GET /empleados should NOT see sentinelx's user
-                r = await client.get(f"{BASE}/empleados", headers=H)
-                ids_in_list = {e["id"] for e in r.json()} if r.status_code == 200 else set()
-                ok("MT1-tenant-list-isolated",
-                   r.status_code == 200 and tmp_id not in ids_in_list,
-                   f"status={r.status_code} tmp in list? {tmp_id in ids_in_list}")
-
-                # Within-tenant: attempt to recreate C1_CODE again as ultraseguridad → still 400 dup
-                r = await client.post(f"{BASE}/empleados", json={
-                    "nombre": "Test UniqMT1",
-                    "codigo_empleado": C1_CODE,
-                    "cedula": "TSTMT1CED02",
-                    "role": "agente_seguridad",
-                }, headers=H)
-                detail = ""
-                try:
-                    detail = r.json().get("detail", "")
-                except Exception:
-                    pass
-                ok("MT1-constraint-still-applies-within-tenant",
-                   r.status_code == 400 and "ya existe" in detail.lower(),
-                   f"status={r.status_code} detail={detail!r}")
-            finally:
-                await db.usuarios.delete_one({"id": tmp_id})
-                print(f"  cleaned up temp sentinelx user {tmp_id}")
-
-        print("\n[CLEANUP]")
-        for emp_id in created_ids:
-            await db.bajas_empleados.delete_many({"empleado_id": emp_id})
-            res = await db.usuarios.delete_one({"id": emp_id})
-            print(f"  deleted {emp_id} (deleted_count={res.deleted_count})")
-
-        leftover = await db.usuarios.count_documents({
-            "codigo_empleado": {"$in": [C1_CODE, C5_CODE, U1_CODE]},
-        })
-        ok("CLEANUP-no-leftover", leftover == 0, f"leftover count={leftover}")
-
-    print("\n" + "=" * 70)
-    print(f"PASS: {len(PASS)}    FAIL: {len(FAIL)}")
-    if FAIL:
-        print("\nFAILED:")
-        for label, msg in FAIL:
-            print(f"  FAIL {label} — {msg}")
-        return 1
-    return 0
+    print("=" * 72)
+    passed = sum(1 for _, ok, _ in RESULTS if ok)
+    total = len(RESULTS)
+    print(f"SUMMARY: {passed}/{total} pass")
+    failures = [(n, m) for n, ok, m in RESULTS if not ok]
+    if failures:
+        print("\nFAILURES:")
+        for n, m in failures:
+            print(f"  ❌ {n} — {m}")
+    print("=" * 72)
+    sys.exit(0 if passed == total else 1)
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    main()

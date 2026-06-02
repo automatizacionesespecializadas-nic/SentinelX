@@ -167,27 +167,10 @@ async def export_bitacora_xlsx(
     cursor = db.bitacora.find(q, {"_id": 0}).sort("created_at", -1)
     rows = [doc async for doc in cursor]
 
-    # Enrich
-    obj_ids = {r.get("objetivo_id") for r in rows if r.get("objetivo_id")}
-    cli_ids = {r.get("cliente_id") for r in rows if r.get("cliente_id")}
-    off_ids = {r.get("oficial_id") for r in rows if r.get("oficial_id")}
-    objetivos = {
-        d["id"]: d["nombre"]
-        async for d in db.objetivos.find(_scope(user, {"id": {"$in": list(obj_ids)}}), {"_id": 0, "id": 1, "nombre": 1})
-    }
-    clientes = {
-        d["id"]: d["nombre"]
-        async for d in db.clientes.find(_scope(user, {"id": {"$in": list(cli_ids)}}), {"_id": 0, "id": 1, "nombre": 1})
-    }
-    oficiales = {
-        d["id"]: d["nombre"]
-        async for d in db.usuarios.find(_scope(user, {"id": {"$in": list(off_ids)}}), {"_id": 0, "id": 1, "nombre": 1})
-    }
-
     wb = Workbook()
     ws = wb.active
     ws.title = "Bitácora"
-    headers = ["Fecha", "Hora", "Cliente", "Objetivo", "Oficial", "Tipo", "Descripción"]
+    headers = ["Fecha", "Hora", "Descripción"]
     ws.append(headers)
     for r in rows:
         fecha, hora = _fmt_dt(r.get("created_at"), tz)
@@ -196,10 +179,6 @@ async def export_bitacora_xlsx(
         ws.append([
             fecha,
             hora,
-            clientes.get(r.get("cliente_id"), "—"),
-            objetivos.get(r.get("objetivo_id"), "—"),
-            oficiales.get(r.get("oficial_id"), "—"),
-            r.get("tipo") or r.get("tipo_incidencia") or "—",
             (r.get("descripcion") or "")[:500],
         ])
     _style_header(ws, len(headers))
@@ -708,11 +687,11 @@ async def export_bitacora_pdf(
     rows_data: List[List[Any]] = []
     for r in rows:
         fecha, hora = _fmt_dt(r.get("created_at"), tz)
-        ts_str = f"{fecha} {hora}" if fecha else ""
+        if not fecha:
+            fecha = _fmt_iso_date(r.get("fecha_operativa"))
         rows_data.append([
-            ts_str,
-            objetivos.get(r.get("objetivo_id"), "—"),
-            oficiales.get(r.get("oficial_id"), "—"),
+            fecha,
+            hora,
             Paragraph((r.get("descripcion") or "")[:400], styles["Normal"]),
         ])
 
@@ -846,9 +825,9 @@ async def export_bitacora_pdf(
         personal_rows=personal_rows,
         jornada=jornada,
         start=start, end=end, tz_name=tz_name, gen_ts=gen_ts,
-        headers=["Fecha y hora", "Objetivo", "Oficial", "Descripción"],
+        headers=["Fecha", "Hora", "Descripción"],
         rows_data=rows_data,
-        col_widths=[38 * mm, 50 * mm, 45 * mm, 134 * mm],
+        col_widths=[28 * mm, 22 * mm, 217 * mm],
         filename=f"bitacora_{start}_{end}.pdf",
         extra_sections=extra_sections,
     )

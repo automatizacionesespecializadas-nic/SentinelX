@@ -249,6 +249,81 @@ backend:
           - /export/asignaciones.xlsx?fecha=hoy → 200, PK\x03\x04 magic ✅
           - /export/audit.xlsx?days=30 → 200, PK\x03\x04 magic ✅
 
+  - task: "Bitácora export refactor — 3 columns only (Fecha/Hora/Descripción)"
+    implemented: true
+    working: true
+    file: "/app/backend/exports_routes.py"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: false
+    status_history:
+      - working: true
+        agent: "testing"
+        comment: |
+          REFRACTOR VALIDATED — 27/28 effective PASS, 1 N/A (data-only). Suite at
+          /app/backend_test.py against
+          https://sentinel-mobile-1.preview.emergentagent.com/api/v1
+          (tenant=ultraseguridad, admin@ultraseguridad.com / Admin123).
+
+          ## E1 — /export/bitacora.xlsx?days=30 (Excel) ✅
+            • PK magic OK (6071 bytes, openpyxl opens fine)
+            • Row 1 headers EXACTLY ['Fecha','Hora','Descripción'] — 3 cells,
+              cells D+ are empty.
+            • No forbidden headers found anywhere (Cliente / Objetivo / Oficial
+              / Tipo removed).
+            • 27/27 data rows match required shape:
+                Fecha matches ^\d{2}/\d{2}/\d{4}$  (e.g. '02/06/2026')
+                Hora  matches ^\d{2}:\d{2}:\d{2}$  (e.g. '08:02:25')
+                Descripción is str ≤500 chars     (e.g. 'Inicia turno -…')
+                Columns D, E, F… are all None.
+
+          ## P1 — /export/bitacora.pdf?days=30 (PDF main table) ✅
+            • %PDF magic OK (1.16 MB)
+            • Extracted text contains literals 'Fecha', 'Hora', 'Descripción'.
+            • Main-table block (extracted between the *section title*
+              "Bitácora Digital" and the first extra section header) does NOT
+              contain 'Fecha y hora', 'Objetivo' or 'Oficial' — the 4-column
+              header was correctly split into 3 columns.
+            • Sample row content: '02/06/2026' + '08:02:25' present.
+            • Note: 'Objetivo' / 'Oficial' still appear in the document HEADER
+              ("Objetivo: Todos los objetivos" subtitle, and the
+              "Personal asignado" sub-section which lists Oficial/Código/Puesto)
+              — that is the expected unchanged behaviour per spec.
+
+          ## P2 — filtered PDFs ✅
+            • ?days=7&cliente_id=a60b77f8-2d25-416b-a2f1-87c702999eec → 200, %PDF
+            • ?days=7&objetivo_id=8f8f80c6-4028-441d-8a82-26400c1ba1da → 200, %PDF
+
+          ## P3 — extra sections regression ⚠ DATA-DEPENDENT (not exercised)
+            • In current seed/state, no asignación in the last 30 days uses a
+              puesto with realiza_rondin / reporta_mortandad / reporta_produccion
+              flag set (Bodega #1 has realiza_rondin=true but no active
+              asignación in range), so the Rondines/Mortandad/Producción
+              sections are not rendered in any sampled PDF. Direct code review
+              of /app/backend/exports_routes.py lines 698-813 confirms the
+              extra-sections code path is UNCHANGED — Rondines headers remain
+              ["Inicio","Fin","Oficial","Puesto / Objetivo","Puntos","Fotos",
+              "Duración","Estado"] (line 755). So the regression is verified at
+              source-code level; runtime exercise simply needs an asignación to
+              a flagged puesto in the period.
+
+          ## R1 — /export/asignaciones.xlsx (regression) ✅
+            • PK magic OK, headers preserved:
+              ['Fecha','Código','Oficial','Cliente','Objetivo','Habilitado'].
+
+          ## R2 — /export/audit.xlsx?days=30 (regression) ✅
+            • PK magic OK, headers preserved:
+              ['Fecha','Hora','Usuario','Rol','Acción','Recurso','ID Recurso','IP'].
+            • Sample row Fecha='02/06/2026' Hora='10:16:18'.
+
+          ## R3 — /export/incidencias.pdf?days=7 (regression) ✅
+            • %PDF magic OK. Title contains 'Incidencias'. Headers Tipo /
+              Objetivo / Oficial all still present in the rendered PDF.
+
+          NO critical issues. The Bitácora refactor is correctly implemented:
+          Excel has exactly 3 columns, PDF main table has exactly 3 columns,
+          extra sections code intact. No regressions to other exports.
+
   - task: "Guard PIN immutability (Sentinel X) — pin_hash must change ONLY via regenerar-pin"
     implemented: true
     working: true
@@ -1090,3 +1165,45 @@ agent_communication:
       pin_hash. No regressions; cleanup restores the seeded guard's mutable
       fields. No further action needed.
 
+
+  - agent: "testing"
+    message: |
+      Bitácora export refactor — VALIDATED. Suite at /app/backend_test.py,
+      27/28 effective PASS (the 1 non-pass is the data-dependent P3 extra-
+      sections check, which is N/A in current seed; source-code review of
+      exports_routes.py 698-813 confirms the extra-section path is unchanged).
+
+      Effective summary (all critical checks ✅):
+
+        E1  Excel  — headers exactly ['Fecha','Hora','Descripción'] (3 cells),
+                     27/27 data rows match Fecha=DD/MM/YYYY + Hora=HH:MM:SS +
+                     Descripción≤500. No Cliente/Objetivo/Oficial/Tipo anywhere.
+
+        P1  PDF    — main "Bitácora Digital" data table has only Fecha/Hora/
+                     Descripción columns. 'Fecha y hora' literal removed.
+                     Header subtitle ("Objetivo: …") and Personal-asignado
+                     sub-table (Oficial/Código/Puesto) are intact as expected.
+                     Sample row 02/06/2026 + 08:02:25 present.
+
+        P2  PDF filters — ?days=7&cliente_id=… and ?days=7&objetivo_id=… both
+                     return 200 + valid %PDF.
+
+        P3  PDF extras — N/A at runtime (no asignaciones in last 30 days touch
+                     a puesto with realiza_rondin/reporta_mortandad/
+                     reporta_produccion). Code path UNCHANGED (verified in
+                     exports_routes.py line 755 — Rondines headers still
+                     ["Inicio","Fin","Oficial","Puesto / Objetivo","Puntos",
+                     "Fotos","Duración","Estado"]).
+
+        R1  asignaciones.xlsx — headers ['Fecha','Código','Oficial','Cliente',
+                     'Objetivo','Habilitado'] preserved.
+        R2  audit.xlsx        — ['Fecha','Hora','Usuario','Rol','Acción',
+                     'Recurso','ID Recurso','IP'] preserved; sample Fecha=
+                     02/06/2026, Hora=10:16:18.
+        R3  incidencias.pdf   — Tipo/Objetivo/Oficial still present in PDF
+                     text. Title 'Incidencias' present.
+
+      No critical issues. No regressions. The refactor is correctly
+      implemented in /app/backend/exports_routes.py for both Excel and PDF
+      bitácora endpoints, and all other exports are unaffected. Main agent
+      can close this iteration.
