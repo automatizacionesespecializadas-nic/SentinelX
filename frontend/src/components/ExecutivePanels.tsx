@@ -30,6 +30,8 @@ import {
   Search,
   RefreshCw,
   Calendar,
+  Building2,
+  MapPin,
 } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
@@ -38,6 +40,14 @@ import { storage } from "@/src/utils/storage";
 import { TOKEN_KEY } from "@/src/api/client";
 import { colors, spacing, radius, typography } from "@/src/theme";
 import { createThemedStyles } from "@/src/utils/themedStyles";
+import {
+  DatePreset,
+  dateOnlyInTz,
+  presetRange,
+  PresetSelector,
+  WebDateInput,
+  RefDropdown,
+} from "@/src/components/LivePanel";
 
 const isWeb = Platform.OS === "web";
 
@@ -52,29 +62,74 @@ const METRICS = [
   { key: "asignaciones", label: "Asignaciones" },
 ];
 
-const PERIODS = [
-  { d: 1, label: "1d" },
-  { d: 7, label: "7d" },
-  { d: 14, label: "14d" },
-  { d: 30, label: "30d" },
-];
-
 export function ExecutivePanel() {
+  const { empresa } = useAuth();
+  const tz = empresa?.timezone || "America/Panama";
   const [metric, setMetric] = useState("bitacora");
-  const [days, setDays] = useState(14);
+  // Unified filter state — mirrors LivePanel for UX consistency.
+  const [preset, setPreset] = useState<DatePreset>("mes");
+  const [customDesde, setCustomDesde] = useState("");
+  const [customHasta, setCustomHasta] = useState("");
+  const [clienteId, setClienteId] = useState<string>("");
+  const [objetivoId, setObjetivoId] = useState<string>("");
+  const [refs, setRefs] = useState<{ clientes: any[]; objetivos: any[] }>({ clientes: [], objetivos: [] });
   const [loading, setLoading] = useState(true);
   const [series, setSeries] = useState<{ labels: string[]; values: number[]; total: number } | null>(null);
   const [top, setTop] = useState<{ id: string; nombre: string; count: number }[]>([]);
   const [heatmap, setHeatmap] = useState<number[][] | null>(null);
   const [kpis, setKpis] = useState<Record<string, { current: number; previous: number; delta_pct: number | null }>>({});
 
+  // Resolve the active date range and a friendly label for the UI cards.
+  const range = useMemo(() => {
+    if (preset === "custom") {
+      return { desde: customDesde, hasta: customHasta, label: "Personalizado" };
+    }
+    return presetRange(preset, tz);
+  }, [preset, customDesde, customHasta, tz]);
+
+  // Reference data (clientes, objetivos) — load once.
+  useEffect(() => {
+    (async () => {
+      const [cli, obj] = await Promise.all([
+        api.list<any>("clientes"),
+        api.list<any>("objetivos"),
+      ]);
+      setRefs({
+        clientes: cli.ok ? cli.data : [],
+        objetivos: obj.ok ? obj.data : [],
+      });
+    })();
+  }, []);
+
+  // Cascading: clear objetivo if cliente changes and it doesn't belong.
+  useEffect(() => {
+    if (!clienteId || !objetivoId) return;
+    const obj = refs.objetivos.find((o) => o.id === objetivoId);
+    if (obj && obj.cliente_id !== clienteId) setObjetivoId("");
+  }, [clienteId, objetivoId, refs.objetivos]);
+
+  const objetivosFiltered = useMemo(
+    () =>
+      clienteId
+        ? refs.objetivos.filter((o) => o.cliente_id === clienteId)
+        : refs.objetivos,
+    [clienteId, refs.objetivos],
+  );
+
   const load = async () => {
+    if (!range.desde || !range.hasta) return;
     setLoading(true);
+    const opts: any = {
+      desde: range.desde,
+      hasta: range.hasta,
+    };
+    if (clienteId) opts.cliente_id = clienteId;
+    if (objetivoId) opts.objetivo_id = objetivoId;
     const [ts, t, hm, kp] = await Promise.all([
-      api.execTimeseries(metric, days),
-      api.execTop(metric, "objetivo", days, 5),
-      api.execHeatmap(metric, days),
-      api.execKpiTrend(days),
+      api.execTimeseries(metric, opts),
+      api.execTop(metric, "objetivo", { ...opts, limit: 5 }),
+      api.execHeatmap(metric, opts),
+      api.execKpiTrend(opts),
     ]);
     if (ts.ok) setSeries({ labels: ts.data.labels, values: ts.data.values, total: ts.data.total });
     if (t.ok) setTop(t.data.items);
@@ -83,7 +138,13 @@ export function ExecutivePanel() {
     setLoading(false);
   };
 
-  useEffect(() => { load(); }, [metric, days]);
+  useEffect(() => { load(); }, [metric, range.desde, range.hasta, clienteId, objetivoId]);
+
+  // Short label used by KPIs and chart subtitle (e.g. "Hoy", "7d", "30d").
+  const rangeLabel = useMemo(() => {
+    const map: Record<string, string> = { hoy: "Hoy", ayer: "Ayer", semana: "7d", mes: "30d", custom: "Período" };
+    return map[preset] || "Período";
+  }, [preset]);
 
   return (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.container}>
@@ -95,13 +156,46 @@ export function ExecutivePanel() {
         </TouchableOpacity>
       </View>
 
+      {/* Unified filter bar (matches LivePanel) */}
+      <View style={styles.filterBar}>
+        <View style={styles.filterRow}>
+          <View style={styles.dateChip}>
+            <Calendar size={14} color={colors.tactical.telemetry} />
+            <PresetSelector value={preset} onChange={setPreset} />
+            {preset === "custom" && (
+              <>
+                <WebDateInput value={customDesde} onChange={setCustomDesde} placeholder="Desde" />
+                <Text style={styles.dateSep}>→</Text>
+                <WebDateInput value={customHasta} onChange={setCustomHasta} placeholder="Hasta" />
+              </>
+            )}
+          </View>
+
+          <RefDropdown
+            icon={Building2}
+            placeholder="Todos los clientes"
+            value={clienteId}
+            options={refs.clientes}
+            onChange={setClienteId}
+          />
+
+          <RefDropdown
+            icon={MapPin}
+            placeholder="Todos los objetivos"
+            value={objetivoId}
+            options={objetivosFiltered}
+            onChange={setObjetivoId}
+          />
+        </View>
+      </View>
+
       {/* KPI cards */}
       <View style={styles.kpiGrid}>
-        <KpiCard label={`Bitácora ${days}d`} data={kpis.bitacora} color={colors.tactical.telemetry} />
-        <KpiCard label={`Rondines ${days}d`} data={kpis.rondines} color={colors.tactical.safe} />
-        <KpiCard label={`Incidencias ${days}d`} data={kpis.incidencias} color={colors.tactical.warning} invertSign />
-        <KpiCard label={`Asignaciones ${days}d`} data={kpis.asignaciones} color={colors.tactical.warning} />
-        <KpiCard label={`Alertas Pánico ${days}d`} data={kpis.alertas} color={colors.tactical.panic} invertSign />
+        <KpiCard label={`Bitácora ${rangeLabel}`} data={kpis.bitacora} color={colors.tactical.telemetry} />
+        <KpiCard label={`Rondines ${rangeLabel}`} data={kpis.rondines} color={colors.tactical.safe} />
+        <KpiCard label={`Incidencias ${rangeLabel}`} data={kpis.incidencias} color={colors.tactical.warning} invertSign />
+        <KpiCard label={`Asignaciones ${rangeLabel}`} data={kpis.asignaciones} color={colors.tactical.warning} />
+        <KpiCard label={`Alertas Pánico ${rangeLabel}`} data={kpis.alertas} color={colors.tactical.panic} invertSign />
       </View>
 
       {/* Metric switcher */}
@@ -117,17 +211,6 @@ export function ExecutivePanel() {
             </TouchableOpacity>
           ))}
         </View>
-        <View style={styles.pillRow}>
-          {PERIODS.map(p => (
-            <TouchableOpacity
-              key={p.d}
-              onPress={() => setDays(p.d)}
-              style={[styles.pillSmall, days === p.d && styles.pillActive]}
-            >
-              <Text style={[styles.pillTxt, days === p.d && styles.pillTxtActive]}>{p.label}</Text>
-            </TouchableOpacity>
-          ))}
-        </View>
       </View>
 
       {loading ? (
@@ -135,14 +218,14 @@ export function ExecutivePanel() {
       ) : (
         <>
           {/* Timeseries chart */}
-          <Card title={`Tendencia — ${labelOf(metric)} (${days} días)`} subtitle={`Total: ${series?.total ?? 0}`}>
+          <Card title={`Tendencia — ${labelOf(metric)}`} subtitle={`${range.desde || ""} → ${range.hasta || ""} · Total: ${series?.total ?? 0}`}>
             {series && series.values.length > 0 ? (
               <LineChart labels={series.labels} values={series.values} color={colorOf(metric)} />
             ) : <EmptyState />}
           </Card>
 
           {/* Top objetivos bar chart */}
-          <Card title="Top 5 Objetivos" subtitle={`Por ${labelOf(metric)} en ${days}d`}>
+          <Card title="Top 5 Objetivos" subtitle={`Por ${labelOf(metric)} en el período`}>
             {top.length > 0 ? <BarChart data={top} color={colorOf(metric)} /> : <EmptyState />}
           </Card>
 
@@ -346,6 +429,13 @@ function Heatmap({ matrix }: { matrix: number[][] }) {
 // ============================================================
 // AuditPanel
 // ============================================================
+// Local period pills for the Audit panel (uses the legacy days-based API).
+const AUDIT_PERIODS = [
+  { d: 7, label: "7d" },
+  { d: 14, label: "14d" },
+  { d: 30, label: "30d" },
+];
+
 export function AuditPanel() {
   const { empresa } = useAuth();
   const tz = empresa?.timezone || null;
@@ -398,7 +488,7 @@ export function AuditPanel() {
             />
           </View>
           <View style={styles.pillRow}>
-            {PERIODS.map(p => (
+            {AUDIT_PERIODS.map(p => (
               <TouchableOpacity key={p.d} onPress={() => setDays(p.d)} style={[styles.pillSmall, days === p.d && styles.pillActive]}>
                 <Text style={[styles.pillTxt, days === p.d && styles.pillTxtActive]}>{p.label}</Text>
               </TouchableOpacity>
@@ -765,6 +855,15 @@ export function ReportsPanel() {
 // ============================================================
 const styles: any = createThemedStyles(() => StyleSheet.create({
   container: { padding: spacing.lg, gap: spacing.md, maxWidth: 1280, alignSelf: "center", width: "100%" },
+  filterBar: { padding: spacing.sm, gap: spacing.sm, borderWidth: 1, borderColor: colors.surface.border, borderRadius: radius.md, backgroundColor: colors.bg.charcoal },
+  filterRow: { flexDirection: "row", flexWrap: "wrap", gap: spacing.sm, alignItems: "center" },
+  dateChip: {
+    flexDirection: "row", alignItems: "center", gap: 6,
+    backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border,
+    paddingHorizontal: 10, paddingVertical: 6, borderRadius: radius.sm,
+    flexShrink: 0,
+  },
+  dateSep: { color: colors.text.muted, fontSize: 11 },
   headerRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: spacing.md },
   h1: { color: colors.text.primary, fontSize: 22, fontWeight: "800" },
   refreshBtn: {

@@ -192,34 +192,63 @@ export const api = {
     request<{ ok: boolean }>("POST", "/push/register", { expo_token, platform }, true),
 
   // FASE 6 — Executive analytics
-  execTimeseries: (metric: string, days = 14) =>
-    request<{ metric: string; days: number; labels: string[]; values: number[]; total: number }>(
-      "GET",
-      `/exec/timeseries?metric=${metric}&days=${days}`,
-      undefined,
-      true,
-    ),
-  execTop: (metric: string, dim: "objetivo" | "oficial" | "cliente", days = 30, limit = 5) =>
-    request<{ metric: string; dim: string; days: number; items: { id: string; nombre: string; count: number }[] }>(
-      "GET",
-      `/exec/top?metric=${metric}&dim=${dim}&days=${days}&limit=${limit}`,
-      undefined,
-      true,
-    ),
-  execHeatmap: (metric: string, days = 14) =>
-    request<{ metric: string; days: number; days_labels: string[]; matrix: number[][] }>(
-      "GET",
-      `/exec/heatmap?metric=${metric}&days=${days}`,
-      undefined,
-      true,
-    ),
-  execKpiTrend: (days = 7) =>
-    request<{ days: number; kpis: Record<string, { current: number; previous: number; delta_pct: number | null }> }>(
-      "GET",
-      `/exec/kpi-trend?days=${days}`,
-      undefined,
-      true,
-    ),
+  execTimeseries: (
+    metric: string,
+    opts: { days?: number; desde?: string; hasta?: string; cliente_id?: string; objetivo_id?: string } = {},
+  ) => {
+    const qs = new URLSearchParams({ metric });
+    if (opts.days != null) qs.set("days", String(opts.days));
+    if (opts.desde) qs.set("desde", opts.desde);
+    if (opts.hasta) qs.set("hasta", opts.hasta);
+    if (opts.cliente_id) qs.set("cliente_id", opts.cliente_id);
+    if (opts.objetivo_id) qs.set("objetivo_id", opts.objetivo_id);
+    return request<{ metric: string; days: number; labels: string[]; values: number[]; total: number }>(
+      "GET", `/exec/timeseries?${qs.toString()}`, undefined, true,
+    );
+  },
+  execTop: (
+    metric: string,
+    dim: "objetivo" | "oficial" | "cliente",
+    opts: { days?: number; desde?: string; hasta?: string; cliente_id?: string; objetivo_id?: string; limit?: number } = {},
+  ) => {
+    const qs = new URLSearchParams({ metric, dim });
+    if (opts.days != null) qs.set("days", String(opts.days));
+    if (opts.desde) qs.set("desde", opts.desde);
+    if (opts.hasta) qs.set("hasta", opts.hasta);
+    if (opts.cliente_id) qs.set("cliente_id", opts.cliente_id);
+    if (opts.objetivo_id) qs.set("objetivo_id", opts.objetivo_id);
+    qs.set("limit", String(opts.limit ?? 5));
+    return request<{ metric: string; dim: string; days: number; items: { id: string; nombre: string; count: number }[] }>(
+      "GET", `/exec/top?${qs.toString()}`, undefined, true,
+    );
+  },
+  execHeatmap: (
+    metric: string,
+    opts: { days?: number; desde?: string; hasta?: string; cliente_id?: string; objetivo_id?: string } = {},
+  ) => {
+    const qs = new URLSearchParams({ metric });
+    if (opts.days != null) qs.set("days", String(opts.days));
+    if (opts.desde) qs.set("desde", opts.desde);
+    if (opts.hasta) qs.set("hasta", opts.hasta);
+    if (opts.cliente_id) qs.set("cliente_id", opts.cliente_id);
+    if (opts.objetivo_id) qs.set("objetivo_id", opts.objetivo_id);
+    return request<{ metric: string; days: number; days_labels: string[]; matrix: number[][] }>(
+      "GET", `/exec/heatmap?${qs.toString()}`, undefined, true,
+    );
+  },
+  execKpiTrend: (
+    opts: { days?: number; desde?: string; hasta?: string; cliente_id?: string; objetivo_id?: string } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts.days != null) qs.set("days", String(opts.days));
+    if (opts.desde) qs.set("desde", opts.desde);
+    if (opts.hasta) qs.set("hasta", opts.hasta);
+    if (opts.cliente_id) qs.set("cliente_id", opts.cliente_id);
+    if (opts.objetivo_id) qs.set("objetivo_id", opts.objetivo_id);
+    return request<{ days: number; kpis: Record<string, { current: number; previous: number; delta_pct: number | null }> }>(
+      "GET", `/exec/kpi-trend?${qs.toString()}`, undefined, true,
+    );
+  },
 
   // FASE 6 — Audit
   audit: (params: { days?: number; action?: string; resource?: string; user_id?: string; limit?: number } = {}) => {

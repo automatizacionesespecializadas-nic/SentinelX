@@ -53,7 +53,7 @@ type Item = { id: string; created_at: string; descripcion?: string; texto?: stri
   objetivo_nombre?: string; cliente_nombre?: string;
   tipo_incidencia_id?: string; tipo_incidencia_nombre?: string };
 
-type DatePreset = "hoy" | "ayer" | "semana" | "mes" | "custom";
+export type DatePreset = "hoy" | "ayer" | "semana" | "mes" | "custom";
 
 const REFRESH_MS = 5 * 60_000; // 5 minutes
 
@@ -63,7 +63,7 @@ const REFRESH_MS = 5 * 60_000; // 5 minutes
  * Bug repro: at 18:00 Nicaragua = 00:00 UTC next day, `d.toISOString().slice(0,10)`
  * would return tomorrow, hiding today's records prematurely.
  */
-function dateOnlyInTz(d: Date, tz: string): string {
+export function dateOnlyInTz(d: Date, tz: string): string {
   // en-CA produces "YYYY-MM-DD" natively.
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: tz,
@@ -73,7 +73,7 @@ function dateOnlyInTz(d: Date, tz: string): string {
   }).format(d);
 }
 
-function presetRange(p: DatePreset, tz: string): { desde: string; hasta: string; label: string } {
+export function presetRange(p: DatePreset, tz: string): { desde: string; hasta: string; label: string } {
   const today = new Date();
   const hoy = dateOnlyInTz(today, tz);
   if (p === "hoy") return { desde: hoy, hasta: hoy, label: "Hoy" };
@@ -462,7 +462,7 @@ export function LivePanel({ initialTab }: { initialTab?: "bitacora" | "incidenci
 }
 
 // ---------- Helpers ----------
-function WebDateInput({
+export function WebDateInput({
   value, onChange, placeholder,
 }: { value: string; onChange: (v: string) => void; placeholder?: string }) {
   // On web, render a real <input type="date"> for the native browser date picker.
@@ -496,7 +496,7 @@ function WebDateInput({
   );
 }
 
-function PresetSelector({ value, onChange }: { value: DatePreset; onChange: (v: DatePreset) => void }) {
+export function PresetSelector({ value, onChange }: { value: DatePreset; onChange: (v: DatePreset) => void }) {
   const opts: { v: DatePreset; label: string }[] = [
     { v: "hoy", label: "Hoy" },
     { v: "ayer", label: "Ayer" },
@@ -536,7 +536,7 @@ function SubTab({
   );
 }
 
-function RefDropdown({
+export function RefDropdown({
   icon: Icon, placeholder, value, options, onChange,
 }: { icon: any; placeholder: string; value: string; options: any[]; onChange: (v: string) => void }) {
   const [open, setOpen] = useState(false);

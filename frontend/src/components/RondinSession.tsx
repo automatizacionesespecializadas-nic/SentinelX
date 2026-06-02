@@ -221,6 +221,13 @@ export default function RondinSession({ enabled, puestoName }: Props) {
         "✓ Punto registrado",
         res.data.punto?.nombre_punto ? `${res.data.punto.nombre_punto}` : `QR escaneado`,
       );
+    } else if (!res.ok && (res as any).status === 409) {
+      // Duplicate scan within the same session — guide the guard to
+      // continue with the next checkpoint instead of treating it as an error.
+      Alert.alert(
+        "⚠️ Punto ya leído",
+        (res as any).error || "Este punto ya fue escaneado en esta sesión. Diríjase al siguiente punto de control.",
+      );
     } else {
       Alert.alert("No se pudo registrar", (res as any).error || "Error");
     }

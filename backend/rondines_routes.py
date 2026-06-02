@@ -335,6 +335,20 @@ async def registrar_punto(
         punto_id = pc["id"]
         nombre_punto = pc["nombre"]
 
+    # Detect duplicate scan within the same session: same punto_id already read.
+    # Returns 409 so the mobile client can show a friendly message asking
+    # the guard to move on to the next checkpoint.
+    if punto_id:
+        already = any(
+            (p.get("punto_id") == punto_id)
+            for p in (sesion.get("puntos_leidos") or [])
+        )
+        if already:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Este punto ya fue escaneado en esta sesión. Diríjase al siguiente punto de control.",
+            )
+
     punto = RondinPunto(
         punto_id=punto_id,
         qr_codigo=qr_raw,
