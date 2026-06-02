@@ -47,6 +47,7 @@ const isWeb = Platform.OS === "web";
 const METRICS = [
   { key: "bitacora", label: "Bitácora" },
   { key: "rondines", label: "Rondines" },
+  { key: "incidencias", label: "Incidencias" },
   { key: "alertas", label: "Alertas" },
   { key: "asignaciones", label: "Asignaciones" },
 ];
@@ -98,6 +99,7 @@ export function ExecutivePanel() {
       <View style={styles.kpiGrid}>
         <KpiCard label={`Bitácora ${days}d`} data={kpis.bitacora} color={colors.tactical.telemetry} />
         <KpiCard label={`Rondines ${days}d`} data={kpis.rondines} color={colors.tactical.safe} />
+        <KpiCard label={`Incidencias ${days}d`} data={kpis.incidencias} color={colors.tactical.warning} invertSign />
         <KpiCard label={`Asignaciones ${days}d`} data={kpis.asignaciones} color={colors.tactical.warning} />
         <KpiCard label={`Alertas Pánico ${days}d`} data={kpis.alertas} color={colors.tactical.panic} invertSign />
       </View>
@@ -774,7 +776,7 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
   refreshTxt: { color: colors.text.secondary, fontSize: 12, fontWeight: "600" },
   kpiGrid: { flexDirection: "row", flexWrap: "wrap", gap: spacing.md },
   kpiCard: {
-    flexGrow: 1, flexBasis: "22%", minWidth: 160,
+    flexGrow: 1, flexBasis: "18%", minWidth: 150,
     backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border,
     borderRadius: radius.md, padding: spacing.md, gap: 4,
   },

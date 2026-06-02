@@ -19,7 +19,8 @@ exec_router = APIRouter(prefix="/api/v1/exec")
 
 VALID_METRICS = {
     "bitacora": ("bitacora", "fecha_operativa"),
-    "rondines": ("rondines", "fecha_operativa"),
+    "rondines": ("rondines_sesiones", "fecha_operativa"),
+    "incidencias": ("incidencias", "fecha_operativa"),
     "alertas": ("alertas_panico", "created_at"),
     "asignaciones": ("asignaciones", "fecha"),
     "produccion": ("produccion", "fecha_operativa"),
@@ -232,7 +233,8 @@ async def kpi_trend(
     kpis = {}
     for label, col, field in [
         ("bitacora", "bitacora", "fecha_operativa"),
-        ("rondines", "rondines", "fecha_operativa"),
+        ("rondines", "rondines_sesiones", "fecha_operativa"),
+        ("incidencias", "incidencias", "fecha_operativa"),
         ("asignaciones", "asignaciones", "fecha"),
     ]:
         curr = await cnt(col, field, period_start)
