@@ -177,9 +177,12 @@ export const RESOURCES: Record<string, ResourceDef> = {
   "puntos-control": {
     name: "puntos-control",
     label: "Puntos de Control",
+    singular: "Punto de Control",
     fields: [
       { key: "nombre", label: "Nombre", type: "text", required: true, placeholder: "Bodega 3, Esquina NE" },
-      { key: "puesto_id", label: "Puesto", type: "ref", refResource: "puestos", refLabelKey: "nombre", required: true },
+      { key: "cliente_id", label: "Cliente", type: "ref", refResource: "clientes", refLabelKey: "nombre", required: true, formOnly: true },
+      { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre", required: true, formOnly: true, filterBy: { source: "cliente_id", refKey: "cliente_id" } },
+      { key: "puesto_id", label: "Puesto", type: "ref", refResource: "puestos", refLabelKey: "nombre", required: true, filterBy: { source: "objetivo_id", refKey: "objetivo_id" } },
       { key: "descripcion", label: "Descripción", type: "text", placeholder: "Detalle del punto" },
       { key: "ubicacion_referencia", label: "Ubicación de referencia", type: "text", placeholder: "Pasillo bodega 3, esquina NE" },
       { key: "habilitado", label: "Habilitado", type: "boolean" },
