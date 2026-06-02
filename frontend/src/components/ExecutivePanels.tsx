@@ -52,6 +52,7 @@ const METRICS = [
 ];
 
 const PERIODS = [
+  { d: 1, label: "1d" },
   { d: 7, label: "7d" },
   { d: 14, label: "14d" },
   { d: 30, label: "30d" },
@@ -72,7 +73,7 @@ export function ExecutivePanel() {
       api.execTimeseries(metric, days),
       api.execTop(metric, "objetivo", days, 5),
       api.execHeatmap(metric, days),
-      api.execKpiTrend(7),
+      api.execKpiTrend(days),
     ]);
     if (ts.ok) setSeries({ labels: ts.data.labels, values: ts.data.values, total: ts.data.total });
     if (t.ok) setTop(t.data.items);
@@ -95,10 +96,10 @@ export function ExecutivePanel() {
 
       {/* KPI cards */}
       <View style={styles.kpiGrid}>
-        <KpiCard label="Bitácora 7d" data={kpis.bitacora} color={colors.tactical.telemetry} />
-        <KpiCard label="Rondines 7d" data={kpis.rondines} color={colors.tactical.safe} />
-        <KpiCard label="Asignaciones 7d" data={kpis.asignaciones} color={colors.tactical.warning} />
-        <KpiCard label="Alertas Pánico 7d" data={kpis.alertas} color={colors.tactical.panic} invertSign />
+        <KpiCard label={`Bitácora ${days}d`} data={kpis.bitacora} color={colors.tactical.telemetry} />
+        <KpiCard label={`Rondines ${days}d`} data={kpis.rondines} color={colors.tactical.safe} />
+        <KpiCard label={`Asignaciones ${days}d`} data={kpis.asignaciones} color={colors.tactical.warning} />
+        <KpiCard label={`Alertas Pánico ${days}d`} data={kpis.alertas} color={colors.tactical.panic} invertSign />
       </View>
 
       {/* Metric switcher */}

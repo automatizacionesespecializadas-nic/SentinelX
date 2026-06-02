@@ -204,7 +204,7 @@ async def heatmap(
 @exec_router.get("/kpi-trend")
 async def kpi_trend(
     request: Request,
-    days: int = Query(7, ge=2, le=60),
+    days: int = Query(7, ge=1, le=60),
     user: CurrentUser = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Compares this period vs previous period for key KPIs. Returns deltas."""
