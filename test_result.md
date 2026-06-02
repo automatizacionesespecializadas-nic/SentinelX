@@ -249,6 +249,61 @@ backend:
           - /export/asignaciones.xlsx?fecha=hoy → 200, PK\x03\x04 magic ✅
           - /export/audit.xlsx?days=30 → 200, PK\x03\x04 magic ✅
 
+  - task: "Guard PIN immutability (Sentinel X) — pin_hash must change ONLY via regenerar-pin"
+    implemented: true
+    working: true
+    file: "/app/backend/crud_routes.py, /app/backend/server.py, /app/backend/password_routes.py"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: false
+    status_history:
+      - working: true
+        agent: "testing"
+        comment: |
+          Comprehensive validation executed via /app/backend_test.py against the
+          live preview URL using tenant=ultraseguridad / admin@ultraseguridad.com /
+          Admin123. Guard under test: Miguel Espinoza (codigo 269, role=agente_seguridad).
+          Method: read pin_hash directly from MongoDB (sentinelx.usuarios) BEFORE
+          and AFTER each action and assert byte-identical (except for the explicit
+          regenerar-pin happy path).
+
+          Results: 24/24 assertions PASS across all 15 scenarios.
+
+          S1  PUT /empleados/{id} nombre              → pin_hash unchanged ✅
+          S2  PUT /empleados/{id} telefono            → pin_hash unchanged ✅
+          S3  PUT /empleados/{id} cedula (digits!)    → pin_hash unchanged ✅
+              (legacy auto-regen confirmed REMOVED; cedula did update in DB)
+          S4  PUT /empleados/{id} codigo_empleado     → pin_hash unchanged ✅
+          S5  PUT /empleados/{id} email               → pin_hash unchanged ✅
+          S6a PUT role agente_seguridad → supervisor  → pin_hash unchanged ✅
+          S6b PUT role supervisor → agente_seguridad  → pin_hash unchanged ✅
+              (toggling roles does NOT reset PIN)
+          S7  PUT is_active false → true              → pin_hash unchanged ✅
+          S8  PUT daem=true + daem_fecha_emision      → pin_hash unchanged ✅
+          S9a POST /empleados/{id}/dar-de-baja        → pin_hash unchanged ✅
+          S9b PATCH /empleados/{id}/toggle (reactiv.) → pin_hash unchanged ✅
+          S10 3× wrong-PIN field-login attempts (400) → pin_hash unchanged ✅
+          S11 Successful field-login (200)            → pin_hash unchanged ✅
+          S12 POST /auth/reset-password/{guard_id}    → returns 400 with
+              "Los guardas usan PIN. Utilice 'Regenerar PIN' en su lugar."
+              and pin_hash unchanged ✅ (correctly rejects + no side effects)
+          S13 POST /empleados/{id}/regenerar-pin      → 200 with fresh 5-digit
+              pin_plaintext AND pin_hash changes (HAPPY PATH) ✅
+          S14 5s wait + 2× GET /empleados list        → pin_hash unchanged, and
+              list response strips pin_hash from guard row ✅
+          S15 Cross-tenant regenerar-pin attempt by a different empresa's
+              admin_empresa → 404 "Empleado no encontrado" and pin_hash
+              unchanged on the target guard ✅ (multi-tenant isolation OK)
+
+          Test cleanup restores the seeded guard's nombre/telefono/cedula/codigo/
+          email/role/is_active/daem fields and closes any open baja record so the
+          demo state is preserved.
+
+          Conclusion: requirement "El PIN de los guardas NUNCA debe expirar ni
+          cambiar a menos que se presione el botón de regeneración de PIN" is
+          satisfied. The ONLY mutation path for pin_hash is POST
+          /empleados/{id}/regenerar-pin.
+
 frontend:
   - task: "Fase 6 — ExecutivePanel (KPI + line chart + bar chart + heatmap)"
     implemented: true
@@ -767,4 +822,45 @@ agent_communication:
       No backend regressions observed. No major issues. All three current_focus
       tasks are verified end-to-end against the public preview URL. Main agent
       can close this iteration.
+
+
+  - agent: "testing"
+    message: |
+      Guard PIN immutability validation — ALL PASS (24/24 assertions over 15
+      scenarios). Suite at /app/backend_test.py against
+      https://sentinel-mobile-1.preview.emergentagent.com (tenant=ultraseguridad,
+      admin=admin@ultraseguridad.com / Admin123). Subject: Miguel Espinoza,
+      codigo 269, role=agente_seguridad in db.usuarios (DB=sentinelx).
+
+      Methodology: read pin_hash directly from MongoDB before each action, run
+      the action via /api/v1, re-read pin_hash, and assert byte-identical
+      (except S13 happy path which must mutate). Validated:
+
+        S1  PUT nombre               ✅ pin_hash unchanged
+        S2  PUT telefono             ✅ pin_hash unchanged
+        S3  PUT cedula (digits chg)  ✅ pin_hash unchanged  (legacy auto-regen
+                                        REMOVED; cedula did persist in DB)
+        S4  PUT codigo_empleado      ✅ pin_hash unchanged
+        S5  PUT email                ✅ pin_hash unchanged
+        S6  PUT role agente↔superv.  ✅ pin_hash unchanged on both transitions
+        S7  PUT is_active false→true ✅ pin_hash unchanged
+        S8  PUT daem + fecha_emision ✅ pin_hash unchanged
+        S9  dar-de-baja + toggle     ✅ pin_hash unchanged
+        S10 3× wrong-PIN field-login ✅ pin_hash unchanged (each 400)
+        S11 Successful field-login   ✅ pin_hash unchanged (200)
+        S12 reset-password/{guard}   ✅ returns 400 "Los guardas usan PIN.
+                                        Utilice 'Regenerar PIN' en su lugar."
+                                        pin_hash unchanged
+        S13 regenerar-pin (HAPPY)    ✅ 200 + fresh 5-digit pin_plaintext,
+                                        pin_hash mutates (only place it does)
+        S14 5s wait + 2× GET list    ✅ pin_hash unchanged; list response
+                                        strips pin_hash from guard row
+        S15 Cross-tenant regen-pin   ✅ 404 "Empleado no encontrado",
+                                        target guard's pin_hash unchanged
+
+      Conclusion: the requirement "El PIN de los guardas NUNCA debe expirar ni
+      cambiar a menos que se presione el botón de regeneración de PIN" is fully
+      met. POST /empleados/{id}/regenerar-pin is the only path that rotates
+      pin_hash. No regressions; cleanup restores the seeded guard's mutable
+      fields. No further action needed.
 

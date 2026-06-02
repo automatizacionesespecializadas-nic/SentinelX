@@ -338,8 +338,15 @@ async def update_empleado(
     request: Request,
     user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
 ):
-    """Update employee. If cedula changes, PIN regenerates."""
-    from auth import hash_secret
+    """Update employee. Whitelisted fields only.
+
+    NOTE: This endpoint NEVER modifies `pin_hash`. The guard's PIN is
+    immutable from this endpoint (and from any side-effect: cédula change,
+    email change, role change, etc.). The PIN can ONLY be rotated by an
+    explicit admin action: POST /empleados/{id}/regenerar-pin. PINs do
+    not expire — they live until the admin chooses to regenerate.
+    """
+    from auth import hash_secret  # noqa: F401  (kept for type checker)
 
     db = request.app.state.db
     updates: Dict[str, Any] = {}

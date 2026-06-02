@@ -1,499 +1,448 @@
-"""Sentinel X — Backend validation test for three new tasks:
-  1) DD/MM/YYYY date format in exports (xlsx + pdf)
-  2) Executive endpoints with unified filters (desde/hasta/cliente_id/objetivo_id)
-  3) QR duplicate scan returns 409
+#!/usr/bin/env python3
+"""Sentinel X — Guard PIN immutability validation.
+
+Validates that an `agente_seguridad`'s `pin_hash` ONLY changes via
+POST /api/v1/empleados/{id}/regenerar-pin. Any other action
+(update endpoint, login attempts, password reset endpoints, time passing,
+etc.) MUST NOT mutate `pin_hash`.
+
+Reads pin_hash directly from MongoDB before/after each action.
+
+Run:
+    python /app/backend_test.py
 """
-import io
-import os
-import re
-import sys
+from __future__ import annotations
+
 import asyncio
-from datetime import datetime, timezone, timedelta
+import os
+import sys
+import time
+import uuid
+import json
+from datetime import datetime, timezone
+from typing import Any, Optional
 
-import requests
-from openpyxl import load_workbook
-from pypdf import PdfReader
-from motor.motor_asyncio import AsyncIOMotorClient
+import httpx
+import motor.motor_asyncio
 
-BASE = "https://sentinel-mobile-1.preview.emergentagent.com/api/v1"
-TENANT = "ultraseguridad"
-ADMIN_EMAIL = "admin@ultraseguridad.com"
-ADMIN_PW = "Admin123"
-
-# Guard for task 3
-GUARD_CODIGO = "269"
-GUARD_PIN = "12345"
-GUARD_USER_ID = "8927a8ff-027e-4f15-89d8-cb483a99c4f0"
-EMPRESA_ID = "9c04ec68-080d-4714-9e88-a6e99fd2d804"
-PUESTO_BODEGA = "b0b37e45-0700-4be2-91a3-5c29cf50f149"
-CLIENTE_BODEGA = "e5ce1192-7986-4ed5-8bbc-a99f9a1372ee"
-OBJETIVO_BODEGA = "e7b47c86-4fe9-40d2-86f5-90f22c51818f"
-PC_ID_1 = "95ac73a1-ce5c-4301-bab2-23eeb11b3a75"
-PC_ID_2 = "f06fd798-7c09-4124-9d65-67630230b624"
-
+# Production preview URL (matches REACT_APP / EXPO_PUBLIC_BACKEND_URL)
+BASE = "https://sentinel-mobile-1.preview.emergentagent.com"
+API = f"{BASE}/api/v1"
 MONGO_URL = os.environ.get("MONGO_URL", "mongodb://localhost:27017")
 DB_NAME = os.environ.get("DB_NAME", "sentinelx")
 
-failures: list[str] = []
-passes: list[str] = []
+TENANT = "ultraseguridad"
+ADMIN_EMAIL = "admin@ultraseguridad.com"
+ADMIN_PWD = "Admin123"
+
+RESULTS: list[tuple[str, bool, str]] = []
 
 
-def report(label: str, ok: bool, detail: str = ""):
-    line = f"{'PASS' if ok else 'FAIL'} {label}"
-    if detail:
-        line += f" — {detail}"
-    print(line, flush=True)
-    if ok:
-        passes.append(label)
-    else:
-        failures.append(label + (f": {detail}" if detail else ""))
+def record(name: str, ok: bool, detail: str = "") -> None:
+    status = "PASS" if ok else "FAIL"
+    print(f"  [{status}] {name}{(' — ' + detail) if detail else ''}")
+    RESULTS.append((name, ok, detail))
 
 
-def admin_login() -> str:
-    r = requests.post(
-        f"{BASE}/auth/admin-login",
-        json={"tenant_code": TENANT, "email": ADMIN_EMAIL, "password": ADMIN_PW},
-        timeout=30,
+async def login_admin(client: httpx.AsyncClient, tenant: str, email: str, password: str) -> str:
+    r = await client.post(
+        f"{API}/auth/admin-login",
+        json={"tenant_code": tenant, "email": email, "password": password},
     )
-    if r.status_code != 200:
-        raise SystemExit(f"admin-login failed: {r.status_code} {r.text}")
+    r.raise_for_status()
     return r.json()["access_token"]
 
 
-def field_login(codigo: str, pin: str) -> str:
-    r = requests.post(
-        f"{BASE}/auth/field-login",
-        json={"tenant_code": TENANT, "codigo_empleado": codigo, "pin": pin},
-        timeout=30,
-    )
-    if r.status_code != 200:
-        raise SystemExit(f"field-login failed: {r.status_code} {r.text}")
-    return r.json()["access_token"]
+async def get_pin_hash(db, user_id: str) -> Optional[str]:
+    doc = await db.usuarios.find_one({"id": user_id}, {"_id": 0, "pin_hash": 1})
+    return (doc or {}).get("pin_hash")
 
 
-def regenerate_pin_and_login(admin_token: str, user_id: str, codigo: str) -> str:
-    """Use admin 'regenerar-pin' to obtain a fresh plaintext PIN for the guard,
-    then perform field-login. Required because seeded PIN does not match."""
-    r = requests.post(
-        f"{BASE}/empleados/{user_id}/regenerar-pin",
-        headers={"Authorization": f"Bearer {admin_token}"},
-        timeout=30,
-    )
-    if r.status_code != 200:
-        raise SystemExit(f"regenerar-pin failed: {r.status_code} {r.text}")
-    new_pin = r.json()["pin_plaintext"]
-    print(f"   regenerated PIN for {codigo} -> {new_pin}")
-    return field_login(codigo, new_pin)
-
-
-def super_login() -> str:
-    r = requests.post(
-        f"{BASE}/auth/admin-login",
-        json={"tenant_code": "sentinelx", "email": "hnavarro@sentinelx.com", "password": "Admin123"},
-        timeout=30,
-    )
-    if r.status_code != 200:
-        print(f"super-login failed: {r.status_code} {r.text}")
-        return ""
-    return r.json()["access_token"]
-
-
-DATE_RE = re.compile(r"^\d{2}/\d{2}/\d{4}$")
-TIME_RE = re.compile(r"^\d{2}:\d{2}:\d{2}$")
-
-
-def task1_exports(admin_token: str):
-    print("\n============ TASK 1: Exports DD/MM/YYYY ============")
-    h = {"Authorization": f"Bearer {admin_token}"}
-
-    # bitacora.xlsx
-    r = requests.get(f"{BASE}/export/bitacora.xlsx?days=30", headers=h, timeout=60)
-    if r.status_code != 200:
-        report("bitacora.xlsx 200", False, f"{r.status_code} {r.text[:200]}")
-    else:
-        wb = load_workbook(io.BytesIO(r.content))
-        ws = wb.active
-        headers = [c.value for c in ws[1]]
-        report("bitacora.xlsx has 'Fecha'", "Fecha" in headers, f"headers={headers}")
-        if "Fecha" in headers:
-            fc = headers.index("Fecha") + 1
-            sample, bad = [], []
-            for row in ws.iter_rows(min_row=2, max_row=ws.max_row, values_only=True):
-                v = row[fc - 1]
-                if v in (None, ""):
-                    continue
-                sample.append(v)
-                if not DATE_RE.match(str(v)):
-                    bad.append(v)
-            if not sample:
-                report("bitacora.xlsx data rows present", False,
-                       "no rows — cannot verify format")
-            else:
-                report("bitacora.xlsx Fecha DD/MM/YYYY", not bad,
-                       f"rows={len(sample)} bad={bad[:5]} sample={sample[:3]}")
-
-    # asignaciones.xlsx — try multiple fechas
-    asign_done = False
-    for fecha in ("2026-06-01", "2026-05-23", "2026-05-22", None):
-        url = f"{BASE}/export/asignaciones.xlsx"
-        if fecha:
-            url += f"?fecha={fecha}"
-        r = requests.get(url, headers=h, timeout=60)
-        if r.status_code != 200:
-            continue
-        wb = load_workbook(io.BytesIO(r.content))
-        ws = wb.active
-        headers = [c.value for c in ws[1]]
-        if "Fecha" not in headers:
-            report("asignaciones.xlsx has 'Fecha'", False, f"headers={headers}")
-            asign_done = True
-            break
-        fc = headers.index("Fecha") + 1
-        sample, bad = [], []
-        for row in ws.iter_rows(min_row=2, max_row=ws.max_row, values_only=True):
-            v = row[fc - 1]
-            if v in (None, ""):
-                continue
-            sample.append(v)
-            if not DATE_RE.match(str(v)):
-                bad.append(v)
-        if sample:
-            report(f"asignaciones.xlsx Fecha DD/MM/YYYY (fecha={fecha})",
-                   not bad, f"rows={len(sample)} bad={bad[:5]} sample={sample[:3]}")
-            asign_done = True
-            break
-    if not asign_done:
-        report("asignaciones.xlsx has any data rows", False,
-               "all tried fechas empty — cannot verify (likely no data)")
-
-    # audit.xlsx
-    r = requests.get(f"{BASE}/export/audit.xlsx?days=30", headers=h, timeout=60)
-    if r.status_code != 200:
-        report("audit.xlsx 200", False, f"{r.status_code} {r.text[:200]}")
-    else:
-        wb = load_workbook(io.BytesIO(r.content))
-        ws = wb.active
-        headers = [c.value for c in ws[1]]
-        report("audit.xlsx has 'Fecha' AND 'Hora'",
-               "Fecha" in headers and "Hora" in headers, f"headers={headers}")
-        report("audit.xlsx no legacy 'Timestamp'",
-               "Timestamp" not in headers, f"headers={headers}")
-        if "Fecha" in headers and "Hora" in headers:
-            fc = headers.index("Fecha") + 1
-            hc = headers.index("Hora") + 1
-            fs, hs, fb, hb = [], [], [], []
-            for row in ws.iter_rows(min_row=2, max_row=ws.max_row, values_only=True):
-                fv, hv = row[fc - 1], row[hc - 1]
-                if fv:
-                    fs.append(fv)
-                    if not DATE_RE.match(str(fv)):
-                        fb.append(fv)
-                if hv:
-                    hs.append(hv)
-                    if not TIME_RE.match(str(hv)):
-                        hb.append(hv)
-            report("audit.xlsx Fecha rows DD/MM/YYYY",
-                   bool(fs) and not fb, f"rows={len(fs)} bad={fb[:5]} sample={fs[:3]}")
-            report("audit.xlsx Hora rows HH:MM:SS",
-                   bool(hs) and not hb, f"rows={len(hs)} bad={hb[:5]} sample={hs[:3]}")
-
-    # PDFs
-    pdf_period_re = re.compile(r"\d{2}/\d{2}/\d{4}\s*[→\-]\s*\d{2}/\d{2}/\d{4}")
-    pdf_gen_re = re.compile(r"\d{2}/\d{2}/\d{4}\s+\d{2}:\d{2}:\d{2}")
-    for endpoint in ("rondines.pdf", "incidencias.pdf", "bitacora.pdf"):
-        r = requests.get(f"{BASE}/export/{endpoint}?days=7", headers=h, timeout=90)
-        if r.status_code != 200:
-            report(f"{endpoint} 200", False, f"{r.status_code} {r.text[:200]}")
-            continue
-        magic_ok = r.content.startswith(b"%PDF")
-        report(f"{endpoint} %PDF magic", magic_ok)
-        if not magic_ok:
-            continue
-        try:
-            reader = PdfReader(io.BytesIO(r.content))
-            full_text = "\n".join((p.extract_text() or "") for p in reader.pages)
-        except Exception as e:
-            report(f"{endpoint} parse", False, str(e))
-            continue
-        period_found = bool(pdf_period_re.search(full_text))
-        gen_found = bool(pdf_gen_re.search(full_text))
-        report(f"{endpoint} contains DD/MM/YYYY period or generated line",
-               period_found or gen_found,
-               f"period={period_found} gen={gen_found}")
-
-
-def task2_executive(admin_token: str, super_token: str):
-    print("\n============ TASK 2: Executive filters ============")
-    h = {"Authorization": f"Bearer {admin_token}"}
-
-    # (a)
-    r = requests.get(f"{BASE}/exec/kpi-trend?days=30", headers=h, timeout=30)
-    if r.status_code != 200:
-        report("kpi-trend?days=30 → 200", False, f"{r.status_code} {r.text[:200]}")
-        return
-    j = r.json()
-    kpis = j.get("kpis") or {}
-    needed = ("bitacora", "rondines", "incidencias", "asignaciones", "alertas")
-    miss = [k for k in needed if k not in kpis]
-    report("kpi-trend has bitacora/rondines/incidencias/asignaciones/alertas",
-           not miss, f"missing={miss} keys={list(kpis.keys())}")
-    shape_bad = []
-    for k in needed:
-        v = kpis.get(k) or {}
-        for f in ("current", "previous", "delta_pct"):
-            if f not in v:
-                shape_bad.append(f"{k}.{f}")
-    report("each kpi has current/previous/delta_pct",
-           not shape_bad, f"missing={shape_bad}")
-
-    unfiltered = {k: kpis[k]["current"] for k in needed if k in kpis}
-    print(f"   baseline counts: {unfiltered}")
-
-    # (b)
-    r = requests.get(f"{BASE}/exec/kpi-trend?desde=2026-05-04&hasta=2026-06-02",
-                     headers=h, timeout=30)
-    report("kpi-trend?desde=...&hasta=... → 200", r.status_code == 200,
-           f"{r.status_code}")
-    if r.status_code == 200:
-        jr = r.json()
-        report("kpi-trend echoes desde/hasta",
-               jr.get("desde") == "2026-05-04" and jr.get("hasta") == "2026-06-02",
-               f"desde={jr.get('desde')} hasta={jr.get('hasta')}")
-
-    # (c) cliente_id
-    rcli = requests.get(f"{BASE}/clientes", headers=h, timeout=30)
-    if rcli.status_code == 200 and rcli.json():
-        cid = rcli.json()[0]["id"]
-        r = requests.get(f"{BASE}/exec/kpi-trend?days=30&cliente_id={cid}",
-                         headers=h, timeout=30)
-        if r.status_code == 200:
-            kf = r.json()["kpis"]
-            bad = [f"{k}:{kf[k]['current']}>{unfiltered.get(k, 0)}"
-                   for k in needed
-                   if k in kf and kf[k]["current"] > unfiltered.get(k, 0)]
-            report("cliente_id filter counts <= unfiltered",
-                   not bad, f"violations={bad}")
-        else:
-            report("kpi-trend cliente_id 200", False, f"{r.status_code}")
-
-    # (d) objetivo_id
-    robj = requests.get(f"{BASE}/objetivos", headers=h, timeout=30)
-    if robj.status_code == 200 and robj.json():
-        oid = robj.json()[0]["id"]
-        r = requests.get(f"{BASE}/exec/kpi-trend?days=30&objetivo_id={oid}",
-                         headers=h, timeout=30)
-        if r.status_code == 200:
-            kf = r.json()["kpis"]
-            bad = [f"{k}:{kf[k]['current']}>{unfiltered.get(k, 0)}"
-                   for k in needed
-                   if k in kf and kf[k]["current"] > unfiltered.get(k, 0)]
-            report("objetivo_id filter counts <= unfiltered",
-                   not bad, f"violations={bad}")
-        else:
-            report("kpi-trend objetivo_id 200", False, f"{r.status_code}")
-
-    # (e) days=1
-    r = requests.get(f"{BASE}/exec/kpi-trend?days=1", headers=h, timeout=30)
-    report("kpi-trend?days=1 accepted (no 500/422)", r.status_code == 200,
-           f"{r.status_code} {r.text[:200] if r.status_code != 200 else ''}")
-
-    # (f) rondines from rondines_sesiones
-    async def _verify():
-        client = AsyncIOMotorClient(MONGO_URL)
-        db = client[DB_NAME]
-        from zoneinfo import ZoneInfo
-        tz = ZoneInfo("America/Managua")
-        today_local = datetime.now(tz).date()
-        ps = (today_local - timedelta(days=29)).isoformat()
-        pe = today_local.isoformat()
-        q = {"empresa_id": EMPRESA_ID, "deleted_at": None,
-             "fecha_operativa": {"$gte": ps, "$lte": pe}}
-        cs = await db.rondines_sesiones.count_documents(q)
-        cl = await db.rondines.count_documents(q)
-        client.close()
-        return cs, cl, ps, pe
-
-    cs, cl, ps, pe = asyncio.run(_verify())
-    print(f"   sesiones[{ps}..{pe}]={cs}  legacy_rondines={cl}")
-    rc = kpis.get("rondines", {}).get("current")
-    report("rondines kpi reads rondines_sesiones (not legacy)", rc == cs,
-           f"kpi.current={rc} sesiones={cs} legacy={cl}")
-
-    # (g) incidencias timeseries
-    r = requests.get(f"{BASE}/exec/timeseries?metric=incidencias&days=30",
-                     headers=h, timeout=30)
-    if r.status_code == 200:
-        body = r.json()
-        report("timeseries?metric=incidencias has values array",
-               isinstance(body.get("values"), list),
-               f"len={len(body.get('values') or [])} total={body.get('total')}")
-    else:
-        report("timeseries?metric=incidencias 200", False, f"{r.status_code}")
-
-    # (h) super_admin tenant scoping
-    if super_token:
-        sh = {"Authorization": f"Bearer {super_token}"}
-        rcli2 = requests.get(f"{BASE}/clientes", headers=sh, timeout=30)
-        if rcli2.status_code == 200 and rcli2.json():
-            target = next((c for c in rcli2.json()
-                           if c.get("empresa_id") == EMPRESA_ID), None)
-            if target:
-                cid = target["id"]
-                r = requests.get(f"{BASE}/exec/kpi-trend?days=30&cliente_id={cid}",
-                                 headers=sh, timeout=30)
-                report("super_admin kpi-trend w/ tenant cliente_id 200",
-                       r.status_code == 200, f"{r.status_code}")
-                if r.status_code == 200:
-                    kf = r.json().get("kpis", {})
-                    report("super_admin kpi-trend cliente_id has all kpis",
-                           all(k in kf for k in needed),
-                           f"keys={list(kf.keys())}")
-            else:
-                print("   (no ultraseguridad client visible to super — skipping h)")
-
-
-async def _ensure_asign():
-    client = AsyncIOMotorClient(MONGO_URL)
-    db = client[DB_NAME]
-    from zoneinfo import ZoneInfo
-    tz = ZoneInfo("America/Managua")
-    nl = datetime.now(tz)
-    if (nl.hour, nl.minute) < (6, 0):
-        fecha_op = (nl.date() - timedelta(days=1)).isoformat()
-    else:
-        fecha_op = nl.date().isoformat()
-
-    await db.rondines_sesiones.update_many(
-        {"empresa_id": EMPRESA_ID, "empleado_id": GUARD_USER_ID,
-         "estado": "en_curso", "deleted_at": None},
-        {"$set": {"estado": "abandonada", "deleted_at": datetime.now(timezone.utc)}},
-    )
-
-    asign = await db.asignaciones.find_one({
-        "empresa_id": EMPRESA_ID, "oficial_id": GUARD_USER_ID,
-        "fecha": fecha_op, "puesto_id": PUESTO_BODEGA,
-    })
-    seeded = None
-    if not asign:
-        import uuid
-        doc = {
-            "id": str(uuid.uuid4()),
-            "empresa_id": EMPRESA_ID,
-            "oficial_id": GUARD_USER_ID,
-            "puesto_id": PUESTO_BODEGA,
-            "cliente_id": CLIENTE_BODEGA,
-            "objetivo_id": OBJETIVO_BODEGA,
-            "turno_id": None,
-            "fecha": fecha_op,
-            "habilitado": True,
-            "created_at": datetime.now(timezone.utc),
-            "updated_at": datetime.now(timezone.utc),
+async def pick_guard(db, empresa_id: str) -> dict:
+    """Pick Miguel Espinoza (codigo 269) — the canonical seeded guard."""
+    doc = await db.usuarios.find_one(
+        {
+            "empresa_id": empresa_id,
+            "codigo_empleado": "269",
+            "role": "agente_seguridad",
             "deleted_at": None,
-            "_test_seed": True,
-        }
-        await db.asignaciones.insert_one(doc)
-        seeded = doc["id"]
-    else:
-        if not asign.get("habilitado"):
-            await db.asignaciones.update_one({"id": asign["id"]},
-                                             {"$set": {"habilitado": True}})
-    client.close()
-    return fecha_op, seeded
-
-
-async def _cleanup(seeded):
-    if not seeded:
-        return
-    client = AsyncIOMotorClient(MONGO_URL)
-    db = client[DB_NAME]
-    await db.asignaciones.delete_one({"id": seeded, "_test_seed": True})
-    await db.rondines_sesiones.update_many(
-        {"empresa_id": EMPRESA_ID, "empleado_id": GUARD_USER_ID,
-         "estado": "en_curso", "deleted_at": None},
-        {"$set": {"estado": "abandonada", "deleted_at": datetime.now(timezone.utc)}},
+        },
+        {"_id": 0},
     )
-    client.close()
+    if not doc:
+        # Fallback: any agent in tenant
+        doc = await db.usuarios.find_one(
+            {"empresa_id": empresa_id, "role": "agente_seguridad", "deleted_at": None},
+            {"_id": 0},
+        )
+    return doc
 
 
-def task3_qr_duplicate(admin_token: str):
-    print("\n============ TASK 3: QR duplicate 409 ============")
-    fecha_op, seeded = asyncio.run(_ensure_asign())
-    print(f"   seeded={seeded} fecha_op={fecha_op}")
-    try:
-        try:
-            gt = field_login(GUARD_CODIGO, GUARD_PIN)
-        except SystemExit:
-            print("   default PIN failed → regenerating via admin endpoint")
-            gt = regenerate_pin_and_login(admin_token, GUARD_USER_ID, GUARD_CODIGO)
-        gh = {"Authorization": f"Bearer {gt}"}
-        r = requests.post(f"{BASE}/rondines/sesion/iniciar", json={},
-                          headers=gh, timeout=30)
-        report("iniciar sesion 200", r.status_code == 200,
-               f"{r.status_code} {r.text[:200]}")
-        if r.status_code != 200:
-            return
-        sid = r.json()["id"]
-        print(f"   sesion_id={sid}")
-
-        qr1 = f"SX:PC:{EMPRESA_ID}:{PC_ID_1}"
-        qr2 = f"SX:PC:{EMPRESA_ID}:{PC_ID_2}"
-
-        r = requests.post(f"{BASE}/rondines/sesion/{sid}/punto",
-                          json={"qr_codigo": qr1}, headers=gh, timeout=30)
-        report("first scan QR1 → 200", r.status_code == 200,
-               f"{r.status_code} {r.text[:200]}")
-
-        r = requests.post(f"{BASE}/rondines/sesion/{sid}/punto",
-                          json={"qr_codigo": qr1}, headers=gh, timeout=30)
-        try:
-            detail = r.json().get("detail", "")
-        except Exception:
-            detail = r.text
-        report("duplicate scan QR1 → 409", r.status_code == 409,
-               f"status={r.status_code} detail={detail!r}")
-        report("409 detail contains 'ya fue escaneado'",
-               "ya fue escaneado" in (detail or "").lower(),
-               f"detail={detail!r}")
-
-        r = requests.post(f"{BASE}/rondines/sesion/{sid}/punto",
-                          json={"qr_codigo": qr2}, headers=gh, timeout=30)
-        report("different valid QR2 → 200 (no corruption)",
-               r.status_code == 200, f"{r.status_code} {r.text[:200]}")
-
-        r = requests.post(f"{BASE}/rondines/sesion/{sid}/punto",
-                          json={"qr_codigo": "free-text-abc"}, headers=gh, timeout=30)
-        report("free text QR first → 200",
-               r.status_code == 200, f"{r.status_code}")
-        r = requests.post(f"{BASE}/rondines/sesion/{sid}/punto",
-                          json={"qr_codigo": "free-text-abc"}, headers=gh, timeout=30)
-        report("free text QR repeated → 200 (no 409)",
-               r.status_code == 200, f"{r.status_code}")
-
-        requests.post(f"{BASE}/rondines/sesion/{sid}/finalizar",
-                      json={}, headers=gh, timeout=30)
-    finally:
-        asyncio.run(_cleanup(seeded))
+async def assert_pin_unchanged(db, user_id: str, before: str, scenario: str) -> bool:
+    """Re-read pin_hash and compare byte-identical."""
+    after = await get_pin_hash(db, user_id)
+    if after == before:
+        record(scenario, True, "pin_hash byte-identical")
+        return True
+    record(scenario, False, f"pin_hash CHANGED!\n  before={before}\n  after ={after}")
+    return False
 
 
-def main():
+# ----------------- Scenarios -----------------
+
+async def main() -> int:
     print(f"BASE = {BASE}")
-    admin_token = admin_login()
-    super_token = super_login()
-    print("logged in admin_empresa + super_admin")
+    print(f"DB   = {DB_NAME}@{MONGO_URL}")
 
-    task1_exports(admin_token)
-    task2_executive(admin_token, super_token)
-    task3_qr_duplicate(admin_token)
+    mongo = motor.motor_asyncio.AsyncIOMotorClient(MONGO_URL)
+    db = mongo[DB_NAME]
 
-    print("\n=================== SUMMARY ===================")
-    print(f"PASS: {len(passes)}  FAIL: {len(failures)}")
-    if failures:
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        # ---- Auth ----
+        try:
+            admin_token = await login_admin(client, TENANT, ADMIN_EMAIL, ADMIN_PWD)
+        except Exception as e:
+            print(f"FATAL: admin-login failed: {e}")
+            return 2
+        H = {"Authorization": f"Bearer {admin_token}"}
+
+        # ---- Guard selection ----
+        emp_ultra = await db.empresas.find_one({"dominio_empresa": TENANT, "deleted_at": None}, {"_id": 0})
+        if not emp_ultra:
+            print("FATAL: tenant ultraseguridad missing")
+            return 2
+        guard = await pick_guard(db, emp_ultra["id"])
+        if not guard:
+            print("FATAL: no guard available in ultraseguridad")
+            return 2
+        gid = guard["id"]
+        gcode = guard.get("codigo_empleado")
+        gcedula = guard.get("cedula")
+        gnombre = guard.get("nombre")
+        gemail = guard.get("email")
+        print(f"\nGuard under test: {gnombre} (codigo={gcode}, id={gid}, cedula={gcedula})\n")
+
+        # Snapshot full guard doc to restore mutable fields at end
+        orig = await db.usuarios.find_one({"id": gid}, {"_id": 0})
+
+        # ===== S1: PUT nombre =====
+        before = await get_pin_hash(db, gid)
+        new_name = f"{gnombre} (S1 {uuid.uuid4().hex[:4]})"
+        r = await client.put(f"{API}/empleados/{gid}", headers=H, json={"nombre": new_name})
+        ok_call = r.status_code == 200
+        if not ok_call:
+            record("S1 PUT nombre call 200", False, f"status={r.status_code} body={r.text[:200]}")
+        else:
+            await assert_pin_unchanged(db, gid, before, "S1 PUT empleado nombre")
+
+        # ===== S2: PUT telefono =====
+        before = await get_pin_hash(db, gid)
+        r = await client.put(f"{API}/empleados/{gid}", headers=H, json={"telefono": "8888-1234"})
+        if r.status_code != 200:
+            record("S2 PUT telefono call 200", False, f"status={r.status_code} body={r.text[:200]}")
+        else:
+            await assert_pin_unchanged(db, gid, before, "S2 PUT empleado telefono")
+
+        # ===== S3: PUT cedula (change digits!) =====
+        before = await get_pin_hash(db, gid)
+        # Generate a unique cedula (legacy used cedula for PIN — must NOT regenerate now)
+        new_cedula = f"00-{int(time.time()) % 100000:05d}-{uuid.uuid4().hex[:4].upper()}"
+        new_cedula = new_cedula[:18]
+        r = await client.put(f"{API}/empleados/{gid}", headers=H, json={"cedula": new_cedula})
+        if r.status_code != 200:
+            record("S3 PUT cedula call 200", False, f"status={r.status_code} body={r.text[:200]}")
+        else:
+            await assert_pin_unchanged(db, gid, before, "S3 PUT empleado cedula (LEGACY-CRITICAL)")
+            # also verify cedula was updated to confirm the action took effect
+            doc = await db.usuarios.find_one({"id": gid}, {"_id": 0, "cedula": 1})
+            record(
+                "S3 cedula actually changed in DB",
+                (doc or {}).get("cedula") == new_cedula,
+                f"db.cedula={(doc or {}).get('cedula')!r}",
+            )
+
+        # ===== S4: PUT codigo_empleado =====
+        before = await get_pin_hash(db, gid)
+        new_code = f"PIN-T-{uuid.uuid4().hex[:6].upper()}"
+        r = await client.put(f"{API}/empleados/{gid}", headers=H, json={"codigo_empleado": new_code})
+        if r.status_code != 200:
+            record("S4 PUT codigo_empleado call 200", False, f"status={r.status_code} body={r.text[:200]}")
+        else:
+            await assert_pin_unchanged(db, gid, before, "S4 PUT empleado codigo_empleado")
+
+        # ===== S5: PUT email =====
+        before = await get_pin_hash(db, gid)
+        new_email = f"pintest+{uuid.uuid4().hex[:6]}@ultraseguridad.com"
+        r = await client.put(f"{API}/empleados/{gid}", headers=H, json={"email": new_email})
+        if r.status_code != 200:
+            record("S5 PUT email call 200", False, f"status={r.status_code} body={r.text[:200]}")
+        else:
+            await assert_pin_unchanged(db, gid, before, "S5 PUT empleado email")
+
+        # ===== S6: PUT role toggle agente_seguridad -> supervisor -> agente_seguridad =====
+        before = await get_pin_hash(db, gid)
+        r = await client.put(f"{API}/empleados/{gid}", headers=H, json={"role": "supervisor"})
+        if r.status_code != 200:
+            record("S6 PUT role->supervisor call 200", False, f"status={r.status_code} body={r.text[:200]}")
+        else:
+            await assert_pin_unchanged(db, gid, before, "S6a PUT role -> supervisor")
+            # Toggle back
+            before2 = await get_pin_hash(db, gid)
+            r2 = await client.put(f"{API}/empleados/{gid}", headers=H, json={"role": "agente_seguridad"})
+            if r2.status_code != 200:
+                record("S6 PUT role->agente call 200", False, f"status={r2.status_code} body={r2.text[:200]}")
+            else:
+                await assert_pin_unchanged(db, gid, before2, "S6b PUT role -> agente_seguridad")
+
+        # ===== S7: PUT is_active toggle =====
+        # NB: empleados toggle/dar-de-baja are special; here we test PUT with is_active directly.
+        before = await get_pin_hash(db, gid)
+        r1 = await client.put(f"{API}/empleados/{gid}", headers=H, json={"is_active": False})
+        r2 = await client.put(f"{API}/empleados/{gid}", headers=H, json={"is_active": True})
+        if r1.status_code != 200 or r2.status_code != 200:
+            record(
+                "S7 PUT is_active call 200",
+                False,
+                f"r1={r1.status_code} r2={r2.status_code} bodies={r1.text[:120]} | {r2.text[:120]}",
+            )
+        else:
+            await assert_pin_unchanged(db, gid, before, "S7 PUT is_active false->true")
+
+        # ===== S8: PUT daem fields =====
+        before = await get_pin_hash(db, gid)
+        r = await client.put(
+            f"{API}/empleados/{gid}",
+            headers=H,
+            json={"daem": True, "daem_fecha_emision": "2026-01-15"},
+        )
+        if r.status_code != 200:
+            record("S8 PUT daem call 200", False, f"status={r.status_code} body={r.text[:200]}")
+        else:
+            await assert_pin_unchanged(db, gid, before, "S8 PUT daem true + fecha_emision")
+
+        # ===== S9: PATCH toggle (re-activation only, since toggle refuses active deactivation) =====
+        # toggle endpoint on an active empleado returns 400 (must use dar-de-baja).
+        # Do a dar-de-baja + reactivar cycle which also internally never touches pin_hash.
+        before = await get_pin_hash(db, gid)
+        # dar-de-baja
+        r_b = await client.post(
+            f"{API}/empleados/{gid}/dar-de-baja",
+            headers=H,
+            json={"motivo": "renuncia", "descripcion": "PIN immutability test"},
+        )
+        if r_b.status_code != 200:
+            record("S9 dar-de-baja call 200", False, f"status={r_b.status_code} body={r_b.text[:200]}")
+        else:
+            mid = await get_pin_hash(db, gid)
+            mid_ok = mid == before
+            record("S9a pin_hash unchanged after dar-de-baja", mid_ok,
+                   f"before={before[:18] if before else None}.. after={mid[:18] if mid else None}..")
+            # toggle on inactive (re-activate)
+            r_t = await client.patch(f"{API}/empleados/{gid}/toggle", headers=H)
+            if r_t.status_code != 200:
+                record("S9 PATCH toggle reactivar 200", False, f"status={r_t.status_code} body={r_t.text[:200]}")
+            else:
+                await assert_pin_unchanged(db, gid, before, "S9b PATCH toggle (reactivate)")
+
+        # ===== S10: failed field-login attempts =====
+        before = await get_pin_hash(db, gid)
+        guard_now = await db.usuarios.find_one({"id": gid}, {"_id": 0})
+        codigo_now = guard_now.get("codigo_empleado")
+        wrong_pin = "00000"
+        for i in range(3):
+            r = await client.post(
+                f"{API}/auth/field-login",
+                json={"tenant_code": TENANT, "codigo_empleado": codigo_now, "pin": wrong_pin},
+            )
+            # expect 400 (or 429 if rate limit kicks in)
+            if r.status_code not in (400, 429):
+                record(f"S10 wrong-pin attempt {i+1}", False,
+                       f"unexpected status={r.status_code} body={r.text[:120]}")
+        await assert_pin_unchanged(db, gid, before, "S10 pin_hash unchanged after 3 wrong-PIN attempts")
+
+        # ===== S11: successful field-login (rotate to a known PIN first) =====
+        # Use regenerar-pin to mint a known PIN, then login successfully.
+        rr = await client.post(f"{API}/empleados/{gid}/regenerar-pin", headers=H)
+        if rr.status_code != 200:
+            record("S11 setup regenerar-pin 200", False, f"status={rr.status_code} body={rr.text[:200]}")
+            fresh_pin = None
+        else:
+            fresh_pin = rr.json().get("pin_plaintext")
+            ok_shape = bool(fresh_pin) and len(fresh_pin) == 5 and fresh_pin.isdigit()
+            record("S11 setup regenerar-pin returns 5-digit pin_plaintext", ok_shape, f"pin={fresh_pin}")
+
+        if fresh_pin:
+            # Reset rate-limit by waiting briefly OR using a different (correct) code path; the
+            # pin_rate_check is in-memory and only blocks after 5 fails — we did 3.
+            before = await get_pin_hash(db, gid)
+            r = await client.post(
+                f"{API}/auth/field-login",
+                json={"tenant_code": TENANT, "codigo_empleado": codigo_now, "pin": fresh_pin},
+            )
+            ok_login = r.status_code == 200
+            if not ok_login:
+                record("S11 successful field-login", False, f"status={r.status_code} body={r.text[:300]}")
+            else:
+                record("S11 successful field-login (200)", True, "")
+                await assert_pin_unchanged(db, gid, before, "S11 pin_hash unchanged after successful field-login")
+
+        # ===== S12: reset-password on a guard MUST NOT touch pin_hash =====
+        before = await get_pin_hash(db, gid)
+        r = await client.post(f"{API}/auth/reset-password/{gid}", headers=H)
+        # Per code: guards return 400 "Los guardas usan PIN..."
+        acceptable_statuses = (200, 400)
+        if r.status_code not in acceptable_statuses:
+            record("S12 reset-password on guard returns 200|400", False,
+                   f"status={r.status_code} body={r.text[:200]}")
+        else:
+            record("S12 reset-password on guard returns 200|400", True,
+                   f"status={r.status_code} detail={r.text[:120]}")
+        await assert_pin_unchanged(db, gid, before, "S12 pin_hash unchanged after reset-password")
+
+        # ===== S13: HAPPY PATH — regenerar-pin MUST change pin_hash =====
+        before = await get_pin_hash(db, gid)
+        r = await client.post(f"{API}/empleados/{gid}/regenerar-pin", headers=H)
+        if r.status_code != 200:
+            record("S13 regenerar-pin 200", False, f"status={r.status_code} body={r.text[:200]}")
+        else:
+            body = r.json()
+            new_pin = body.get("pin_plaintext")
+            shape_ok = bool(new_pin) and isinstance(new_pin, str) and len(new_pin) == 5 and new_pin.isdigit()
+            record("S13 regenerar-pin returns fresh 5-digit pin_plaintext", shape_ok, f"pin={new_pin}")
+            after = await get_pin_hash(db, gid)
+            changed = after is not None and after != before
+            if changed:
+                record("S13 pin_hash CHANGED after regenerar-pin (expected)", True, "")
+            else:
+                record("S13 pin_hash CHANGED after regenerar-pin (expected)", False,
+                       "pin_hash did NOT change — happy path broken")
+
+        # ===== S14: idempotency — wait 5s + GET list twice =====
+        # There's no single-item GET /empleados/{id}; the list endpoint
+        # /empleados already strips pin_hash. Call it twice with a 5s gap.
+        before = await get_pin_hash(db, gid)
+        await asyncio.sleep(5.0)
+        r1 = await client.get(f"{API}/empleados", headers=H)
+        r2 = await client.get(f"{API}/empleados", headers=H)
+        if r1.status_code != 200 or r2.status_code != 200:
+            record("S14 GET empleados list x2 200", False,
+                   f"r1={r1.status_code} r2={r2.status_code}")
+        else:
+            def _row_has_pin_hash(items: list, uid: str) -> bool:
+                for it in items:
+                    if it.get("id") == uid:
+                        return "pin_hash" in it
+                return False
+            l1, l2 = r1.json(), r2.json()
+            stripped_ok = (not _row_has_pin_hash(l1, gid)) and (not _row_has_pin_hash(l2, gid))
+            record("S14 list response strips pin_hash for guard row", stripped_ok, "")
+            await assert_pin_unchanged(db, gid, before, "S14 pin_hash unchanged after 5s + 2x GET list")
+
+        # ===== S15: multi-tenant isolation =====
+        # Insert a temporary 2nd tenant + admin_empresa, attempt regenerar-pin on
+        # ultraseguridad's guard. Expect 404 (admin can only see own empresa).
+        tmp_dom = f"piniso{uuid.uuid4().hex[:6]}"
+        tmp_emp_id = str(uuid.uuid4())
+        tmp_user_id = str(uuid.uuid4())
+        tmp_admin_email = f"admin@{tmp_dom}.com"
+        tmp_admin_pwd = "Admin123"
+        # Reuse bcrypt directly (no env load needed)
+        import bcrypt
+
+        def _hash_pwd(pwd: str) -> str:
+            return bcrypt.hashpw(pwd.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+        try:
+            await db.empresas.insert_one(
+                {
+                    "id": tmp_emp_id,
+                    "nombre": "PIN ISO TENANT",
+                    "dominio_empresa": tmp_dom,
+                    "timezone": "America/Managua",
+                    "is_active": True,
+                    "deleted_at": None,
+                    "created_at": datetime.now(timezone.utc),
+                }
+            )
+            await db.usuarios.insert_one(
+                {
+                    "id": tmp_user_id,
+                    "empresa_id": tmp_emp_id,
+                    "email": tmp_admin_email,
+                    "password_hash": _hash_pwd(tmp_admin_pwd),
+                    "role": "admin_empresa",
+                    "nombre": "PIN Iso Admin",
+                    "is_active": True,
+                    "must_change_password": False,
+                    "deleted_at": None,
+                    "created_at": datetime.now(timezone.utc),
+                }
+            )
+            # admin-login as tmp tenant
+            r = await client.post(
+                f"{API}/auth/admin-login",
+                json={"tenant_code": tmp_dom, "email": tmp_admin_email, "password": tmp_admin_pwd},
+            )
+            if r.status_code != 200:
+                record("S15 setup tmp admin login", False, f"status={r.status_code} body={r.text[:200]}")
+            else:
+                tmp_tok = r.json()["access_token"]
+                before = await get_pin_hash(db, gid)
+                rr = await client.post(
+                    f"{API}/empleados/{gid}/regenerar-pin",
+                    headers={"Authorization": f"Bearer {tmp_tok}"},
+                )
+                # Expect 404 (cross-tenant access blocked)
+                ok_404 = rr.status_code == 404
+                record(
+                    "S15 cross-tenant regenerar-pin returns 404",
+                    ok_404,
+                    f"status={rr.status_code} body={rr.text[:200]}",
+                )
+                await assert_pin_unchanged(db, gid, before, "S15 pin_hash unchanged after cross-tenant attempt")
+        finally:
+            # Cleanup tmp tenant + user
+            await db.usuarios.delete_one({"id": tmp_user_id})
+            await db.empresas.delete_one({"id": tmp_emp_id})
+
+        # ===== Restore mutated fields on the guard so the seeded demo stays clean =====
+        try:
+            restore = {
+                "nombre": orig.get("nombre"),
+                "telefono": orig.get("telefono"),
+                "cedula": orig.get("cedula"),
+                "codigo_empleado": orig.get("codigo_empleado"),
+                "email": orig.get("email"),
+                "role": orig.get("role"),
+                "is_active": orig.get("is_active", True),
+                "daem": orig.get("daem"),
+                "daem_foto_base64": orig.get("daem_foto_base64"),
+                "daem_fecha_emision": orig.get("daem_fecha_emision"),
+                "daem_fecha_vencimiento": orig.get("daem_fecha_vencimiento"),
+            }
+            await db.usuarios.update_one({"id": gid}, {"$set": restore})
+            # Also make sure no leftover baja record stays open
+            await db.bajas_empleados.update_many(
+                {"empleado_id": gid, "reactivado_at": None},
+                {"$set": {"reactivado_at": datetime.now(timezone.utc), "reactivado_por_id": "test-cleanup"}},
+            )
+        except Exception as e:
+            print(f"WARN: cleanup error: {e}")
+
+    # ----- Summary -----
+    total = len(RESULTS)
+    passed = sum(1 for _, ok, _ in RESULTS if ok)
+    failed = total - passed
+    print("\n" + "=" * 60)
+    print(f"RESULTS: {passed}/{total} passed   ({failed} failed)")
+    print("=" * 60)
+    if failed:
         print("\nFAILURES:")
-        for f in failures:
-            print(f"  - {f}")
-        sys.exit(1)
-    sys.exit(0)
+        for name, ok, detail in RESULTS:
+            if not ok:
+                print(f"  ❌ {name}\n     {detail}")
+    return 0 if failed == 0 else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(asyncio.run(main()))
