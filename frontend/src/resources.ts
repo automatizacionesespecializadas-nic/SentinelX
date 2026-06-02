@@ -163,7 +163,8 @@ export const RESOURCES: Record<string, ResourceDef> = {
     label: "Puestos",
     fields: [
       { key: "nombre", label: "Nombre del puesto", type: "text", required: true },
-      { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre", required: true },
+      { key: "cliente_id", label: "Cliente", type: "ref", refResource: "clientes", refLabelKey: "nombre", required: true, formOnly: true },
+      { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre", required: true, filterBy: { source: "cliente_id", refKey: "cliente_id" } },
       { key: "descripcion", label: "Descripción", type: "text" },
       { key: "realiza_rondin", label: "Realiza rondín", type: "boolean" },
       { key: "reporta_mortandad", label: "Reporta mortandad", type: "boolean" },

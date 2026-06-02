@@ -214,6 +214,7 @@ class Puesto(BaseModel):
     id: str = Field(default_factory=_uuid)
     empresa_id: str
     objetivo_id: str
+    cliente_id: Optional[str] = None  # snapshot from objetivo, used for cascade filter in UI
     nombre: str
     descripcion: Optional[str] = None
     realiza_rondin: bool = False

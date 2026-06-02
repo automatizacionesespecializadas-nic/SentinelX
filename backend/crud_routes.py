@@ -543,6 +543,15 @@ async def create_puesto(
             raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
     for f in _PUESTO_FLAGS:
         payload[f] = bool(payload.get(f))
+    # Snapshot cliente_id from the chosen objetivo so the dependent dropdown
+    # on edit can pre-select the correct cliente (and stays in sync if the
+    # objetivo's cliente_id ever changes upstream).
+    obj = await request.app.state.db.objetivos.find_one(
+        {"id": payload["objetivo_id"], "empresa_id": user.empresa_id, "deleted_at": None},
+        {"_id": 0, "cliente_id": 1},
+    )
+    if obj:
+        payload["cliente_id"] = obj.get("cliente_id")
     doc = await _create(request.app.state.db, "puestos", Puesto, payload, user)
     return _normalize_puesto_flags(doc)
 
