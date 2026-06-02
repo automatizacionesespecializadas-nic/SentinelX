@@ -66,17 +66,7 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "contacto", label: "Contacto", type: "text" },
       { key: "telefono", label: "Teléfono", type: "text" },
       { key: "correo", label: "Correo", type: "text" },
-      {
-        key: "tipo",
-        label: "Tipo",
-        type: "select",
-        options: [
-          { value: "avicola", label: "Avícola" },
-          { value: "industrial", label: "Industrial" },
-          { value: "residencial", label: "Residencial" },
-        ],
-        required: true,
-      },
+      { key: "tipo", label: "Tipo", type: "ref", refResource: "tipos-objetivo", refLabelKey: "nombre", required: true },
       { key: "habilitado", label: "Habilitado", type: "boolean" },
       { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
       { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
@@ -240,6 +230,17 @@ export const RESOURCES: Record<string, ResourceDef> = {
   "tipos-arma": {
     name: "tipos-arma",
     label: "Tipos de Arma",
+    fields: [
+      { key: "nombre", label: "Nombre", type: "text", required: true },
+      { key: "descripcion", label: "Descripción", type: "text" },
+      { key: "habilitado", label: "Habilitado", type: "boolean" },
+      { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
+    ],
+  },
+  "tipos-objetivo": {
+    name: "tipos-objetivo",
+    label: "Tipos de Objetivo",
+    singular: "Tipo de Objetivo",
     fields: [
       { key: "nombre", label: "Nombre", type: "text", required: true },
       { key: "descripcion", label: "Descripción", type: "text" },

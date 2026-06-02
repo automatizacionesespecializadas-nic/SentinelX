@@ -117,7 +117,7 @@ async def ensure_seed(db) -> None:
         await db.usuarios.insert_one(supervisor)
 
     # 7) FASE 2 — Demo CRUD data for AGSPROTECT
-    from models import Cargo, Vendedor, TipoIncidencia, TipoArma, Cliente, Objetivo
+    from models import Cargo, Vendedor, TipoIncidencia, TipoArma, TipoObjetivo, Cliente, Objetivo
 
     empresa_id = demo["id"]
 
@@ -165,6 +165,17 @@ async def ensure_seed(db) -> None:
         if not exists:
             await db.tipos_arma.insert_one(
                 TipoArma(empresa_id=empresa_id, nombre=nombre).model_dump()
+            )
+
+    # Tipos de Objetivo (catálogo) — replaces the previous hard-coded select.
+    tipos_obj_seed = ["Avícola", "Industrial", "Residencial"]
+    for nombre in tipos_obj_seed:
+        exists = await db.tipos_objetivo.find_one(
+            {"empresa_id": empresa_id, "nombre": nombre, "deleted_at": None}, {"_id": 0}
+        )
+        if not exists:
+            await db.tipos_objetivo.insert_one(
+                TipoObjetivo(empresa_id=empresa_id, nombre=nombre).model_dump()
             )
 
     # Clientes

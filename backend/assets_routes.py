@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from auth import CurrentUser, get_current_user, require_roles
 from crud_routes import _list, _get, _create, _update, _delete, _toggle, _tenant_query, ADMIN_ROLES
-from models import Arma, AsignacionArma, Nylon, AsignacionNylon, TipoArma, TrasladoValor, _now, _uuid
+from models import Arma, AsignacionArma, Nylon, AsignacionNylon, TipoArma, TipoObjetivo, TrasladoValor, _now, _uuid
 
 
 assets_router = APIRouter(prefix="/api/v1")
@@ -76,6 +76,62 @@ async def toggle_tipo_arma(
     user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
 ):
     return await _toggle(request.app.state.db, "tipos_arma", item_id, user)
+
+
+# ============== TIPOS DE OBJETIVO (catalog) ==============
+@assets_router.get("/tipos-objetivo")
+async def list_tipos_objetivo(request: Request, user: CurrentUser = Depends(get_current_user)):
+    return await _list(request.app.state.db, "tipos_objetivo", user)
+
+
+@assets_router.post("/tipos-objetivo")
+async def create_tipo_objetivo(
+    payload: Dict[str, Any],
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    nombre = (payload.get("nombre") or "").strip()
+    if not nombre:
+        raise HTTPException(status_code=400, detail="Campo requerido: nombre")
+    db = request.app.state.db
+    dup = await db.tipos_objetivo.find_one(
+        {"empresa_id": user.empresa_id, "nombre": {"$regex": f"^{nombre}$", "$options": "i"}, "deleted_at": None},
+        {"_id": 0},
+    )
+    if dup:
+        raise HTTPException(status_code=400, detail="Tipo de objetivo ya existe")
+    payload["nombre"] = nombre
+    return await _create(db, "tipos_objetivo", TipoObjetivo, payload, user)
+
+
+@assets_router.put("/tipos-objetivo/{item_id}")
+async def update_tipo_objetivo(
+    item_id: str,
+    payload: Dict[str, Any],
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    if "nombre" in payload and payload["nombre"]:
+        payload["nombre"] = str(payload["nombre"]).strip()
+    return await _update(request.app.state.db, "tipos_objetivo", item_id, payload, user)
+
+
+@assets_router.delete("/tipos-objetivo/{item_id}")
+async def delete_tipo_objetivo(
+    item_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    return await _delete(request.app.state.db, "tipos_objetivo", item_id, user)
+
+
+@assets_router.patch("/tipos-objetivo/{item_id}/toggle")
+async def toggle_tipo_objetivo(
+    item_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    return await _toggle(request.app.state.db, "tipos_objetivo", item_id, user)
 
 
 # ============== ARMAS ==============

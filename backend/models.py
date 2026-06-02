@@ -178,7 +178,19 @@ class Objetivo(BaseModel):
     contacto: Optional[str] = None
     telefono: Optional[str] = None
     correo: Optional[str] = None
-    tipo: str = "industrial"  # avicola | industrial | residencial
+    tipo: str = "industrial"  # FK to tipos_objetivo.id (legacy values kept for back-compat)
+    habilitado: bool = True
+    created_at: datetime = Field(default_factory=_now)
+    deleted_at: Optional[datetime] = None
+
+
+class TipoObjetivo(BaseModel):
+    """Tenant-scoped catalog of objective types (e.g. Avícola, Industrial,
+    Residencial). Replaces the previous hard-coded select in objetivos.tipo."""
+    id: str = Field(default_factory=_uuid)
+    empresa_id: str
+    nombre: str
+    descripcion: Optional[str] = None
     habilitado: bool = True
     created_at: datetime = Field(default_factory=_now)
     deleted_at: Optional[datetime] = None
