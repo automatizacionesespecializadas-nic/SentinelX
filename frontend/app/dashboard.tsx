@@ -441,10 +441,17 @@ function AdminTabsView({ role }: { role: string }) {
     }
   };
 
+  // Active preset filter applied to a CRUD panel right after a deep-link
+  // navigation (e.g. clicking a notification chip "Armas por vencer 30d").
+  // Cleared whenever the user manually switches tab/group.
+  const [presetFilter, setPresetFilter] = useState<string | null>(null);
+
   // Navigate to a specific tab (and parent group). Used by:
   //  - clicking a KPI card on the overview
-  //  - clicking a notification banner chip
-  const navigateToTab = (target: string) => {
+  //  - clicking a notification banner chip (with optional `preset` to
+  //    pre-filter the destination CRUD list, e.g. expired permits only).
+  const navigateToTab = (target: string, preset?: string) => {
+    setPresetFilter(preset || null);
     // Special targets: deep-link inside LivePanel.
     if (target === "live-incidencias") {
       setLiveInitialTab("incidencias");
@@ -502,7 +509,7 @@ function AdminTabsView({ role }: { role: string }) {
             return (
               <TouchableOpacity
                 key={t.key}
-                onPress={() => setTab(t.key)}
+                onPress={() => { setPresetFilter(null); setTab(t.key); }}
                 style={[styles.tabBtn, active && styles.tabBtnActive]}
                 testID={`tab-${t.key}`}
               >
@@ -555,9 +562,9 @@ function AdminTabsView({ role }: { role: string }) {
         ) : tab === "cap-empleado" ? (
           <CapacitacionesPorEmpleado />
         ) : tab === "empleados" ? (
-          <EmpleadosPanel />
+          <EmpleadosPanel presetFilter={presetFilter} />
         ) : RESOURCES[tab] ? (
-          <CrudPanel resource={RESOURCES[tab]} />
+          <CrudPanel resource={RESOURCES[tab]} presetFilter={presetFilter} />
         ) : (
           <View />
         )}

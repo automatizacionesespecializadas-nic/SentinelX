@@ -90,7 +90,7 @@ type CredentialModalState =
     }
   | null;
 
-export default function EmpleadosPanel() {
+export default function EmpleadosPanel({ presetFilter }: { presetFilter?: string | null } = {}) {
   const { empresa } = useAuth();
   const [innerTab, setInnerTab] = useState<"activos" | "bajas">("activos");
   const [modal, setModal] = useState<BajaModalState>(null);
@@ -256,6 +256,7 @@ export default function EmpleadosPanel() {
           onChanged={() => setBajasReloadKey((k) => k + 1)}
           onAfterSave={onAfterSave}
           extraRowActions={renderExtraActions}
+          presetFilter={presetFilter}
         />
       ) : (
         <BajasTab reloadKey={bajasReloadKey} />

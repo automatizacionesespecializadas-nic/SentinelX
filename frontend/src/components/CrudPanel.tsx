@@ -47,6 +47,9 @@ type Props = {
   /** Optional extra action buttons rendered at the start of each row's
    * action cell. Receives the row item; returns null to render nothing. */
   extraRowActions?: (item: any) => React.ReactNode;
+  /** Pre-filter the loaded items by a named preset (e.g. "portaciones_vencidas"
+   * or "daem_30d"). Used for deep-linking from dashboard notifications. */
+  presetFilter?: string | null;
 };
 
 type ConfirmState = {
@@ -54,7 +57,7 @@ type ConfirmState = {
   item: any;
 } | null;
 
-export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAfterSave, extraRowActions }: Props) {
+export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAfterSave, extraRowActions, presetFilter }: Props) {
   const { user, empresa } = useAuth();
   const tz = empresa?.timezone || null;
   const [items, setItems] = useState<any[]>([]);
@@ -167,8 +170,37 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
   // fields and the resolved label of ref fields. Empty term ⇒ all items.
   const filteredItems = useMemo(() => {
     const term = search.trim().toLowerCase();
-    if (!term) return items;
-    return items.filter((item) => {
+    let base = items;
+    // Preset filter (deep-link from dashboard notification chips).
+    // The preset is a named, hard-coded predicate so the same chip always
+    // yields the same subset and no extra API contract is needed.
+    if (presetFilter) {
+      const today = new Date().toISOString().slice(0, 10);
+      const in30 = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+      const presets: Record<string, (it: any) => boolean> = {
+        portaciones_vencidas: (it) =>
+          !!it.fecha_vencimiento_portacion && it.fecha_vencimiento_portacion < today,
+        portaciones_30d: (it) =>
+          !!it.fecha_vencimiento_portacion &&
+          it.fecha_vencimiento_portacion >= today &&
+          it.fecha_vencimiento_portacion <= in30,
+        daem_vencidas: (it) =>
+          !!it.daem &&
+          it.is_active !== false &&
+          !!it.daem_fecha_vencimiento &&
+          it.daem_fecha_vencimiento < today,
+        daem_30d: (it) =>
+          !!it.daem &&
+          it.is_active !== false &&
+          !!it.daem_fecha_vencimiento &&
+          it.daem_fecha_vencimiento >= today &&
+          it.daem_fecha_vencimiento <= in30,
+      };
+      const pred = presets[presetFilter];
+      if (pred) base = base.filter(pred);
+    }
+    if (!term) return base;
+    return base.filter((item) => {
       if (String(item.id || "").toLowerCase().includes(term)) return true;
       for (const f of resource.fields) {
         const v = item[f.key];
@@ -188,7 +220,7 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
       if (String(item.empresa_nombre || "").toLowerCase().includes(term)) return true;
       return false;
     });
-  }, [items, search, refs, resource]);
+  }, [items, search, refs, resource, presetFilter]);
 
   // Column width logic: booleans are narrow/centered, refs/selects get a bit more,
   // text columns flex. Actions column is fixed.

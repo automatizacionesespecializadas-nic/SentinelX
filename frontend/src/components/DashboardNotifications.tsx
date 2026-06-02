@@ -42,6 +42,7 @@ type SlotDef = {
   color: string;
   Icon: any;
   target: string;
+  preset?: string;  // preset filter key applied on the destination CRUD list
   resolve: (n: Notif) => number;
 };
 const SLOTS: SlotDef[] = [
@@ -49,13 +50,13 @@ const SLOTS: SlotDef[] = [
   { key: "cap_v", label: "Capacitaciones vencidas", color: "#991B1B", Icon: BookOpen, target: "capacitaciones", resolve: (n) => n.capacitaciones_vencidas },
   { key: "cap_30", label: "Capac. vencen ≤ 30 días", color: "#A16207", Icon: CalendarClock, target: "capacitaciones", resolve: (n) => n.capacitaciones_30d + n.capacitaciones_7d },
   { key: "asg", label: "Puestos sin asignación hoy", color: "#1D4ED8", Icon: UserX, target: "asignaciones", resolve: (n) => n.puestos_sin_asignacion_hoy },
-  { key: "port_v", label: "Portaciones vencidas", color: "#7F1D1D", Icon: ShieldAlert, target: "armas", resolve: (n) => n.portaciones_vencidas ?? 0 },
-  { key: "port_30", label: "Armas por vencer ≤ 30 días", color: "#92400E", Icon: Crosshair, target: "armas", resolve: (n) => n.portaciones_30d ?? 0 },
-  { key: "daem_v", label: "DAEM vencidas", color: "#9F1239", Icon: FileWarning, target: "empleados", resolve: (n) => n.daem_vencidas ?? 0 },
-  { key: "daem_30", label: "DAEM por vencer ≤ 30 días", color: "#C2410C", Icon: FileClock, target: "empleados", resolve: (n) => n.daem_30d ?? 0 },
+  { key: "port_v", label: "Portaciones vencidas", color: "#7F1D1D", Icon: ShieldAlert, target: "armas", preset: "portaciones_vencidas", resolve: (n) => n.portaciones_vencidas ?? 0 },
+  { key: "port_30", label: "Armas por vencer ≤ 30 días", color: "#92400E", Icon: Crosshair, target: "armas", preset: "portaciones_30d", resolve: (n) => n.portaciones_30d ?? 0 },
+  { key: "daem_v", label: "DAEM vencidas", color: "#9F1239", Icon: FileWarning, target: "empleados", preset: "daem_vencidas", resolve: (n) => n.daem_vencidas ?? 0 },
+  { key: "daem_30", label: "DAEM por vencer ≤ 30 días", color: "#C2410C", Icon: FileClock, target: "empleados", preset: "daem_30d", resolve: (n) => n.daem_30d ?? 0 },
 ];
 
-export default function DashboardNotifications({ onNavigate }: { onNavigate?: (target: string) => void }) {
+export default function DashboardNotifications({ onNavigate }: { onNavigate?: (target: string, preset?: string) => void }) {
   const [data, setData] = useState<Notif | null>(null);
 
   const load = useCallback(async () => {
@@ -73,7 +74,7 @@ export default function DashboardNotifications({ onNavigate }: { onNavigate?: (t
 
   return (
     <View style={styles.gridWrap} testID="dashboard-notifications">
-      {SLOTS.map(({ key, label, color, Icon, target, resolve }) => {
+      {SLOTS.map(({ key, label, color, Icon, target, preset, resolve }) => {
         const n = resolve(data);
         const muted = n === 0;
         return (
@@ -85,7 +86,7 @@ export default function DashboardNotifications({ onNavigate }: { onNavigate?: (t
               { borderLeftColor: muted ? colors.surface.border : color },
               muted && { opacity: 0.45 },
             ]}
-            onPress={() => onNavigate && onNavigate(target)}
+            onPress={() => onNavigate && onNavigate(target, preset)}
             testID={`notif-${key}`}
           >
             <Icon size={18} color={muted ? colors.text.muted : color} />
