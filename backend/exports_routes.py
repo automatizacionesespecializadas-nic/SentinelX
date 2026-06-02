@@ -65,20 +65,45 @@ def _resolve_range(desde: Optional[str], hasta: Optional[str], days: int) -> tup
 
 
 def _fmt_dt(ts: Any, tz) -> tuple[str, str]:
-    """Return (fecha, hora) strings in tenant local time. Accepts datetime or ISO str."""
+    """Return (fecha, hora) strings in tenant local time, formatted as
+    DD/MM/YYYY and HH:MM:SS. Accepts datetime or ISO str.
+    """
     if ts is None:
         return "", ""
     if isinstance(ts, str):
         try:
             ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
         except Exception:
-            return ts, ""
+            return _fmt_iso_date(ts), ""
     if isinstance(ts, datetime):
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
         local = ts.astimezone(tz) if tz else ts
-        return local.date().isoformat(), local.strftime("%H:%M:%S")
+        return local.strftime("%d/%m/%Y"), local.strftime("%H:%M:%S")
     return str(ts), ""
+
+
+def _fmt_iso_date(s: Any) -> str:
+    """Convert an ISO date string 'YYYY-MM-DD' (or full ISO) into DD/MM/YYYY.
+    Leaves the value untouched if parsing fails. Empty/None returns ''.
+    """
+    if not s:
+        return ""
+    text = str(s)
+    # Strip a trailing time portion if present (e.g. 'YYYY-MM-DDTHH:MM:SS').
+    head = text.split("T", 1)[0].split(" ", 1)[0]
+    parts = head.split("-")
+    if len(parts) == 3 and all(p.isdigit() for p in parts):
+        y, m, d = parts
+        if len(y) == 4 and len(m) == 2 and len(d) == 2:
+            return f"{d}/{m}/{y}"
+    return text
+
+
+def _fmt_today(tz) -> str:
+    """Return today's date in tenant timezone formatted as DD/MM/YYYY."""
+    now = now_in_tenant(tz) if tz else datetime.now(timezone.utc)
+    return now.strftime("%d/%m/%Y")
 
 
 def _xlsx_response(wb: Workbook, filename: str) -> StreamingResponse:
@@ -167,7 +192,7 @@ async def export_bitacora_xlsx(
     for r in rows:
         fecha, hora = _fmt_dt(r.get("created_at"), tz)
         if not fecha:
-            fecha = r.get("fecha_operativa") or ""
+            fecha = _fmt_iso_date(r.get("fecha_operativa"))
         ws.append([
             fecha,
             hora,
@@ -207,7 +232,7 @@ async def export_asignaciones_xlsx(
     for r in rows:
         o = oficiales.get(r.get("oficial_id"), {})
         ws.append([
-            r.get("fecha"),
+            _fmt_iso_date(r.get("fecha")),
             o.get("codigo", "—"),
             o.get("nombre", "—"),
             clientes.get(r.get("cliente_id"), "—"),
@@ -227,6 +252,7 @@ async def export_audit_xlsx(
     user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
 ):
     db = request.app.state.db
+    tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     q: Dict[str, Any] = {"ts": {"$gte": cutoff}}
     if user.role != "super_admin":
@@ -236,12 +262,14 @@ async def export_audit_xlsx(
     wb = Workbook()
     ws = wb.active
     ws.title = "Auditoría"
-    headers = ["Timestamp", "Usuario", "Rol", "Acción", "Recurso", "ID Recurso", "IP"]
+    headers = ["Fecha", "Hora", "Usuario", "Rol", "Acción", "Recurso", "ID Recurso", "IP"]
     ws.append(headers)
     for r in rows:
         ts = r.get("ts")
+        fecha, hora = _fmt_dt(ts, tz)
         ws.append([
-            ts.isoformat() if isinstance(ts, datetime) else str(ts or ""),
+            fecha,
+            hora,
             r.get("user_nombre", "—"),
             r.get("role") or "—",
             r.get("action"),
@@ -359,14 +387,14 @@ def _build_pdf(
         dur_txt = f"{dur:g}h" if isinstance(dur, (int, float)) else ""
         cliente_info_paras.append(Paragraph(
             f"<b>Jornada de servicio:</b> "
-            f"{jornada.get('fecha_inicio','')} {jornada.get('hora_inicio','')}  →  "
-            f"{jornada.get('fecha_fin','')} {jornada.get('hora_fin','')}  "
+            f"{_fmt_iso_date(jornada.get('fecha_inicio',''))} {jornada.get('hora_inicio','')}  →  "
+            f"{_fmt_iso_date(jornada.get('fecha_fin',''))} {jornada.get('hora_fin','')}  "
             f"<font color=\"#888888\">(Turno: {jornada.get('turno_nombre','—')}{', ' + dur_txt if dur_txt else ''})</font>",
             fecha_st,
         ))
     else:
         cliente_info_paras.append(Paragraph(
-            f"<b>Período:</b> {start}  →  {end}", fecha_st,
+            f"<b>Período:</b> {_fmt_iso_date(start)}  →  {_fmt_iso_date(end)}", fecha_st,
         ))
     if cli_logo is not None:
         cli_tbl = Table([[cli_logo, cliente_info_paras]], colWidths=[22 * mm, None])
@@ -674,7 +702,7 @@ async def export_bitacora_pdf(
     personal_rows = await _personal_assigned(db, user, cliente_id, objetivo_id, start, end)
     jornada = await _resolve_jornada(db, user, cliente_id, objetivo_id, start, end)
     tz_name = str(tz) if tz else "UTC"
-    gen_ts = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M:%S")
+    gen_ts = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).strftime("%d/%m/%Y %H:%M:%S")
     styles = getSampleStyleSheet()
 
     rows_data: List[List[Any]] = []
@@ -857,7 +885,7 @@ async def export_incidencias_pdf(
     personal_rows = await _personal_assigned(db, user, cliente_id, objetivo_id, start, end)
     jornada = await _resolve_jornada(db, user, cliente_id, objetivo_id, start, end)
     tz_name = str(tz) if tz else "UTC"
-    gen_ts = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M:%S")
+    gen_ts = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).strftime("%d/%m/%Y %H:%M:%S")
     styles = getSampleStyleSheet()
 
     rows_data: List[List[Any]] = []
@@ -938,7 +966,7 @@ async def export_rondines_pdf(
     personal_rows = await _personal_assigned(db, user, cliente_id, objetivo_id, start, end)
     jornada = await _resolve_jornada(db, user, cliente_id, objetivo_id, start, end)
     tz_name = str(tz) if tz else "UTC"
-    gen_ts = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M:%S")
+    gen_ts = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).strftime("%d/%m/%Y %H:%M:%S")
     styles = getSampleStyleSheet()
 
     rows_data: List[List[Any]] = []

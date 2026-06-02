@@ -48,3 +48,19 @@ export function formatTime(iso: string | Date, tz?: string | null): string {
     hour12: false,
   });
 }
+
+/**
+ * Convert an ISO date string (YYYY-MM-DD or a full ISO datetime) to DD/MM/YYYY.
+ * This does NOT do any timezone conversion — it's a pure string reshape, which
+ * is the right behavior for "operational date" fields (fecha_operativa, fecha,
+ * fecha_emision, fecha_vencimiento, etc.) that represent a wall-clock date.
+ */
+export function formatIsoDate(s: string | null | undefined): string {
+  if (!s) return "";
+  const head = String(s).split("T")[0].split(" ")[0];
+  const parts = head.split("-");
+  if (parts.length === 3 && parts[0].length === 4 && /^\d+$/.test(parts.join(""))) {
+    return `${parts[2]}/${parts[1]}/${parts[0]}`;
+  }
+  return String(s);
+}

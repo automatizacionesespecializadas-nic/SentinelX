@@ -242,9 +242,12 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
       return formatDateTime(v, tz);
     }
     if (field.type === "date") {
-      // Already YYYY-MM-DD; render as-is without time conversion to avoid
-      // shifting the operational date.
-      return String(v).slice(0, 10);
+      // Stored as YYYY-MM-DD; render as DD/MM/YYYY without TZ conversion
+      // to avoid shifting the operational date.
+      const s = String(v).slice(0, 10);
+      const parts = s.split("-");
+      if (parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]}`;
+      return s;
     }
     if (field.type === "ref" && field.refResource) {
       const list = refs[field.refResource] || [];

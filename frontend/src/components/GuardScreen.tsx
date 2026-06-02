@@ -52,7 +52,7 @@ import * as Location from "expo-location";
 import Constants from "expo-constants";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
-import { formatDateTime } from "@/src/utils/datetime";
+import { formatDateTime, formatIsoDate } from "@/src/utils/datetime";
 import { useMobileAutoRefresh } from "@/src/utils/useMobileAutoRefresh";
 import { offlineQueue } from "@/src/utils/offlineQueue";
 import RondinSession from "@/src/components/RondinSession";
@@ -423,7 +423,7 @@ function HomeTab({
           <Siren size={32} color={colors.tactical.warning} />
           <Text style={styles.alertTitle}>Sin asignación activa</Text>
           <Text style={styles.alertText}>
-            No tiene una asignación operativa para hoy ({turno?.fecha_operativa || "—"}).{"\n"}
+            No tiene una asignación operativa para hoy ({formatIsoDate(turno?.fecha_operativa) || "—"}).{"\n"}
             Contacte a su supervisor para asignarle un objetivo.
           </Text>
         </View>
@@ -434,7 +434,7 @@ function HomeTab({
     <ScrollView contentContainerStyle={styles.tabContent}>
       <View style={styles.heroCard}>
         <Text style={styles.heroLabel}>FECHA OPERATIVA</Text>
-        <Text style={styles.heroValue}>{turno.fecha_operativa}</Text>
+        <Text style={styles.heroValue}>{formatIsoDate(turno.fecha_operativa)}</Text>
         <View style={styles.divider2} />
         <Text style={styles.heroLabel}>OBJETIVO</Text>
         <Text style={styles.heroValue}>{turno.objetivo?.nombre || "—"}</Text>

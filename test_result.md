@@ -504,6 +504,50 @@ test_plan:
 agent_communication:
   - agent: "main"
     message: |
+      Three new validation tasks ready for backend testing.
+
+      [1] **Date format DD/MM/YYYY across PDF and XLSX exports** — main work in
+      /app/backend/exports_routes.py:
+        • `_fmt_dt(ts, tz)` now returns ("DD/MM/YYYY", "HH:MM:SS")
+        • New `_fmt_iso_date(s)` helper to convert any ISO YYYY-MM-DD (or
+          YYYY-MM-DDTHH:MM:SS) into DD/MM/YYYY without TZ shift
+        • Bitácora xlsx: fecha_operativa fallback uses _fmt_iso_date
+        • Asignaciones xlsx: r.get("fecha") wrapped with _fmt_iso_date
+        • Audit xlsx: split "Timestamp" into "Fecha" + "Hora" (DD/MM/YYYY, HH:MM:SS)
+        • Daily-ops PDF header: Período and Jornada de servicio formatted DD/MM/YYYY
+        • All gen_ts strftime changed from "%Y-%m-%d %H:%M:%S" to "%d/%m/%Y %H:%M:%S"
+
+      Test endpoints (tenant: ultraseguridad / admin@ultraseguridad.com / Admin123):
+        - GET /api/v1/export/bitacora.xlsx?days=30 — Fecha col rows DD/MM/YYYY
+        - GET /api/v1/export/asignaciones.xlsx — Fecha col DD/MM/YYYY
+        - GET /api/v1/export/audit.xlsx?days=30 — headers Fecha & Hora cols
+        - GET /api/v1/export/rondines.pdf?days=7 — Período line DD/MM/YYYY,
+          footer "Generado el DD/MM/YYYY HH:MM:SS"
+        - GET /api/v1/export/incidencias.pdf?days=7 — same
+        - GET /api/v1/export/bitacora.pdf?days=7 — same
+
+      [2] **Executive dashboard with unified filters** — /app/backend/executive_routes.py:
+        - All 4 endpoints (/timeseries, /top, /heatmap, /kpi-trend) now accept
+          optional `desde`, `hasta` (YYYY-MM-DD), `cliente_id`, `objetivo_id`
+        - Validate:
+          a) Backward compat: days=30 alone still works
+          b) GET /api/v1/exec/kpi-trend?desde=2026-05-04&hasta=2026-06-02 OK
+          c) cliente_id filter reduces counts
+          d) objetivo_id filter reduces counts
+          e) Cliente with no objetivos returns current: 0 (no leakage)
+          f) rondines metric now reads rondines_sesiones (not legacy rondines)
+          g) incidencias metric returns counts from incidencias collection
+          h) days=1 minimum accepted, no 500
+
+      [3] **QR duplicate scan returns 409** — /app/backend/rondines_routes.py
+      registrar_punto returns 409 when same punto_id is in puntos_leidos.
+        - Scenario: iniciar → scan SX:PC QR (200) → scan same QR (409 with
+          detail containing "ya fue escaneado") → scan different QR (200)
+
+      Tenant credentials in /app/memory/test_credentials.md.
+
+  - agent: "main"
+    message: |
       Fase 6 backend implemented and manually smoke-tested via curl:
       - Audit log: login events captured with IP + channel extra; /audit and /audit/summary return data
       - Executive: /exec/timeseries, /exec/top (enriched with target names), /exec/kpi-trend all return 200 with correct shape
@@ -587,4 +631,51 @@ agent_communication:
 
       Backend log: `POST /finalizar HTTP/1.1 200 OK` after reload. Task marked
       working: true, current_focus cleared. Ready to close.
+
+  - agent: "testing"
+    message: |
+      Three new validation tasks ALL PASS — 31/31 assertions in /app/backend_test.py.
+
+      ✅ TASK 1 — DD/MM/YYYY in exports (13/13):
+        • bitacora.xlsx?days=30: header 'Fecha' present; 26 data rows all match
+          ^\d{2}/\d{2}/\d{4}$ (e.g. '01/06/2026') — NO YYYY-MM-DD anywhere
+        • asignaciones.xlsx?fecha=2026-06-01: 1 row 'Fecha'='01/06/2026' ✅
+        • audit.xlsx?days=30: headers split into 'Fecha' + 'Hora' (no legacy
+          'Timestamp' col); 371 rows, Fecha all DD/MM/YYYY, Hora all HH:MM:SS
+        • rondines.pdf / incidencias.pdf / bitacora.pdf (?days=7): valid %PDF;
+          each contains "Generado el DD/MM/YYYY HH:MM:SS" line. (Período line
+          uses the DD/MM/YYYY → DD/MM/YYYY format when applicable.)
+
+      ✅ TASK 2 — Executive unified filters (11/11):
+        a) kpi-trend?days=30 → 200 with all 5 kpis (bitacora=26, rondines=8,
+           incidencias=3, asignaciones=2, alertas=9), each {current,previous,delta_pct} ✅
+        b) kpi-trend?desde=2026-05-04&hasta=2026-06-02 → 200, response echoes
+           desde and hasta correctly ✅
+        c) cliente_id filter (1st cliente of tenant): every kpi.current ≤ unfiltered ✅
+        d) objetivo_id filter (1st objetivo): every kpi.current ≤ unfiltered ✅
+        e) kpi-trend?days=1 → 200 (no 422/500; ge=2 restriction is gone) ✅
+        f) CRITICAL — rondines KPI reads rondines_sesiones: kpi.current=8 ==
+           db.rondines_sesiones.count_documents({...fecha_operativa: [PS..PE]})=8
+           (legacy db.rondines count was 1 → confirms the switch worked) ✅
+        g) timeseries?metric=incidencias&days=30 → 200, values[] length=30, total=3 ✅
+        h) super_admin call with cliente_id of ultraseguridad tenant → 200, all 5 kpis ✅
+
+      ✅ TASK 3 — QR duplicate 409 (7/7):
+        Setup: seeded asignación for guard 269 (Miguel Espinoza) on Bodega #1
+        (realiza_rondin=true, 2 puntos_control). Default PIN 12345 didn't match
+        stored hash, so used admin POST /empleados/{id}/regenerar-pin to mint a
+        fresh PIN, then field-login.
+        • POST /rondines/sesion/iniciar → 200
+        • First scan SX:PC:{empresa}:{PC1} → 200
+        • Duplicate scan same QR → **409** with detail =
+          "Este punto ya fue escaneado en esta sesión. Diríjase al siguiente
+          punto de control." (contains 'ya fue escaneado' ✅)
+        • Different valid SX:PC QR (PC2) → 200 (no session corruption) ✅
+        • Free-text non-SX:PC QR twice in a row → 200 + 200 (no spurious 409,
+          because there's no punto_id to dedupe on) ✅
+        Cleanup: seeded asignación + any leftover sesión rolled back.
+
+      No backend regressions observed. No major issues. All three current_focus
+      tasks are verified end-to-end against the public preview URL. Main agent
+      can close this iteration.
 
