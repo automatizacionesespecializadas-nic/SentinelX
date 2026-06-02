@@ -539,7 +539,10 @@ function CrudForm({
   onCancel: () => void;
   onSubmit: (data: Record<string, any>) => void;
 }) {
-  const formFields = resource.fields.filter((f) => !f.listOnly);
+  const isEditing = !!initial?.id;
+  const formFields = resource.fields.filter(
+    (f) => !f.listOnly && !(f.createOnly && isEditing),
+  );
   const [data, setData] = useState<Record<string, any>>(() => ({ ...initial }));
   const [submitting, setSubmitting] = useState(false);
 
@@ -737,6 +740,15 @@ function FormField({
           placeholder={field.placeholder || ""}
           placeholderTextColor={colors.text.muted}
           maxLength={field.maxLength}
+          // Password fields: mask input and disable suggestions/autofill from
+          // bleeding the value (especially the previous admin's password) into
+          // a new-tenant form. `new-password` autocomplete hint also tells
+          // browsers not to autofill an existing password.
+          secureTextEntry={field.type === "password"}
+          autoComplete={field.type === "password" ? "new-password" : undefined}
+          textContentType={field.type === "password" ? "newPassword" : undefined}
+          autoCapitalize={field.type === "password" ? "none" : undefined}
+          autoCorrect={field.type === "password" ? false : undefined}
           testID={`form-${field.key}`}
         />
       )}

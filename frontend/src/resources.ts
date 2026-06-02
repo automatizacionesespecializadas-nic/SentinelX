@@ -3,7 +3,7 @@
  * Each resource maps a key to the backend `/api/v1/{resource}` endpoint and
  * a list of fields rendered by <CrudPanel>.
  */
-export type FieldType = "text" | "number" | "boolean" | "select" | "ref" | "image" | "datetime" | "date" | "timezone";
+export type FieldType = "text" | "password" | "number" | "boolean" | "select" | "ref" | "image" | "datetime" | "date" | "timezone";
 
 export type FieldDef = {
   key: string;
@@ -17,6 +17,10 @@ export type FieldDef = {
   hidden?: boolean;       // hide from form (still shown in list)
   formOnly?: boolean;     // show in form but not in list
   listOnly?: boolean;     // show in list but not in form
+  /** Show this field only in the CREATE form, hide it when EDITING an
+   * existing record. Used for one-shot provisioning fields like the
+   * initial admin password when creating a new tenant. */
+  createOnly?: boolean;
   maxLength?: number;     // for text inputs: hard cap on character count
   help?: string;          // small caption rendered below the field
   /** Conditionally render this field in the FORM (not the list) based on
@@ -315,6 +319,17 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "hora_inicio_turno", label: "Hora inicio turno", type: "text", placeholder: "06:00", formOnly: true },
       { key: "hora_fin_turno", label: "Hora fin turno", type: "text", placeholder: "06:00", formOnly: true },
       { key: "timezone", label: "Zona horaria", type: "timezone", placeholder: "America/Panama" },
+      // ---- Initial admin (only shown on CREATE; provisions the admin_empresa user) ----
+      { key: "admin_nombre", label: "Nombre del administrador", type: "text",
+        placeholder: "Nombre completo del gerente / administrador",
+        formOnly: true, createOnly: true },
+      { key: "admin_email", label: "Email del administrador", type: "text",
+        placeholder: "admin@miempresa.com",
+        formOnly: true, createOnly: true },
+      { key: "admin_password", label: "Contraseña inicial", type: "password",
+        placeholder: "Mín 8 caracteres, 1 mayúscula, 1 número",
+        formOnly: true, createOnly: true,
+        help: "Se exigirá cambiarla al primer inicio de sesión." },
       { key: "usuarios_count", label: "Usuarios", type: "text", listOnly: true },
       {
         key: "estado",

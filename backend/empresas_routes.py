@@ -60,15 +60,48 @@ async def create_empresa(
     request: Request,
     user: CurrentUser = Depends(require_roles("super_admin")),
 ) -> dict:
+    """Create a new tenant (empresa).
+
+    If the caller supplies `admin_nombre`, `admin_email`, and `admin_password`,
+    we ALSO provision the first `admin_empresa` user inside the new tenant in
+    the same transaction-like flow. The created admin gets
+    `must_change_password=True` so the platform forces a password change on
+    their first login (security best practice — initial passwords are typed
+    by the super_admin and could be exposed in chat/email).
+    """
     db = request.app.state.db
     if not payload.get("nombre") or not payload.get("dominio_empresa"):
         raise HTTPException(status_code=400, detail="`nombre` y `dominio_empresa` son obligatorios")
+
+    # Carve out admin fields BEFORE building the Empresa model so they don't
+    # leak into the empresa document.
+    admin_nombre = (payload.pop("admin_nombre", "") or "").strip()
+    admin_email_raw = (payload.pop("admin_email", "") or "").strip().lower()
+    admin_password = payload.pop("admin_password", "") or ""
+
     # Normalize domain
     payload["dominio_empresa"] = str(payload["dominio_empresa"]).strip().lower()
     # Uniqueness
     existing = await db.empresas.find_one({"dominio_empresa": payload["dominio_empresa"], "deleted_at": None})
     if existing:
         raise HTTPException(status_code=409, detail="El dominio ya existe")
+
+    # If admin info is partially provided, require all three together.
+    create_admin = any([admin_nombre, admin_email_raw, admin_password])
+    if create_admin:
+        if not (admin_nombre and admin_email_raw and admin_password):
+            raise HTTPException(
+                status_code=400,
+                detail="Para crear el administrador, ingrese nombre, email y contraseña",
+            )
+        # Reuse the password policy used by /auth/change-password.
+        from password_routes import validate_password_policy  # late import to avoid cycle
+        validate_password_policy(admin_password)
+        # Ensure email is not already used (globally — emails are auth identifiers).
+        dup_mail = await db.usuarios.find_one({"email": admin_email_raw, "deleted_at": None}, {"_id": 0, "id": 1})
+        if dup_mail:
+            raise HTTPException(status_code=409, detail="El email del administrador ya está en uso")
+
     try:
         obj = Empresa(**payload).model_dump()
     except Exception as e:
@@ -76,6 +109,29 @@ async def create_empresa(
     await db.empresas.insert_one(obj)
     await audit(db, user, action="create", resource="empresas", resource_id=obj["id"],
                 after={"nombre": obj.get("nombre"), "dominio_empresa": obj.get("dominio_empresa")})
+
+    # Provision the initial admin user if requested.
+    if create_admin:
+        from auth import hash_secret  # late import
+        from models import Usuario  # late import
+        admin_user = Usuario(
+            empresa_id=obj["id"],
+            nombre=admin_nombre,
+            role="admin_empresa",
+            email=admin_email_raw,
+            password_hash=hash_secret(admin_password),
+            must_change_password=True,
+        ).model_dump()
+        await db.usuarios.insert_one(admin_user)
+        await audit(db, user, action="create", resource="usuarios", resource_id=admin_user["id"],
+                    after={"nombre": admin_nombre, "email": admin_email_raw, "role": "admin_empresa",
+                           "empresa_id": obj["id"], "must_change_password": True})
+        # Echo admin metadata so the UI can confirm provisioning; never echo password back.
+        obj["admin_created"] = {
+            "id": admin_user["id"], "nombre": admin_nombre, "email": admin_email_raw,
+            "must_change_password": True,
+        }
+
     return _strip(obj)
 
 
@@ -90,6 +146,11 @@ async def update_empresa(
     payload.pop("id", None)
     payload.pop("created_at", None)
     payload.pop("deleted_at", None)
+    # Admin provisioning fields are only valid on CREATE — ignore on update.
+    payload.pop("admin_nombre", None)
+    payload.pop("admin_email", None)
+    payload.pop("admin_password", None)
+    payload.pop("admin_created", None)
     if "dominio_empresa" in payload:
         payload["dominio_empresa"] = str(payload["dominio_empresa"]).strip().lower()
         # Check uniqueness across other empresas
