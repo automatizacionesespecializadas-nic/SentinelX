@@ -38,6 +38,10 @@ export type ResourceDef = {
   fields: FieldDef[];
   // displayed in list table (overrides fields if set)
   listColumns?: string[];
+  /** Hide the "+ Nuevo" button on the list view. Used for resources where
+   * records are created only by the field app (e.g. bitácora, incidencias)
+   * and the admin only needs to edit or delete existing entries. */
+  noCreate?: boolean;
 };
 
 export const RESOURCES: Record<string, ResourceDef> = {
@@ -323,6 +327,44 @@ export const RESOURCES: Record<string, ResourceDef> = {
       },
       { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
       { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
+    ],
+  },
+
+  // ---------- Bitácora (admin edit/delete; created by guards via mobile) ----------
+  bitacora: {
+    name: "bitacora",
+    label: "Bitácora",
+    singular: "Bitácora",
+    noCreate: true,
+    fields: [
+      { key: "fecha_operativa", label: "Fecha", type: "date", listOnly: true },
+      { key: "created_at", label: "Hora", type: "datetime", listOnly: true },
+      { key: "oficial_id", label: "Oficial", type: "ref", refResource: "empleados", refLabelKey: "nombre", listOnly: true },
+      { key: "cliente_id", label: "Cliente", type: "ref", refResource: "clientes", refLabelKey: "nombre", listOnly: true },
+      { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre", listOnly: true },
+      { key: "descripcion", label: "Descripción", type: "text", required: true, maxLength: 2000 },
+      { key: "evidencia_base64", label: "Evidencia", type: "image" },
+      { key: "origen", label: "Origen", type: "text", listOnly: true },
+    ],
+  },
+
+  // ---------- Incidencias (admin edit/delete; created by guards via mobile) ----------
+  incidencias: {
+    name: "incidencias",
+    label: "Incidencias",
+    singular: "Incidencia",
+    noCreate: true,
+    fields: [
+      { key: "fecha_operativa", label: "Fecha", type: "date", listOnly: true },
+      { key: "created_at", label: "Hora", type: "datetime", listOnly: true },
+      { key: "oficial_nombre", label: "Oficial", type: "text", listOnly: true },
+      { key: "cliente_nombre", label: "Cliente", type: "text", listOnly: true },
+      { key: "objetivo_nombre", label: "Objetivo", type: "text", listOnly: true },
+      { key: "tipo_incidencia_id", label: "Tipo", type: "ref", refResource: "tipos-incidencia", refLabelKey: "nombre" },
+      { key: "descripcion", label: "Descripción", type: "text", required: true, maxLength: 2000 },
+      { key: "evidencia_base64", label: "Evidencia", type: "image" },
+      { key: "contacto_nombre", label: "Contacto", type: "text" },
+      { key: "contacto_telefono", label: "Tel. contacto", type: "text" },
     ],
   },
 };

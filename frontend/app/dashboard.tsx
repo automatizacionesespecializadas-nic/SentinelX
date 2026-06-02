@@ -368,6 +368,8 @@ const ADMIN_TABS: TabDef[] = [
   { key: "overview", label: "Resumen", icon: LayoutGrid, group: "dashboard" },
   // Operaciones (live, day-to-day)
   { key: "live", label: "En Vivo", icon: Activity, group: "operaciones" },
+  { key: "bitacora", label: "Bitácora", icon: ListTodo, group: "operaciones", roles: ["super_admin", "admin_empresa", "supervisor"] },
+  { key: "incidencias", label: "Incidencias", icon: Siren, group: "operaciones", roles: ["super_admin", "admin_empresa", "supervisor"] },
   { key: "asignaciones", label: "Asignaciones", icon: ListTodo, group: "operaciones", roles: ["super_admin", "admin_empresa", "supervisor"] },
   { key: "gps-map", label: "Mapa GPS", icon: MapPin, group: "operaciones" },
   { key: "panico", label: "Pánico", icon: Siren, group: "operaciones" },

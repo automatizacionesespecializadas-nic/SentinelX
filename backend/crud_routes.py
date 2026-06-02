@@ -231,6 +231,109 @@ async def list_empleados(
     return items
 
 
+# ---------------- Admin PUT/DELETE for Bitácora & Incidencias ----------------
+# The POST/GET endpoints live in guard_routes.py because they have specific
+# field-side logic (require_assignment, snapshot enrichment). Here we expose
+# ONLY the admin-side edit & soft-delete capabilities so the operations
+# manager can correct typos in descripcion or remove a mistaken entry.
+
+# Whitelisted editable fields per resource — every other field is preserved.
+_BITACORA_EDITABLE = {"descripcion", "evidencia_base64"}
+_INCIDENCIA_EDITABLE = {
+    "descripcion", "evidencia_base64", "tipo_incidencia_id",
+    "lat", "lng", "contacto_nombre", "contacto_telefono",
+}
+
+
+async def _admin_update(
+    db, col: str, item_id: str, payload: Dict[str, Any],
+    user: CurrentUser, allowed: set[str],
+) -> dict:
+    """Tenant-scoped update that ignores any field outside `allowed`.
+    Re-derives `oficial_nombre` snapshot if descripcion changes are large
+    enough? No — snapshots stay as-is because they represent the original
+    author. Audit log records before/after."""
+    sanitized = {k: v for k, v in payload.items() if k in allowed}
+    if not sanitized:
+        raise HTTPException(status_code=400, detail="Nada por actualizar")
+    return await _update(db, col, item_id, sanitized, user)
+
+
+async def _self_or_admin_update(
+    db, col: str, item_id: str, payload: Dict[str, Any],
+    user: CurrentUser, admin_allowed: set[str],
+) -> dict:
+    """PUT bitácora/incidencia.
+
+    Permission model:
+      - admin_empresa / super_admin / supervisor → may edit any field in
+        `admin_allowed` for any record in their tenant.
+      - agente_seguridad (guard) → may edit ONLY `descripcion` and ONLY on
+        records they authored (`oficial_id == user.user_id`). This lets a
+        guard fix a typo in their own bitácora/incidencia entry from the
+        mobile app without giving them broader admin power.
+    """
+    # Fetch the record to check ownership (tenant-scoped).
+    record = await db[col].find_one(_tenant_query(user, {"id": item_id}), {"_id": 0})
+    if not record:
+        raise HTTPException(status_code=404, detail="No encontrado")
+
+    if user.role == "agente_seguridad":
+        if record.get("oficial_id") != user.user_id:
+            # Guards can only modify their OWN entries.
+            raise HTTPException(status_code=403, detail="Solo puede editar sus propios registros")
+        guard_allowed = {"descripcion"}
+        sanitized = {k: v for k, v in payload.items() if k in guard_allowed}
+    else:
+        sanitized = {k: v for k, v in payload.items() if k in admin_allowed}
+
+    if not sanitized:
+        raise HTTPException(status_code=400, detail="Nada por actualizar")
+    return await _update(db, col, item_id, sanitized, user)
+
+
+@crud_router.put("/bitacora/{item_id}")
+async def admin_update_bitacora(
+    item_id: str,
+    payload: Dict[str, Any],
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    return await _self_or_admin_update(
+        request.app.state.db, "bitacora", item_id, payload, user, _BITACORA_EDITABLE,
+    )
+
+
+@crud_router.delete("/bitacora/{item_id}")
+async def admin_delete_bitacora(
+    item_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    return await _delete(request.app.state.db, "bitacora", item_id, user)
+
+
+@crud_router.put("/incidencias/{item_id}")
+async def admin_update_incidencia(
+    item_id: str,
+    payload: Dict[str, Any],
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    return await _self_or_admin_update(
+        request.app.state.db, "incidencias", item_id, payload, user, _INCIDENCIA_EDITABLE,
+    )
+
+
+@crud_router.delete("/incidencias/{item_id}")
+async def admin_delete_incidencia(
+    item_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    return await _delete(request.app.state.db, "incidencias", item_id, user)
+
+
 @crud_router.post("/empleados")
 async def create_empleado(
     payload: Dict[str, Any],

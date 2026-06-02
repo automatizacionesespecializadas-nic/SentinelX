@@ -286,12 +286,13 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
             : `${items.length} registros`}
         </Text>
         <TouchableOpacity
-          style={styles.addBtn}
+          style={[styles.addBtn, resource.noCreate && { display: "none" }]}
           onPress={() => {
             setEditing({});
             setShowForm(true);
           }}
           testID={`crud-${resource.name}-add`}
+          disabled={resource.noCreate}
         >
           <Plus size={18} color={colors.bg.obsidian} />
           <Text style={styles.addText}>Nuevo</Text>

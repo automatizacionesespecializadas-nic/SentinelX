@@ -41,6 +41,7 @@ import {
   Phone,
   Clock,
   LogOut,
+  Pencil,
 } from "lucide-react-native";
 import { useRouter } from "expo-router";
 import * as ImagePicker from "expo-image-picker";
@@ -536,6 +537,127 @@ function HomeTab({
   );
 }
 
+
+// ============== Edit Text Modal (reusable for Bitácora & Incidencias) ==============
+// Lets the guard fix a typo in the descripción of a record they authored.
+// Calls PUT /api/v1/{resource}/{id} with just `{descripcion}`. The backend
+// enforces ownership + whitelist, so this client can't bypass anything.
+function EditTextModal({
+  visible,
+  resource,
+  item,
+  onClose,
+}: {
+  visible: boolean;
+  resource: "bitacora" | "incidencias";
+  item: { id: string; descripcion: string } | null;
+  onClose: (changed: boolean) => void;
+}) {
+  const [text, setText] = useState(item?.descripcion || "");
+  const [saving, setSaving] = useState(false);
+
+  // Keep local text in sync when a different row is opened.
+  useEffect(() => {
+    setText(item?.descripcion || "");
+  }, [item?.id, item?.descripcion]);
+
+  const submit = async () => {
+    const cleaned = text.trim();
+    if (!item) return;
+    if (!cleaned) {
+      Alert.alert("Texto requerido", "La descripción no puede estar vacía.");
+      return;
+    }
+    if (cleaned === (item.descripcion || "").trim()) {
+      onClose(false);
+      return;
+    }
+    setSaving(true);
+    const res = await api.update(resource, item.id, { descripcion: cleaned });
+    setSaving(false);
+    if (res.ok) {
+      onClose(true);
+    } else {
+      Alert.alert("No se pudo guardar", (res as any).error || "Error de red");
+    }
+  };
+
+  return (
+    <Modal visible={visible} animationType="slide" transparent onRequestClose={() => onClose(false)}>
+      <View style={editModalStyles.backdrop}>
+        <View style={editModalStyles.sheet}>
+          <View style={editModalStyles.header}>
+            <Text style={editModalStyles.title}>Editar descripción</Text>
+            <TouchableOpacity onPress={() => onClose(false)} disabled={saving}>
+              <X size={22} color={colors.text.secondary} />
+            </TouchableOpacity>
+          </View>
+          <TextInput
+            style={editModalStyles.input}
+            value={text}
+            onChangeText={setText}
+            multiline
+            placeholder="Descripción"
+            placeholderTextColor={colors.text.muted}
+            autoFocus
+            editable={!saving}
+            maxLength={2000}
+          />
+          <View style={editModalStyles.actions}>
+            <TouchableOpacity
+              style={[editModalStyles.btn, editModalStyles.btnCancel]}
+              onPress={() => onClose(false)}
+              disabled={saving}
+            >
+              <Text style={editModalStyles.btnCancelText}>Cancelar</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[editModalStyles.btn, editModalStyles.btnSave]}
+              onPress={submit}
+              disabled={saving}
+            >
+              {saving ? (
+                <ActivityIndicator color={colors.bg.obsidian} />
+              ) : (
+                <Text style={editModalStyles.btnSaveText}>Guardar</Text>
+              )}
+            </TouchableOpacity>
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+const editModalStyles = StyleSheet.create({
+  backdrop: { flex: 1, backgroundColor: "rgba(0,0,0,0.6)", justifyContent: "flex-end" },
+  sheet: {
+    backgroundColor: colors.surface.card,
+    borderTopLeftRadius: radius.lg,
+    borderTopRightRadius: radius.lg,
+    padding: spacing.lg,
+    gap: spacing.md,
+  },
+  header: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  title: { color: colors.text.primary, fontWeight: "700", fontSize: 16 },
+  input: {
+    minHeight: 140,
+    backgroundColor: colors.bg.charcoal,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    color: colors.text.primary,
+    textAlignVertical: "top",
+  },
+  actions: { flexDirection: "row", gap: spacing.sm, justifyContent: "flex-end" },
+  btn: { paddingHorizontal: spacing.lg, paddingVertical: spacing.sm, borderRadius: radius.md, minWidth: 100, alignItems: "center" },
+  btnCancel: { borderWidth: 1, borderColor: colors.surface.border, backgroundColor: "transparent" },
+  btnCancelText: { color: colors.text.secondary, fontWeight: "600" },
+  btnSave: { backgroundColor: colors.tactical.telemetry },
+  btnSaveText: { color: colors.bg.obsidian, fontWeight: "700" },
+});
+
 // ============== Bitácora Tab ==============
 function BitacoraTab({ turno }: { turno: Turno | null }) {
   const { empresa } = useAuth();
@@ -543,6 +665,7 @@ function BitacoraTab({ turno }: { turno: Turno | null }) {
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
+  const [editing, setEditing] = useState<any | null>(null);
 
   const fecha = turno?.fecha_operativa;
   const load = useCallback(async () => {
@@ -563,23 +686,45 @@ function BitacoraTab({ turno }: { turno: Turno | null }) {
         <Empty text="Sin registros. Cree el primero con +" />
       ) : (
         <ScrollView contentContainerStyle={styles.tabContent}>
-          {items.map((it) => (
-            <View key={it.id} style={styles.entryCard}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.xs, marginBottom: 4 }}>
-                {it.origen === "voz" ? <Mic size={14} color={colors.tactical.telemetry} /> : <ClipboardList size={14} color={colors.text.muted} />}
-                <Text style={styles.entryMeta}>{formatDateTime(it.created_at, tz)}</Text>
+          {items.map((it) => {
+            // Auto-attendance entries ("Inicia turno…", "Finaliza turno…")
+            // are system-generated and not user-editable. Only show the edit
+            // button on entries the guard typed or dictated themselves.
+            const canEdit = it.origen !== "sistema";
+            return (
+              <View key={it.id} style={styles.entryCard}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.xs, marginBottom: 4 }}>
+                  {it.origen === "voz" ? <Mic size={14} color={colors.tactical.telemetry} /> : <ClipboardList size={14} color={colors.text.muted} />}
+                  <Text style={styles.entryMeta}>{formatDateTime(it.created_at, tz)}</Text>
+                  <View style={{ flex: 1 }} />
+                  {canEdit ? (
+                    <TouchableOpacity
+                      onPress={() => setEditing(it)}
+                      hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                      testID={`bitacora-edit-${it.id}`}
+                    >
+                      <Pencil size={16} color={colors.tactical.telemetry} />
+                    </TouchableOpacity>
+                  ) : null}
+                </View>
+                <Text style={styles.entryText}>{it.descripcion}</Text>
+                {it.evidencia_base64 ? (
+                  <Image source={{ uri: `data:image/jpeg;base64,${it.evidencia_base64}` }} style={styles.entryPhoto} />
+                ) : null}
               </View>
-              <Text style={styles.entryText}>{it.descripcion}</Text>
-              {it.evidencia_base64 ? (
-                <Image source={{ uri: `data:image/jpeg;base64,${it.evidencia_base64}` }} style={styles.entryPhoto} />
-              ) : null}
-            </View>
-          ))}
+            );
+          })}
         </ScrollView>
       )}
       <Modal visible={showForm} animationType="slide" transparent onRequestClose={() => setShowForm(false)}>
         <BitacoraForm onClose={() => { setShowForm(false); load(); }} />
       </Modal>
+      <EditTextModal
+        visible={!!editing}
+        resource="bitacora"
+        item={editing}
+        onClose={(changed) => { setEditing(null); if (changed) load(); }}
+      />
     </View>
   );
 }
@@ -743,6 +888,7 @@ function IncidenciasTab({ turno }: { turno: Turno | null }) {
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
+  const [editing, setEditing] = useState<any | null>(null);
 
   const fecha = turno?.fecha_operativa;
   const load = useCallback(async () => {
@@ -774,6 +920,14 @@ function IncidenciasTab({ turno }: { turno: Turno | null }) {
                 <AlertTriangle size={14} color={colors.tactical.warning} />
                 <Text style={styles.entryMeta}>{formatDateTime(it.created_at, tz)}</Text>
                 {it.origen === "voz" ? <Mic size={12} color={colors.tactical.telemetry} /> : null}
+                <View style={{ flex: 1 }} />
+                <TouchableOpacity
+                  onPress={() => setEditing(it)}
+                  hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                  testID={`incidencia-edit-${it.id}`}
+                >
+                  <Pencil size={16} color={colors.tactical.telemetry} />
+                </TouchableOpacity>
               </View>
               {(it.objetivo_nombre || it.cliente_nombre) ? (
                 <Text style={[styles.entryMeta, { color: colors.text.secondary }]} numberOfLines={1}>
@@ -793,6 +947,12 @@ function IncidenciasTab({ turno }: { turno: Turno | null }) {
       <Modal visible={showForm} animationType="slide" transparent onRequestClose={() => setShowForm(false)}>
         <IncidenciaForm turno={turno} onClose={() => { setShowForm(false); load(); }} />
       </Modal>
+      <EditTextModal
+        visible={!!editing}
+        resource="incidencias"
+        item={editing}
+        onClose={(changed) => { setEditing(null); if (changed) load(); }}
+      />
     </View>
   );
 }
