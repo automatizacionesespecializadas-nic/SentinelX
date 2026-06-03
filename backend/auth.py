@@ -88,6 +88,13 @@ async def get_current_user(
     request: Request,
     token: Optional[str] = Depends(oauth2_scheme),
 ) -> CurrentUser:
+    # Fallback: browser-initiated downloads (e.g. opening a PDF/XLSX URL in
+    # a new tab via Linking.openURL) cannot set the `Authorization` header,
+    # so we also accept the JWT as a `?token=` (or `?access_token=`) query
+    # parameter. This is safe because the token is short-lived JWT and the
+    # URL is generated client-side from the already-authenticated session.
+    if not token:
+        token = request.query_params.get("token") or request.query_params.get("access_token")
     if not token:
         raise HTTPException(status_code=401, detail="No autenticado")
     payload = decode_token(token)
