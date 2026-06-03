@@ -3,6 +3,27 @@
  * The backend stores `created_at` in UTC ISO; this util formats it
  * using the tenant's configured timezone (defaults to America/Panama).
  */
+/**
+ * Normalize a backend ISO datetime string for safe parsing.
+ *
+ * The backend stores datetimes as naive UTC (no "Z" suffix). Per the
+ * ECMAScript spec, `new Date("2026-06-03T16:56")` is interpreted as
+ * BROWSER-LOCAL time, which produces different absolute instants in
+ * different timezones. Appending "Z" forces UTC interpretation.
+ *
+ * Pure dates (YYYY-MM-DD) are returned as-is.
+ */
+export function normalizeIsoToUtc(s: string): string {
+  if (typeof s !== "string") return s;
+  // Pure date (no time component) → don't touch.
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  // Already has explicit TZ marker (Z or ±HH:MM).
+  if (/[Zz]$/.test(s) || /[+-]\d{2}:?\d{2}$/.test(s)) return s;
+  // Has a time component but no TZ → force UTC.
+  if (s.includes("T") || s.includes(" ")) return s + "Z";
+  return s;
+}
+
 export const DEFAULT_TENANT_TZ = "America/Panama";
 
 export function formatDateTime(
@@ -21,13 +42,7 @@ export function formatDateTime(
   try {
     let d: Date;
     if (typeof iso === "string") {
-      // Backend stores datetime as naive UTC (no "Z" suffix). Append "Z" so
-      // JavaScript parses it as UTC rather than as local browser time.
-      const normalized =
-        iso.endsWith("Z") || /[+-]\d{2}:?\d{2}$/.test(iso)
-          ? iso
-          : iso + "Z";
-      d = new Date(normalized);
+      d = new Date(normalizeIsoToUtc(iso));
     } else {
       d = iso;
     }

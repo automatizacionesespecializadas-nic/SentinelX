@@ -22,7 +22,7 @@ import * as ImagePicker from "expo-image-picker";
 import { Plus, Edit3, Trash2, X, Power, AlertTriangle, Image as ImageIcon, Camera, FolderOpen, ChevronDown, Search, Check, QrCode } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
-import { formatDateTime } from "@/src/utils/datetime";
+import { formatDateTime, normalizeIsoToUtc } from "@/src/utils/datetime";
 import { FieldDef, ResourceDef, RESOURCES } from "@/src/resources";
 import { colors, spacing, radius, typography } from "@/src/theme";
 import { createThemedStyles } from "@/src/utils/themedStyles";
@@ -1236,7 +1236,9 @@ function toTenantInputValue(iso: string, dateOnly: boolean, tz: string | null): 
       const m = iso.match(/^(\d{4}-\d{2}-\d{2})/);
       if (m) return m[1];
     }
-    const d = new Date(iso);
+    // CRITICAL: backend sends naive UTC strings (no "Z"). Without normalization
+    // `new Date()` parses them as browser-local, causing wrong wall-clock.
+    const d = new Date(normalizeIsoToUtc(iso));
     if (isNaN(d.getTime())) return "";
     const fmt = new Intl.DateTimeFormat("en-CA", {
       timeZone: tz,
