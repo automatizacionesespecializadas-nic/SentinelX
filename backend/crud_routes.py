@@ -238,10 +238,12 @@ async def list_empleados(
 # manager can correct typos in descripcion or remove a mistaken entry.
 
 # Whitelisted editable fields per resource — every other field is preserved.
-_BITACORA_EDITABLE = {"descripcion", "evidencia_base64"}
+# `created_at` is allowed for admins ONLY (handled below); guards never edit it.
+_BITACORA_EDITABLE = {"descripcion", "evidencia_base64", "created_at"}
 _INCIDENCIA_EDITABLE = {
     "descripcion", "evidencia_base64", "tipo_incidencia_id",
     "lat", "lng", "contacto_nombre", "contacto_telefono",
+    "created_at",
 }
 
 
@@ -272,6 +274,10 @@ async def _self_or_admin_update(
         records they authored (`oficial_id == user.user_id`). This lets a
         guard fix a typo in their own bitácora/incidencia entry from the
         mobile app without giving them broader admin power.
+
+    Special handling: if the admin updates `created_at`, the incoming value
+    is parsed from ISO and used to RECOMPUTE `fecha_operativa` according to
+    the tenant timezone + hora_inicio_turno.
     """
     # Fetch the record to check ownership (tenant-scoped).
     record = await db[col].find_one(_tenant_query(user, {"id": item_id}), {"_id": 0})
@@ -289,7 +295,55 @@ async def _self_or_admin_update(
 
     if not sanitized:
         raise HTTPException(status_code=400, detail="Nada por actualizar")
-    return await _update(db, col, item_id, sanitized, user)
+
+    # ---- Handle created_at edit (admin only) ----
+    new_created_at = sanitized.pop("created_at", None)
+    if new_created_at is not None:
+        if isinstance(new_created_at, str):
+            try:
+                # Frontend sends ISO 8601 (possibly with Z or +00:00 suffix).
+                parsed = datetime.fromisoformat(new_created_at.replace("Z", "+00:00"))
+            except Exception:
+                raise HTTPException(status_code=400, detail="Fecha/hora inválida")
+        elif isinstance(new_created_at, datetime):
+            parsed = new_created_at
+        else:
+            raise HTTPException(status_code=400, detail="Fecha/hora inválida")
+        # Normalize to UTC (Mongo stores naive datetimes that the rest of the
+        # codebase interprets as UTC instants).
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed_utc = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        # Recompute fecha_operativa using tenant tz + empresa.hora_inicio_turno
+        empresa = await db.empresas.find_one(
+            {"id": record.get("empresa_id")},
+            {"_id": 0, "timezone": 1, "hora_inicio_turno": 1},
+        ) or {}
+        tz = tenant_tz(empresa.get("timezone"))
+        fecha_op = compute_fecha_operativa(
+            parsed.astimezone(timezone.utc),
+            tz,
+            empresa.get("hora_inicio_turno") or "06:00",
+        )
+        # Direct update bypassing _update's `pop("created_at")` guard.
+        await db[col].update_one(
+            _tenant_query(user, {"id": item_id}),
+            {"$set": {
+                "created_at": parsed_utc,
+                "fecha_operativa": fecha_op,
+                "updated_at": _now(),
+            }},
+        )
+        await audit(db, user, action="update", resource=col, resource_id=item_id,
+                    before={"created_at": record.get("created_at"),
+                            "fecha_operativa": record.get("fecha_operativa")},
+                    after={"created_at": parsed_utc.isoformat(),
+                           "fecha_operativa": fecha_op})
+
+    # ---- Apply any remaining sanitized fields via standard _update ----
+    if sanitized:
+        return await _update(db, col, item_id, sanitized, user)
+    return await _get(db, col, item_id, user)
 
 
 @crud_router.put("/bitacora/{item_id}")

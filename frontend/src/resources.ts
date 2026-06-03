@@ -352,7 +352,8 @@ export const RESOURCES: Record<string, ResourceDef> = {
     noCreate: true,
     fields: [
       { key: "fecha_operativa", label: "Fecha", type: "date", listOnly: true },
-      { key: "created_at", label: "Hora", type: "datetime", listOnly: true },
+      { key: "created_at", label: "Fecha y hora", type: "datetime",
+        help: "Editar reasigna el registro al día operativo correspondiente." },
       { key: "oficial_id", label: "Oficial", type: "ref", refResource: "empleados", refLabelKey: "nombre", listOnly: true },
       { key: "cliente_id", label: "Cliente", type: "ref", refResource: "clientes", refLabelKey: "nombre", listOnly: true },
       { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre", listOnly: true },
@@ -370,7 +371,8 @@ export const RESOURCES: Record<string, ResourceDef> = {
     noCreate: true,
     fields: [
       { key: "fecha_operativa", label: "Fecha", type: "date", listOnly: true },
-      { key: "created_at", label: "Hora", type: "datetime", listOnly: true },
+      { key: "created_at", label: "Fecha y hora", type: "datetime",
+        help: "Editar reasigna el registro al día operativo correspondiente." },
       { key: "oficial_nombre", label: "Oficial", type: "text", listOnly: true },
       { key: "cliente_nombre", label: "Cliente", type: "text", listOnly: true },
       { key: "objetivo_nombre", label: "Objetivo", type: "text", listOnly: true },
