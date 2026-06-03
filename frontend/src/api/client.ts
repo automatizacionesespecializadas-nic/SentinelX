@@ -270,6 +270,32 @@ export const api = {
   timezones: () =>
     request<{ items: string[] }>("GET", "/timezones", undefined, true),
 
+  // ---- Horas Trabajadas Report ----
+  horasTrabajadas: (opts: {
+    desde?: string; hasta?: string; days?: number;
+    oficial_id?: string; puesto_id?: string;
+    cliente_id?: string; objetivo_id?: string;
+    tolerance_min?: number;
+  } = {}) => {
+    const qs = new URLSearchParams();
+    if (opts.desde) qs.set("desde", opts.desde);
+    if (opts.hasta) qs.set("hasta", opts.hasta);
+    if (opts.days != null) qs.set("days", String(opts.days));
+    if (opts.oficial_id) qs.set("oficial_id", opts.oficial_id);
+    if (opts.puesto_id) qs.set("puesto_id", opts.puesto_id);
+    if (opts.cliente_id) qs.set("cliente_id", opts.cliente_id);
+    if (opts.objetivo_id) qs.set("objetivo_id", opts.objetivo_id);
+    if (opts.tolerance_min != null) qs.set("tolerance_min", String(opts.tolerance_min));
+    return request<{
+      filters: any;
+      rows: any[];
+      totals: {
+        asignaciones: number; hours_theory: number; hours_real: number;
+        hours_final: number; relevos: number; ausentes: number;
+      };
+    }>("GET", `/reports/horas-trabajadas?${qs.toString()}`, undefined, true);
+  },
+
   // FASE 6 — Exports (returns URL with token for window.open)
   exportUrl: async (path: string): Promise<string> => {
     const token = await storage.secureGet<string>(TOKEN_KEY, "");

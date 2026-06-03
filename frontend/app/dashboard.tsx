@@ -46,6 +46,7 @@ import {
   Package,
   Truck,
   BarChart3,
+  Clock,
   ScrollText,
   FileDown,
   Sun,
@@ -69,6 +70,7 @@ import { RESOURCES } from "@/src/resources";
 import GuardScreen from "@/src/components/GuardScreen";
 import { GpsMapPanel, PanicAlertsPanel } from "@/src/components/RealtimePanels";
 import { ExecutivePanel, AuditPanel, ReportsPanel } from "@/src/components/ExecutivePanels";
+import { HorasTrabajadasPanel } from "@/src/components/HorasTrabajadasPanel";
 import { LivePanel } from "@/src/components/LivePanel";
 import { CapacitacionesPorEmpleado } from "@/src/components/CapacitacionesPorEmpleado";
 import EmpleadosPanel from "@/src/components/EmpleadosPanel";
@@ -394,6 +396,7 @@ const ADMIN_TABS: TabDef[] = [
   { key: "traslados", label: "Traslados", icon: Truck, group: "activos", roles: ["super_admin", "admin_empresa", "supervisor"] },
   // Reportes (analytics / read-only)
   { key: "ejecutivo", label: "Ejecutivo", icon: BarChart3, group: "reportes" },
+  { key: "horas-trabajadas", label: "Horas Trabajadas", icon: Clock, group: "reportes" },
   { key: "auditoria", label: "Auditoría", icon: ScrollText, group: "reportes" },
 ];
 
@@ -557,6 +560,8 @@ function AdminTabsView({ role }: { role: string }) {
           <PanicAlertsPanel />
         ) : tab === "ejecutivo" ? (
           <ExecutivePanel />
+        ) : tab === "horas-trabajadas" ? (
+          <HorasTrabajadasPanel />
         ) : tab === "auditoria" ? (
           <AuditPanel />
         ) : tab === "reportes" ? (

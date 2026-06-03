@@ -278,6 +278,9 @@ app.include_router(exec_router)
 from exports_routes import exports_router  # noqa: E402
 app.include_router(exports_router)
 
+from horas_routes import horas_router  # noqa: E402
+app.include_router(horas_router)
+
 from empresas_routes import empresas_router  # noqa: E402
 app.include_router(empresas_router)
 
