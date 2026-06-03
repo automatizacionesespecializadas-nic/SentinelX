@@ -1294,3 +1294,27 @@ agent_communication:
       a day when the guard DID have an active asignación.
 
       No code change required. Suite at /app/backend_test.py.
+
+
+##  agent_communication:
+##    -agent: "main"
+##    -message: |
+##      [Horas Trabajadas Report - Refined] Backend logic in
+##      /app/backend/horas_routes.py refined to detect "Relevo Inesperado"
+##      by cross-referencing system bitácora "Inicia turno" entries from
+##      OTHER oficiales for the same objetivo/fecha. New fields added to
+##      response rows: relevo_nombre, relevo_login_hm. New "Ausente · Cubierto"
+##      estado for absent guards whose post was covered by another.
+##      Excel & PDF updated to include "Relevo" column. Sort order now
+##      groups by (fecha, objetivo, oficial). Frontend HorasTrabajadasPanel
+##      updated to render the new Relevo column and the new estado.
+##      Visual verification via screenshot confirms working preview with
+##      both "Relevo inesperado" (Miguel late+early) and "Ausente · Cubierto"
+##      (Cristobal absent, covered by Miguel at 10:32) cases.
+##
+##      Files changed:
+##        - /app/backend/horas_routes.py
+##        - /app/frontend/src/components/HorasTrabajadasPanel.tsx
+##
+##      Awaiting user approval to invoke deep_testing_backend_v2 on the
+##      /api/v1/reports/horas-trabajadas endpoints.

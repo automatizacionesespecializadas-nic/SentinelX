@@ -227,33 +227,45 @@ export function HorasTrabajadasPanel() {
         <ScrollView horizontal showsHorizontalScrollIndicator>
           <View>
             <View style={[styles.tr, styles.thead]}>
-              {["Fecha", "Oficial", "Puesto", "Turno", "Programado", "Real",
-                "H. Teor.", "H. Real", "H. Final", "Estado"].map((h, i) => (
+              {["Fecha", "Oficial", "Objetivo", "Puesto", "Turno", "Programado", "Real",
+                "H. Teor.", "H. Real", "H. Final", "Estado", "Relevo"].map((h, i) => (
                 <Text key={i} style={[styles.th, columnWidths[i]]}>{h}</Text>
               ))}
             </View>
             {data.rows.map((r, idx) => {
+              const isAusente = (r.estado || "").startsWith("Ausente");
               const rowStyle =
-                r.estado === "Ausente" ? { backgroundColor: "#3D1F1F" } :
+                isAusente ? { backgroundColor: "#3D1F1F" } :
                 r.relevo_inesperado ? { backgroundColor: "#3D331F" } : null;
               return (
                 <View key={idx} style={[styles.tr, rowStyle]}>
                   <Text style={[styles.td, columnWidths[0]]}>{fmtIso(r.fecha)}</Text>
                   <Text style={[styles.td, columnWidths[1]]} numberOfLines={1}>{r.oficial_nombre}</Text>
-                  <Text style={[styles.td, columnWidths[2]]} numberOfLines={1}>{r.puesto_nombre}</Text>
-                  <Text style={[styles.td, columnWidths[3]]} numberOfLines={1}>{r.turno_nombre}</Text>
-                  <Text style={[styles.td, columnWidths[4]]}>{r.planned_start_hm}-{r.planned_end_hm}</Text>
-                  <Text style={[styles.td, columnWidths[5]]}>{r.login_real_hm}-{r.logout_real_hm}</Text>
-                  <Text style={[styles.td, columnWidths[6]]}>{fmtHours(r.hours_theory)}</Text>
-                  <Text style={[styles.td, columnWidths[7]]}>{fmtHours(r.hours_real)}</Text>
-                  <Text style={[styles.td, columnWidths[8], { fontWeight: "700" }]}>{fmtHours(r.hours_final)}</Text>
-                  <View style={[styles.td, columnWidths[9], { flexDirection: "row", alignItems: "center", gap: 4 }]}>
-                    {r.estado === "Ausente" || r.relevo_inesperado ? (
-                      <AlertTriangle size={12} color={r.estado === "Ausente" ? "#FF6B6B" : "#FFA940"} />
+                  <Text style={[styles.td, columnWidths[2]]} numberOfLines={1}>{r.objetivo_nombre}</Text>
+                  <Text style={[styles.td, columnWidths[3]]} numberOfLines={1}>{r.puesto_nombre}</Text>
+                  <Text style={[styles.td, columnWidths[4]]} numberOfLines={1}>{r.turno_nombre}</Text>
+                  <Text style={[styles.td, columnWidths[5]]}>{r.planned_start_hm}-{r.planned_end_hm}</Text>
+                  <Text style={[styles.td, columnWidths[6]]}>{r.login_real_hm}-{r.logout_real_hm}</Text>
+                  <Text style={[styles.td, columnWidths[7]]}>{fmtHours(r.hours_theory)}</Text>
+                  <Text style={[styles.td, columnWidths[8]]}>{fmtHours(r.hours_real)}</Text>
+                  <Text style={[styles.td, columnWidths[9], { fontWeight: "700" }]}>{fmtHours(r.hours_final)}</Text>
+                  <View style={[styles.td, columnWidths[10], { flexDirection: "row", alignItems: "center", gap: 4 }]}>
+                    {isAusente || r.relevo_inesperado ? (
+                      <AlertTriangle size={12} color={isAusente ? "#FF6B6B" : "#FFA940"} />
                     ) : null}
-                    <Text style={{ color: r.estado === "Ausente" ? "#FF6B6B" : r.relevo_inesperado ? "#FFA940" : colors.text.primary, fontSize: 11 }}>
+                    <Text style={{ color: isAusente ? "#FF6B6B" : r.relevo_inesperado ? "#FFA940" : colors.text.primary, fontSize: 11 }}>
                       {r.estado}
                     </Text>
+                  </View>
+                  <View style={[styles.td, columnWidths[11]]}>
+                    {r.relevo_nombre ? (
+                      <>
+                        <Text style={{ color: colors.text.primary, fontSize: 11 }} numberOfLines={1}>{r.relevo_nombre}</Text>
+                        <Text style={{ color: colors.text.muted, fontSize: 10 }}>{r.relevo_login_hm}</Text>
+                      </>
+                    ) : (
+                      <Text style={{ color: colors.text.muted, fontSize: 11 }}>—</Text>
+                    )}
                   </View>
                 </View>
               );
@@ -311,9 +323,18 @@ function fmtIso(s: string): string {
 }
 
 const columnWidths = [
-  { width: 90 }, { width: 180 }, { width: 160 }, { width: 130 },
-  { width: 130 }, { width: 130 }, { width: 80 }, { width: 80 },
-  { width: 90 }, { width: 130 },
+  { width: 90 },  // Fecha
+  { width: 160 }, // Oficial
+  { width: 150 }, // Objetivo
+  { width: 140 }, // Puesto
+  { width: 120 }, // Turno
+  { width: 120 }, // Programado
+  { width: 120 }, // Real
+  { width: 80 },  // H. Teor.
+  { width: 80 },  // H. Real
+  { width: 90 },  // H. Final
+  { width: 150 }, // Estado
+  { width: 160 }, // Relevo
 ];
 
 const styles: any = createThemedStyles(() => StyleSheet.create({

@@ -121,16 +121,31 @@ def compute_row(
     login_real: Optional[datetime],
     logout_real: Optional[datetime],
     tolerance_min: int,
+    relevo_nombre: Optional[str] = None,
+    relevo_login: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """Apply the business rules to a single (asignacion, attendance) tuple.
 
     Returns a dict with: login_real, logout_real, hours_real, hours_theory,
-    hours_final, relevo_inesperado, estado, alerta.
+    hours_final, relevo_inesperado, estado, alerta, relevo_nombre.
     """
     hours_theory = (planned_end - planned_start).total_seconds() / 3600
 
-    # Rule 4: no login at all → Ausente
+    # Rule 4: no login at all → Ausente (still mark relevo if another guard covered)
     if not login_real:
+        if relevo_nombre:
+            return {
+                "login_real": None,
+                "logout_real": None,
+                "hours_real": 0.0,
+                "hours_theory": hours_theory,
+                "hours_final": 0.0,
+                "relevo_inesperado": True,
+                "estado": "Ausente · Cubierto",
+                "alerta": f"Cubierto por {relevo_nombre}",
+                "relevo_nombre": relevo_nombre,
+                "relevo_login_hm": _fmt_hm(relevo_login),
+            }
         return {
             "login_real": None,
             "logout_real": None,
@@ -140,6 +155,8 @@ def compute_row(
             "relevo_inesperado": False,
             "estado": "Ausente",
             "alerta": "Sin registro de inicio de turno",
+            "relevo_nombre": None,
+            "relevo_login_hm": "—",
         }
 
     # Rule 5: logged in but never logged out → assume worked until planned_end
@@ -154,7 +171,12 @@ def compute_row(
 
     within_tolerance = (abs(diff_in) <= tolerance_min) and (abs(diff_out) <= tolerance_min)
 
-    if within_tolerance:
+    # An unexpected relief is CONFIRMED when:
+    #   - another oficial logged in for the same shift/objetivo, AND
+    #   - their login came after the assigned guard's logout (i.e. they took over)
+    relevo_confirmed = bool(relevo_nombre)
+
+    if within_tolerance and not relevo_confirmed:
         hours_final = hours_theory
         relevo = False
         estado = "OK"
@@ -164,6 +186,8 @@ def compute_row(
         relevo = True
         estado = "Relevo inesperado"
         parts = []
+        if relevo_confirmed:
+            parts.append(f"cubierto por {relevo_nombre}")
         if abs(diff_in) > tolerance_min:
             sign = "tarde" if diff_in > 0 else "antes"
             parts.append(f"entrada {abs(int(diff_in))}m {sign}")
@@ -183,6 +207,8 @@ def compute_row(
         "relevo_inesperado": relevo,
         "estado": estado,
         "alerta": alerta,
+        "relevo_nombre": relevo_nombre,
+        "relevo_login_hm": _fmt_hm(relevo_login),
     }
 
 
@@ -263,20 +289,24 @@ async def _build_dataset(
         )
     }
 
-    # 3. Pull system bitacora entries (attendance trace) and group by (oficial_id, fecha)
+    # 3. Pull system bitacora entries (attendance trace).
+    # IMPORTANT: We deliberately DO NOT filter by oficial_id here because we
+    # also need OTHER officers' logins (to detect "relevo inesperado"). We
+    # apply the oficial filter only when grouping for the assigned officer's
+    # own attendance map.
     attn_q = _scope(user, {
         "origen": "sistema",
         "fecha_operativa": {"$gte": desde, "$lte": hasta},
     })
-    if oficial_id:
-        attn_q["oficial_id"] = oficial_id
     attn_entries = [d async for d in db.bitacora.find(
-        attn_q, {"_id": 0, "oficial_id": 1, "fecha_operativa": 1,
+        attn_q, {"_id": 0, "oficial_id": 1, "objetivo_id": 1, "fecha_operativa": 1,
                   "descripcion": 1, "created_at": 1}
     ).sort("created_at", 1)]
 
     # group: { (oficial_id, fecha) -> { login: dt, logout: dt } }
     attn_map: Dict[Tuple[str, str], Dict[str, datetime]] = {}
+    # logins_by_objetivo: { (objetivo_id, fecha) -> [ (oficial_id, login_dt) ] }
+    logins_by_objetivo: Dict[Tuple[str, str], List[Tuple[str, datetime]]] = {}
     for e in attn_entries:
         key = (e.get("oficial_id"), e.get("fecha_operativa"))
         desc = (e.get("descripcion") or "").lower()
@@ -285,10 +315,13 @@ async def _build_dataset(
             continue
         bucket = attn_map.setdefault(key, {})
         if desc.startswith("inicia"):
-            # First "Inicia turno" wins (entries are sorted ascending).
             bucket.setdefault("login", ts)
+            obj = e.get("objetivo_id")
+            if obj:
+                logins_by_objetivo.setdefault((obj, e.get("fecha_operativa")), []).append(
+                    (e.get("oficial_id"), ts)
+                )
         elif desc.startswith("finaliza"):
-            # Last "Finaliza turno" wins.
             bucket["logout"] = ts
 
     # 4. Process each asignacion
@@ -314,12 +347,44 @@ async def _build_dataset(
         planned_end = planned_start + timedelta(hours=float(dur))
 
         bucket = attn_map.get((a.get("oficial_id"), fecha_iso), {})
+        login_real = bucket.get("login")
+        logout_real = bucket.get("logout")
+
+        # ---- Detect "Relevo Inesperado" (another oficial logged in for the
+        # SAME objetivo on the SAME date while this shift was in progress) ----
+        relevo_nombre = None
+        relevo_login = None
+        obj_key = (a.get("objetivo_id"), fecha_iso)
+        # Window: between planned_start and planned_end (plus a small grace
+        # to capture handovers that happen slightly past the scheduled end).
+        win_start = planned_start
+        win_end = planned_end + timedelta(minutes=max(tolerance_min, 30))
+        candidates = [
+            (oid, ts) for (oid, ts) in logins_by_objetivo.get(obj_key, [])
+            if oid != a.get("oficial_id") and win_start <= ts <= win_end
+        ]
+        # If the assigned guard logged out, the relevo's login should come
+        # AFTER that logout (covers the rest of the shift). Otherwise pick the
+        # earliest other login inside the window.
+        if candidates:
+            if logout_real:
+                later = [c for c in candidates if c[1] >= logout_real]
+                chosen = min(later, key=lambda x: x[1]) if later else None
+            else:
+                chosen = min(candidates, key=lambda x: x[1])
+            if chosen:
+                relevo_login = chosen[1]
+                rel_user = oficiales.get(chosen[0]) or {}
+                relevo_nombre = rel_user.get("nombre") or "Otro oficial"
+
         result = compute_row(
             planned_start=planned_start,
             planned_end=planned_end,
-            login_real=bucket.get("login"),
-            logout_real=bucket.get("logout"),
+            login_real=login_real,
+            logout_real=logout_real,
             tolerance_min=tolerance_min,
+            relevo_nombre=relevo_nombre,
+            relevo_login=relevo_login,
         )
 
         of = oficiales.get(a.get("oficial_id"), {})
@@ -345,10 +410,12 @@ async def _build_dataset(
             "hours_final": result["hours_final"],
             "estado": result["estado"],
             "relevo_inesperado": result["relevo_inesperado"],
+            "relevo_nombre": result.get("relevo_nombre"),
+            "relevo_login_hm": result.get("relevo_login_hm", "—"),
             "alerta": result["alerta"],
         })
 
-    rows.sort(key=lambda r: (r["fecha"], r["oficial_nombre"], r["puesto_nombre"]))
+    rows.sort(key=lambda r: (r["fecha"], r["objetivo_nombre"], r["oficial_nombre"], r["puesto_nombre"]))
 
     # 5. Totals
     totals = {
@@ -357,7 +424,7 @@ async def _build_dataset(
         "hours_real": round(sum(r["hours_real"] for r in rows), 2),
         "hours_final": round(sum(r["hours_final"] for r in rows), 2),
         "relevos": sum(1 for r in rows if r["relevo_inesperado"]),
-        "ausentes": sum(1 for r in rows if r["estado"] == "Ausente"),
+        "ausentes": sum(1 for r in rows if (r["estado"] or "").startswith("Ausente")),
     }
 
     return {
@@ -441,7 +508,7 @@ async def horas_xlsx(
     headers = [
         "Fecha", "Oficial", "Código", "Cliente", "Objetivo", "Puesto", "Turno",
         "Inicio Prog.", "Fin Prog.", "Login Real", "Logout Real",
-        "Hrs Teóricas", "Hrs Reales", "Hrs Finales", "Estado", "Alerta",
+        "Hrs Teóricas", "Hrs Reales", "Hrs Finales", "Estado", "Relevo", "Alerta",
     ]
     ws.append(headers)
     for r in data["rows"]:
@@ -461,6 +528,7 @@ async def horas_xlsx(
             float(r["hours_real"]),
             float(r["hours_final"]),
             r["estado"],
+            (f"{r['relevo_nombre']} ({r['relevo_login_hm']})" if r.get("relevo_nombre") else ""),
             r["alerta"] or "",
         ])
 
@@ -469,9 +537,8 @@ async def horas_xlsx(
     # Highlight rows with relevo inesperado / ausente
     warn_fill = PatternFill(start_color="FFF4D6", end_color="FFF4D6", fill_type="solid")  # light orange
     bad_fill = PatternFill(start_color="FFD6D6", end_color="FFD6D6", fill_type="solid")   # light red
-    estado_col = 15  # column "Estado"
     for i, r in enumerate(data["rows"], start=2):
-        if r["estado"] == "Ausente":
+        if (r["estado"] or "").startswith("Ausente"):
             for col in range(1, len(headers) + 1):
                 ws.cell(row=i, column=col).fill = bad_fill
         elif r["relevo_inesperado"]:
@@ -610,13 +677,17 @@ async def horas_pdf(
 
     # ---- Detail table ----
     elements.append(Paragraph("Detalle de asignaciones", section_st))
-    detail_headers = ["Fecha", "Oficial", "Puesto", "Turno", "Prog.", "Real",
-                      "H. Teor.", "H. Real", "H. Final", "Estado"]
+    detail_headers = ["Fecha", "Oficial", "Objetivo", "Puesto", "Turno", "Prog.", "Real",
+                      "H. Teor.", "H. Real", "H. Final", "Estado", "Relevo"]
     detail_data: List[List[Any]] = [detail_headers]
     for r in data["rows"]:
+        relevo_cell = ""
+        if r.get("relevo_nombre"):
+            relevo_cell = f"{r['relevo_nombre']}<br/><font size='7' color='#888'>{r['relevo_login_hm']}</font>"
         detail_data.append([
             _fmt_iso_date(r["fecha"]),
             Paragraph(r["oficial_nombre"], styles["Normal"]),
+            Paragraph(r["objetivo_nombre"], styles["Normal"]),
             Paragraph(r["puesto_nombre"], styles["Normal"]),
             r["turno_nombre"],
             f"{r['planned_start_hm']}-{r['planned_end_hm']}",
@@ -625,9 +696,10 @@ async def horas_pdf(
             _fmt_hours(r["hours_real"]),
             _fmt_hours(r["hours_final"]),
             r["estado"],
+            Paragraph(relevo_cell or "—", styles["Normal"]),
         ])
-    col_widths = [22 * mm, 40 * mm, 36 * mm, 28 * mm, 26 * mm, 26 * mm,
-                  20 * mm, 20 * mm, 22 * mm, 30 * mm]
+    col_widths = [20 * mm, 32 * mm, 30 * mm, 28 * mm, 22 * mm, 22 * mm, 22 * mm,
+                  16 * mm, 16 * mm, 18 * mm, 26 * mm, 26 * mm]
     detail_t = Table(detail_data, colWidths=col_widths, repeatRows=1)
     detail_style = TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), rl_colors.HexColor("#0E7C9C")),
@@ -635,7 +707,7 @@ async def horas_pdf(
         ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
         ("FONTSIZE", (0, 0), (-1, 0), 9),
         ("FONTSIZE", (0, 1), (-1, -1), 8),
-        ("ALIGN", (4, 0), (-1, -1), "CENTER"),
+        ("ALIGN", (5, 0), (10, -1), "CENTER"),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ("GRID", (0, 0), (-1, -1), 0.3, rl_colors.HexColor("#CCCCCC")),
         ("ROWBACKGROUNDS", (0, 1), (-1, -1),
@@ -645,7 +717,7 @@ async def horas_pdf(
     ])
     # Overlay state-based row coloring
     for i, r in enumerate(data["rows"], start=1):
-        if r["estado"] == "Ausente":
+        if (r["estado"] or "").startswith("Ausente"):
             detail_style.add("BACKGROUND", (0, i), (-1, i), rl_colors.HexColor("#FFD6D6"))
         elif r["relevo_inesperado"]:
             detail_style.add("BACKGROUND", (0, i), (-1, i), rl_colors.HexColor("#FFF4D6"))
