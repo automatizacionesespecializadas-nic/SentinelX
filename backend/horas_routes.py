@@ -176,6 +176,16 @@ def compute_row(
     #   - their login came after the assigned guard's logout (i.e. they took over)
     relevo_confirmed = bool(relevo_nombre)
 
+    def _fmt_min(total_min: int) -> str:
+        """Render a minute count as 'Xh Ymin' / 'Xh' / 'Y min'."""
+        total_min = abs(int(total_min))
+        h, m = divmod(total_min, 60)
+        if h and m:
+            return f"{h}h {m}min"
+        if h:
+            return f"{h}h"
+        return f"{m}min"
+
     if within_tolerance and not relevo_confirmed:
         hours_final = hours_theory
         relevo = False
@@ -190,10 +200,10 @@ def compute_row(
             parts.append(f"cubierto por {relevo_nombre}")
         if abs(diff_in) > tolerance_min:
             sign = "tarde" if diff_in > 0 else "antes"
-            parts.append(f"entrada {abs(int(diff_in))}m {sign}")
+            parts.append(f"entrada {_fmt_min(diff_in)} {sign}")
         if abs(diff_out) > tolerance_min:
             sign = "antes" if diff_out > 0 else "tarde"
-            parts.append(f"salida {abs(int(diff_out))}m {sign}")
+            parts.append(f"salida {_fmt_min(diff_out)} {sign}")
         if assumed_logout:
             parts.append("sin cierre real")
         alerta = " · ".join(parts) if parts else "Diferencia significativa"
