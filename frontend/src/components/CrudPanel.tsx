@@ -1157,12 +1157,14 @@ export function DateTimePickerField({
         {/* @ts-ignore — native HTML input on web */}
         <input
           type={mode === "date" ? "date" : "datetime-local"}
-          value={value ? toLocalInputValue(value, mode === "date") : ""}
+          value={value ? toTenantInputValue(value, mode === "date", tz) : ""}
           onChange={(e: any) => {
             const v = e.target.value;
             if (!v) return onChange(null);
-            // datetime-local has no TZ — append :00 + tenant local treated as ISO local
-            const iso = mode === "date" ? v : new Date(v).toISOString();
+            // For pure date, pass as-is.
+            // For datetime: treat input value as TENANT-local wall clock and
+            // convert to UTC ISO using the tenant timezone.
+            const iso = mode === "date" ? v : tenantWallClockToUtcIso(v, tz);
             onChange(iso);
           }}
           style={{
@@ -1220,6 +1222,64 @@ function toLocalInputValue(iso: string, dateOnly: boolean): string {
     if (dateOnly) return ymd;
     return `${ymd}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
   } catch { return ""; }
+}
+
+// ----- Tenant-timezone aware helpers (for datetime-local inputs) -----
+// Returns the wall-clock value (YYYY-MM-DDTHH:mm) that an HTML
+// datetime-local input should display so it shows the TENANT's local time,
+// regardless of the browser timezone.
+function toTenantInputValue(iso: string, dateOnly: boolean, tz: string | null): string {
+  if (!tz) return toLocalInputValue(iso, dateOnly);
+  try {
+    // Pure date strings: respect as-is.
+    if (dateOnly && typeof iso === "string") {
+      const m = iso.match(/^(\d{4}-\d{2}-\d{2})/);
+      if (m) return m[1];
+    }
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return "";
+    const fmt = new Intl.DateTimeFormat("en-CA", {
+      timeZone: tz,
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", hour12: false,
+    });
+    const parts = fmt.formatToParts(d);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value || "00";
+    // en-CA returns hour "24" instead of "00" for midnight in some browsers.
+    const hh = get("hour") === "24" ? "00" : get("hour");
+    const ymd = `${get("year")}-${get("month")}-${get("day")}`;
+    if (dateOnly) return ymd;
+    return `${ymd}T${hh}:${get("minute")}`;
+  } catch { return toLocalInputValue(iso, dateOnly); }
+}
+
+// Convert a wall-clock string (YYYY-MM-DDTHH:mm) interpreted in `tz`
+// into a UTC ISO instant. The trick: pretend the wall clock is UTC to get a
+// candidate, measure how that candidate looks in `tz`, then correct by the
+// delta. This is DST-safe for one round of adjustment (sufficient for all
+// non-Lord-Howe zones).
+function tenantWallClockToUtcIso(wall: string, tz: string | null): string {
+  if (!tz) return new Date(wall).toISOString();
+  try {
+    const normalized = wall.length === 16 ? wall + ":00" : wall;
+    // 1) Treat `wall` as if it were UTC → candidate UTC instant.
+    const candidateUtcMs = Date.parse(normalized + "Z");
+    if (isNaN(candidateUtcMs)) return new Date(wall).toISOString();
+    // 2) Read that instant back through `tz`.
+    const fmt = new Intl.DateTimeFormat("en-CA", {
+      timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+    });
+    const parts = fmt.formatToParts(new Date(candidateUtcMs));
+    const get = (t: string) => parts.find((p) => p.type === t)?.value || "00";
+    const hh = get("hour") === "24" ? "00" : get("hour");
+    const tzWall = `${get("year")}-${get("month")}-${get("day")}T${hh}:${get("minute")}:${get("second")}Z`;
+    const tzWallMs = Date.parse(tzWall);
+    if (isNaN(tzWallMs)) return new Date(candidateUtcMs).toISOString();
+    // 3) Delta is the tz offset. Apply it to candidate → real UTC instant.
+    const offsetMs = candidateUtcMs - tzWallMs;
+    return new Date(candidateUtcMs + offsetMs).toISOString();
+  } catch { return new Date(wall).toISOString(); }
 }
 
 // ============== TimezoneSelectField ==============
