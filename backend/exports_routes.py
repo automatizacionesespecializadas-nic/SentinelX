@@ -289,7 +289,7 @@ def _logo_image(data_uri: Optional[str], max_w: float = 30 * mm, max_h: float = 
         return None
 
 
-def _build_pdf(
+def _compose_pdf_story(
     *,
     title: str,
     empresa_nombre: str,
@@ -297,35 +297,24 @@ def _build_pdf(
     cliente_nombre: str,
     cliente_logo: Optional[str],
     objetivo_nombre: Optional[str],
-    personal_rows: List[List[Any]],  # [[nombre, codigo, puesto], ...]
+    personal_rows: List[List[Any]],
     start: str,
     end: str,
-    tz_name: str,
-    gen_ts: str,
     headers: List[str],
     rows_data: List[List[Any]],
     col_widths: List[float],
-    filename: str,
     jornada: Optional[Dict[str, Any]] = None,
     extra_sections: Optional[List[Dict[str, Any]]] = None,
-) -> StreamingResponse:
-    """Landscape PDF with sections:
-      1) Branding header (empresa logo + nombre) → Cliente logo + nombre + Objetivo
-      2) Personal asignado (oficial, código, puesto)
-      3) Data table (bitácora / incidencias / rondines)
-      4) Optional extra_sections — list of {title, headers, rows_data, col_widths}
-         appended after the main table (used by bitacora.pdf to attach
-         Rondines / Mortandad / Producción summaries).
-    Footer: generation timestamp.
+    styles=None,
+) -> List[Any]:
+    """Build the list of flowables for ONE report section.
+
+    Pulled out of `_build_pdf` so multiple sections can be concatenated with
+    PageBreak when the user requested "Todos los clientes / Todos los
+    objetivos" — one independent report per (cliente, objetivo) pair.
     """
-    buf = io.BytesIO()
-    doc = SimpleDocTemplate(
-        buf, pagesize=landscape(A4),
-        leftMargin=12 * mm, rightMargin=12 * mm,
-        topMargin=10 * mm, bottomMargin=12 * mm,
-        title=title,
-    )
-    styles = getSampleStyleSheet()
+    if styles is None:
+        styles = getSampleStyleSheet()
     h1 = ParagraphStyle("h1", parent=styles["Heading1"], fontSize=16, textColor=rl_colors.HexColor("#00538C"), spaceAfter=0)
     sub = ParagraphStyle("sub", parent=styles["Normal"], fontSize=10, textColor=rl_colors.HexColor("#444444"))
     fecha_st = ParagraphStyle("fecha", parent=styles["Normal"], fontSize=9, textColor=rl_colors.HexColor("#666666"))
@@ -338,9 +327,6 @@ def _build_pdf(
     # --- (1) Branding header — Empresa ---
     emp_logo = _logo_image(empresa_logo, max_w=22 * mm, max_h=22 * mm)
     if emp_logo is not None:
-        emp_cell = [emp_logo,
-                    Paragraph(f"<b>{empresa_nombre}</b>", h1),
-                    Paragraph(f"Reporte: {title}", sub)]
         header_tbl = Table([[emp_logo, [Paragraph(f"<b>{empresa_nombre}</b>", h1),
                                         Paragraph(f"Reporte: {title}", sub)]]],
                            colWidths=[26 * mm, None])
@@ -406,7 +392,7 @@ def _build_pdf(
         story.append(ptable)
         story.append(Spacer(1, 5 * mm))
 
-    # --- (4) Data table (bitácora / incidencias / rondines) ---
+    # --- (4) Data table ---
     story.append(Paragraph(title, section_title))
     if not rows_data:
         story.append(Paragraph("Sin registros en el período seleccionado.", body_st))
@@ -426,7 +412,7 @@ def _build_pdf(
         ]))
         story.append(tbl)
 
-    # --- (5) Extra sections (rondines / mortandad / producción summaries) ---
+    # --- (5) Extra sections ---
     if extra_sections:
         for section in extra_sections:
             sec_title = section.get("title", "")
@@ -459,6 +445,47 @@ def _build_pdf(
 
     story.append(Spacer(1, 5 * mm))
     story.append(Paragraph(f"Total: {len(rows_data)} registro(s)", footer_st))
+    return story
+
+
+def _build_pdf(
+    *,
+    title: str,
+    empresa_nombre: str,
+    empresa_logo: Optional[str],
+    cliente_nombre: str,
+    cliente_logo: Optional[str],
+    objetivo_nombre: Optional[str],
+    personal_rows: List[List[Any]],
+    start: str,
+    end: str,
+    tz_name: str,
+    gen_ts: str,
+    headers: List[str],
+    rows_data: List[List[Any]],
+    col_widths: List[float],
+    filename: str,
+    jornada: Optional[Dict[str, Any]] = None,
+    extra_sections: Optional[List[Dict[str, Any]]] = None,
+) -> StreamingResponse:
+    """Single-section landscape PDF (legacy callers)."""
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf, pagesize=landscape(A4),
+        leftMargin=12 * mm, rightMargin=12 * mm,
+        topMargin=10 * mm, bottomMargin=12 * mm,
+        title=title,
+    )
+    styles = getSampleStyleSheet()
+    footer_st = ParagraphStyle("footer", parent=styles["Normal"], fontSize=8, textColor=rl_colors.HexColor("#888888"), alignment=TA_CENTER)
+    story = _compose_pdf_story(
+        title=title, empresa_nombre=empresa_nombre, empresa_logo=empresa_logo,
+        cliente_nombre=cliente_nombre, cliente_logo=cliente_logo,
+        objetivo_nombre=objetivo_nombre, personal_rows=personal_rows,
+        start=start, end=end, headers=headers, rows_data=rows_data,
+        col_widths=col_widths, jornada=jornada, extra_sections=extra_sections,
+        styles=styles,
+    )
     story.append(Spacer(1, 6 * mm))
     story.append(Paragraph(
         f"Reporte generado el {gen_ts} ({tz_name}) por Sentinel X",
@@ -471,6 +498,64 @@ def _build_pdf(
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+def _build_pdf_multi(
+    *,
+    sections: List[Dict[str, Any]],
+    title: str,
+    tz_name: str,
+    gen_ts: str,
+    filename: str,
+) -> StreamingResponse:
+    """Multi-section landscape PDF: one independent report per (cliente,
+    objetivo) pair, separated by mandatory PageBreak.
+
+    Each item in `sections` must contain the same kwargs that
+    `_compose_pdf_story` expects (without tz_name/gen_ts).
+    """
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf, pagesize=landscape(A4),
+        leftMargin=12 * mm, rightMargin=12 * mm,
+        topMargin=10 * mm, bottomMargin=12 * mm,
+        title=title,
+    )
+    styles = getSampleStyleSheet()
+    footer_st = ParagraphStyle("footer", parent=styles["Normal"], fontSize=8, textColor=rl_colors.HexColor("#888888"), alignment=TA_CENTER)
+    full_story: List[Any] = []
+    last = len(sections) - 1
+    for i, ctx in enumerate(sections):
+        full_story.extend(_compose_pdf_story(styles=styles, **ctx))
+        full_story.append(Spacer(1, 6 * mm))
+        full_story.append(Paragraph(
+            f"Reporte generado el {gen_ts} ({tz_name}) por Sentinel X",
+            footer_st,
+        ))
+        if i < last:
+            full_story.append(PageBreak())
+    doc.build(full_story)
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+    return StreamingResponse(
+        buf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+    return StreamingResponse(
+        buf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
 
 
 async def _resolve_branding(
@@ -652,20 +737,49 @@ async def _resolve_jornada(
     }
 
 
+async def _collect_cliente_objetivo_pairs(
+    db, user, *, collection: str, start: str, end: str,
+    cliente_id: Optional[str], objetivo_id: Optional[str],
+) -> List[Tuple[str, str]]:
+    """Discover distinct (cliente_id, objetivo_id) pairs that have data in
+    the period — used to split a "Todos" report into independent per-pair
+    reports. Returns a sorted list to keep PDF page order stable.
+    """
+    q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
+    if cliente_id:
+        q["cliente_id"] = cliente_id
+    if objetivo_id:
+        q["objetivo_id"] = objetivo_id
+    pairs: set[Tuple[str, str]] = set()
+    async for d in db[collection].find(
+        q, {"_id": 0, "cliente_id": 1, "objetivo_id": 1}
+    ):
+        c = d.get("cliente_id") or ""
+        o = d.get("objetivo_id") or ""
+        if c and o:
+            pairs.add((c, o))
+    # Sort by cliente then objetivo names — needs a small lookup.
+    cli_names = {d["id"]: d.get("nombre", "") async for d in db.clientes.find(
+        _scope(user, {"id": {"$in": list({c for c, _ in pairs})}}),
+        {"_id": 0, "id": 1, "nombre": 1},
+    )}
+    obj_names = {d["id"]: d.get("nombre", "") async for d in db.objetivos.find(
+        _scope(user, {"id": {"$in": list({o for _, o in pairs})}}),
+        {"_id": 0, "id": 1, "nombre": 1},
+    )}
+    return sorted(pairs, key=lambda p: (
+        cli_names.get(p[0], "").lower(),
+        obj_names.get(p[1], "").lower(),
+    ))
+
+
 # ---------------- /export/bitacora.pdf ----------------
-@exports_router.get("/bitacora.pdf")
-async def export_bitacora_pdf(
-    request: Request,
-    days: int = Query(7, ge=1, le=90),
-    desde: Optional[str] = Query(None),
-    hasta: Optional[str] = Query(None),
-    cliente_id: Optional[str] = Query(None),
-    objetivo_id: Optional[str] = Query(None),
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
-):
-    db = request.app.state.db
-    tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
-    start, end = _resolve_range(desde, hasta, days)
+async def _build_bitacora_section(
+    db, user, cliente_id: Optional[str], objetivo_id: Optional[str],
+    start: str, end: str, tz, styles,
+) -> Dict[str, Any]:
+    """Collect all per-(cliente,objetivo) data needed to render one
+    bitácora report section (used by both single and multi-report flows)."""
     q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
     if cliente_id:
         q["cliente_id"] = cliente_id
@@ -680,9 +794,6 @@ async def export_bitacora_pdf(
     empresa_nombre, empresa_logo, cliente_nombre, cliente_logo, objetivo_nombre = await _resolve_branding(db, user, cliente_id, objetivo_id)
     personal_rows = await _personal_assigned(db, user, cliente_id, objetivo_id, start, end)
     jornada = await _resolve_jornada(db, user, cliente_id, objetivo_id, start, end)
-    tz_name = str(tz) if tz else "UTC"
-    gen_ts = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).strftime("%d/%m/%Y %H:%M:%S")
-    styles = getSampleStyleSheet()
 
     rows_data: List[List[Any]] = []
     for r in rows:
@@ -690,16 +801,12 @@ async def export_bitacora_pdf(
         if not fecha:
             fecha = _fmt_iso_date(r.get("fecha_operativa"))
         rows_data.append([
-            fecha,
-            hora,
+            fecha, hora,
             Paragraph((r.get("descripcion") or "")[:400], styles["Normal"]),
         ])
 
-    # --- Extra sections: include Rondines/Mortandad/Producción when the assigned
-    #     puestos in the period have those flags enabled. ---
+    # Extra sections — Rondines / Mortandad / Producción scoped to this pair
     extra_sections: List[Dict[str, Any]] = []
-
-    # Build set of puestos active in the period
     puesto_q = _scope(user, {"fecha": {"$gte": start, "$lte": end}})
     if objetivo_id:
         puesto_q["objetivo_id"] = objetivo_id
@@ -720,7 +827,6 @@ async def export_bitacora_pdf(
     any_mortandad = any(p.get("reporta_mortandad") for p in puestos_docs.values())
     any_produccion = any(p.get("reporta_produccion") for p in puestos_docs.values())
 
-    # RONDINES — sessions in range (compact summary table)
     if any_rondin:
         rond_q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
         if objetivo_id:
@@ -745,10 +851,7 @@ async def export_bitacora_pdf(
                 f"{ff_d} {ff_t}" if s.get("fecha_fin") else "En curso",
                 officer,
                 f"{(puesto_doc or {}).get('nombre','—')} · {obj_name}",
-                str(total_pts),
-                str(total_fts),
-                dur_txt,
-                estado,
+                str(total_pts), str(total_fts), dur_txt, estado,
             ])
         extra_sections.append({
             "title": "Rondines",
@@ -757,11 +860,12 @@ async def export_bitacora_pdf(
             "col_widths": [28*mm, 28*mm, 38*mm, 80*mm, 16*mm, 16*mm, 22*mm, 22*mm],
         })
 
-    # MORTANDAD
     if any_mortandad:
         m_q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
         if objetivo_id:
             m_q["objetivo_id"] = objetivo_id
+        if cliente_id:
+            m_q["cliente_id"] = cliente_id
         morts = [d async for d in db.mortandad.find(m_q, {"_id": 0}).sort("created_at", -1).limit(500)]
         m_rows: List[List[Any]] = []
         total_aves = 0
@@ -785,11 +889,12 @@ async def export_bitacora_pdf(
             "note": f"Total de aves muertas en el período: <b>{total_aves}</b>" if m_rows else None,
         })
 
-    # PRODUCCIÓN
     if any_produccion:
         p_q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
         if objetivo_id:
             p_q["objetivo_id"] = objetivo_id
+        if cliente_id:
+            p_q["cliente_id"] = cliente_id
         prods = [d async for d in db.produccion.find(p_q, {"_id": 0}).sort("created_at", -1).limit(500)]
         p_rows: List[List[Any]] = []
         total_blanco = 0
@@ -805,9 +910,7 @@ async def export_bitacora_pdf(
                 objetivos.get(p.get("objetivo_id"), "—"),
                 oficiales.get(p.get("oficial_id"), "—"),
                 str(p.get("galera") or "—"),
-                str(b),
-                str(r2),
-                str(b + r2),
+                str(b), str(r2), str(b + r2),
             ])
         extra_sections.append({
             "title": "Producción",
@@ -817,27 +920,24 @@ async def export_bitacora_pdf(
             "note": f"Total blancos: <b>{total_blanco}</b> · Total rojos: <b>{total_rojo}</b> · Total general: <b>{total_blanco + total_rojo}</b>" if p_rows else None,
         })
 
-    return _build_pdf(
-        title="Bitácora Digital",
-        empresa_nombre=empresa_nombre, empresa_logo=empresa_logo,
-        cliente_nombre=cliente_nombre, cliente_logo=cliente_logo,
-        objetivo_nombre=objetivo_nombre,
-        personal_rows=personal_rows,
-        jornada=jornada,
-        start=start, end=end, tz_name=tz_name, gen_ts=gen_ts,
-        headers=["Fecha", "Hora", "Descripción"],
-        rows_data=rows_data,
-        col_widths=[28 * mm, 22 * mm, 217 * mm],
-        filename=f"bitacora_{start}_{end}.pdf",
-        extra_sections=extra_sections,
-    )
+    return {
+        "title": "Bitácora Digital",
+        "empresa_nombre": empresa_nombre, "empresa_logo": empresa_logo,
+        "cliente_nombre": cliente_nombre, "cliente_logo": cliente_logo,
+        "objetivo_nombre": objetivo_nombre,
+        "personal_rows": personal_rows, "jornada": jornada,
+        "start": start, "end": end,
+        "headers": ["Fecha", "Hora", "Descripción"],
+        "rows_data": rows_data,
+        "col_widths": [28 * mm, 22 * mm, 217 * mm],
+        "extra_sections": extra_sections,
+    }
 
 
-# ---------------- /export/incidencias.pdf ----------------
-@exports_router.get("/incidencias.pdf")
-async def export_incidencias_pdf(
+@exports_router.get("/bitacora.pdf")
+async def export_bitacora_pdf(
     request: Request,
-    days: int = Query(30, ge=1, le=180),
+    days: int = Query(7, ge=1, le=90),
     desde: Optional[str] = Query(None),
     hasta: Optional[str] = Query(None),
     cliente_id: Optional[str] = Query(None),
@@ -847,6 +947,49 @@ async def export_incidencias_pdf(
     db = request.app.state.db
     tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
     start, end = _resolve_range(desde, hasta, days)
+    tz_name = str(tz) if tz else "UTC"
+    gen_ts = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).strftime("%d/%m/%Y %H:%M:%S")
+    styles = getSampleStyleSheet()
+
+    # ----- Multi-section flow: "Todos los Clientes" and/or "Todos los Objetivos" -----
+    # Generates one independent report per (cliente, objetivo) pair with a
+    # mandatory PageBreak between them. If both filters are specified we
+    # fall through to the single-section path below.
+    if not (cliente_id and objetivo_id):
+        pairs = await _collect_cliente_objetivo_pairs(
+            db, user, collection="bitacora",
+            start=start, end=end,
+            cliente_id=cliente_id, objetivo_id=objetivo_id,
+        )
+        if pairs:
+            sections = []
+            for cid, oid in pairs:
+                sections.append(await _build_bitacora_section(
+                    db, user, cid, oid, start, end, tz, styles,
+                ))
+            return _build_pdf_multi(
+                sections=sections, title="Bitácora Digital",
+                tz_name=tz_name, gen_ts=gen_ts,
+                filename=f"bitacora_{start}_{end}.pdf",
+            )
+
+    # ----- Single-section flow (specific cliente+objetivo OR no data at all) -----
+    ctx = await _build_bitacora_section(
+        db, user, cliente_id, objetivo_id, start, end, tz, styles,
+    )
+    return _build_pdf(
+        tz_name=tz_name, gen_ts=gen_ts,
+        filename=f"bitacora_{start}_{end}.pdf",
+        **ctx,
+    )
+
+
+# ---------------- /export/incidencias.pdf ----------------
+async def _build_incidencias_section(
+    db, user, cliente_id: Optional[str], objetivo_id: Optional[str],
+    start: str, end: str, tz, styles,
+) -> Dict[str, Any]:
+    """Per-(cliente, objetivo) section for the incidencias PDF."""
     q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
     if cliente_id:
         q["cliente_id"] = cliente_id
@@ -863,9 +1006,6 @@ async def export_incidencias_pdf(
     empresa_nombre, empresa_logo, cliente_nombre, cliente_logo, objetivo_nombre = await _resolve_branding(db, user, cliente_id, objetivo_id)
     personal_rows = await _personal_assigned(db, user, cliente_id, objetivo_id, start, end)
     jornada = await _resolve_jornada(db, user, cliente_id, objetivo_id, start, end)
-    tz_name = str(tz) if tz else "UTC"
-    gen_ts = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).strftime("%d/%m/%Y %H:%M:%S")
-    styles = getSampleStyleSheet()
 
     rows_data: List[List[Any]] = []
     for r in rows:
@@ -875,25 +1015,69 @@ async def export_incidencias_pdf(
         oficial_txt = off.get("nombre") or r.get("oficial_nombre") or "—"
         tipo_txt = tipos.get(r.get("tipo_incidencia_id")) or r.get("tipo_incidencia_nombre") or "—"
         rows_data.append([
-            ts_str,
-            tipo_txt,
+            ts_str, tipo_txt,
             objetivos.get(r.get("objetivo_id"), "—"),
             oficial_txt,
             Paragraph((r.get("descripcion") or "")[:500], styles["Normal"]),
         ])
 
+    return {
+        "title": "Reporte de Incidencias",
+        "empresa_nombre": empresa_nombre, "empresa_logo": empresa_logo,
+        "cliente_nombre": cliente_nombre, "cliente_logo": cliente_logo,
+        "objetivo_nombre": objetivo_nombre,
+        "personal_rows": personal_rows, "jornada": jornada,
+        "start": start, "end": end,
+        "headers": ["Fecha y hora", "Tipo", "Objetivo", "Oficial", "Descripción"],
+        "rows_data": rows_data,
+        "col_widths": [38 * mm, 35 * mm, 40 * mm, 45 * mm, 119 * mm],
+    }
+
+
+@exports_router.get("/incidencias.pdf")
+async def export_incidencias_pdf(
+    request: Request,
+    days: int = Query(30, ge=1, le=180),
+    desde: Optional[str] = Query(None),
+    hasta: Optional[str] = Query(None),
+    cliente_id: Optional[str] = Query(None),
+    objetivo_id: Optional[str] = Query(None),
+    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+):
+    db = request.app.state.db
+    tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
+    start, end = _resolve_range(desde, hasta, days)
+    tz_name = str(tz) if tz else "UTC"
+    gen_ts = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).strftime("%d/%m/%Y %H:%M:%S")
+    styles = getSampleStyleSheet()
+
+    # Multi-section flow when "Todos los Clientes" and/or "Todos los Objetivos"
+    if not (cliente_id and objetivo_id):
+        pairs = await _collect_cliente_objetivo_pairs(
+            db, user, collection="incidencias",
+            start=start, end=end,
+            cliente_id=cliente_id, objetivo_id=objetivo_id,
+        )
+        if pairs:
+            sections = []
+            for cid, oid in pairs:
+                sections.append(await _build_incidencias_section(
+                    db, user, cid, oid, start, end, tz, styles,
+                ))
+            return _build_pdf_multi(
+                sections=sections, title="Reporte de Incidencias",
+                tz_name=tz_name, gen_ts=gen_ts,
+                filename=f"incidencias_{start}_{end}.pdf",
+            )
+
+    # Single-section (specific filters OR no data)
+    ctx = await _build_incidencias_section(
+        db, user, cliente_id, objetivo_id, start, end, tz, styles,
+    )
     return _build_pdf(
-        title="Reporte de Incidencias",
-        empresa_nombre=empresa_nombre, empresa_logo=empresa_logo,
-        cliente_nombre=cliente_nombre, cliente_logo=cliente_logo,
-        objetivo_nombre=objetivo_nombre,
-        personal_rows=personal_rows,
-        jornada=jornada,
-        start=start, end=end, tz_name=tz_name, gen_ts=gen_ts,
-        headers=["Fecha y hora", "Tipo", "Objetivo", "Oficial", "Descripción"],
-        rows_data=rows_data,
-        col_widths=[38 * mm, 35 * mm, 40 * mm, 45 * mm, 119 * mm],
+        tz_name=tz_name, gen_ts=gen_ts,
         filename=f"incidencias_{start}_{end}.pdf",
+        **ctx,
     )
 
 
