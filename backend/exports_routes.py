@@ -805,35 +805,32 @@ async def _build_bitacora_section(
             Paragraph((r.get("descripcion") or "")[:400], styles["Normal"]),
         ])
 
-    # Extra sections — Rondines / Mortandad / Producción scoped to this pair
+    # Extra sections — Rondines / Mortandad / Producción scoped to this pair.
+    # We query the actual record collections directly: if there are records in
+    # the period for this (cliente, objetivo) pair, we attach the section. The
+    # legacy puesto-flag gate was a fragile heuristic that hid sections when
+    # the puesto's flag was off but data existed (e.g. mortandad seeded
+    # without a flagged puesto).
     extra_sections: List[Dict[str, Any]] = []
-    puesto_q = _scope(user, {"fecha": {"$gte": start, "$lte": end}})
+
+    # ---- Rondines (still relies on rondines_sesiones, no flag check) ----
+    rond_q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
     if objetivo_id:
-        puesto_q["objetivo_id"] = objetivo_id
+        rond_q["objetivo_id"] = objetivo_id
     if cliente_id:
-        puesto_q["cliente_id"] = cliente_id
-    puesto_ids = set()
-    async for a in db.asignaciones.find(puesto_q, {"_id": 0, "puesto_id": 1}):
-        if a.get("puesto_id"):
-            puesto_ids.add(a["puesto_id"])
+        rond_q["cliente_id"] = cliente_id
+    sesiones = [d async for d in db.rondines_sesiones.find(
+        rond_q, {"_id": 0, "fotos.foto_base64": 0}
+    ).sort("fecha_inicio", -1).limit(200)]
+    # Resolve puestos referenced by these sesiones (for label rendering)
     puestos_docs: Dict[str, dict] = {}
-    if puesto_ids:
+    pue_ids = list({s.get("puesto_id") for s in sesiones if s.get("puesto_id")})
+    if pue_ids:
         async for p in db.puestos.find(
-            {"id": {"$in": list(puesto_ids)}, "deleted_at": None},
-            {"_id": 0},
+            {"id": {"$in": pue_ids}, "deleted_at": None}, {"_id": 0},
         ):
             puestos_docs[p["id"]] = p
-    any_rondin = any(p.get("realiza_rondin") for p in puestos_docs.values())
-    any_mortandad = any(p.get("reporta_mortandad") for p in puestos_docs.values())
-    any_produccion = any(p.get("reporta_produccion") for p in puestos_docs.values())
-
-    if any_rondin:
-        rond_q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
-        if objetivo_id:
-            rond_q["objetivo_id"] = objetivo_id
-        if cliente_id:
-            rond_q["cliente_id"] = cliente_id
-        sesiones = [d async for d in db.rondines_sesiones.find(rond_q, {"_id": 0, "fotos.foto_base64": 0}).sort("fecha_inicio", -1).limit(200)]
+    if sesiones:
         rond_rows: List[List[Any]] = []
         for s in sesiones:
             fi_d, fi_t = _fmt_dt(s.get("fecha_inicio"), tz)
@@ -860,13 +857,16 @@ async def _build_bitacora_section(
             "col_widths": [28*mm, 28*mm, 38*mm, 80*mm, 16*mm, 16*mm, 22*mm, 22*mm],
         })
 
-    if any_mortandad:
-        m_q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
-        if objetivo_id:
-            m_q["objetivo_id"] = objetivo_id
-        if cliente_id:
-            m_q["cliente_id"] = cliente_id
-        morts = [d async for d in db.mortandad.find(m_q, {"_id": 0}).sort("created_at", -1).limit(500)]
+    # ---- Mortandad — show if records exist in the period for this pair ----
+    m_q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
+    if objetivo_id:
+        m_q["objetivo_id"] = objetivo_id
+    # Mortandad records sometimes lack cliente_id (origin: guard form). Only
+    # apply the cliente_id filter when the record actually carries it.
+    if cliente_id:
+        m_q["$or"] = [{"cliente_id": cliente_id}, {"cliente_id": {"$in": [None, ""]}}]
+    morts = [d async for d in db.mortandad.find(m_q, {"_id": 0}).sort("created_at", -1).limit(500)]
+    if morts:
         m_rows: List[List[Any]] = []
         total_aves = 0
         for m in morts:
@@ -886,16 +886,17 @@ async def _build_bitacora_section(
             "headers": ["Fecha y hora", "Objetivo", "Oficial", "Galera", "Aves muertas", "Observaciones"],
             "rows_data": m_rows,
             "col_widths": [30*mm, 50*mm, 40*mm, 25*mm, 25*mm, 80*mm],
-            "note": f"Total de aves muertas en el período: <b>{total_aves}</b>" if m_rows else None,
+            "note": f"Total de aves muertas en el período: <b>{total_aves}</b>",
         })
 
-    if any_produccion:
-        p_q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
-        if objetivo_id:
-            p_q["objetivo_id"] = objetivo_id
-        if cliente_id:
-            p_q["cliente_id"] = cliente_id
-        prods = [d async for d in db.produccion.find(p_q, {"_id": 0}).sort("created_at", -1).limit(500)]
+    # ---- Producción — show if records exist in the period for this pair ----
+    p_q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
+    if objetivo_id:
+        p_q["objetivo_id"] = objetivo_id
+    if cliente_id:
+        p_q["$or"] = [{"cliente_id": cliente_id}, {"cliente_id": {"$in": [None, ""]}}]
+    prods = [d async for d in db.produccion.find(p_q, {"_id": 0}).sort("created_at", -1).limit(500)]
+    if prods:
         p_rows: List[List[Any]] = []
         total_blanco = 0
         total_rojo = 0
@@ -917,7 +918,7 @@ async def _build_bitacora_section(
             "headers": ["Fecha y hora", "Objetivo", "Oficial", "Galera", "Blancos", "Rojos", "Total"],
             "rows_data": p_rows,
             "col_widths": [30*mm, 55*mm, 45*mm, 25*mm, 25*mm, 25*mm, 25*mm],
-            "note": f"Total blancos: <b>{total_blanco}</b> · Total rojos: <b>{total_rojo}</b> · Total general: <b>{total_blanco + total_rojo}</b>" if p_rows else None,
+            "note": f"Total blancos: <b>{total_blanco}</b> · Total rojos: <b>{total_rojo}</b> · Total general: <b>{total_blanco + total_rojo}</b>",
         })
 
     return {
