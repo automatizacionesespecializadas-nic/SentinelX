@@ -221,9 +221,12 @@ async def list_empleados(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
-    """List operational employees (oficiales + supervisores of this empresa)."""
+    """List operational employees (all tenant roles except super_admin)."""
     db = request.app.state.db
-    q = _tenant_query(user, {"role": {"$in": ["agente_seguridad", "supervisor", "admin_empresa"]}})
+    # Show every role created from the empleados form: agente_seguridad,
+    # supervisor, admin_empresa, monitoreo, jefe, gerente, cliente. We
+    # exclude only super_admin (cross-tenant platform users).
+    q = _tenant_query(user, {"role": {"$ne": "super_admin"}})
     cursor = db.usuarios.find(
         q,
         {"_id": 0, "password_hash": 0, "pin_hash": 0},
@@ -508,6 +511,13 @@ async def create_empleado(
             password_hash_val = hash_secret(domain.lower())
         must_change_pwd = True
 
+    # Optional DAEM/Acreditación on create: when admin fills these in the
+    # initial form, persist them as well (otherwise they'd be lost until
+    # an edit). The gating booleans control whether the dependent fields
+    # are kept; if False, we clear them to keep the document consistent.
+    daem_val = bool(payload.get("daem"))
+    acr_val = bool(payload.get("acreditacion"))
+
     obj = Usuario(
         empresa_id=user.empresa_id,
         nombre=payload["nombre"],
@@ -522,6 +532,14 @@ async def create_empleado(
         pin_hash=pin_hash_val,
         password_hash=password_hash_val,
         must_change_password=must_change_pwd,
+        daem=daem_val,
+        daem_foto_base64=payload.get("daem_foto_base64") if daem_val else None,
+        daem_fecha_emision=payload.get("daem_fecha_emision") if daem_val else None,
+        daem_fecha_vencimiento=payload.get("daem_fecha_vencimiento") if daem_val else None,
+        acreditacion=acr_val,
+        acreditacion_foto_base64=payload.get("acreditacion_foto_base64") if acr_val else None,
+        acreditacion_fecha_emision=payload.get("acreditacion_fecha_emision") if acr_val else None,
+        acreditacion_fecha_vencimiento=payload.get("acreditacion_fecha_vencimiento") if acr_val else None,
     ).model_dump()
     await db.usuarios.insert_one(obj)
     obj.pop("password_hash", None)
