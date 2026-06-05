@@ -97,6 +97,15 @@ class FieldLoginRequest(BaseModel):
     pin: str
 
 
+class FieldPrecheckRequest(BaseModel):
+    tenant_code: str  # dominio_empresa
+    codigo_empleado: str
+
+
+class FieldPrecheckResponse(BaseModel):
+    nombre: str  # display name for the guard ("Hola, Juan")
+
+
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"

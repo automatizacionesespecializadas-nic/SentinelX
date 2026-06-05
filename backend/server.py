@@ -15,6 +15,8 @@ load_dotenv(ROOT / ".env")
 from models import (  # noqa: E402
     AdminLoginRequest,
     FieldLoginRequest,
+    FieldPrecheckRequest,
+    FieldPrecheckResponse,
     TokenResponse,
     EmpresaPublic,
     UsuarioPublic,
@@ -152,6 +154,54 @@ async def admin_login(payload: AdminLoginRequest, request: Request):
         user=_user_public(user),
         empresa=_empresa_public(emp),
     )
+
+
+# ---------------- Officer code precheck (validate código exists in tenant) ----------------
+@api.post("/auth/field-precheck", response_model=FieldPrecheckResponse)
+async def field_precheck(payload: FieldPrecheckRequest, request: Request):
+    """Validate that `codigo_empleado` exists, is active, and belongs to an
+    `agente_seguridad` inside the given tenant — BEFORE the PIN step. Lets
+    the mobile UI reject typos / wrong-tenant codes immediately instead of
+    forcing the user through the PIN entry just to see a generic error.
+
+    Rate-limited by (tenant, code) to prevent enumeration. Returns the
+    guard's display name on success so the UI can show "Hola, X" before
+    the PIN keypad.
+    """
+    db = request.app.state.db
+    emp = await db.empresas.find_one(
+        {"dominio_empresa": payload.tenant_code.lower().strip(), "deleted_at": None},
+        {"_id": 0, "id": 1},
+    )
+    if not emp:
+        raise HTTPException(status_code=404, detail="Tenant no encontrado")
+
+    codigo_input = (payload.codigo_empleado or "").strip()
+    if not codigo_input:
+        raise HTTPException(status_code=400, detail="Ingrese su código de empleado")
+
+    rate_key = f"precheck::{emp['id']}::{codigo_input}"
+    if not pin_rate_check(rate_key):
+        raise HTTPException(status_code=429, detail="Demasiados intentos. Intente en 5 minutos.")
+
+    user = await db.usuarios.find_one(
+        {
+            "empresa_id": emp["id"],
+            "codigo_empleado": codigo_input,
+            "deleted_at": None,
+        },
+        {"_id": 0, "nombre": 1, "is_active": 1, "role": 1, "pin_hash": 1},
+    )
+    if not user:
+        raise HTTPException(status_code=404, detail="Código de empleado no encontrado en este tenant")
+    if not user.get("is_active", True):
+        raise HTTPException(status_code=403, detail="Usuario inactivo")
+    if user.get("role") != "agente_seguridad":
+        raise HTTPException(status_code=403, detail="Use el acceso web institucional")
+    if not user.get("pin_hash"):
+        raise HTTPException(status_code=403, detail="PIN no configurado. Contacte al administrador.")
+
+    return FieldPrecheckResponse(nombre=user.get("nombre") or codigo_input)
 
 
 # ---------------- Officer login (codigo + PIN) ----------------

@@ -69,6 +69,8 @@ export const api = {
     request<TokenResponse>("POST", "/auth/admin-login", { tenant_code, email, password }),
   fieldLogin: (tenant_code: string, codigo_empleado: string, pin: string) =>
     request<TokenResponse>("POST", "/auth/field-login", { tenant_code, codigo_empleado, pin }),
+  fieldPrecheck: (tenant_code: string, codigo_empleado: string) =>
+    request<{ nombre: string }>("POST", "/auth/field-precheck", { tenant_code, codigo_empleado }),
   me: () => request<TokenResponse>("GET", "/auth/me", undefined, true),
 
   // FASE 2 — Generic CRUD (auth required)

@@ -411,6 +411,7 @@ function MobilePinForm({
   const [step, setStep] = useState<"codigo" | "pin">("codigo");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [guardName, setGuardName] = useState("");
 
   const submit = async (finalPin: string) => {
     setLoading(true);
@@ -432,6 +433,7 @@ function MobilePinForm({
       const next = codigo + d;
       setCodigo(next);
       setError("");
+      setGuardName("");
     } else {
       if (pin.length >= 6) return;
       const next = pin + d;
@@ -449,12 +451,29 @@ function MobilePinForm({
     setError("");
   };
 
-  const onNext = () => {
+  const onNext = async () => {
     if (codigo.length < 1) {
       setError("Ingrese su código de empleado");
       return;
     }
+    // Validate código exists in this tenant BEFORE asking for the PIN.
+    // Avoids the user typing the PIN only to be told "credenciales inválidas"
+    // because of a typo or wrong tenant.
+    setLoading(true);
+    setError("");
+    const res = await api.fieldPrecheck(empresa.dominio_empresa, codigo.trim());
+    setLoading(false);
+    if (!res.ok) {
+      setError(res.error || "Código de empleado no válido");
+      return;
+    }
+    setGuardName(res.data.nombre || "");
     setStep("pin");
+  };
+
+  const onBackToCodigo = () => {
+    setStep("codigo");
+    setPin("");
     setError("");
   };
 
@@ -496,6 +515,11 @@ function MobilePinForm({
           <>
             <Lock size={32} color={colors.tactical.telemetry} strokeWidth={1.5} />
             <Text style={styles.pinTitle}>PIN de acceso</Text>
+            {guardName ? (
+              <Text style={[styles.pinSubtitle, { color: colors.tactical.telemetry, fontWeight: "600" }]}>
+                Hola, {guardName.trim()}
+              </Text>
+            ) : null}
             <Text style={styles.pinSubtitle}>Últimos 5 dígitos de su cédula</Text>
             <View style={styles.pinDots}>
               {[0, 1, 2, 3, 4].map((i) => (
