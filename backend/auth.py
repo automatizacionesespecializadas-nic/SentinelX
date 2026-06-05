@@ -112,11 +112,16 @@ async def get_current_user(
     # Verify user still exists and is active. Also pull cliente_id so
     # cliente-scoped users get auto-filtered on every downstream query.
     db = request.app.state.db
+    # NOTE: must check `is None` (not `not user`) because the projection
+    # `{"_id": 0, "cliente_id": 1}` returns an empty dict `{}` for users
+    # without a `cliente_id` field (i.e. every non-cliente role), and
+    # empty dicts are falsy in Python — which would incorrectly trigger
+    # "Usuario inactivo" for ALL authenticated requests.
     user = await db.usuarios.find_one(
         {"id": user_id, "is_active": True, "deleted_at": None},
         {"_id": 0, "cliente_id": 1},
     )
-    if not user:
+    if user is None:
         raise HTTPException(status_code=401, detail="Usuario inactivo")
     return CurrentUser(
         user_id=user_id, empresa_id=empresa_id, role=role,
