@@ -29,6 +29,8 @@ type Notif = {
   portaciones_30d?: number;
   daem_vencidas?: number;
   daem_30d?: number;
+  acreditacion_vencidas?: number;
+  acreditacion_30d?: number;
 };
 
 const POLL_MS = 60_000;
@@ -54,6 +56,8 @@ const SLOTS: SlotDef[] = [
   { key: "port_30", label: "Armas por vencer ≤ 30 días", color: "#92400E", Icon: Crosshair, target: "armas", preset: "portaciones_30d", resolve: (n) => n.portaciones_30d ?? 0 },
   { key: "daem_v", label: "DAEM vencidas", color: "#9F1239", Icon: FileWarning, target: "empleados", preset: "daem_vencidas", resolve: (n) => n.daem_vencidas ?? 0 },
   { key: "daem_30", label: "DAEM por vencer ≤ 30 días", color: "#C2410C", Icon: FileClock, target: "empleados", preset: "daem_30d", resolve: (n) => n.daem_30d ?? 0 },
+  { key: "acr_v", label: "Acreditaciones vencidas", color: "#5B21B6", Icon: FileWarning, target: "empleados", preset: "acreditacion_vencidas", resolve: (n) => n.acreditacion_vencidas ?? 0 },
+  { key: "acr_30", label: "Acreditación por vencer ≤ 30 días", color: "#7C3AED", Icon: FileClock, target: "empleados", preset: "acreditacion_30d", resolve: (n) => n.acreditacion_30d ?? 0 },
 ];
 
 export default function DashboardNotifications({ onNavigate }: { onNavigate?: (target: string, preset?: string) => void }) {

@@ -161,6 +161,20 @@ async def dashboard_notifications(
         {**daem_scope, "daem_fecha_vencimiento": {"$gte": today_iso, "$lte": in_30}}
     )
 
+    # --- Acreditación por vencer (mismo patrón que DAEM) ---
+    acr_scope = {
+        **scope,
+        "is_active": True,
+        "acreditacion": True,
+        "acreditacion_fecha_vencimiento": {"$ne": None},
+    }
+    acreditacion_vencidas = await db.usuarios.count_documents(
+        {**acr_scope, "acreditacion_fecha_vencimiento": {"$lt": today_iso}}
+    )
+    acreditacion_30d = await db.usuarios.count_documents(
+        {**acr_scope, "acreditacion_fecha_vencimiento": {"$gte": today_iso, "$lte": in_30}}
+    )
+
     return {
         "capacitaciones_vencidas": cap_vencidas,
         "capacitaciones_7d": cap_7,
@@ -171,4 +185,6 @@ async def dashboard_notifications(
         "portaciones_30d": portaciones_30d,
         "daem_vencidas": daem_vencidas,
         "daem_30d": daem_30d,
+        "acreditacion_vencidas": acreditacion_vencidas,
+        "acreditacion_30d": acreditacion_30d,
     }

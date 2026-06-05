@@ -108,6 +108,12 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "daem_foto_base64", label: "Foto DAEM", type: "image", formOnly: true, showWhen: { key: "daem", equals: true } },
       { key: "daem_fecha_emision", label: "Emisión DAEM", type: "date", formOnly: true, showWhen: { key: "daem", equals: true } },
       { key: "daem_fecha_vencimiento", label: "Vencimiento DAEM", type: "date", formOnly: true, showWhen: { key: "daem", equals: true } },
+
+      // Acreditación — same gating pattern as DAEM
+      { key: "acreditacion", label: "Acreditación", type: "boolean", formOnly: true, help: "Habilita los campos de Acreditación debajo." },
+      { key: "acreditacion_foto_base64", label: "Foto Acreditación", type: "image", formOnly: true, showWhen: { key: "acreditacion", equals: true } },
+      { key: "acreditacion_fecha_emision", label: "Emisión Acreditación", type: "date", formOnly: true, showWhen: { key: "acreditacion", equals: true } },
+      { key: "acreditacion_fecha_vencimiento", label: "Vencimiento Acreditación", type: "date", formOnly: true, showWhen: { key: "acreditacion", equals: true } },
       { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
       { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
     ],

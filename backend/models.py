@@ -69,6 +69,13 @@ class Usuario(BaseModel):
     daem_foto_base64: Optional[str] = None
     daem_fecha_emision: Optional[str] = None       # YYYY-MM-DD
     daem_fecha_vencimiento: Optional[str] = None   # YYYY-MM-DD
+
+    # Acreditación (carnet de servicios privados u homólogo). Mismo patrón
+    # que DAEM: boolean gating + 3 campos dependientes.
+    acreditacion: bool = False
+    acreditacion_foto_base64: Optional[str] = None
+    acreditacion_fecha_emision: Optional[str] = None       # YYYY-MM-DD
+    acreditacion_fecha_vencimiento: Optional[str] = None   # YYYY-MM-DD
     created_at: datetime = Field(default_factory=_now)
     deleted_at: Optional[datetime] = None
 

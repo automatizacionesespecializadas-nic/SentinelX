@@ -514,7 +514,9 @@ async def update_empleado(
     db = request.app.state.db
     updates: Dict[str, Any] = {}
     for k in ("nombre", "telefono", "cargo_id", "foto_url", "is_active", "role",
-              "daem", "daem_foto_base64", "daem_fecha_emision", "daem_fecha_vencimiento"):
+              "daem", "daem_foto_base64", "daem_fecha_emision", "daem_fecha_vencimiento",
+              "acreditacion", "acreditacion_foto_base64",
+              "acreditacion_fecha_emision", "acreditacion_fecha_vencimiento"):
         if k in payload:
             updates[k] = payload[k]
     # If DAEM was unchecked, also wipe its dependent fields to avoid stale data.
@@ -522,6 +524,11 @@ async def update_empleado(
         updates["daem_foto_base64"] = None
         updates["daem_fecha_emision"] = None
         updates["daem_fecha_vencimiento"] = None
+    # Same gating for Acreditación.
+    if "acreditacion" in payload and payload.get("acreditacion") is False:
+        updates["acreditacion_foto_base64"] = None
+        updates["acreditacion_fecha_emision"] = None
+        updates["acreditacion_fecha_vencimiento"] = None
 
     # Email: normalize, validate uniqueness within tenant
     if "email" in payload:
