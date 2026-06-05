@@ -56,6 +56,8 @@ def _scope(user: CurrentUser, base: Optional[Dict[str, Any]] = None) -> Dict[str
         q.update(base)
     if user.role != "super_admin":
         q["empresa_id"] = user.empresa_id
+    if user.role == "cliente" and user.cliente_id:
+        q["cliente_id"] = user.cliente_id
     return q
 
 

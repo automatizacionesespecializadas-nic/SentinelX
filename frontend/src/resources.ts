@@ -98,10 +98,21 @@ export const RESOURCES: Record<string, ResourceDef> = {
         options: [
           { value: "agente_seguridad", label: "Oficial" },
           { value: "supervisor", label: "Supervisor" },
+          { value: "monitoreo", label: "Monitoreo" },
+          { value: "jefe", label: "Jefe" },
+          { value: "gerente", label: "Gerente" },
+          { value: "cliente", label: "Cliente" },
         ],
         formOnly: true,
       },
       { key: "role", label: "Rol", type: "text", listOnly: true },
+      // Cliente vinculado — REQUERIDO cuando role=cliente. Hard-scopea TODA
+      // la información que el usuario verá a este cliente_id.
+      { key: "cliente_id", label: "Cliente vinculado", type: "ref",
+        refResource: "clientes", refLabelKey: "nombre",
+        formOnly: true,
+        showWhen: { key: "role", equals: "cliente" },
+        help: "El usuario solo verá información de este Cliente." },
       // Initial password — only for non-guard roles (supervisor / admin).
       // Guards authenticate with PIN, not password. Empty value on edit
       // leaves the existing password unchanged.

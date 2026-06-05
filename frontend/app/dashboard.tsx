@@ -150,7 +150,15 @@ export default function Dashboard() {
     );
   };
 
-  const isAdminLike = ["super_admin", "admin_empresa", "supervisor"].includes(user.role);
+  // Roles que ven el panel admin completo o limitado (no son guardias mobile).
+  // - gerente: equivalente a admin_empresa.
+  // - jefe: ve Operaciones + Vivo/GPS/Pánico.
+  // - monitoreo: solo Vivo/GPS/Pánico.
+  // - cliente: solo Vivo + Reportes (scoped a su cliente_id).
+  const isAdminLike = [
+    "super_admin", "admin_empresa", "supervisor",
+    "gerente", "jefe", "monitoreo", "cliente",
+  ].includes(user.role);
 
   // Force the user to change their password if the backend flagged them
   // (admin reset to domain name). Modal cannot be dismissed without a
@@ -356,6 +364,14 @@ const forcePwdStyles: any = createThemedStyles(() => StyleSheet.create({
 // ---------------- Admin tabs (Web + Mobile) ----------------
 type TabDef = { key: string; label: string; icon: any; roles?: string[]; group: string };
 
+// Role groups for permission gating
+const _FULL_ADMIN = ["super_admin", "admin_empresa", "gerente"];
+const _ADMIN_WRITE = [..._FULL_ADMIN, "supervisor"];
+const _LIVE_VIEW = [..._ADMIN_WRITE, "jefe", "monitoreo", "cliente"];
+const _LIVE_NO_CLIENTE = [..._ADMIN_WRITE, "jefe", "monitoreo"];   // monitoreo+jefe+admins
+const _OPS_VIEW = [..._ADMIN_WRITE, "jefe"];
+const _REPORTS_VIEW = [..._ADMIN_WRITE, "cliente"];
+
 // 5 functional groups for cleaner navigation
 const GROUPS = [
   { key: "dashboard", label: "Dashboard", icon: LayoutGrid },
@@ -366,38 +382,38 @@ const GROUPS = [
 ];
 
 const ADMIN_TABS: TabDef[] = [
-  // Dashboard
+  // Dashboard — every dashboard user can see the overview
   { key: "overview", label: "Resumen", icon: LayoutGrid, group: "dashboard" },
   // Operaciones (live, day-to-day)
-  { key: "live", label: "En Vivo", icon: Activity, group: "operaciones" },
-  { key: "bitacora", label: "Bitácora", icon: ListTodo, group: "operaciones", roles: ["super_admin", "admin_empresa", "supervisor"] },
-  { key: "incidencias", label: "Incidencias", icon: Siren, group: "operaciones", roles: ["super_admin", "admin_empresa", "supervisor"] },
-  { key: "asignaciones", label: "Asignaciones", icon: ListTodo, group: "operaciones", roles: ["super_admin", "admin_empresa", "supervisor"] },
-  { key: "gps-map", label: "Mapa GPS", icon: MapPin, group: "operaciones" },
-  { key: "panico", label: "Pánico", icon: Siren, group: "operaciones" },
+  { key: "live", label: "En Vivo", icon: Activity, group: "operaciones", roles: _LIVE_VIEW },
+  { key: "bitacora", label: "Bitácora", icon: ListTodo, group: "operaciones", roles: _OPS_VIEW },
+  { key: "incidencias", label: "Incidencias", icon: Siren, group: "operaciones", roles: _OPS_VIEW },
+  { key: "asignaciones", label: "Asignaciones", icon: ListTodo, group: "operaciones", roles: _OPS_VIEW },
+  { key: "gps-map", label: "Mapa GPS", icon: MapPin, group: "operaciones", roles: _LIVE_NO_CLIENTE },
+  { key: "panico", label: "Pánico", icon: Siren, group: "operaciones", roles: _LIVE_NO_CLIENTE },
   // Catálogos (master data — change rarely)
   { key: "empresas", label: "Empresas", icon: Building2, group: "catalogos", roles: ["super_admin"] },
-  { key: "clientes", label: "Clientes", icon: Building2, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
-  { key: "objetivos", label: "Objetivos", icon: MapPin, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
-  { key: "empleados", label: "Empleados", icon: UserCircle2, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
-  { key: "cargos", label: "Cargos", icon: Briefcase, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
-  { key: "vendedores", label: "Vendedores", icon: Users, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
-  { key: "turnos", label: "Turnos", icon: Calendar, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
-  { key: "puestos", label: "Puestos", icon: MapPin, group: "operaciones", roles: ["super_admin", "admin_empresa"] },
-  { key: "puntos-control", label: "Puntos de Control", icon: QrCode, group: "operaciones", roles: ["super_admin", "admin_empresa"] },
-  { key: "tipos-incidencia", label: "Tipos Incidencia", icon: Tag, group: "operaciones", roles: ["super_admin", "admin_empresa"] },
-  { key: "tipos-arma", label: "Tipos de Arma", icon: Crosshair, group: "operaciones", roles: ["super_admin", "admin_empresa"] },
-  { key: "tipos-objetivo", label: "Tipos de Objetivo", icon: Target, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
-  { key: "capacitaciones", label: "Capacitaciones", icon: GraduationCap, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
-  { key: "cap-empleado", label: "Capac. por Empleado", icon: UserCircle2, group: "catalogos", roles: ["super_admin", "admin_empresa"] },
+  { key: "clientes", label: "Clientes", icon: Building2, group: "catalogos", roles: _FULL_ADMIN },
+  { key: "objetivos", label: "Objetivos", icon: MapPin, group: "catalogos", roles: _FULL_ADMIN },
+  { key: "empleados", label: "Empleados", icon: UserCircle2, group: "catalogos", roles: _FULL_ADMIN },
+  { key: "cargos", label: "Cargos", icon: Briefcase, group: "catalogos", roles: _FULL_ADMIN },
+  { key: "vendedores", label: "Vendedores", icon: Users, group: "catalogos", roles: _FULL_ADMIN },
+  { key: "turnos", label: "Turnos", icon: Calendar, group: "catalogos", roles: _FULL_ADMIN },
+  { key: "puestos", label: "Puestos", icon: MapPin, group: "operaciones", roles: _FULL_ADMIN },
+  { key: "puntos-control", label: "Puntos de Control", icon: QrCode, group: "operaciones", roles: _FULL_ADMIN },
+  { key: "tipos-incidencia", label: "Tipos Incidencia", icon: Tag, group: "operaciones", roles: _FULL_ADMIN },
+  { key: "tipos-arma", label: "Tipos de Arma", icon: Crosshair, group: "operaciones", roles: _FULL_ADMIN },
+  { key: "tipos-objetivo", label: "Tipos de Objetivo", icon: Target, group: "catalogos", roles: _FULL_ADMIN },
+  { key: "capacitaciones", label: "Capacitaciones", icon: GraduationCap, group: "catalogos", roles: _FULL_ADMIN },
+  { key: "cap-empleado", label: "Capac. por Empleado", icon: UserCircle2, group: "catalogos", roles: _FULL_ADMIN },
   // Activos (custodia / inventory)
-  { key: "armas", label: "Armas", icon: Crosshair, group: "activos", roles: ["super_admin", "admin_empresa"] },
-  { key: "nylon", label: "Nylon", icon: Package, group: "activos", roles: ["super_admin", "admin_empresa"] },
-  { key: "traslados", label: "Traslados", icon: Truck, group: "activos", roles: ["super_admin", "admin_empresa", "supervisor"] },
-  // Reportes (analytics / read-only)
-  { key: "ejecutivo", label: "Ejecutivo", icon: BarChart3, group: "reportes" },
-  { key: "horas-trabajadas", label: "Horas Trabajadas", icon: Clock, group: "reportes" },
-  { key: "auditoria", label: "Auditoría", icon: ScrollText, group: "reportes" },
+  { key: "armas", label: "Armas", icon: Crosshair, group: "activos", roles: _FULL_ADMIN },
+  { key: "nylon", label: "Nylon", icon: Package, group: "activos", roles: _FULL_ADMIN },
+  { key: "traslados", label: "Traslados", icon: Truck, group: "activos", roles: _ADMIN_WRITE },
+  // Reportes (analytics / read-only). Cliente can see (scoped to cliente_id).
+  { key: "ejecutivo", label: "Ejecutivo", icon: BarChart3, group: "reportes", roles: _REPORTS_VIEW },
+  { key: "horas-trabajadas", label: "Horas Trabajadas", icon: Clock, group: "reportes", roles: _REPORTS_VIEW },
+  { key: "auditoria", label: "Auditoría", icon: ScrollText, group: "reportes", roles: _ADMIN_WRITE },
 ];
 
 function AdminTabsView({ role }: { role: string }) {

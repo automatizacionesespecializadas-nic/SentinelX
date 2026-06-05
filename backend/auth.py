@@ -78,10 +78,15 @@ def pin_rate_reset(codigo: str) -> None:
 
 # ---------------- Current user dependency ----------------
 class CurrentUser:
-    def __init__(self, user_id: str, empresa_id: str, role: str):
+    def __init__(self, user_id: str, empresa_id: str, role: str,
+                 cliente_id: Optional[str] = None):
         self.user_id = user_id
         self.empresa_id = empresa_id
         self.role = role
+        # For role="cliente": the cliente_id this user is scoped to. ALL
+        # tenant-aware queries automatically add `cliente_id == this` when
+        # this attribute is set (enforced via _tenant_query/_scope).
+        self.cliente_id = cliente_id
 
 
 async def get_current_user(
@@ -104,15 +109,19 @@ async def get_current_user(
     if not user_id or not empresa_id or not role:
         raise HTTPException(status_code=401, detail="Token incompleto")
 
-    # Verify user still exists and is active
+    # Verify user still exists and is active. Also pull cliente_id so
+    # cliente-scoped users get auto-filtered on every downstream query.
     db = request.app.state.db
     user = await db.usuarios.find_one(
         {"id": user_id, "is_active": True, "deleted_at": None},
-        {"_id": 0},
+        {"_id": 0, "cliente_id": 1},
     )
     if not user:
         raise HTTPException(status_code=401, detail="Usuario inactivo")
-    return CurrentUser(user_id=user_id, empresa_id=empresa_id, role=role)
+    return CurrentUser(
+        user_id=user_id, empresa_id=empresa_id, role=role,
+        cliente_id=user.get("cliente_id"),
+    )
 
 
 def require_roles(*allowed_roles: str):

@@ -37,7 +37,10 @@ from openpyxl.styles import Font, PatternFill, Alignment
 
 horas_router = APIRouter(prefix="/api/v1", tags=["reports"])
 
-ADMIN_ROLES = ("super_admin", "admin_empresa", "supervisor")
+ADMIN_ROLES = (
+    "super_admin", "admin_empresa", "gerente",
+    "supervisor", "jefe", "cliente",
+)
 DEFAULT_TOLERANCE_MIN = 15
 
 
@@ -49,6 +52,8 @@ def _scope(user: CurrentUser, base: Optional[Dict[str, Any]] = None) -> Dict[str
     q.setdefault("deleted_at", None)
     if user.role != "super_admin":
         q["empresa_id"] = user.empresa_id
+    if user.role == "cliente" and user.cliente_id:
+        q["cliente_id"] = user.cliente_id
     return q
 
 

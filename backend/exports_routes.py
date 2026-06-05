@@ -36,7 +36,10 @@ from tz_utils import get_tenant_tz, to_tenant_local, now_in_tenant
 
 exports_router = APIRouter(prefix="/api/v1/export")
 
-ADMIN_ROLES = ("super_admin", "admin_empresa", "supervisor")
+ADMIN_ROLES = (
+    "super_admin", "admin_empresa", "gerente",
+    "supervisor", "jefe", "cliente",
+)
 
 
 # ---------------- helpers ----------------
@@ -45,6 +48,8 @@ def _scope(user: CurrentUser, base: Dict[str, Any] | None = None) -> Dict[str, A
     q.setdefault("deleted_at", None)
     if user.role != "super_admin":
         q["empresa_id"] = user.empresa_id
+    if user.role == "cliente" and user.cliente_id:
+        q["cliente_id"] = user.cliente_id
     return q
 
 

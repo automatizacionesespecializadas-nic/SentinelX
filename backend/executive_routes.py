@@ -34,6 +34,9 @@ def _scope(user: CurrentUser, base: Dict[str, Any] | None = None) -> Dict[str, A
     q.setdefault("deleted_at", None)
     if user.role != "super_admin":
         q["empresa_id"] = user.empresa_id
+    # role=cliente: hard-scope to the linked cliente_id (multi-tenant safety).
+    if user.role == "cliente" and user.cliente_id:
+        q["cliente_id"] = user.cliente_id
     return q
 
 

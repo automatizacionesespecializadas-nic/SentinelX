@@ -26,8 +26,13 @@ from models import (
 
 crud_router = APIRouter(prefix="/api/v1")
 
-# Roles allowed to CRUD operational data
-ADMIN_ROLES = ("super_admin", "admin_empresa", "supervisor")
+# Roles allowed to CRUD operational data.
+# `gerente` is treated as a peer of `admin_empresa` (same full access at tenant scope).
+ADMIN_ROLES = ("super_admin", "admin_empresa", "gerente", "supervisor")
+
+# Roles that can READ live operational data but not necessarily edit
+# (used by viewer-only dashboards). Order: most → least privileged.
+VIEW_ROLES = ADMIN_ROLES + ("jefe", "monitoreo", "cliente")
 
 
 # ---------------- Generic helpers ----------------
@@ -43,8 +48,16 @@ def _tenant_query(user: CurrentUser, extra: Optional[dict] = None) -> dict:
     q = {"deleted_at": None}
     if user.role != "super_admin":
         q["empresa_id"] = user.empresa_id
+    # Role=cliente: hard-scope every query to the cliente_id bound to the
+    # user at login (cannot be bypassed by the client by sending another
+    # filter — _scope/_tenant_query always overwrites cliente_id here).
+    if user.role == "cliente" and user.cliente_id:
+        q["cliente_id"] = user.cliente_id
     if extra:
         q.update(extra)
+        # Re-assert cliente_id even if `extra` tried to override it.
+        if user.role == "cliente" and user.cliente_id:
+            q["cliente_id"] = user.cliente_id
     return q
 
 
@@ -451,6 +464,21 @@ async def create_empleado(
             raise HTTPException(status_code=400, detail="Correo ya registrado para otro usuario")
 
     role = payload.get("role", "agente_seguridad")
+    # For role="cliente": cliente_id is REQUIRED and must reference an active
+    # cliente in the same tenant. The user's data scope will be auto-filtered
+    # to this cliente_id at runtime (via _scope / _tenant_query).
+    cliente_id_val: Optional[str] = None
+    if role == "cliente":
+        cid = (payload.get("cliente_id") or "").strip()
+        if not cid:
+            raise HTTPException(status_code=400, detail="Para rol Cliente, debe seleccionar un Cliente")
+        cli = await db.clientes.find_one(
+            {"id": cid, "empresa_id": user.empresa_id, "deleted_at": None},
+            {"_id": 0, "id": 1},
+        )
+        if not cli:
+            raise HTTPException(status_code=400, detail="Cliente seleccionado inválido")
+        cliente_id_val = cid
     pin_plaintext: Optional[str] = None
     pin_hash_val: Optional[str] = None
     password_hash_val: Optional[str] = None
@@ -490,6 +518,7 @@ async def create_empleado(
         email=email_val,
         cargo_id=payload.get("cargo_id"),
         foto_url=payload.get("foto_url"),
+        cliente_id=cliente_id_val,
         pin_hash=pin_hash_val,
         password_hash=password_hash_val,
         must_change_password=must_change_pwd,
@@ -523,6 +552,7 @@ async def update_empleado(
     db = request.app.state.db
     updates: Dict[str, Any] = {}
     for k in ("nombre", "telefono", "cargo_id", "foto_url", "is_active", "role",
+              "cliente_id",
               "daem", "daem_foto_base64", "daem_fecha_emision", "daem_fecha_vencimiento",
               "acreditacion", "acreditacion_foto_base64",
               "acreditacion_fecha_emision", "acreditacion_fecha_vencimiento"):

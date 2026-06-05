@@ -70,6 +70,10 @@ class Usuario(BaseModel):
     daem_fecha_emision: Optional[str] = None       # YYYY-MM-DD
     daem_fecha_vencimiento: Optional[str] = None   # YYYY-MM-DD
 
+    # Para role="cliente": el cliente_id al que está vinculado este usuario.
+    # Auto-scopea TODAS sus consultas a ese cliente vía _scope/_tenant_query.
+    cliente_id: Optional[str] = None
+
     # Acreditación (carnet de servicios privados u homólogo). Mismo patrón
     # que DAEM: boolean gating + 3 campos dependientes.
     acreditacion: bool = False
