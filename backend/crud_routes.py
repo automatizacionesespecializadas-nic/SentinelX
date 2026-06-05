@@ -461,14 +461,23 @@ async def create_empleado(
         pin_plaintext = f"{secrets.randbelow(100000):05d}"
         pin_hash_val = hash_secret(pin_plaintext)
     else:
-        # Non-guard: initial password is the tenant's domain (lowercase).
-        emp = await db.empresas.find_one(
-            {"id": user.empresa_id, "deleted_at": None}, {"_id": 0}
-        )
-        domain = (emp.get("dominio_empresa") if emp else "") or ""
-        if not domain:
-            raise HTTPException(status_code=400, detail="Dominio de empresa inválido")
-        password_hash_val = hash_secret(domain.lower())
+        # Non-guard (supervisor / admin_empresa): if the admin provided an
+        # initial password in the form, use it. Otherwise fall back to the
+        # tenant domain (legacy behaviour). The user is always forced to
+        # change it on first login (`must_change_password=True`).
+        custom_pwd = (payload.get("password") or "").strip()
+        if custom_pwd:
+            if len(custom_pwd) < 4:
+                raise HTTPException(status_code=400, detail="La contraseña debe tener al menos 4 caracteres")
+            password_hash_val = hash_secret(custom_pwd)
+        else:
+            emp = await db.empresas.find_one(
+                {"id": user.empresa_id, "deleted_at": None}, {"_id": 0}
+            )
+            domain = (emp.get("dominio_empresa") if emp else "") or ""
+            if not domain:
+                raise HTTPException(status_code=400, detail="Dominio de empresa inválido")
+            password_hash_val = hash_secret(domain.lower())
         must_change_pwd = True
 
     obj = Usuario(
@@ -569,6 +578,17 @@ async def update_empleado(
         updates["cedula"] = cedula_raw
         # NOTE: changing cedula no longer regenerates the PIN. PIN is
         # random and managed via POST /empleados/{id}/regenerar-pin.
+
+    # Optional password reset (admin-driven) for non-guard users. Empty or
+    # missing → password unchanged. Non-empty → re-hash + force re-login.
+    if "password" in payload:
+        new_pwd = (payload.get("password") or "").strip()
+        if new_pwd:
+            if len(new_pwd) < 4:
+                raise HTTPException(status_code=400, detail="La contraseña debe tener al menos 4 caracteres")
+            from auth import hash_secret  # local import to avoid cycle
+            updates["password_hash"] = hash_secret(new_pwd)
+            updates["must_change_password"] = True
 
     if not updates:
         raise HTTPException(status_code=400, detail="Nada que actualizar")

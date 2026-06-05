@@ -605,7 +605,10 @@ function CrudForm({
           // photo / dates fields).
           if (f.showWhen) {
             const dep = data[f.showWhen.key];
-            if (dep !== f.showWhen.equals) return null;
+            // `equals`: render only when dep matches the value (default).
+            // `notEquals`: render only when dep does NOT match.
+            if (f.showWhen.equals !== undefined && dep !== f.showWhen.equals) return null;
+            if (f.showWhen.notEquals !== undefined && dep === f.showWhen.notEquals) return null;
           }
           return (
             <FormField key={f.key} field={f} value={data[f.key]} onChange={(v) => setField(f.key, v)} refs={refs} data={data} />

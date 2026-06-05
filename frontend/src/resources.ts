@@ -26,7 +26,7 @@ export type FieldDef = {
   /** Conditionally render this field in the FORM (not the list) based on
    * another field's current value. Useful for master-toggle patterns like
    * "tiene DAEM" enabling its photo + dates fields. */
-  showWhen?: { key: string; equals: any };
+  showWhen?: { key: string; equals?: any; notEquals?: any };
   /** Cascade-filter the dropdown options of a `ref` field by a value held
    * in another field. Example: objetivo_id scoped to chosen cliente_id →
    * `filterBy: { source: "cliente_id", refKey: "cliente_id" }`. */
@@ -102,6 +102,13 @@ export const RESOURCES: Record<string, ResourceDef> = {
         formOnly: true,
       },
       { key: "role", label: "Rol", type: "text", listOnly: true },
+      // Initial password — only for non-guard roles (supervisor / admin).
+      // Guards authenticate with PIN, not password. Empty value on edit
+      // leaves the existing password unchanged.
+      { key: "password", label: "Contraseña inicial", type: "password",
+        formOnly: true,
+        showWhen: { key: "role", notEquals: "agente_seguridad" },
+        help: "Mínimo 4 caracteres. Déjelo vacío al editar para no cambiar la contraseña actual." },
       { key: "is_active", label: "Activo", type: "boolean" },
       // DAEM — master toggle gates the next 3 conditional fields
       { key: "daem", label: "DAEM", type: "boolean", formOnly: true, help: "Habilita los campos de DAEM debajo." },
