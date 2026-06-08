@@ -8,6 +8,7 @@
 - POST /push/register (mobile registers Expo push token)
 - Sends Expo Push to admins/supervisors when panic triggered.
 """
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -107,6 +108,25 @@ async def gps_ping(
         "timestamp": _now(),
     }
     await db.gps_pings.insert_one(doc)
+    # Audit-grade historical track for the provider/legal trail. We use a
+    # GeoJSON Point so the collection supports geospatial queries
+    # (within polygon, near a point, etc.) via the 2dsphere index built
+    # at startup. Wrapped in try/except so an issue with the historial
+    # never blocks the live-map ping.
+    try:
+        await db.historial_gps.insert_one({
+            "usuario_id": user.user_id,
+            "ubicacion": {
+                "type": "Point",
+                "coordinates": [float(lng), float(lat)],  # GeoJSON order: [lng, lat]
+            },
+            "fecha_hora": doc["timestamp"],
+            # Lightweight context — keeps the document under ~200 bytes.
+            "empresa_id": user.empresa_id,
+            "regime": payload.get("regime"),
+        })
+    except Exception:
+        logging.exception("historial_gps insert failed")
     doc.pop("_id", None)
     return {"ok": True, "id": doc["id"], "timestamp": doc["timestamp"].isoformat()}
 

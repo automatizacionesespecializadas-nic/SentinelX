@@ -47,7 +47,31 @@ async def startup_event():
     app.state.mongo = AsyncIOMotorClient(MONGO_URL)
     app.state.db = app.state.mongo[DB_NAME]
     await ensure_seed(app.state.db)
+    await _ensure_indexes(app.state.db)
     logging.info("Sentinel X API started. Seed completed.")
+
+
+async def _ensure_indexes(db) -> None:
+    """Idempotent index creation. Safe to run on every startup — MongoDB
+    will skip if the index already exists. Add new indexes here as the
+    app grows; do NOT create them ad-hoc in route handlers."""
+    try:
+        # historial_gps: long-term, audit-ready GPS track for the
+        # provider/legal trail. Compound index makes "track of user X
+        # between dates A and B" an O(log n) range scan, and the
+        # 2dsphere index lets us run geospatial queries (within a polygon,
+        # near a point, etc.) without scanning the whole collection.
+        await db.historial_gps.create_index(
+            [("usuario_id", 1), ("fecha_hora", -1)],
+            name="ix_user_fecha",
+        )
+        await db.historial_gps.create_index(
+            [("ubicacion", "2dsphere")],
+            name="ix_ubicacion_2dsphere",
+        )
+    except Exception as ex:
+        # Never block startup over an index issue — just log it.
+        logging.warning("ensure_indexes: %s", ex)
 
 
 @app.on_event("shutdown")
