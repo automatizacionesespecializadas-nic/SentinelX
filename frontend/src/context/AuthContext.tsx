@@ -51,6 +51,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       const token = await storage.secureGet<string>(TOKEN_KEY, "");
       if (token) {
+        // Optimistic hydration: a valid token implies the cached tenant
+        // belongs to that session, so we can safely paint the splash with
+        // its branding (logo + name) BEFORE the /auth/me network call
+        // returns. This makes the tab favicon and BootSplash show the
+        // tenant identity instantly on refresh instead of a generic shield.
+        try {
+          const cached = await storage.getItem(TENANT_KEY);
+          if (cached) {
+            const parsed = JSON.parse(cached) as EmpresaPublic;
+            if (parsed && parsed.id) setEmpresa(parsed);
+          }
+        } catch { /* ignore corrupt cache */ }
         // Active session — load empresa from the server (source of truth),
         // never from local cache to prevent showing stale/cross-tenant data.
         const res = await api.me();
