@@ -100,6 +100,10 @@ async def gps_ping(
         "precision": payload.get("precision"),
         "velocidad": payload.get("velocidad"),
         "bateria": payload.get("bateria"),
+        # Movement regime reported by the mobile app: "vehicle" |
+        # "pedestrian" | "static_heartbeat". Useful for analytics and to
+        # let the live map render different icons per state.
+        "regime": payload.get("regime"),
         "timestamp": _now(),
     }
     await db.gps_pings.insert_one(doc)

@@ -133,7 +133,23 @@ export default function GuardScreen() {
   const [online, setOnline] = useState(true);
   const [gpsActive, setGpsActive] = useState(false);
   const [confirmPanic, setConfirmPanic] = useState(false);
+  // Holds the active setTimeout handle for the adaptive GPS loop.
+  // Setting this to `null` is the signal for the loop to terminate.
   const gpsIntervalRef = useRef<any>(null);
+  // Last position we ACTUALLY uploaded (used to detect movement of >=10m).
+  const lastSentRef = useRef<{ lat: number; lng: number; t: number } | null>(null);
+
+  // Haversine — meters between two lat/lng pairs.
+  const haversineMeters = useCallback((a: { lat: number; lng: number }, b: { lat: number; lng: number }) => {
+    const R = 6371000;
+    const toRad = (d: number) => (d * Math.PI) / 180;
+    const dLat = toRad(b.lat - a.lat);
+    const dLng = toRad(b.lng - a.lng);
+    const s1 = Math.sin(dLat / 2);
+    const s2 = Math.sin(dLng / 2);
+    const h = s1 * s1 + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * s2 * s2;
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+  }, []);
 
   const loadTurno = useCallback(async () => {
     setLoading(true);
@@ -169,7 +185,10 @@ export default function GuardScreen() {
     })();
     return () => {
       unsub();
-      if (gpsIntervalRef.current) clearInterval(gpsIntervalRef.current);
+      if (gpsIntervalRef.current) {
+        clearTimeout(gpsIntervalRef.current);
+        gpsIntervalRef.current = null;
+      }
     };
   }, [loadTurno]);
 
@@ -177,18 +196,23 @@ export default function GuardScreen() {
   // Inicio (home) tab AND the panic confirmation modal is not open.
   useMobileAutoRefresh(loadTurno, 10_000, tab === "home" && !confirmPanic);
 
-  // GPS tracking toggle (foreground every 30s)
+  // GPS tracking toggle — ADAPTIVE rate based on movement regime:
+  //   • Vehicle (≥6 km/h): ping every 7 s          (range 5–10 s)
+  //   • On foot (moved ≥10 m, <6 km/h): every 22 s (range 15–30 s)
+  //   • Static (<10 m since last upload): pause uploads; heartbeat every 5 min
+  // We sample location every ~5 s (cheap, foreground) and decide per tick.
   const toggleGps = async () => {
-    // ALWAYS clear any existing interval first, regardless of state.
-    // This protects against orphan setInterval handles that can accumulate
+    // ALWAYS clear any pending timeout first, regardless of state.
+    // This protects against orphan handles that can accumulate
     // if the toggle fires twice in quick succession or after a hot reload —
     // exactly the bug that kept pings flowing after the user had tapped OFF.
     if (gpsIntervalRef.current) {
-      clearInterval(gpsIntervalRef.current);
+      clearTimeout(gpsIntervalRef.current);
       gpsIntervalRef.current = null;
     }
     if (gpsActive) {
       setGpsActive(false);
+      lastSentRef.current = null;
       // Tell the backend immediately so the admin's live map drops this
       // officer right away (without waiting for the 15-min stale window).
       try { await api.gpsOff(); } catch {}
@@ -201,32 +225,89 @@ export default function GuardScreen() {
     }
     Alert.alert(
       "Compartir ubicación",
-      "Su ubicación será compartida cada 30 segundos durante su turno activo. Desactive cuando termine.",
+      "Frecuencia adaptativa según movimiento:\n• Vehículo: cada 5–10 s\n• A pie: cada 15–30 s\n• Estático: se pausa hasta detectar movimiento.",
       [
         { text: "Cancelar", style: "cancel" },
         {
           text: "Aceptar",
           onPress: async () => {
-            const sendOnce = async () => {
-              // Defensive: stop pinging if the interval was nulled while
-              // we were awaiting the location read (toggle was hit OFF).
+            // Movement thresholds
+            const VEHICLE_SPEED_MS = 1.67;        // 6 km/h
+            const PEDESTRIAN_DIST_M = 10;         // >=10 m considered movement
+            const VEHICLE_DELAY_MS = 7_000;       // mid of 5–10 s
+            const PEDESTRIAN_DELAY_MS = 22_000;   // mid of 15–30 s
+            const STATIC_SAMPLE_MS = 15_000;      // cheap local sampling
+            const HEARTBEAT_MS = 5 * 60_000;      // 5 min while static
+            const ERROR_BACKOFF_MS = 30_000;
+
+            const tick = async () => {
+              // Loop terminator: nulled ref = user toggled OFF.
               if (!gpsIntervalRef.current) return;
+              let nextDelay = STATIC_SAMPLE_MS;
               try {
                 const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
                 if (!gpsIntervalRef.current) return; // race-check after await
-                await api.gpsPing(loc.coords.latitude, loc.coords.longitude, {
-                  precision: loc.coords.accuracy,
-                  velocidad: loc.coords.speed,
-                });
-              } catch {}
+                const lat = loc.coords.latitude;
+                const lng = loc.coords.longitude;
+                const speed = loc.coords.speed ?? 0; // m/s
+                const now = Date.now();
+                const last = lastSentRef.current;
+                const dist = last ? haversineMeters({ lat: last.lat, lng: last.lng }, { lat, lng }) : Infinity;
+
+                let regime: "vehicle" | "pedestrian" | "static" | "static_heartbeat" = "static";
+                let shouldSend = false;
+
+                if (!last) {
+                  // First ping always uploads so the admin map shows the
+                  // officer right away.
+                  regime = speed >= VEHICLE_SPEED_MS ? "vehicle" : "pedestrian";
+                  shouldSend = true;
+                } else if (speed >= VEHICLE_SPEED_MS) {
+                  regime = "vehicle";
+                  shouldSend = true;
+                } else if (dist >= PEDESTRIAN_DIST_M) {
+                  regime = "pedestrian";
+                  shouldSend = true;
+                } else if (last && now - last.t >= HEARTBEAT_MS) {
+                  // Stayed put for 5+ minutes — emit a heartbeat so the
+                  // map doesn't drop this officer as stale.
+                  regime = "static_heartbeat";
+                  shouldSend = true;
+                } else {
+                  regime = "static";
+                  shouldSend = false;
+                }
+
+                if (shouldSend) {
+                  await api.gpsPing(lat, lng, {
+                    precision: loc.coords.accuracy,
+                    velocidad: speed,
+                    regime,
+                  });
+                  lastSentRef.current = { lat, lng, t: now };
+                }
+
+                nextDelay = regime === "vehicle"
+                  ? VEHICLE_DELAY_MS
+                  : regime === "pedestrian"
+                    ? PEDESTRIAN_DELAY_MS
+                    : STATIC_SAMPLE_MS;
+              } catch {
+                nextDelay = ERROR_BACKOFF_MS;
+              }
+
+              // Schedule next tick (still active?)
+              if (gpsIntervalRef.current) {
+                gpsIntervalRef.current = setTimeout(tick, nextDelay);
+              }
             };
-            // Guard: another tap may have created an interval already.
-            if (gpsIntervalRef.current) clearInterval(gpsIntervalRef.current);
-            gpsIntervalRef.current = setInterval(sendOnce, 30_000);
-            // Fire one immediate ping AFTER the ref is set so the race-check
-            // above passes and pings start showing in the live map.
-            sendOnce();
+
+            // Sentinel value so the first tick's race-check passes and the
+            // toggleGps OFF branch can recognise an active loop.
+            gpsIntervalRef.current = setTimeout(() => {}, 0);
             setGpsActive(true);
+            // Kick off the loop immediately (first ping ASAP).
+            tick();
           },
         },
       ],
