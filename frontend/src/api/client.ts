@@ -303,6 +303,39 @@ export const api = {
     const token = await storage.secureGet<string>(TOKEN_KEY, "");
     return `${BASE_URL}${API_PREFIX}${path}${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
   },
+
+  /** Bulk-import employees from an XLSX file (FormData upload). */
+  importEmpleados: async (
+    file: File | Blob,
+    filename: string = "empleados.xlsx",
+  ): Promise<ApiResult<{
+    created: number;
+    skipped: number;
+    errors: { row: number; codigo: string; message: string }[];
+    pins: { codigo: string; nombre: string; pin: string }[];
+  }>> => {
+    const token = await storage.secureGet<string>(TOKEN_KEY, "");
+    const fd = new FormData();
+    fd.append("file", file as any, filename);
+    try {
+      const res = await fetch(`${BASE_URL}${API_PREFIX}/export/empleados/import`, {
+        method: "POST",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: fd,
+      });
+      const text = await res.text();
+      let data: any = null;
+      try { data = text ? JSON.parse(text) : null; } catch { data = { detail: text }; }
+      if (!res.ok) {
+        const detail = data?.detail;
+        const msg = typeof detail === "string" ? detail : (Array.isArray(detail) ? detail.map((d:any)=>d?.msg||JSON.stringify(d)).join(" · ") : "Error al importar");
+        return { ok: false, error: msg, status: res.status };
+      }
+      return { ok: true, data };
+    } catch (e: any) {
+      return { ok: false, error: e?.message || "Error de red", status: 0 };
+    }
+  },
 };
 
 // ---------------- Types ----------------

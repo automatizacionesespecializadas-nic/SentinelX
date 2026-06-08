@@ -19,7 +19,7 @@ import {
   Image,
 } from "react-native";
 import * as ImagePicker from "expo-image-picker";
-import { Plus, Edit3, Trash2, X, Power, AlertTriangle, Image as ImageIcon, Camera, FolderOpen, ChevronDown, Search, Check, QrCode } from "lucide-react-native";
+import { Plus, Edit3, Trash2, X, Power, AlertTriangle, Image as ImageIcon, Camera, FolderOpen, ChevronDown, Search, Check, QrCode, Download, Upload, FileSpreadsheet } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 import { formatDateTime, normalizeIsoToUtc } from "@/src/utils/datetime";
@@ -73,6 +73,18 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
   const [search, setSearch] = useState("");
   // QR modal (only used when resource.name === "puntos-control")
   const [qrPunto, setQrPunto] = useState<any | null>(null);
+  // Empleados import/export: visible only for admin roles
+  const showEmpImportExport = (
+    resource.name === "empleados" &&
+    (user?.role === "super_admin" || user?.role === "admin_empresa" || user?.role === "gerente")
+  );
+  const [importBusy, setImportBusy] = useState(false);
+  const [importResult, setImportResult] = useState<null | {
+    created: number; skipped: number;
+    errors: { row: number; codigo: string; message: string }[];
+    pins: { codigo: string; nombre: string; pin: string }[];
+  }>(null);
+  const fileInputRef = React.useRef<any>(null);
 
   const refResources = useMemo(
     () => [...new Set(resource.fields.filter((f) => f.type === "ref" && f.refResource).map((f) => f.refResource as string))],
@@ -101,6 +113,49 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
     load();
     loadRefs();
   }, [load, loadRefs]);
+
+  // ----- Empleados import/export handlers (after `load` is declared) -----
+  const handleExportEmpleados = useCallback(async () => {
+    const url = await api.exportUrl("/export/empleados.xlsx");
+    if (Platform.OS === "web") {
+      window.open(url, "_blank");
+    } else {
+      Alert.alert("Exportar", "La exportación a Excel está disponible en la versión web.");
+    }
+  }, []);
+
+  const handleDownloadTemplate = useCallback(async () => {
+    const url = await api.exportUrl("/export/empleados-template.xlsx");
+    if (Platform.OS === "web") {
+      window.open(url, "_blank");
+    } else {
+      Alert.alert("Plantilla", "La descarga de plantilla está disponible en la versión web.");
+    }
+  }, []);
+
+  const handlePickImportFile = useCallback(() => {
+    if (Platform.OS !== "web") {
+      Alert.alert("Importar", "La importación está disponible en la versión web.");
+      return;
+    }
+    fileInputRef.current?.click();
+  }, []);
+
+  const handleImportFile = useCallback(async (file: File) => {
+    setImportBusy(true);
+    setImportResult(null);
+    const res = await api.importEmpleados(file, file.name);
+    setImportBusy(false);
+    if (!res.ok) {
+      Alert.alert("Error al importar", res.error);
+      return;
+    }
+    setImportResult(res.data);
+    // Refresh the list so newly imported employees appear immediately
+    await load();
+    onChanged?.();
+  }, [load, onChanged]);
+
 
   const onSave = async (data: Record<string, any>) => {
     const isCreate = !editing?.id;
@@ -296,6 +351,57 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
             ? `${filteredItems.length} / ${items.length}`
             : `${items.length} registros`}
         </Text>
+        {showEmpImportExport ? (
+          <>
+            <TouchableOpacity
+              style={styles.secondaryBtn}
+              onPress={handleExportEmpleados}
+              testID="emp-export-btn"
+            >
+              <Download size={16} color={colors.text.primary} />
+              <Text style={styles.secondaryText}>Exportar</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.secondaryBtn}
+              onPress={handleDownloadTemplate}
+              testID="emp-template-btn"
+            >
+              <FileSpreadsheet size={16} color={colors.text.primary} />
+              <Text style={styles.secondaryText}>Plantilla</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.secondaryBtn}
+              onPress={handlePickImportFile}
+              disabled={importBusy}
+              testID="emp-import-btn"
+            >
+              {importBusy ? (
+                <ActivityIndicator size="small" color={colors.text.primary} />
+              ) : (
+                <Upload size={16} color={colors.text.primary} />
+              )}
+              <Text style={styles.secondaryText}>
+                {importBusy ? "Importando…" : "Importar"}
+              </Text>
+            </TouchableOpacity>
+            {Platform.OS === "web" ? (
+              // Hidden native file input; only used on web for XLSX picking.
+              // @ts-ignore - rendering a raw <input> on react-native-web.
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                style={{ display: "none" }}
+                onChange={(e: any) => {
+                  const f = e.target.files?.[0];
+                  if (f) handleImportFile(f);
+                  // Reset so picking the same file twice still triggers onChange
+                  e.target.value = "";
+                }}
+              />
+            ) : null}
+          </>
+        ) : null}
         <TouchableOpacity
           style={[styles.addBtn, resource.noCreate && { display: "none" }]}
           onPress={() => {
@@ -533,6 +639,65 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
           onClose={() => setQrPunto(null)}
         />
       )}
+
+      {/* Empleados import result modal */}
+      <Modal visible={!!importResult} transparent animationType="fade" onRequestClose={() => setImportResult(null)}>
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modalCard, { maxWidth: 560, width: "92%" }]}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Resumen de importación</Text>
+              <TouchableOpacity onPress={() => setImportResult(null)} hitSlop={10}>
+                <X size={20} color={colors.text.primary} />
+              </TouchableOpacity>
+            </View>
+            <ScrollView style={{ maxHeight: 480 }}>
+              <View style={styles.importSummaryRow}>
+                <View style={[styles.importBadge, { backgroundColor: "rgba(46,204,113,0.18)" }]}>
+                  <Text style={[styles.importBadgeNum, { color: "#2ECC71" }]}>{importResult?.created ?? 0}</Text>
+                  <Text style={styles.importBadgeLabel}>Creados</Text>
+                </View>
+                <View style={[styles.importBadge, { backgroundColor: "rgba(241,196,15,0.18)" }]}>
+                  <Text style={[styles.importBadgeNum, { color: "#F1C40F" }]}>{importResult?.skipped ?? 0}</Text>
+                  <Text style={styles.importBadgeLabel}>Omitidos</Text>
+                </View>
+              </View>
+
+              {importResult?.pins && importResult.pins.length > 0 ? (
+                <View style={styles.importSection}>
+                  <Text style={styles.importSectionTitle}>PINs generados (Oficiales)</Text>
+                  <Text style={styles.importHint}>
+                    Anote estos PINs — no se vuelven a mostrar luego de cerrar este aviso.
+                  </Text>
+                  {importResult.pins.map((p) => (
+                    <View key={p.codigo} style={styles.importErrorRow}>
+                      <Text style={styles.importErrorMsg}>{p.codigo} · {p.nombre}</Text>
+                      <Text style={[styles.importErrorMsg, { color: colors.tactical.telemetry, fontWeight: "700" }]}>PIN {p.pin}</Text>
+                    </View>
+                  ))}
+                </View>
+              ) : null}
+
+              {importResult?.errors && importResult.errors.length > 0 ? (
+                <View style={styles.importSection}>
+                  <Text style={styles.importSectionTitle}>Filas omitidas</Text>
+                  {importResult.errors.map((e, i) => (
+                    <View key={i} style={styles.importErrorRow}>
+                      <Text style={styles.importErrorMsg}>
+                        Fila {e.row}{e.codigo ? ` · ${e.codigo}` : ""}: {e.message}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              ) : null}
+            </ScrollView>
+            <View style={styles.modalActions}>
+              <TouchableOpacity style={styles.addBtn} onPress={() => setImportResult(null)}>
+                <Text style={styles.addText}>Cerrar</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -1416,6 +1581,39 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
     borderRadius: radius.md,
   },
   addText: { color: colors.bg.obsidian, fontWeight: "700", fontSize: 14 },
+  secondaryBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    backgroundColor: colors.surface.elevated,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    borderRadius: radius.md,
+    marginRight: spacing.sm,
+  },
+  secondaryText: { color: colors.text.primary, fontWeight: "600", fontSize: 13 },
+  // Empleados import result modal
+  importSummaryRow: { flexDirection: "row", gap: spacing.md, marginVertical: spacing.md },
+  importBadge: {
+    flex: 1, alignItems: "center", paddingVertical: spacing.md,
+    borderRadius: radius.md,
+  },
+  importBadgeNum: { fontSize: 28, fontWeight: "800" },
+  importBadgeLabel: { color: colors.text.secondary, fontSize: 12, marginTop: 2, textTransform: "uppercase", letterSpacing: 1 },
+  importSection: {
+    marginTop: spacing.md, paddingTop: spacing.sm,
+    borderTopWidth: 1, borderTopColor: colors.surface.border,
+  },
+  importSectionTitle: { ...typography.h3, color: colors.text.primary, marginBottom: spacing.xs, fontSize: 14 },
+  importHint: { color: colors.text.muted, fontSize: 12, marginBottom: spacing.sm },
+  importErrorRow: {
+    flexDirection: "row", justifyContent: "space-between", alignItems: "center",
+    paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: "rgba(255,255,255,0.05)",
+    gap: spacing.sm,
+  },
+  importErrorMsg: { color: colors.text.secondary, fontSize: 12, flexShrink: 1 },
   error: { color: colors.tactical.panic, padding: spacing.sm },
   empty: { color: colors.text.muted, textAlign: "center", marginTop: spacing.xl },
   headerRow: { backgroundColor: colors.bg.charcoal, borderBottomWidth: 1, borderBottomColor: colors.surface.border },
