@@ -182,6 +182,27 @@ export const api = {
   fieldLogout: () => request<{ ok: boolean }>("POST", "/auth/field-logout", {}, true),
   gpsActive: (minutes = 10) =>
     request<any[]>("GET", `/gps/active?minutes=${minutes}`, undefined, true),
+  // Historical GPS track for a single user (audit / provider trail).
+  historialGps: (
+    usuarioId: string,
+    opts: { desde?: string; hasta?: string; limit?: number } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts.desde) qs.set("desde", opts.desde);
+    if (opts.hasta) qs.set("hasta", opts.hasta);
+    if (opts.limit) qs.set("limit", String(opts.limit));
+    const q = qs.toString();
+    return request<{
+      usuario_id: string;
+      nombre: string | null;
+      codigo_empleado: string | null;
+      desde: string;
+      hasta: string;
+      total: number;
+      truncated: boolean;
+      items: { usuario_id: string; ubicacion: { type: string; coordinates: [number, number] }; fecha_hora: string; regime?: string }[];
+    }>("GET", `/historial-gps/${encodeURIComponent(usuarioId)}${q ? `?${q}` : ""}`, undefined, true);
+  },
   panico: (lat?: number, lng?: number, observaciones?: string) =>
     request<any>("POST", "/panico", { lat, lng, observaciones }, true),
   listPanico: (estado?: string) =>

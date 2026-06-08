@@ -69,6 +69,7 @@ import CrudPanel from "@/src/components/CrudPanel";
 import { RESOURCES } from "@/src/resources";
 import GuardScreen from "@/src/components/GuardScreen";
 import { GpsMapPanel, PanicAlertsPanel } from "@/src/components/RealtimePanels";
+import { HistorialGpsPanel } from "@/src/components/HistorialGpsPanel";
 import { ExecutivePanel, AuditPanel, ReportsPanel } from "@/src/components/ExecutivePanels";
 import { HorasTrabajadasPanel } from "@/src/components/HorasTrabajadasPanel";
 import { LivePanel } from "@/src/components/LivePanel";
@@ -390,6 +391,7 @@ const ADMIN_TABS: TabDef[] = [
   { key: "incidencias", label: "Incidencias", icon: Siren, group: "operaciones", roles: _OPS_VIEW },
   { key: "asignaciones", label: "Asignaciones", icon: ListTodo, group: "operaciones", roles: _OPS_VIEW },
   { key: "gps-map", label: "Mapa GPS", icon: MapPin, group: "operaciones", roles: _LIVE_NO_CLIENTE },
+  { key: "historial-gps", label: "Historial GPS", icon: MapPin, group: "operaciones", roles: _LIVE_NO_CLIENTE },
   { key: "panico", label: "Pánico", icon: Siren, group: "operaciones", roles: _LIVE_NO_CLIENTE },
   // Catálogos (master data — change rarely)
   { key: "empresas", label: "Empresas", icon: Building2, group: "catalogos", roles: ["super_admin"] },
@@ -572,6 +574,8 @@ function AdminTabsView({ role }: { role: string }) {
           <LivePanel initialTab={liveInitialTab} />
         ) : tab === "gps-map" ? (
           <GpsMapPanel />
+        ) : tab === "historial-gps" ? (
+          <HistorialGpsPanel />
         ) : tab === "panico" ? (
           <PanicAlertsPanel />
         ) : tab === "ejecutivo" ? (
