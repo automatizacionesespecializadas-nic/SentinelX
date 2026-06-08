@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from auth import CurrentUser, get_current_user, require_roles
 from crud_routes import _tenant_query, ADMIN_ROLES
@@ -193,6 +193,101 @@ async def gps_active(
             last["timestamp"] = last["timestamp"].isoformat()
         items.append(last)
     return items
+
+
+# ============== HISTORIAL GPS (audit-grade per-user track) ==============
+# Roles allowed to query the historical track. Operative roles cannot see
+# the track of other employees — only admins/supervisors of the same
+# empresa, and the global super_admin.
+HIST_GPS_ROLES = ("super_admin", "admin_empresa", "gerente", "supervisor")
+
+
+@rt_router.get("/historial-gps/{usuario_id}")
+async def historial_gps(
+    usuario_id: str,
+    request: Request,
+    desde: Optional[str] = Query(None, description="ISO-8601 inclusive (UTC). Ej: 2026-06-08T00:00:00Z"),
+    hasta: Optional[str] = Query(None, description="ISO-8601 exclusive (UTC). Ej: 2026-06-09T00:00:00Z"),
+    limit: int = Query(5000, ge=1, le=20000),
+    user: CurrentUser = Depends(require_roles(*HIST_GPS_ROLES)),
+):
+    """Return the historical GPS track for a single user within a date range.
+
+    Tenant isolation (CRITICAL — defense in depth):
+      1) The caller must be authenticated and have an admin/supervisor role.
+      2) The target `usuario_id` MUST belong to the caller's `empresa_id`
+         (verified against the `usuarios` collection BEFORE any historial
+         query). super_admin bypasses this since it's cross-tenant by design.
+      3) The historial query itself is also scoped by `empresa_id`, so even
+         if the user resolution above were skipped, no cross-tenant doc
+         could ever be returned.
+    Uses the compound index `ix_user_fecha` (usuario_id, fecha_hora) so the
+    query is an O(log n) range scan regardless of collection size.
+    """
+    db = request.app.state.db
+
+    # 1) Tenant ownership check on the target user
+    target = await db.usuarios.find_one(
+        {"id": usuario_id, "deleted_at": None},
+        {"_id": 0, "id": 1, "empresa_id": 1, "nombre": 1, "codigo_empleado": 1},
+    )
+    if not target:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado")
+    if user.role != "super_admin" and target["empresa_id"] != user.empresa_id:
+        # Important: return 404 (not 403) so cross-tenant probing cannot
+        # enumerate which usuario_ids exist in other empresas.
+        raise HTTPException(status_code=404, detail="Usuario no encontrado")
+
+    # 2) Parse date range (UTC). Both bounds optional; defaults: last 24 h.
+    def _parse(dt: Optional[str], fallback: datetime) -> datetime:
+        if not dt:
+            return fallback
+        try:
+            # Accept "Z" suffix and naive ISO strings (assume UTC).
+            s = dt.replace("Z", "+00:00")
+            d = datetime.fromisoformat(s)
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=timezone.utc)
+            return d
+        except Exception:
+            raise HTTPException(status_code=400, detail=f"Fecha inválida: {dt}")
+
+    now = datetime.now(timezone.utc)
+    hasta_dt = _parse(hasta, now)
+    desde_dt = _parse(desde, hasta_dt - timedelta(hours=24))
+    if desde_dt > hasta_dt:
+        raise HTTPException(status_code=400, detail="`desde` debe ser <= `hasta`")
+
+    # 3) Query — empresa_id filter is the second layer of tenant defense.
+    q: Dict[str, Any] = {
+        "usuario_id": usuario_id,
+        "fecha_hora": {"$gte": desde_dt, "$lte": hasta_dt},
+    }
+    if user.role != "super_admin":
+        q["empresa_id"] = user.empresa_id
+
+    items: List[Dict[str, Any]] = []
+    cursor = db.historial_gps.find(
+        q,
+        {"_id": 0, "usuario_id": 1, "ubicacion": 1, "fecha_hora": 1, "regime": 1},
+    ).sort("fecha_hora", 1).limit(limit)
+    async for d in cursor:
+        # Serialise datetime to ISO-8601 with Z for the wire.
+        fh = d.get("fecha_hora")
+        if isinstance(fh, datetime):
+            d["fecha_hora"] = fh.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
+        items.append(d)
+
+    return {
+        "usuario_id": usuario_id,
+        "nombre": target.get("nombre"),
+        "codigo_empleado": target.get("codigo_empleado"),
+        "desde": desde_dt.isoformat().replace("+00:00", "Z"),
+        "hasta": hasta_dt.isoformat().replace("+00:00", "Z"),
+        "total": len(items),
+        "truncated": len(items) == limit,  # true → caller should narrow range
+        "items": items,
+    }
 
 
 # ============== PANIC BUTTON ==============
