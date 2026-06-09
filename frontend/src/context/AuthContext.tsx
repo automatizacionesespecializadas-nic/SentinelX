@@ -85,6 +85,40 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         await storage.removeItem(TENANT_KEY);
         setEmpresa(null);
       }
+      // CRITICAL multi-tenant safety — subdomain check.
+      // If the URL host is `<tenant>.sentinelx-app.com` and there is a
+      // cached session, ensure the cached tenant matches that subdomain.
+      // Otherwise the user might land on tenant B's URL while still
+      // carrying tenant A's token — which would let them see tenant A's
+      // data on tenant B's domain. Force a logout to remove that path.
+      try {
+        if (typeof window !== "undefined" && window.location) {
+          const host = (window.location.hostname || "").toLowerCase();
+          const APEX = "sentinelx-app.com";
+          if (host.endsWith("." + APEX)) {
+            const sub = host.slice(0, host.length - APEX.length - 1);
+            const RESERVED = new Set(["www", "app", "api", "admin", "console", "status"]);
+            if (sub && !sub.includes(".") && !RESERVED.has(sub)) {
+              const token2 = await storage.secureGet<string>(TOKEN_KEY, "");
+              if (token2) {
+                // Pull the freshly-hydrated tenant code from /me (already
+                // set above). If it doesn't match the URL subdomain, hard
+                // reset the session before any UI renders.
+                const currentDom = (
+                  await storage.getItem(TENANT_KEY).then(c => (c ? JSON.parse(c).dominio_empresa : ""))
+                ).toString().toLowerCase();
+                if (currentDom && currentDom !== sub) {
+                  await storage.secureRemove(TOKEN_KEY);
+                  await storage.removeItem(TENANT_KEY);
+                  setUser(null);
+                  setEmpresa(null);
+                }
+              }
+            }
+          }
+        }
+      } catch { /* never block boot for this guard */ }
+
       setLoading(false);
     })();
     // start offline queue monitor (NetInfo + auto-sync)

@@ -51,6 +51,38 @@ export default function TenantAccess() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  /**
+   * Subdomain → tenant auto-detection (web only).
+   *
+   * Pattern:  https://<tenant>.sentinelx-app.com/tenant-access
+   * Effect:   resolves the tenant from the URL and skips this screen entirely,
+   *           landing the user directly on /login with the correct branding.
+   *
+   * Why this list of reserved subdomains: they are NOT customer tenants — they
+   * are either platform-level hosts or marketing endpoints. Trying to resolve
+   * them would surface a confusing "tenant not found" error to the operator.
+   */
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    if (typeof window === "undefined" || !window.location) return;
+    const host = window.location.hostname.toLowerCase();
+    // Only enable auto-detection on the customer-facing apex.
+    // Preview / *.emergent.host / localhost / IPs fall through to manual entry.
+    const APEX = "sentinelx-app.com";
+    if (!host.endsWith("." + APEX)) return;
+    const sub = host.slice(0, host.length - APEX.length - 1); // strip ".sentinelx-app.com"
+    // Reserved / platform subdomains we never treat as tenants.
+    const RESERVED = new Set(["www", "app", "api", "admin", "console", "status"]);
+    // Defensive: only single-label subdomains (e.g. "ultraseguridad"), never
+    // chained ones like "x.y.sentinelx-app.com" — those are not tenant URLs.
+    if (!sub || sub.includes(".") || RESERVED.has(sub)) return;
+    // Kick off the resolve. Errors fall through to the manual form so the
+    // operator can correct the URL or contact support.
+    setDomain(sub);
+    resolveAndGo(sub);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const resolveAndGo = async (d: string) => {
     setLoading(true);
     setError("");
