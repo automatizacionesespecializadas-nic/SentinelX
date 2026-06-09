@@ -252,18 +252,59 @@ function HistorialMap({ items }: { items: Punto[] }) {
   const html = `<!DOCTYPE html><html><head>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 <style>
-html,body,#map{margin:0;padding:0;height:100%;background:#050505;}
+html,body{margin:0;padding:0;height:100%;background:#050505;font-family:system-ui,-apple-system,sans-serif;color:#e6edf3;}
+#map{position:absolute;top:0;left:0;right:0;bottom:88px;}
 .leaflet-control-layers{background:#0f1418 !important;color:#e6edf3 !important;border:1px solid #1f2933 !important;}
 .leaflet-control-layers-expanded{padding:8px 12px !important;}
-.leaflet-control-layers label{color:#e6edf3 !important;font-family:system-ui,-apple-system,sans-serif;font-size:12px;}
-.legend{position:absolute;bottom:10px;left:10px;z-index:1000;background:#0f1418;border:1px solid #1f2933;color:#e6edf3;
+.leaflet-control-layers label{color:#e6edf3 !important;font-size:12px;}
+.legend{position:absolute;top:10px;left:10px;z-index:1000;background:#0f1418;border:1px solid #1f2933;
   padding:8px 12px;border-radius:6px;font:12px system-ui,-apple-system,sans-serif;}
 .legend .dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;vertical-align:middle;}
-</style></head><body><div id="map"></div>
+/* Playback bar */
+#playback{position:absolute;bottom:0;left:0;right:0;height:88px;background:#0f1418;
+  border-top:1px solid #1f2933;padding:10px 14px;box-sizing:border-box;display:flex;flex-direction:column;gap:6px;}
+.row{display:flex;align-items:center;gap:10px;}
+#playBtn{background:#00E5FF;color:#050505;border:none;border-radius:6px;font-weight:700;
+  padding:6px 14px;cursor:pointer;font-size:13px;min-width:88px;}
+#playBtn:hover{filter:brightness(1.1);}
+#playBtn.playing{background:#F1C40F;}
+#timeLabel{font-family:monospace;font-size:13px;color:#00E5FF;min-width:200px;}
+#progressInfo{color:#9aa6b2;font-size:11px;}
+#scrub{flex:1;-webkit-appearance:none;appearance:none;height:6px;background:#1f2933;border-radius:3px;outline:none;}
+#scrub::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:18px;height:18px;
+  border-radius:50%;background:#00E5FF;cursor:pointer;border:2px solid #050505;box-shadow:0 0 6px #00E5FF;}
+#scrub::-moz-range-thumb{width:18px;height:18px;border-radius:50%;background:#00E5FF;
+  cursor:pointer;border:2px solid #050505;}
+.speedBtn{background:#1f2933;color:#e6edf3;border:1px solid #2c3540;padding:3px 9px;
+  border-radius:4px;font-size:11px;cursor:pointer;}
+.speedBtn.active{background:#00E5FF;color:#050505;border-color:#00E5FF;font-weight:700;}
+.regimeBadge{padding:2px 8px;border-radius:4px;font-size:10px;text-transform:uppercase;letter-spacing:1px;}
+.regimeBadge.vehicle{background:rgba(0,229,255,0.22);color:#00E5FF;}
+.regimeBadge.pedestrian{background:rgba(46,204,113,0.22);color:#2ECC71;}
+.regimeBadge.static_heartbeat{background:rgba(241,196,15,0.22);color:#F1C40F;}
+</style></head><body>
+<div id="map"></div>
 <div class="legend">
   <div><span class="dot" style="background:#22C55E"></span>Inicio</div>
   <div><span class="dot" style="background:#EF4444"></span>Fin</div>
-  <div><span class="dot" style="background:#00E5FF"></span>Punto intermedio</div>
+  <div><span class="dot" style="background:#00E5FF"></span>Posición actual</div>
+</div>
+<div id="playback">
+  <div class="row">
+    <button id="playBtn">▶ Reproducir</button>
+    <input id="scrub" type="range" min="0" max="0" value="0" step="1" />
+    <span id="timeLabel">—</span>
+  </div>
+  <div class="row">
+    <span id="progressInfo">0 / 0</span>
+    <span id="regimeLabel"></span>
+    <div style="flex:1"></div>
+    <span style="color:#9aa6b2;font-size:11px;">Velocidad:</span>
+    <button class="speedBtn" data-speed="1">1x</button>
+    <button class="speedBtn active" data-speed="4">4x</button>
+    <button class="speedBtn" data-speed="16">16x</button>
+    <button class="speedBtn" data-speed="64">64x</button>
+  </div>
 </div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
@@ -277,29 +318,101 @@ street.addTo(m);
 L.control.layers({'Mapa':street,'Satélite':sat}, null, {position:'topright',collapsed:true}).addTo(m);
 
 const data = ${JSON.stringify(points)};
-// Polyline (the track)
 const latlngs = data.map(p => [p.lat, p.lng]);
-const line = L.polyline(latlngs, {color:'#00E5FF', weight:3, opacity:0.85}).addTo(m);
 
-// Start marker (green)
-L.circleMarker(latlngs[0], {radius:8, color:'#22C55E', fillColor:'#22C55E', fillOpacity:0.95, weight:2})
+// Full track (faint, always visible).
+const fullLine = L.polyline(latlngs, {color:'#00E5FF', weight:2, opacity:0.30}).addTo(m);
+
+// Trail up to the current playback position (bright cyan).
+const trail = L.polyline([latlngs[0]], {color:'#00E5FF', weight:4, opacity:0.95}).addTo(m);
+
+// Start + End markers
+L.circleMarker(latlngs[0], {radius:7, color:'#22C55E', fillColor:'#22C55E', fillOpacity:0.95, weight:2})
   .addTo(m).bindPopup('<b>Inicio</b><br>' + data[0].t);
-
-// End marker (red) — only if there is more than one point
 if (data.length > 1) {
-  const lastIdx = data.length - 1;
-  L.circleMarker(latlngs[lastIdx], {radius:8, color:'#EF4444', fillColor:'#EF4444', fillOpacity:0.95, weight:2})
-    .addTo(m).bindPopup('<b>Fin</b><br>' + data[lastIdx].t);
+  L.circleMarker(latlngs[data.length-1], {radius:7, color:'#EF4444', fillColor:'#EF4444', fillOpacity:0.95, weight:2})
+    .addTo(m).bindPopup('<b>Fin</b><br>' + data[data.length-1].t);
 }
 
-// Intermediate dots (sampled — never more than ~150 to keep the map snappy)
-const step = Math.max(1, Math.floor(data.length / 150));
-for (let i = step; i < data.length - 1; i += step) {
-  L.circleMarker(latlngs[i], {radius:3, color:'#00E5FF', fillColor:'#00E5FF', fillOpacity:0.7, weight:0})
-    .addTo(m).bindPopup('<b>' + data[i].t + '</b><br>' + (data[i].r || ''));
+// "Now" marker — moves with the scrub.
+const nowIcon = L.divIcon({className:'',
+  html:'<div style="width:18px;height:18px;border-radius:50%;background:#00E5FF;border:3px solid #050505;box-shadow:0 0 12px #00E5FF"></div>',
+  iconSize:[18,18], iconAnchor:[9,9]});
+const nowMarker = L.marker(latlngs[0], {icon: nowIcon}).addTo(m);
+
+// Fit map to the whole track initially.
+m.fitBounds(fullLine.getBounds(), {padding:[40,40]});
+
+// ----- Playback controller -----
+const scrub = document.getElementById('scrub');
+const playBtn = document.getElementById('playBtn');
+const timeLabel = document.getElementById('timeLabel');
+const progressInfo = document.getElementById('progressInfo');
+const regimeLabel = document.getElementById('regimeLabel');
+scrub.max = String(data.length - 1);
+
+let idx = 0;
+let playing = false;
+let speed = 4;       // ticks (= points) per second
+let timer = null;
+
+function fmtTime(iso) {
+  try {
+    const d = new Date(iso);
+    return d.toLocaleString('es-PA', {dateStyle:'short', timeStyle:'medium'});
+  } catch(_) { return iso; }
 }
 
-m.fitBounds(line.getBounds(), {padding:[40,40]});
+function regimeBadge(r) {
+  if (!r) return '';
+  const cls = (r === 'vehicle' || r === 'pedestrian' || r === 'static_heartbeat') ? r : '';
+  return '<span class="regimeBadge ' + cls + '">' + r + '</span>';
+}
+
+function render(i) {
+  idx = Math.max(0, Math.min(data.length - 1, i));
+  const slice = latlngs.slice(0, idx + 1);
+  trail.setLatLngs(slice);
+  nowMarker.setLatLng(latlngs[idx]);
+  scrub.value = String(idx);
+  timeLabel.textContent = fmtTime(data[idx].t);
+  progressInfo.textContent = (idx + 1) + ' / ' + data.length;
+  regimeLabel.innerHTML = regimeBadge(data[idx].r);
+}
+
+function play() {
+  if (playing) return;
+  if (idx >= data.length - 1) idx = 0;  // restart from beginning
+  playing = true;
+  playBtn.textContent = '⏸ Pausa';
+  playBtn.classList.add('playing');
+  timer = setInterval(() => {
+    if (idx >= data.length - 1) { pause(); return; }
+    render(idx + 1);
+  }, Math.max(20, 1000 / speed));
+}
+
+function pause() {
+  playing = false;
+  playBtn.textContent = '▶ Reproducir';
+  playBtn.classList.remove('playing');
+  if (timer) { clearInterval(timer); timer = null; }
+}
+
+playBtn.addEventListener('click', () => { playing ? pause() : play(); });
+scrub.addEventListener('input', (e) => { pause(); render(parseInt(e.target.value || '0', 10)); });
+
+document.querySelectorAll('.speedBtn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.speedBtn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    speed = parseInt(btn.dataset.speed, 10);
+    if (playing) { pause(); play(); }  // restart with new cadence
+  });
+});
+
+// Initial paint at the first point
+render(0);
 </script></body></html>`;
 
   return (
@@ -310,7 +423,7 @@ m.fitBounds(line.getBounds(), {padding:[40,40]});
       key={`${points[0].t}|${points[points.length - 1].t}|${points.length}`}
       // @ts-ignore — srcDoc is the standard way to inline HTML into an iframe
       srcDoc={html}
-      style={{ width: "100%", height: 520, border: `1px solid ${colors.surface.border}`, borderRadius: 8, marginTop: spacing.md }}
+      style={{ width: "100%", height: 620, border: `1px solid ${colors.surface.border}`, borderRadius: 8, marginTop: spacing.md }}
       title="Historial GPS Map"
     />
   );
