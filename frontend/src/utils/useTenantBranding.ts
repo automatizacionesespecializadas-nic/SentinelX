@@ -9,7 +9,7 @@ import { useEffect } from "react";
 import { Platform } from "react-native";
 import { useAuth } from "@/src/context/AuthContext";
 
-const DEFAULT_TITLE = "Sentinel X — Operaciones de Seguridad";
+const DEFAULT_TITLE = "SentinelX — Operaciones de Seguridad";
 
 /**
  * Some tenants have uploaded a PNG but labelled it as image/jpeg (or
@@ -66,7 +66,7 @@ export function useTenantBranding() {
       setFavicon(empresa.logo_url);
     }
     if (empresa?.nombre) {
-      setTitle(`${empresa.nombre} · Sentinel X`);
+      setTitle(`${empresa.nombre} · SentinelX`);
     } else {
       setTitle(DEFAULT_TITLE);
     }

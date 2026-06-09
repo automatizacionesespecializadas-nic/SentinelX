@@ -493,7 +493,7 @@ def _build_pdf(
     )
     story.append(Spacer(1, 6 * mm))
     story.append(Paragraph(
-        f"Reporte generado el {gen_ts} ({tz_name}) por Sentinel X",
+        f"Reporte generado el {gen_ts} ({tz_name}) por SentinelX",
         footer_st,
     ))
     doc.build(story)
@@ -534,7 +534,7 @@ def _build_pdf_multi(
         full_story.extend(_compose_pdf_story(styles=styles, **ctx))
         full_story.append(Spacer(1, 6 * mm))
         full_story.append(Paragraph(
-            f"Reporte generado el {gen_ts} ({tz_name}) por Sentinel X",
+            f"Reporte generado el {gen_ts} ({tz_name}) por SentinelX",
             footer_st,
         ))
         if i < last:

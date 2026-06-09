@@ -6,10 +6,10 @@ from auth import hash_secret
 from models import Empresa, Usuario
 
 
-SUPER_ADMIN_EMAIL = os.environ.get("SUPER_ADMIN_EMAIL", "hnavarro@sentinelx.com")
+SUPER_ADMIN_EMAIL = os.environ.get("SUPER_ADMIN_EMAIL", "hnavarro@sentinelx-app.com")
 SUPER_ADMIN_PASSWORD = os.environ.get("SUPER_ADMIN_PASSWORD", "Admin123")
 
-GLOBAL_TENANT_DOMAIN = "sentinelx"
+GLOBAL_TENANT_DOMAIN = "sentinelx-app"
 
 
 async def ensure_seed(db) -> None:
@@ -19,7 +19,7 @@ async def ensure_seed(db) -> None:
     )
     if not global_tenant:
         global_tenant = Empresa(
-            nombre="Sentinel X (Global)",
+            nombre="SentinelX (Global)",
             dominio_empresa=GLOBAL_TENANT_DOMAIN,
             email=SUPER_ADMIN_EMAIL,
         ).model_dump()

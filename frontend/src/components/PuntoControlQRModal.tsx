@@ -59,7 +59,7 @@ export default function PuntoControlQRModal({ visible, punto, clientes, objetivo
     if (Platform.OS !== "web" || !qrPayload) return;
     // Build a clean printable HTML page using QRServer (free QR png service)
     // — wraps the QR in a single-page A4 layout with the identifying info.
-    const empresaName = empresa?.nombre || "Sentinel X";
+    const empresaName = empresa?.nombre || "SentinelX";
     const logo = empresa?.logo_url || "";
     const qrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=600x600&data=${encodeURIComponent(qrPayload)}`;
     const html = `<!doctype html><html><head><meta charset="utf-8"><title>QR · ${escapeHtml(punto?.nombre || "")}</title>
@@ -100,7 +100,7 @@ export default function PuntoControlQRModal({ visible, punto, clientes, objetivo
               ${punto?.descripcion ? `<dt>Descripción</dt><dd>${escapeHtml(punto.descripcion)}</dd>` : ""}
             </dl>
           </div>
-          <div class="foot">ID: ${escapeHtml(punto?.id || "")}<br/>Sentinel X · Sistema de Operaciones de Seguridad</div>
+          <div class="foot">ID: ${escapeHtml(punto?.id || "")}<br/>SentinelX · Sistema de Operaciones de Seguridad</div>
           <div class="noprint"><button onclick="window.print()">🖨️ Imprimir</button></div>
         </div>
         <script>setTimeout(() => window.print(), 600);</script>

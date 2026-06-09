@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "Sentinel X",
+    "name": "SentinelX",
     "slug": "sentinelx",
     "version": "1.0.0",
     "orientation": "portrait",
@@ -50,8 +50,8 @@
       "bundler": "metro",
       "output": "single",
       "favicon": "./assets/images/favicon.png",
-      "name": "Sentinel X — Operaciones de Seguridad",
-      "shortName": "Sentinel X",
+      "name": "SentinelX — Operaciones de Seguridad",
+      "shortName": "SentinelX",
       "themeColor": "#050505",
       "backgroundColor": "#050505"
     },

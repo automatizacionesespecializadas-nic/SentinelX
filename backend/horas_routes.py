@@ -776,7 +776,7 @@ async def horas_pdf(
     gen_ts = today_dt.strftime("%d/%m/%Y %H:%M:%S")
     elements.append(Spacer(1, 6 * mm))
     elements.append(Paragraph(
-        f"<font color='#888888' size='8'>Generado el {gen_ts} — Sentinel X</font>",
+        f"<font color='#888888' size='8'>Generado el {gen_ts} — SentinelX</font>",
         styles["Normal"],
     ))
 
