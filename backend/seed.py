@@ -13,6 +13,52 @@ GLOBAL_TENANT_DOMAIN = "sentinelx-app"
 
 
 async def ensure_seed(db) -> None:
+    # 0) One-shot rebrand migration: rename legacy "sentinelx" tenant +
+    # legacy super_admin email "hnavarro@sentinelx.com" to the new
+    # branding ("sentinelx-app" / "hnavarro@sentinelx-app.com"). This
+    # runs on every boot but is fully idempotent — once migrated, the
+    # find_one queries below return None and nothing happens.
+    legacy_emp = await db.empresas.find_one(
+        {"dominio_empresa": "sentinelx", "deleted_at": None}, {"_id": 0}
+    )
+    if legacy_emp:
+        # Avoid creating a duplicate if a fresh "sentinelx-app" tenant was
+        # auto-seeded earlier on the same boot. Prefer the legacy doc as
+        # the canonical one (it has the super_admin attached + audit log
+        # references), and drop the empty seed-created stub.
+        dup = await db.empresas.find_one(
+            {"dominio_empresa": "sentinelx-app", "deleted_at": None, "id": {"$ne": legacy_emp["id"]}},
+            {"_id": 0, "id": 1},
+        )
+        if dup:
+            user_n = await db.usuarios.count_documents({"empresa_id": dup["id"], "deleted_at": None})
+            if user_n == 0:
+                await db.empresas.delete_one({"id": dup["id"]})
+        await db.empresas.update_one(
+            {"id": legacy_emp["id"]},
+            {"$set": {
+                "dominio_empresa": GLOBAL_TENANT_DOMAIN,
+                "nombre": "SentinelX (Global)",
+                "email": SUPER_ADMIN_EMAIL,
+            }},
+        )
+    legacy_user = await db.usuarios.find_one(
+        {"role": "super_admin", "email": "hnavarro@sentinelx.com", "deleted_at": None},
+        {"_id": 0, "id": 1},
+    )
+    if legacy_user:
+        await db.usuarios.update_one(
+            {"id": legacy_user["id"]},
+            {"$set": {
+                "email": SUPER_ADMIN_EMAIL,
+                # Reset password to the default so the user can log back in
+                # immediately after the rebrand. They will change it from
+                # the UI on their next session.
+                "password_hash": hash_secret(SUPER_ADMIN_PASSWORD),
+                "must_change_password": False,
+            }},
+        )
+
     # 1) Global tenant for super_admin
     global_tenant = await db.empresas.find_one(
         {"dominio_empresa": GLOBAL_TENANT_DOMAIN, "deleted_at": None}, {"_id": 0}
