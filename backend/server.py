@@ -165,8 +165,19 @@ async def admin_login(payload: AdminLoginRequest, request: Request):
     if not user.get("is_active", True):
         raise HTTPException(status_code=403, detail="Usuario inactivo")
 
-    if user["role"] not in ("super_admin", "admin_empresa", "supervisor"):
-        raise HTTPException(status_code=403, detail="Use el acceso móvil para oficiales")
+    # PWA / Web access: only "office" roles can authenticate here.
+    # Oficiales (agente_seguridad) MUST use the iOS / Android app via PIN
+    # field-login. All other roles get web-first priority.
+    if user["role"] == "agente_seguridad":
+        raise HTTPException(
+            status_code=403,
+            detail="Los oficiales solo pueden acceder desde la app móvil (iOS/Android).",
+        )
+    if user["role"] not in (
+        "super_admin", "admin_empresa", "supervisor",
+        "monitoreo", "rrhh", "jefe", "gerente", "cliente",
+    ):
+        raise HTTPException(status_code=403, detail="Rol no autorizado para acceso web")
 
     token = create_access_token(user["id"], user["empresa_id"], user["role"])
     await audit(db, type("U", (), {"user_id": user["id"], "empresa_id": user["empresa_id"], "role": user["role"]})(),
