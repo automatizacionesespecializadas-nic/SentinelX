@@ -63,6 +63,9 @@ class Usuario(BaseModel):
     foto_url: Optional[str] = None
     cargo_id: Optional[str] = None
     is_active: bool = True
+    # RRHH — datos laborales
+    fecha_ingreso: Optional[str] = None  # YYYY-MM-DD
+    seguro_social: Optional[str] = None  # número de seguro social (texto libre)
     # DAEM (Diploma / certificación de armas). The boolean gates the other 3
     # values — the form will only render them when daem=True.
     daem: bool = False

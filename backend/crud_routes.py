@@ -537,6 +537,8 @@ async def create_empleado(
         pin_hash=pin_hash_val,
         password_hash=password_hash_val,
         must_change_password=must_change_pwd,
+        fecha_ingreso=payload.get("fecha_ingreso") or None,
+        seguro_social=payload.get("seguro_social") or None,
         daem=daem_val,
         daem_foto_base64=payload.get("daem_foto_base64") if daem_val else None,
         daem_fecha_emision=payload.get("daem_fecha_emision") if daem_val else None,
@@ -577,7 +579,7 @@ async def update_empleado(
     db = request.app.state.db
     updates: Dict[str, Any] = {}
     for k in ("nombre", "telefono", "cargo_id", "foto_url", "is_active", "role",
-              "cliente_id",
+              "cliente_id", "fecha_ingreso", "seguro_social",
               "daem", "daem_foto_base64", "daem_fecha_emision", "daem_fecha_vencimiento", "daem_codigo",
               "acreditacion", "acreditacion_foto_base64",
               "acreditacion_fecha_emision", "acreditacion_fecha_vencimiento", "acreditacion_codigo"):

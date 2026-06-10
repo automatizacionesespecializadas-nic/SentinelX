@@ -853,6 +853,7 @@ function FormField({
   refs: Record<string, any[]>;
   data?: Record<string, any>;
 }) {
+  const { user } = useAuth();
   return (
     <View style={styles.field}>
       <Text style={styles.fieldLabel}>
