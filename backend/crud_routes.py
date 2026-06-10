@@ -255,9 +255,9 @@ async def list_empleados(
 
 # Whitelisted editable fields per resource — every other field is preserved.
 # `created_at` is allowed for admins ONLY (handled below); guards never edit it.
-_BITACORA_EDITABLE = {"descripcion", "evidencia_base64", "created_at"}
+_BITACORA_EDITABLE = {"descripcion", "evidencia_base64", "evidencias_base64", "created_at"}
 _INCIDENCIA_EDITABLE = {
-    "descripcion", "evidencia_base64", "tipo_incidencia_id",
+    "descripcion", "evidencia_base64", "evidencias_base64", "tipo_incidencia_id",
     "lat", "lng", "contacto_nombre", "contacto_telefono",
     "created_at",
 }

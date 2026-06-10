@@ -76,7 +76,18 @@ async def create_bitacora(
         "fecha_operativa": fecha_op,
         "descripcion": descripcion,
         "origen": payload.get("origen", "texto"),  # texto | voz
-        "evidencia_base64": payload.get("evidencia_base64"),
+        # Backwards-compatible photo storage:
+        #   - `evidencia_base64`  (str | None)   → first photo, for old clients/readers
+        #   - `evidencias_base64` (List[str])    → up to 4 photos (cap enforced here so a malicious
+        #     client cannot bypass the mobile-side limit and inflate Mongo storage)
+        "evidencia_base64": (
+            (payload.get("evidencias_base64") or [None])[0]
+            if isinstance(payload.get("evidencias_base64"), list)
+            else payload.get("evidencia_base64")
+        ),
+        "evidencias_base64": (payload.get("evidencias_base64") or (
+            [payload["evidencia_base64"]] if payload.get("evidencia_base64") else []
+        ))[:4],
         "created_at": _now(),
         "deleted_at": None,
     }
@@ -165,7 +176,16 @@ async def create_incidencia(
         "fecha_operativa": fecha_op,
         "descripcion": descripcion,
         "origen": payload.get("origen", "texto"),  # texto | voz
-        "evidencia_base64": payload.get("evidencia_base64"),
+        # Backwards-compatible photo storage (same shape as bitácora — see
+        # `create_bitacora` for rationale). Caps at 4 photos server-side.
+        "evidencia_base64": (
+            (payload.get("evidencias_base64") or [None])[0]
+            if isinstance(payload.get("evidencias_base64"), list)
+            else payload.get("evidencia_base64")
+        ),
+        "evidencias_base64": (payload.get("evidencias_base64") or (
+            [payload["evidencia_base64"]] if payload.get("evidencia_base64") else []
+        ))[:4],
         "lat": payload.get("lat"),
         "lng": payload.get("lng"),
         # ---- Snapshot fields (for reporting & historical fidelity) ----

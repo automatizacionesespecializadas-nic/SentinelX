@@ -799,9 +799,21 @@ function BitacoraTab({ turno }: { turno: Turno | null }) {
                   ) : null}
                 </View>
                 <Text style={styles.entryText}>{it.descripcion}</Text>
-                {it.evidencia_base64 ? (
-                  <Image source={{ uri: `data:image/jpeg;base64,${it.evidencia_base64}` }} style={styles.entryPhoto} />
-                ) : null}
+                {(() => {
+                  // Display all available photos. Falls back to the legacy
+                  // single `evidencia_base64` for entries created before
+                  // the multi-photo migration.
+                  const ev: string[] = Array.isArray(it.evidencias_base64) && it.evidencias_base64.length
+                    ? it.evidencias_base64
+                    : (it.evidencia_base64 ? [it.evidencia_base64] : []);
+                  return ev.length ? (
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+                      {ev.map((p: string, idx: number) => (
+                        <Image key={idx} source={{ uri: `data:image/jpeg;base64,${p}` }} style={styles.entryPhoto} />
+                      ))}
+                    </View>
+                  ) : null;
+                })()}
               </View>
             );
           })}
@@ -822,16 +834,24 @@ function BitacoraTab({ turno }: { turno: Turno | null }) {
 
 function BitacoraForm({ onClose }: { onClose: () => void }) {
   const [text, setText] = useState("");
-  const [photoB64, setPhotoB64] = useState<string | null>(null);
+  // Up to 4 photos per entry (server enforces the cap as well). We store
+  // the raw base64 strings here — they have already been resized by the
+  // pickFromCameraOrGallery helper (activity preset, ~800 px / 55%).
+  const [photos, setPhotos] = useState<string[]>([]);
   const [origen, setOrigen] = useState<"texto" | "voz">("texto");
   const [submitting, setSubmitting] = useState(false);
   const [recording, setRecording] = useState<Audio.Recording | null>(null);
   const [transcribing, setTranscribing] = useState(false);
 
   const pickPhoto = async () => {
+    if (photos.length >= 4) {
+      Alert.alert("Límite", "Máximo 4 fotos por entrada de bitácora.");
+      return;
+    }
     const b64 = await pickFromCameraOrGallery();
-    if (b64) setPhotoB64(b64);
+    if (b64) setPhotos((arr) => [...arr, b64].slice(0, 4));
   };
+  const removePhoto = (idx: number) => setPhotos((arr) => arr.filter((_, i) => i !== idx));
 
   const startRec = async () => {
     try {
@@ -906,14 +926,23 @@ function BitacoraForm({ onClose }: { onClose: () => void }) {
       return;
     }
     setSubmitting(true);
+    // Send BOTH fields: `evidencias_base64` is the new multi-photo
+    // array; `evidencia_base64` (single) is kept for backwards
+    // compatibility with any older client/reader that hasn't been
+    // updated yet (also enforced server-side).
+    const body = {
+      descripcion: text.trim(),
+      origen,
+      evidencia_base64: photos[0] || null,
+      evidencias_base64: photos,
+    };
     if (offlineQueue.isOnline()) {
-      const res = await api.create("bitacora", { descripcion: text.trim(), origen, evidencia_base64: photoB64 });
+      const res = await api.create("bitacora", body);
       if (!res.ok) {
-        // queue it
-        await offlineQueue.enqueue("/bitacora", { descripcion: text.trim(), origen, evidencia_base64: photoB64 });
+        await offlineQueue.enqueue("/bitacora", body);
       }
     } else {
-      await offlineQueue.enqueue("/bitacora", { descripcion: text.trim(), origen, evidencia_base64: photoB64 });
+      await offlineQueue.enqueue("/bitacora", body);
     }
     setSubmitting(false);
     onClose();
@@ -952,12 +981,37 @@ function BitacoraForm({ onClose }: { onClose: () => void }) {
               )}
               <Text style={styles.actionPillText}>{recording ? "Escuchando…" : transcribing ? "Convirtiendo a texto…" : "Dictar (voz → texto)"}</Text>
             </TouchableOpacity>
-            <TouchableOpacity style={styles.actionPill} onPress={pickPhoto} testID="bitacora-photo">
+            <TouchableOpacity
+              style={[styles.actionPill, photos.length >= 4 && { opacity: 0.5 }]}
+              onPress={pickPhoto}
+              disabled={photos.length >= 4}
+              testID="bitacora-photo"
+            >
               <CameraIcon size={18} color={colors.tactical.telemetry} />
-              <Text style={styles.actionPillText}>{photoB64 ? "Foto adjunta" : "Adjuntar foto"}</Text>
+              <Text style={styles.actionPillText}>{`Fotos · ${photos.length}/4`}</Text>
             </TouchableOpacity>
           </View>
-          {photoB64 ? <Image source={{ uri: `data:image/jpeg;base64,${photoB64}` }} style={styles.previewPhoto} /> : null}
+          {photos.length > 0 ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.sm }}>
+              {photos.map((p, idx) => (
+                <View key={idx} style={{ position: "relative" }}>
+                  <Image source={{ uri: `data:image/jpeg;base64,${p}` }} style={styles.previewPhoto} />
+                  <TouchableOpacity
+                    onPress={() => removePhoto(idx)}
+                    style={{
+                      position: "absolute", top: -6, right: -6,
+                      backgroundColor: colors.tactical.panic, borderRadius: 12,
+                      width: 24, height: 24, alignItems: "center", justifyContent: "center",
+                      borderWidth: 2, borderColor: colors.bg.obsidian,
+                    }}
+                    hitSlop={8}
+                  >
+                    <X size={14} color="#fff" />
+                  </TouchableOpacity>
+                </View>
+              ))}
+            </View>
+          ) : null}
           <TouchableOpacity
             style={[styles.submitBtn, (submitting || !text.trim()) && { opacity: 0.5 }]}
             onPress={submit}
@@ -1028,9 +1082,18 @@ function IncidenciasTab({ turno }: { turno: Turno | null }) {
                 </Text>
               ) : null}
               <Text style={styles.entryText}>{it.descripcion}</Text>
-              {it.evidencia_base64 ? (
-                <Image source={{ uri: `data:image/jpeg;base64,${it.evidencia_base64}` }} style={styles.entryPhoto} />
-              ) : null}
+              {(() => {
+                const ev: string[] = Array.isArray(it.evidencias_base64) && it.evidencias_base64.length
+                  ? it.evidencias_base64
+                  : (it.evidencia_base64 ? [it.evidencia_base64] : []);
+                return ev.length ? (
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+                    {ev.map((p: string, idx: number) => (
+                      <Image key={idx} source={{ uri: `data:image/jpeg;base64,${p}` }} style={styles.entryPhoto} />
+                    ))}
+                  </View>
+                ) : null;
+              })()}
             </View>
           ))}
         </ScrollView>
@@ -1053,7 +1116,17 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
   const { empresa } = useAuth();
   const tz = empresa?.timezone || null;
   const [text, setText] = useState("");
-  const [photoB64, setPhotoB64] = useState<string | null>(null);
+  // See BitacoraForm for the rationale on multi-photo + cap.
+  const [photos, setPhotos] = useState<string[]>([]);
+  const pickPhoto = async () => {
+    if (photos.length >= 4) {
+      Alert.alert("Límite", "Máximo 4 fotos por incidencia.");
+      return;
+    }
+    const b64 = await pickFromCameraOrGallery();
+    if (b64) setPhotos((arr) => [...arr, b64].slice(0, 4));
+  };
+  const removePhoto = (idx: number) => setPhotos((arr) => arr.filter((_, i) => i !== idx));
   const [origen, setOrigen] = useState<"texto" | "voz">("texto");
   const [submitting, setSubmitting] = useState(false);
   const [recording, setRecording] = useState<Audio.Recording | null>(null);
@@ -1087,11 +1160,6 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
   // and let backend snapshot the real values.
   const objetivo = turno?.objetivo;
   const cliente = turno?.cliente;
-
-  const pickPhoto = async () => {
-    const b64 = await pickFromCameraOrGallery();
-    if (b64) setPhotoB64(b64);
-  };
 
   const startRec = async () => {
     try {
@@ -1164,7 +1232,13 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
       return;
     }
     setSubmitting(true);
-    const body: any = { descripcion: text.trim(), origen, evidencia_base64: photoB64 };
+    // Multi-photo + backwards compat — see BitacoraForm.submit.
+    const body: any = {
+      descripcion: text.trim(),
+      origen,
+      evidencia_base64: photos[0] || null,
+      evidencias_base64: photos,
+    };
     if (tipoId) body.tipo_incidencia_id = tipoId;
     if (offlineQueue.isOnline()) {
       const res = await api.create("incidencias", body);
@@ -1288,12 +1362,37 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
               )}
               <Text style={styles.actionPillText}>{recording ? "Escuchando…" : transcribing ? "Convirtiendo a texto…" : "Dictar (voz → texto)"}</Text>
             </TouchableOpacity>
-            <TouchableOpacity style={styles.actionPill} onPress={pickPhoto} testID="incidencia-photo">
+            <TouchableOpacity
+              style={[styles.actionPill, photos.length >= 4 && { opacity: 0.5 }]}
+              onPress={pickPhoto}
+              disabled={photos.length >= 4}
+              testID="incidencia-photo"
+            >
               <CameraIcon size={18} color={colors.tactical.telemetry} />
-              <Text style={styles.actionPillText}>{photoB64 ? "Foto adjunta" : "Adjuntar foto"}</Text>
+              <Text style={styles.actionPillText}>{`Fotos · ${photos.length}/4`}</Text>
             </TouchableOpacity>
           </View>
-          {photoB64 ? <Image source={{ uri: `data:image/jpeg;base64,${photoB64}` }} style={styles.previewPhoto} /> : null}
+          {photos.length > 0 ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.sm }}>
+              {photos.map((p, idx) => (
+                <View key={idx} style={{ position: "relative" }}>
+                  <Image source={{ uri: `data:image/jpeg;base64,${p}` }} style={styles.previewPhoto} />
+                  <TouchableOpacity
+                    onPress={() => removePhoto(idx)}
+                    style={{
+                      position: "absolute", top: -6, right: -6,
+                      backgroundColor: colors.tactical.panic, borderRadius: 12,
+                      width: 24, height: 24, alignItems: "center", justifyContent: "center",
+                      borderWidth: 2, borderColor: colors.bg.obsidian,
+                    }}
+                    hitSlop={8}
+                  >
+                    <X size={14} color="#fff" />
+                  </TouchableOpacity>
+                </View>
+              ))}
+            </View>
+          ) : null}
           <TouchableOpacity
             style={[
               styles.submitBtn,
