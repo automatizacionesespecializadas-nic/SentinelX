@@ -1532,8 +1532,64 @@ EMP_LABEL_TO_ROLE = {v.lower(): k for k, v in EMP_ROLE_LABELS.items()}
 # Also accept the raw codes
 EMP_LABEL_TO_ROLE.update({k: k for k in EMP_ROLE_LABELS.keys()})
 
-EMP_EXPORT_HEADERS = ["Nombre", "Código", "Cédula", "Teléfono", "Correo", "Cargo", "Rol", "Activo"]
-EMP_IMPORT_HEADERS = ["Nombre", "Código", "Cédula", "Teléfono", "Correo", "Cargo", "Rol"]
+EMP_EXPORT_HEADERS = [
+    "Nombre", "Código", "Cédula", "Teléfono", "Correo", "Cargo", "Rol", "Activo",
+    "Fecha ingreso", "Seguro social",
+    "DAEM", "Código DAEM", "Emisión DAEM", "Vencimiento DAEM",
+    "Acreditación", "Código Acreditación", "Emisión Acreditación", "Vencimiento Acreditación",
+]
+EMP_IMPORT_HEADERS = [
+    "Nombre", "Código", "Cédula", "Teléfono", "Correo", "Cargo", "Rol",
+    "Fecha ingreso", "Seguro social",
+    "DAEM", "Código DAEM", "Emisión DAEM", "Vencimiento DAEM",
+    "Acreditación", "Código Acreditación", "Emisión Acreditación", "Vencimiento Acreditación",
+]
+
+
+def _fmt_date(v: Any) -> str:
+    """Best-effort date → 'YYYY-MM-DD' for Excel export."""
+    if v is None or v == "":
+        return ""
+    try:
+        if isinstance(v, str):
+            # Already a string; return the leading date portion if ISO
+            return v[:10]
+        # datetime / date
+        return v.strftime("%Y-%m-%d")
+    except Exception:
+        return str(v)
+
+
+def _parse_date_cell(v: Any) -> Optional[str]:
+    """Excel cell → 'YYYY-MM-DD' (or None if blank/invalid)."""
+    if v is None:
+        return None
+    if isinstance(v, str):
+        s = v.strip()
+        if not s:
+            return None
+        # Accept common formats. Try ISO first, then DD/MM/YYYY.
+        for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%Y/%m/%d"):
+            try:
+                return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
+            except Exception:
+                pass
+        return s[:10]  # last resort: trim
+    try:
+        return v.strftime("%Y-%m-%d")  # datetime/date
+    except Exception:
+        return None
+
+
+def _parse_bool_cell(v: Any) -> bool:
+    if v is None:
+        return False
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return bool(v)
+    s = str(v).strip().lower()
+    return s in ("sí", "si", "yes", "true", "1", "x", "verdadero")
 
 
 @exports_router.get("/empleados.xlsx")
@@ -1570,6 +1626,16 @@ async def export_empleados_xlsx(
             cargos_map.get(r.get("cargo_id") or "", ""),
             EMP_ROLE_LABELS.get(r.get("role") or "", r.get("role") or ""),
             "Sí" if r.get("is_active") else "No",
+            _fmt_date(r.get("fecha_ingreso")),
+            r.get("seguro_social") or "",
+            "Sí" if r.get("daem") else "No",
+            r.get("daem_codigo") or "",
+            _fmt_date(r.get("daem_fecha_emision")),
+            _fmt_date(r.get("daem_fecha_vencimiento")),
+            "Sí" if r.get("acreditacion") else "No",
+            r.get("acreditacion_codigo") or "",
+            _fmt_date(r.get("acreditacion_fecha_emision")),
+            _fmt_date(r.get("acreditacion_fecha_vencimiento")),
         ])
     _style_header(ws, len(EMP_EXPORT_HEADERS))
     _autosize(ws, EMP_EXPORT_HEADERS)
@@ -1593,6 +1659,9 @@ async def export_empleados_template_xlsx(
         "Juan Pérez", "EMP-001", "8-123-4567",
         "+507 6000-0000", "juan.perez@example.com",
         "Oficial de Seguridad", "Oficial",
+        "2025-01-15", "123-4567-89012",
+        "Sí", "DAEM-001", "2024-06-01", "2027-06-01",
+        "Sí", "ACR-001", "2024-05-10", "2026-05-10",
     ])
     _style_header(ws, len(EMP_IMPORT_HEADERS))
     _autosize(ws, EMP_IMPORT_HEADERS)
@@ -1608,8 +1677,18 @@ async def export_empleados_template_xlsx(
     info.append(["Cargo", "No", "Debe coincidir con un Cargo existente (por nombre)."])
     info.append([
         "Rol", "Sí",
-        "Valores: Oficial, Supervisor, Monitoreo, Jefe, Gerente, Cliente.",
+        "Valores: Oficial, Supervisor, Monitoreo, RRHH, Jefe, Gerente, Cliente.",
     ])
+    info.append(["Fecha ingreso", "No", "Formato: YYYY-MM-DD o DD/MM/YYYY."])
+    info.append(["Seguro social", "No", "Número de seguro social. Texto libre."])
+    info.append(["DAEM", "No", "Sí / No. Habilita los campos DAEM."])
+    info.append(["Código DAEM", "No", "Solo si DAEM = Sí."])
+    info.append(["Emisión DAEM", "No", "Fecha YYYY-MM-DD. Solo si DAEM = Sí."])
+    info.append(["Vencimiento DAEM", "No", "Fecha YYYY-MM-DD. Solo si DAEM = Sí."])
+    info.append(["Acreditación", "No", "Sí / No. Habilita los campos de Acreditación."])
+    info.append(["Código Acreditación", "No", "Solo si Acreditación = Sí."])
+    info.append(["Emisión Acreditación", "No", "Fecha YYYY-MM-DD. Solo si Acreditación = Sí."])
+    info.append(["Vencimiento Acreditación", "No", "Fecha YYYY-MM-DD. Solo si Acreditación = Sí."])
     info.append([])
     info.append(["Notas:"])
     info.append(["- Los Oficiales reciben un PIN aleatorio de 5 dígitos al crearse (se muestra en pantalla)."])
@@ -1684,6 +1763,19 @@ async def import_empleados_xlsx(
         "email":    ["correo", "email"],
         "cargo":    ["cargo", "position"],
         "rol":      ["rol", "role"],
+        # RRHH
+        "fecha_ingreso":   ["fecha ingreso", "fecha de ingreso", "ingreso"],
+        "seguro_social":   ["seguro social", "seguro_social", "ss"],
+        # DAEM
+        "daem":            ["daem"],
+        "daem_codigo":     ["código daem", "codigo daem", "daem código", "daem codigo"],
+        "daem_emision":    ["emisión daem", "emision daem", "daem emisión", "daem emision"],
+        "daem_venc":       ["vencimiento daem", "daem vencimiento", "venc. daem"],
+        # Acreditación
+        "acr":             ["acreditación", "acreditacion"],
+        "acr_codigo":      ["código acreditación", "codigo acreditacion", "acreditación código", "acreditacion codigo"],
+        "acr_emision":     ["emisión acreditación", "emision acreditacion", "acreditación emisión", "acreditacion emision"],
+        "acr_venc":        ["vencimiento acreditación", "vencimiento acreditacion", "acreditación vencimiento", "acreditacion vencimiento"],
     }
     col_idx: Dict[str, int] = {}
     for key, aliases in col_aliases.items():
@@ -1703,6 +1795,12 @@ async def import_empleados_xlsx(
             return ""
         v = row[col_idx[key]] if col_idx[key] < len(row) else None
         return "" if v is None else str(v).strip()
+
+    def _cell_raw(row, key: str):
+        """Returns the raw cell value (preserves datetime objects)."""
+        if key not in col_idx:
+            return None
+        return row[col_idx[key]] if col_idx[key] < len(row) else None
 
     row_num = 1  # header counted
     for row in rows_iter:
@@ -1782,6 +1880,20 @@ async def import_empleados_xlsx(
             continue
 
         try:
+            # Parse new optional fields (RRHH + DAEM + Acreditación)
+            fecha_ingreso_val = _parse_date_cell(_cell_raw(row, "fecha_ingreso"))
+            seguro_social_val = _cell(row, "seguro_social") or None
+
+            daem_flag = _parse_bool_cell(_cell_raw(row, "daem"))
+            daem_codigo_val = (_cell(row, "daem_codigo") or None) if daem_flag else None
+            daem_emision_val = _parse_date_cell(_cell_raw(row, "daem_emision")) if daem_flag else None
+            daem_venc_val = _parse_date_cell(_cell_raw(row, "daem_venc")) if daem_flag else None
+
+            acr_flag = _parse_bool_cell(_cell_raw(row, "acr"))
+            acr_codigo_val = (_cell(row, "acr_codigo") or None) if acr_flag else None
+            acr_emision_val = _parse_date_cell(_cell_raw(row, "acr_emision")) if acr_flag else None
+            acr_venc_val = _parse_date_cell(_cell_raw(row, "acr_venc")) if acr_flag else None
+
             obj = Usuario(
                 empresa_id=user.empresa_id,
                 nombre=nombre,
@@ -1794,6 +1906,16 @@ async def import_empleados_xlsx(
                 pin_hash=pin_hash_val,
                 password_hash=password_hash_val,
                 must_change_password=must_change_pwd,
+                fecha_ingreso=fecha_ingreso_val,
+                seguro_social=seguro_social_val,
+                daem=daem_flag,
+                daem_codigo=daem_codigo_val,
+                daem_fecha_emision=daem_emision_val,
+                daem_fecha_vencimiento=daem_venc_val,
+                acreditacion=acr_flag,
+                acreditacion_codigo=acr_codigo_val,
+                acreditacion_fecha_emision=acr_emision_val,
+                acreditacion_fecha_vencimiento=acr_venc_val,
             ).model_dump()
             await db.usuarios.insert_one(obj)
             created += 1
