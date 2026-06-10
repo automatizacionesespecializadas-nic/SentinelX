@@ -541,10 +541,12 @@ async def create_empleado(
         daem_foto_base64=payload.get("daem_foto_base64") if daem_val else None,
         daem_fecha_emision=payload.get("daem_fecha_emision") if daem_val else None,
         daem_fecha_vencimiento=payload.get("daem_fecha_vencimiento") if daem_val else None,
+        daem_codigo=payload.get("daem_codigo") if daem_val else None,
         acreditacion=acr_val,
         acreditacion_foto_base64=payload.get("acreditacion_foto_base64") if acr_val else None,
         acreditacion_fecha_emision=payload.get("acreditacion_fecha_emision") if acr_val else None,
         acreditacion_fecha_vencimiento=payload.get("acreditacion_fecha_vencimiento") if acr_val else None,
+        acreditacion_codigo=payload.get("acreditacion_codigo") if acr_val else None,
     ).model_dump()
     await db.usuarios.insert_one(obj)
     obj.pop("password_hash", None)
@@ -576,9 +578,9 @@ async def update_empleado(
     updates: Dict[str, Any] = {}
     for k in ("nombre", "telefono", "cargo_id", "foto_url", "is_active", "role",
               "cliente_id",
-              "daem", "daem_foto_base64", "daem_fecha_emision", "daem_fecha_vencimiento",
+              "daem", "daem_foto_base64", "daem_fecha_emision", "daem_fecha_vencimiento", "daem_codigo",
               "acreditacion", "acreditacion_foto_base64",
-              "acreditacion_fecha_emision", "acreditacion_fecha_vencimiento"):
+              "acreditacion_fecha_emision", "acreditacion_fecha_vencimiento", "acreditacion_codigo"):
         if k in payload:
             updates[k] = payload[k]
     # If DAEM was unchecked, also wipe its dependent fields to avoid stale data.
@@ -586,11 +588,13 @@ async def update_empleado(
         updates["daem_foto_base64"] = None
         updates["daem_fecha_emision"] = None
         updates["daem_fecha_vencimiento"] = None
+        updates["daem_codigo"] = None
     # Same gating for Acreditación.
     if "acreditacion" in payload and payload.get("acreditacion") is False:
         updates["acreditacion_foto_base64"] = None
         updates["acreditacion_fecha_emision"] = None
         updates["acreditacion_fecha_vencimiento"] = None
+        updates["acreditacion_codigo"] = None
 
     # Email: normalize, validate uniqueness within tenant
     if "email" in payload:

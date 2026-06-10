@@ -69,6 +69,7 @@ class Usuario(BaseModel):
     daem_foto_base64: Optional[str] = None
     daem_fecha_emision: Optional[str] = None       # YYYY-MM-DD
     daem_fecha_vencimiento: Optional[str] = None   # YYYY-MM-DD
+    daem_codigo: Optional[str] = None              # Código DAEM (gov't ID)
 
     # Para role="cliente": el cliente_id al que está vinculado este usuario.
     # Auto-scopea TODAS sus consultas a ese cliente vía _scope/_tenant_query.
@@ -80,6 +81,7 @@ class Usuario(BaseModel):
     acreditacion_foto_base64: Optional[str] = None
     acreditacion_fecha_emision: Optional[str] = None       # YYYY-MM-DD
     acreditacion_fecha_vencimiento: Optional[str] = None   # YYYY-MM-DD
+    acreditacion_codigo: Optional[str] = None              # Código de acreditación
     created_at: datetime = Field(default_factory=_now)
     deleted_at: Optional[datetime] = None
 
