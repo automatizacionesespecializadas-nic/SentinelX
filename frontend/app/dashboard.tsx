@@ -710,7 +710,6 @@ function SuperAdminPanel({ stats, onNavigate }: { stats: Record<string, number>;
         <StatCard icon={Building2} label="Empresas activas" value={v("empresas_activas")} color={colors.tactical.telemetry} testID="stat-empresas" onPress={go("empresas")} />
         <StatCard icon={Users} label="Usuarios totales" value={v("usuarios_totales")} color={colors.tactical.safe} testID="stat-usuarios" onPress={go("empleados")} />
         <StatCard icon={Activity} label="GPS activos" value={v("gps_activos")} color={colors.tactical.warning} testID="stat-gps" onPress={go("gps-map")} />
-        <StatCard icon={AlertTriangle} label="Alertas activas" value={v("alertas_activas")} color={colors.tactical.panic} testID="stat-alertas" onPress={go("panico")} />
       </View>
 
       <SectionTitle title="Operación consolidada" subtitle="Indicadores agregados de todos los tenants" />
@@ -752,7 +751,6 @@ function AdminPanel({ stats, onNavigate }: { stats: Record<string, number>; onNa
         <StatCard icon={Crosshair} label="Armas asignadas" value={v("armas_asignadas")} color={colors.tactical.warning} testID="stat-armas" onPress={go("armas", "armas_asignadas")} />
         <StatCard icon={Truck} label="Traslados activos" value={v("traslados_activos")} color={colors.tactical.telemetry} testID="stat-traslados" onPress={go("traslados")} />
         <StatCard icon={Activity} label="GPS activos" value={v("gps_activos")} color={colors.tactical.telemetry} testID="stat-gps" onPress={go("gps-map")} />
-        <StatCard icon={Siren} label="Alertas activas" value={v("alertas_activas")} color={colors.tactical.panic} testID="stat-alertas" onPress={go("panico")} />
       </View>
     </>
   );
@@ -765,7 +763,6 @@ function SupervisorPanel({ stats, onNavigate }: { stats: Record<string, number>;
     <>
       <View style={styles.grid}>
         <StatCard icon={Users} label="Oficiales en zona" value={v("oficiales_activos")} color={colors.tactical.safe} testID="stat-oficiales" onPress={go("empleados")} />
-        <StatCard icon={AlertTriangle} label="Alertas activas" value={v("alertas_activas")} color={colors.tactical.warning} testID="stat-incidencias" onPress={go("panico")} />
         <StatCard icon={MapPin} label="GPS en línea" value={v("gps_activos")} color={colors.tactical.telemetry} testID="stat-gps" onPress={go("gps-map")} />
         <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.warning} testID="stat-asignaciones" onPress={go("asignaciones")} />
       </View>

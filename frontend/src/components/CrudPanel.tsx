@@ -224,6 +224,34 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
 
   // Filter items by the search term. Matches against text/select/ref/number
   // fields and the resolved label of ref fields. Empty term ⇒ all items.
+  // For the `puestos_sin_asignacion_hoy` preset we need to know which
+  // puestos already have an asignación for today. We fetch that list
+  // once when the preset becomes active and cache it as a Set; the
+  // filter predicate consumes it synchronously inside the useMemo
+  // below. We do NOT cache across presets to keep memory bounded.
+  const [assignedTodaySet, setAssignedTodaySet] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    if (presetFilter !== "puestos_sin_asignacion_hoy") {
+      if (assignedTodaySet.size) setAssignedTodaySet(new Set());
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      const r = await api.list("asignaciones");
+      if (cancelled || !r.ok) return;
+      // Local date string — matches the format that asignacion.fecha is
+      // stored as (tenant-local "YYYY-MM-DD") when created from the UI.
+      const today = new Date().toLocaleDateString("en-CA"); // "YYYY-MM-DD"
+      const ids = new Set<string>();
+      for (const a of r.data as any[]) {
+        if (a.fecha === today && a.habilitado !== false && a.puesto_id) ids.add(a.puesto_id);
+      }
+      setAssignedTodaySet(ids);
+    })();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [presetFilter]);
+
   const filteredItems = useMemo(() => {
     const term = search.trim().toLowerCase();
     let base = items;
@@ -239,6 +267,10 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
           it.role === "agente_seguridad" && it.is_active !== false,
         // Assigned weapons — matches the dashboard tile by estado.
         armas_asignadas: (it) => it.estado === "asignada",
+        // Puestos with NO asignación for today (tenant-local date). The
+        // membership set was hydrated by the side-effect above.
+        puestos_sin_asignacion_hoy: (it) =>
+          it.habilitado !== false && !assignedTodaySet.has(it.id),
         portaciones_vencidas: (it) =>
           !!it.fecha_vencimiento_portacion && it.fecha_vencimiento_portacion < today,
         portaciones_30d: (it) =>
@@ -292,7 +324,7 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
       if (String(item.empresa_nombre || "").toLowerCase().includes(term)) return true;
       return false;
     });
-  }, [items, search, refs, resource, presetFilter]);
+  }, [items, search, refs, resource, presetFilter, assignedTodaySet]);
 
   // Column width logic: booleans are narrow/centered, refs/selects get a bit more,
   // text columns flex. Actions column is fixed.
