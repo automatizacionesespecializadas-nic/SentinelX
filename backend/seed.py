@@ -85,6 +85,26 @@ async def ensure_seed(db) -> None:
         ).model_dump()
         await db.usuarios.insert_one(super_user)
 
+    # 2b) Backup super_admin — provisioned once at boot if missing so the
+    # platform always has a second account capable of recovery / audit.
+    # IMPORTANT: we only CREATE it; we never reset the password on
+    # subsequent boots so a real human admin can change it safely from
+    # the UI without it being overwritten.
+    BACKUP_ADMIN_EMAIL = "admin@sentinelx-app.com"
+    backup_exists = await db.usuarios.find_one(
+        {"email": BACKUP_ADMIN_EMAIL, "deleted_at": None}, {"_id": 0, "id": 1},
+    )
+    if not backup_exists:
+        backup_user = Usuario(
+            empresa_id=global_tenant["id"],
+            nombre="SentinelX Admin (Backup)",
+            role="super_admin",
+            email=BACKUP_ADMIN_EMAIL,
+            password_hash=hash_secret("Admin123"),
+            must_change_password=False,
+        ).model_dump()
+        await db.usuarios.insert_one(backup_user)
+
     # 3) Demo tenant AGSPROTECT — DISABLED (production tenants only).
     # The agsprotect tenant was a development demo. It was deleted along
     # with all its data in May 2026 once the real tenant (ultranic) was
