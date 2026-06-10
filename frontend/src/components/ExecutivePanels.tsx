@@ -147,7 +147,7 @@ export function ExecutivePanel() {
   }, [preset]);
 
   return (
-    <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.container}>
+    <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.container} showsVerticalScrollIndicator={false}>
       <View style={styles.headerRow}>
         <Text style={styles.h1}>Dashboard Ejecutivo</Text>
         <TouchableOpacity onPress={load} style={styles.refreshBtn}>
