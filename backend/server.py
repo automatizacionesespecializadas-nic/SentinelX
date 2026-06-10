@@ -367,6 +367,9 @@ app.include_router(bajas_router)
 from password_routes import password_router  # noqa: E402
 app.include_router(password_router)
 
+from permisos_routes import router as permisos_router  # noqa: E402
+app.include_router(permisos_router, prefix="/api/v1")
+
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,

@@ -1,0 +1,268 @@
+"""Tenant-scoped Role × Resource permission matrix.
+
+Storage: a single document per `empresa_id` in `permisos_rol`.
+
+Shape:
+    {
+        "empresa_id": str,
+        "permisos": {
+            "<role>": {
+                "<resource_key>": {
+                    "view": bool, "create": bool, "edit": bool, "delete": bool
+                },
+                ...
+            },
+            ...
+        },
+        "updated_at": ISODate,
+    }
+
+Notes
+-----
+* Only `super_admin` and `admin_empresa` can read/write the matrix.
+* `super_admin` and `admin_empresa` are NOT part of the editable matrix —
+  they always have full permissions on every resource (enforced in code).
+* Effective permissions are evaluated at login (returned via `/auth/me`).
+  This means edits take effect for any given user on their next login.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Dict, List
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
+
+from auth import CurrentUser, require_roles
+
+
+router = APIRouter(prefix="/permisos", tags=["permisos"])
+
+# --- Catalog of editable roles (rows in the matrix) -----------------------
+# super_admin and admin_empresa are intentionally excluded (always full access).
+EDITABLE_ROLES: List[Dict[str, str]] = [
+    {"key": "agente_seguridad", "label": "Oficial"},
+    {"key": "supervisor",       "label": "Supervisor"},
+    {"key": "monitoreo",        "label": "Monitoreo"},
+    {"key": "rrhh",             "label": "RRHH"},
+    {"key": "jefe",             "label": "Jefe"},
+    {"key": "gerente",          "label": "Gerente"},
+    {"key": "cliente",          "label": "Cliente"},
+]
+
+# --- Catalog of resources (columns / sections of the matrix) --------------
+# Grouped to keep the matrix visually organized in the UI.
+RESOURCE_CATALOG: List[Dict[str, Any]] = [
+    # Operaciones
+    {"group": "Operaciones", "key": "live",            "label": "En Vivo"},
+    {"group": "Operaciones", "key": "bitacora",        "label": "Bitácora"},
+    {"group": "Operaciones", "key": "incidencias",     "label": "Incidencias"},
+    {"group": "Operaciones", "key": "asignaciones",    "label": "Asignaciones"},
+    {"group": "Operaciones", "key": "gps-map",         "label": "Mapa GPS"},
+    {"group": "Operaciones", "key": "historial-gps",   "label": "Historial GPS"},
+    {"group": "Operaciones", "key": "panico",          "label": "Pánico"},
+    {"group": "Operaciones", "key": "puestos",         "label": "Puestos"},
+    {"group": "Operaciones", "key": "puntos-control",  "label": "Puntos de Control"},
+    {"group": "Operaciones", "key": "tipos-incidencia","label": "Tipos Incidencia"},
+    {"group": "Operaciones", "key": "tipos-arma",      "label": "Tipos de Arma"},
+    # Catálogos
+    {"group": "Catálogos",   "key": "clientes",        "label": "Clientes"},
+    {"group": "Catálogos",   "key": "objetivos",       "label": "Objetivos"},
+    {"group": "Catálogos",   "key": "tipos-objetivo",  "label": "Tipos de Objetivo"},
+    {"group": "Catálogos",   "key": "empleados",       "label": "Empleados"},
+    {"group": "Catálogos",   "key": "cargos",          "label": "Cargos"},
+    {"group": "Catálogos",   "key": "vendedores",      "label": "Vendedores"},
+    {"group": "Catálogos",   "key": "turnos",          "label": "Turnos"},
+    {"group": "Catálogos",   "key": "capacitaciones",  "label": "Capacitaciones"},
+    {"group": "Catálogos",   "key": "cap-empleado",    "label": "Capac. por Empleado"},
+    # Activos
+    {"group": "Activos",     "key": "armas",           "label": "Armas"},
+    {"group": "Activos",     "key": "nylon",           "label": "Nylon"},
+    {"group": "Activos",     "key": "traslados",       "label": "Traslados"},
+    # Reportes
+    {"group": "Reportes",    "key": "ejecutivo",         "label": "Ejecutivo"},
+    {"group": "Reportes",    "key": "horas-trabajadas",  "label": "Horas Trabajadas"},
+    {"group": "Reportes",    "key": "auditoria",         "label": "Auditoría"},
+]
+
+ACTIONS = ("view", "create", "edit", "delete")
+
+
+# Sensible defaults so the system keeps working until an admin customizes the
+# matrix. Keys NOT listed below default to all-false for that role.
+def _default_matrix() -> Dict[str, Dict[str, Dict[str, bool]]]:
+    full = {a: True for a in ACTIONS}
+    view_only = {"view": True, "create": False, "edit": False, "delete": False}
+    create_only = {"view": True, "create": True, "edit": False, "delete": False}
+    no_access = {a: False for a in ACTIONS}
+
+    matrix: Dict[str, Dict[str, Dict[str, bool]]] = {r["key"]: {} for r in EDITABLE_ROLES}
+
+    def setp(role: str, resource: str, perms: Dict[str, bool]) -> None:
+        matrix[role][resource] = dict(perms)
+
+    # Oficial (agente_seguridad): solo registra Bitácora/Incidencias y consulta En Vivo
+    for res in ("bitacora", "incidencias", "panico"):
+        setp("agente_seguridad", res, create_only)
+    setp("agente_seguridad", "live", view_only)
+
+    # Supervisor: amplio escritura sobre operaciones
+    for res in ("live", "bitacora", "incidencias", "asignaciones", "gps-map",
+                "historial-gps", "panico", "puestos", "traslados"):
+        setp("supervisor", res, full)
+    for res in ("clientes", "objetivos", "empleados", "cargos", "vendedores",
+                "turnos", "armas", "nylon"):
+        setp("supervisor", res, view_only)
+    for res in ("ejecutivo", "horas-trabajadas", "auditoria"):
+        setp("supervisor", res, view_only)
+
+    # Monitoreo: lectura amplia en operación; sin escritura en catálogos
+    for res in ("live", "gps-map", "historial-gps", "panico"):
+        setp("monitoreo", res, view_only)
+    for res in ("bitacora", "incidencias"):
+        setp("monitoreo", res, view_only)
+
+    # RRHH: gestión completa de empleados/cargos/capacitaciones
+    for res in ("empleados", "cargos", "capacitaciones", "cap-empleado"):
+        setp("rrhh", res, full)
+    for res in ("vendedores", "turnos"):
+        setp("rrhh", res, view_only)
+
+    # Jefe: vista global de operaciones + reportes
+    for res in ("live", "bitacora", "incidencias", "asignaciones", "gps-map",
+                "historial-gps", "panico"):
+        setp("jefe", res, view_only)
+    for res in ("ejecutivo", "horas-trabajadas"):
+        setp("jefe", res, view_only)
+
+    # Gerente: lectura ejecutiva
+    for res in ("live", "bitacora", "incidencias", "asignaciones",
+                "ejecutivo", "horas-trabajadas", "auditoria"):
+        setp("gerente", res, view_only)
+
+    # Cliente: solo reportes scoped + En Vivo (scoped a su cliente_id)
+    for res in ("live", "ejecutivo", "horas-trabajadas"):
+        setp("cliente", res, view_only)
+
+    # Fill in remaining cells as no_access for completeness
+    for role in matrix.keys():
+        for res in RESOURCE_CATALOG:
+            matrix[role].setdefault(res["key"], dict(no_access))
+
+    return matrix
+
+
+def _normalize(payload: Dict[str, Any]) -> Dict[str, Dict[str, Dict[str, bool]]]:
+    """Defensively normalize payload so unknown keys are dropped and missing
+    cells are filled with `no_access`."""
+    valid_roles = {r["key"] for r in EDITABLE_ROLES}
+    valid_res = {r["key"] for r in RESOURCE_CATALOG}
+    out: Dict[str, Dict[str, Dict[str, bool]]] = {}
+    no_access = {a: False for a in ACTIONS}
+    for role in valid_roles:
+        role_block = payload.get(role) or {}
+        out[role] = {}
+        for res_key in valid_res:
+            cell = role_block.get(res_key) or {}
+            out[role][res_key] = {a: bool(cell.get(a)) for a in ACTIONS}
+            # If anything else (create/edit/delete) is true, view should also
+            # be true — write implies read. Keeps the UI sane.
+            if any(out[role][res_key][a] for a in ("create", "edit", "delete")):
+                out[role][res_key]["view"] = True
+        # Make sure no leftover dict references
+    return out
+
+
+async def _load_or_create(db, empresa_id: str) -> Dict[str, Any]:
+    doc = await db.permisos_rol.find_one({"empresa_id": empresa_id}, {"_id": 0})
+    if doc:
+        # Backfill any missing roles/resources defensively.
+        doc["permisos"] = _normalize(doc.get("permisos") or {})
+        return doc
+    new_doc = {
+        "empresa_id": empresa_id,
+        "permisos": _default_matrix(),
+        "updated_at": datetime.now(timezone.utc),
+    }
+    await db.permisos_rol.insert_one(dict(new_doc))
+    new_doc.pop("_id", None)
+    return new_doc
+
+
+# -------------------- Endpoints --------------------
+
+
+class PermisosPayload(BaseModel):
+    permisos: Dict[str, Any]
+
+
+@router.get("")
+async def get_permisos(
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin", "admin_empresa")),
+):
+    """Returns the editable matrix for the current tenant + catalogs.
+
+    Response::
+
+        {
+          "roles":     [{"key", "label"}, ...],
+          "resources": [{"key", "label", "group"}, ...],
+          "actions":   ["view","create","edit","delete"],
+          "permisos":  { role: { resource: { view, create, edit, delete } } },
+          "updated_at": iso
+        }
+    """
+    db = request.app.state.db
+    doc = await _load_or_create(db, user.empresa_id)
+    return {
+        "roles": EDITABLE_ROLES,
+        "resources": RESOURCE_CATALOG,
+        "actions": list(ACTIONS),
+        "permisos": doc["permisos"],
+        "updated_at": doc.get("updated_at"),
+    }
+
+
+@router.put("")
+async def update_permisos(
+    payload: PermisosPayload,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin", "admin_empresa")),
+):
+    db = request.app.state.db
+    if not isinstance(payload.permisos, dict):
+        raise HTTPException(status_code=400, detail="permisos debe ser un objeto.")
+    normalized = _normalize(payload.permisos)
+    now = datetime.now(timezone.utc)
+    await db.permisos_rol.update_one(
+        {"empresa_id": user.empresa_id},
+        {"$set": {
+            "permisos": normalized,
+            "updated_at": now,
+            "updated_by": user.user_id,
+        },
+         "$setOnInsert": {"empresa_id": user.empresa_id}},
+        upsert=True,
+    )
+    return {
+        "ok": True,
+        "updated_at": now.isoformat(),
+        "permisos": normalized,
+    }
+
+
+async def get_user_permissions(db, empresa_id: str, role: str) -> Dict[str, Dict[str, bool]]:
+    """Helper consumed by /auth/me to embed permissions in the session.
+
+    `super_admin` and `admin_empresa` always get full access on every resource.
+    """
+    if role in ("super_admin", "admin_empresa"):
+        return {r["key"]: {a: True for a in ACTIONS} for r in RESOURCE_CATALOG}
+    doc = await db.permisos_rol.find_one({"empresa_id": empresa_id}, {"_id": 0, "permisos": 1})
+    if not doc:
+        defaults = _default_matrix()
+        return defaults.get(role, {r["key"]: {a: False for a in ACTIONS} for r in RESOURCE_CATALOG})
+    perms = _normalize(doc.get("permisos") or {})
+    return perms.get(role, {r["key"]: {a: False for a in ACTIONS} for r in RESOURCE_CATALOG})

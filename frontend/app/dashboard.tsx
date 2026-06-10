@@ -75,6 +75,7 @@ import { HorasTrabajadasPanel } from "@/src/components/HorasTrabajadasPanel";
 import { LivePanel } from "@/src/components/LivePanel";
 import { CapacitacionesPorEmpleado } from "@/src/components/CapacitacionesPorEmpleado";
 import EmpleadosPanel from "@/src/components/EmpleadosPanel";
+import PermisosPanel from "@/src/components/PermisosPanel";
 import DashboardNotifications from "@/src/components/DashboardNotifications";
 
 const isWeb = Platform.OS === "web";
@@ -380,6 +381,7 @@ const GROUPS = [
   { key: "catalogos", label: "Catálogos", icon: Database },
   { key: "activos", label: "Activos", icon: Package },
   { key: "reportes", label: "Reportes", icon: BarChart3 },
+  { key: "permisos", label: "Permisos", icon: Lock },
 ];
 
 const ADMIN_TABS: TabDef[] = [
@@ -416,6 +418,8 @@ const ADMIN_TABS: TabDef[] = [
   { key: "ejecutivo", label: "Ejecutivo", icon: BarChart3, group: "reportes", roles: _REPORTS_VIEW },
   { key: "horas-trabajadas", label: "Horas Trabajadas", icon: Clock, group: "reportes", roles: _REPORTS_VIEW },
   { key: "auditoria", label: "Auditoría", icon: ScrollText, group: "reportes", roles: _ADMIN_WRITE },
+  // Permisos — matriz de accesos (solo super_admin y admin_empresa)
+  { key: "permisos", label: "Permisos", icon: Lock, group: "permisos", roles: ["super_admin", "admin_empresa"] },
 ];
 
 function AdminTabsView({ role }: { role: string }) {
@@ -598,6 +602,8 @@ function AdminTabsView({ role }: { role: string }) {
           <CapacitacionesPorEmpleado />
         ) : tab === "empleados" ? (
           <EmpleadosPanel presetFilter={presetFilter} />
+        ) : tab === "permisos" ? (
+          <PermisosPanel />
         ) : RESOURCES[tab] ? (
           <CrudPanel resource={RESOURCES[tab]} presetFilter={presetFilter} />
         ) : (

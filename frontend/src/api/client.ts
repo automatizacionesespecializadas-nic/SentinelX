@@ -99,6 +99,7 @@ export const api = {
   // Generic helpers for ad-hoc endpoints not covered by list/create/update/etc.
   get: <T = any>(path: string) => request<T>("GET", path, undefined, true),
   post: <T = any>(path: string, body?: object) => request<T>("POST", path, body, true),
+  put: <T = any>(path: string, body?: object) => request<T>("PUT", path, body, true),
 
   // ---------- Password management ----------
   // Public: change password from login screen (no auth required).
