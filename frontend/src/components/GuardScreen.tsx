@@ -45,6 +45,7 @@ import {
 } from "lucide-react-native";
 import { useRouter } from "expo-router";
 import * as ImagePicker from "expo-image-picker";
+import { resizeBase64 } from "@/src/utils/imageResize";
 import { Audio } from "expo-av";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import * as Device from "expo-device";
@@ -58,6 +59,15 @@ import { useMobileAutoRefresh } from "@/src/utils/useMobileAutoRefresh";
 import { offlineQueue } from "@/src/utils/offlineQueue";
 import RondinSession from "@/src/components/RondinSession";
 import { colors, spacing, radius, typography } from "@/src/theme";
+
+// Helper: take a raw base64 from ImagePicker and return a resized raw
+// base64 (no data: prefix) using the activity preset (~800 px, 55%
+// quality). Keeps the caller signature unchanged.
+async function resizeRawBase64(raw: string): Promise<string> {
+  const dataUri = await resizeBase64(raw, "activity");
+  const i = dataUri.indexOf(",");
+  return i >= 0 ? dataUri.slice(i + 1) : raw;
+}
 
 type Turno = {
   fecha_operativa: string;
@@ -84,7 +94,7 @@ async function pickFromCameraOrGallery(): Promise<string | null> {
           quality: 0.6,
           allowsEditing: false,
         });
-        if (!r.canceled && r.assets?.[0]?.base64) return resolve(r.assets[0].base64);
+        if (!r.canceled && r.assets?.[0]?.base64) return resolve(await resizeRawBase64(r.assets[0].base64));
         resolve(null);
       } catch (e: any) {
         Alert.alert("Error", e?.message || "No se pudo abrir la cámara");
@@ -103,7 +113,7 @@ async function pickFromCameraOrGallery(): Promise<string | null> {
           quality: 0.6,
           mediaTypes: ImagePicker.MediaTypeOptions.Images,
         });
-        if (!r.canceled && r.assets?.[0]?.base64) return resolve(r.assets[0].base64);
+        if (!r.canceled && r.assets?.[0]?.base64) return resolve(await resizeRawBase64(r.assets[0].base64));
         resolve(null);
       } catch (e: any) {
         Alert.alert("Error", e?.message || "No se pudo abrir la galería");

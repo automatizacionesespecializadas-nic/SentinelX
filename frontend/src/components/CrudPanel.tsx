@@ -19,6 +19,7 @@ import {
   Image,
 } from "react-native";
 import * as ImagePicker from "expo-image-picker";
+import { resizeBase64 } from "@/src/utils/imageResize";
 import { Plus, Edit3, Trash2, X, Power, AlertTriangle, Image as ImageIcon, Camera, FolderOpen, ChevronDown, Search, Check, QrCode, Download, Upload, FileSpreadsheet } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
@@ -1236,7 +1237,11 @@ function ImagePickerField({ value, onChange, label }: { value: string | null; on
         base64: true,
       });
       if (!res.canceled && res.assets?.[0]?.base64) {
-        onChange(`data:image/jpeg;base64,${res.assets[0].base64}`);
+        // Resize before storing so the form payload stays small.
+        // Profile preset (≤512 px, 70% JPEG) is sized for the thumbnail
+        // and detail-zoom use cases in CrudPanel.
+        const out = await resizeBase64(res.assets[0].base64, "profile");
+        onChange(out);
       }
     } finally {
       setBusy(false);
@@ -1257,7 +1262,8 @@ function ImagePickerField({ value, onChange, label }: { value: string | null; on
         base64: true,
       });
       if (!res.canceled && res.assets?.[0]?.base64) {
-        onChange(`data:image/jpeg;base64,${res.assets[0].base64}`);
+        const out = await resizeBase64(res.assets[0].base64, "profile");
+        onChange(out);
       }
     } finally {
       setBusy(false);
