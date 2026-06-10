@@ -467,6 +467,11 @@ async def create_empleado(
             raise HTTPException(status_code=400, detail="Correo ya registrado para otro usuario")
 
     role = payload.get("role", "agente_seguridad")
+    # Only an authenticated super_admin can mint another super_admin.
+    # Defends against a tenant admin crafting a request that bypasses
+    # the UI guard (see `superAdminOnly` filter in CrudPanel).
+    if role == "super_admin" and user.role != "super_admin":
+        raise HTTPException(status_code=403, detail="No autorizado para asignar rol super_admin")
     # For role="cliente": cliente_id is REQUIRED and must reference an active
     # cliente in the same tenant. The user's data scope will be auto-filtered
     # to this cliente_id at runtime (via _scope / _tenant_query).

@@ -868,7 +868,13 @@ function FormField({
         />
       ) : field.type === "select" && field.options ? (
         <View style={styles.selectRow}>
-          {field.options.map((opt) => (
+          {field.options
+            // Hide role options flagged `superAdminOnly: true` unless the
+            // currently-logged-in user is a super_admin. Prevents a
+            // tenant admin from creating super_admins from the empleados
+            // form. Server-side validation should still enforce this.
+            .filter((opt: any) => !opt.superAdminOnly || user?.role === "super_admin")
+            .map((opt) => (
             <TouchableOpacity
               key={opt.value}
               onPress={() => onChange(opt.value)}

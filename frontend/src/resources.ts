@@ -99,9 +99,14 @@ export const RESOURCES: Record<string, ResourceDef> = {
           { value: "agente_seguridad", label: "Oficial" },
           { value: "supervisor", label: "Supervisor" },
           { value: "monitoreo", label: "Monitoreo" },
+          { value: "rrhh", label: "RRHH" },
           { value: "jefe", label: "Jefe" },
           { value: "gerente", label: "Gerente" },
           { value: "cliente", label: "Cliente" },
+          // super_admin: only shown in the picker when the logged-in user
+          // is itself a super_admin (filtered in CrudPanel at render time
+          // — see `superAdminOnly` check).
+          { value: "super_admin", label: "Super Admin", superAdminOnly: true },
         ],
         formOnly: true,
       },
