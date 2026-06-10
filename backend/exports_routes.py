@@ -26,7 +26,8 @@ from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import (
-    SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, PageBreak, Image as RLImage
+    SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, PageBreak,
+    KeepTogether, Image as RLImage,
 )
 from reportlab.lib.enums import TA_CENTER, TA_LEFT
 
@@ -310,6 +311,7 @@ def _compose_pdf_story(
     col_widths: List[float],
     jornada: Optional[Dict[str, Any]] = None,
     extra_sections: Optional[List[Dict[str, Any]]] = None,
+    photo_blocks: Optional[List[Dict[str, Any]]] = None,
     styles=None,
 ) -> List[Any]:
     """Build the list of flowables for ONE report section.
@@ -417,6 +419,61 @@ def _compose_pdf_story(
         ]))
         story.append(tbl)
 
+    # --- (4b) Photo blocks (incidencias 2x2 grid per incident) ---
+    # Each block is `{ "header": str, "photos": [base64, ...] }`.
+    # Rendered as a small bold title + a 2x2 Table of Image flowables.
+    if photo_blocks:
+        story.append(Spacer(1, 6 * mm))
+        story.append(Paragraph("Evidencia fotográfica", section_title))
+        # Each cell is half the available content width (minus a small gutter)
+        # so two photos fit side-by-side on portrait A4 with comfortable
+        # padding. ~80 mm wide × 60 mm tall keeps the grid compact and
+        # readable even with 4 photos.
+        cell_w = 85 * mm
+        cell_h = 60 * mm
+        for block in photo_blocks:
+            header = block.get("header", "")
+            photos = (block.get("photos") or [])[:4]
+            if not photos:
+                continue
+            story.append(Spacer(1, 3 * mm))
+            # Build the 2x2 image cells. Decode each base64 → BytesIO → RLImage.
+            cells: List[Any] = []
+            for p in photos:
+                try:
+                    raw = p
+                    if isinstance(raw, str) and "," in raw and raw.startswith("data:"):
+                        raw = raw.split(",", 1)[1]
+                    buf = io.BytesIO(base64.b64decode(raw))
+                    cells.append(RLImage(buf, width=cell_w, height=cell_h, kind="proportional"))
+                except Exception:
+                    cells.append(Paragraph("<i>(foto no válida)</i>", body_st))
+            # Pad to exactly 4 so the table is always 2x2 (avoids ragged grid).
+            while len(cells) < 4:
+                cells.append("")
+            grid = Table(
+                [[cells[0], cells[1]], [cells[2], cells[3]]],
+                colWidths=[cell_w, cell_w], rowHeights=[cell_h, cell_h],
+            )
+            grid.setStyle(TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("BOX", (0, 0), (-1, -1), 0.25, rl_colors.HexColor("#CCCCCC")),
+                ("INNERGRID", (0, 0), (-1, -1), 0.25, rl_colors.HexColor("#CCCCCC")),
+                ("BACKGROUND", (0, 0), (-1, -1), rl_colors.white),
+                ("PADDING", (0, 0), (-1, -1), 2),
+            ]))
+            # Force the entire 2x2 block to stay on one page. Without this,
+            # ReportLab silently drops the bottom row whenever the table
+            # straddles a page break (the row falls off the canvas because
+            # rowHeights are fixed and the splitter can't subdivide image
+            # cells).
+            story.append(KeepTogether([
+                Paragraph(f"<b>{header}</b>", body_st),
+                Spacer(1, 1 * mm),
+                grid,
+            ]))
+
     # --- (5) Extra sections ---
     if extra_sections:
         for section in extra_sections:
@@ -472,6 +529,7 @@ def _build_pdf(
     filename: str,
     jornada: Optional[Dict[str, Any]] = None,
     extra_sections: Optional[List[Dict[str, Any]]] = None,
+    photo_blocks: Optional[List[Dict[str, Any]]] = None,
 ) -> StreamingResponse:
     """Single-section landscape PDF (legacy callers)."""
     buf = io.BytesIO()
@@ -489,6 +547,7 @@ def _build_pdf(
         objetivo_nombre=objetivo_nombre, personal_rows=personal_rows,
         start=start, end=end, headers=headers, rows_data=rows_data,
         col_widths=col_widths, jornada=jornada, extra_sections=extra_sections,
+        photo_blocks=photo_blocks,
         styles=styles,
     )
     story.append(Spacer(1, 6 * mm))
@@ -1014,6 +1073,7 @@ async def _build_incidencias_section(
     jornada = await _resolve_jornada(db, user, cliente_id, objetivo_id, start, end)
 
     rows_data: List[List[Any]] = []
+    photo_blocks: List[Dict[str, Any]] = []
     for r in rows:
         fecha, hora = _fmt_dt(r.get("created_at"), tz)
         ts_str = f"{fecha} {hora}" if fecha else ""
@@ -1026,6 +1086,17 @@ async def _build_incidencias_section(
             oficial_txt,
             Paragraph((r.get("descripcion") or "")[:500], styles["Normal"]),
         ])
+        # Collect photos (new multi-photo `evidencias_base64` with fallback
+        # to legacy single `evidencia_base64`) so the PDF can render a
+        # 2x2 evidence grid per incidente that has photos.
+        ev = r.get("evidencias_base64")
+        if not (isinstance(ev, list) and ev):
+            single = r.get("evidencia_base64")
+            ev = [single] if single else []
+        ev = [p for p in ev if p][:4]
+        if ev:
+            header = f"{ts_str} · {tipo_txt} · {oficial_txt}"
+            photo_blocks.append({"header": header, "photos": ev})
 
     return {
         "title": "Reporte de Incidencias",
@@ -1037,6 +1108,7 @@ async def _build_incidencias_section(
         "headers": ["Fecha y hora", "Tipo", "Objetivo", "Oficial", "Descripción"],
         "rows_data": rows_data,
         "col_widths": [38 * mm, 35 * mm, 40 * mm, 45 * mm, 119 * mm],
+        "photo_blocks": photo_blocks,
     }
 
 
