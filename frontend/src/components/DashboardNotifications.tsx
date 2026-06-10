@@ -18,6 +18,7 @@ import {
 } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { colors, spacing, radius } from "@/src/theme";
+import { createThemedStyles } from "@/src/utils/themedStyles";
 
 type Notif = {
   capacitaciones_vencidas: number;
@@ -105,7 +106,7 @@ export default function DashboardNotifications({ onNavigate }: { onNavigate?: (t
   );
 }
 
-const styles = StyleSheet.create({
+const styles = createThemedStyles(() => StyleSheet.create({
   gridWrap: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -130,4 +131,4 @@ const styles = StyleSheet.create({
   },
   chipCount: { fontSize: 19, fontWeight: "800", lineHeight: 22 },
   chipLabel: { color: colors.text.secondary, fontSize: 11, fontWeight: "600", letterSpacing: 0.3 },
-});
+}));
