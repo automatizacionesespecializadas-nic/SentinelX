@@ -749,7 +749,7 @@ function AdminPanel({ stats, onNavigate }: { stats: Record<string, number>; onNa
         <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.safe} testID="stat-asignaciones" onPress={go("asignaciones")} />
         <StatCard icon={ClipboardList} label="Bitácora hoy" value={v("bitacora_hoy")} color={colors.text.secondary} testID="stat-bitacora" onPress={go("live")} />
         <StatCard icon={ClipboardList} label="Rondines hoy" value={v("rondines_hoy")} color={colors.tactical.warning} testID="stat-rondines" onPress={go("live-rondines")} />
-        <StatCard icon={Crosshair} label="Armas asignadas" value={v("armas_asignadas")} color={colors.tactical.warning} testID="stat-armas" onPress={go("armas")} />
+        <StatCard icon={Crosshair} label="Armas asignadas" value={v("armas_asignadas")} color={colors.tactical.warning} testID="stat-armas" onPress={go("armas", "armas_asignadas")} />
         <StatCard icon={Truck} label="Traslados activos" value={v("traslados_activos")} color={colors.tactical.telemetry} testID="stat-traslados" onPress={go("traslados")} />
         <StatCard icon={Activity} label="GPS activos" value={v("gps_activos")} color={colors.tactical.telemetry} testID="stat-gps" onPress={go("gps-map")} />
         <StatCard icon={Siren} label="Alertas activas" value={v("alertas_activas")} color={colors.tactical.panic} testID="stat-alertas" onPress={go("panico")} />

@@ -237,6 +237,8 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
         // Active officers — matches the dashboard tile by role + is_active.
         oficiales_activos: (it) =>
           it.role === "agente_seguridad" && it.is_active !== false,
+        // Assigned weapons — matches the dashboard tile by estado.
+        armas_asignadas: (it) => it.estado === "asignada",
         portaciones_vencidas: (it) =>
           !!it.fecha_vencimiento_portacion && it.fecha_vencimiento_portacion < today,
         portaciones_30d: (it) =>
