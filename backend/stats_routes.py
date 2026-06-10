@@ -17,6 +17,7 @@ from typing import Dict, Any
 from fastapi import APIRouter, Depends, Request
 
 from auth import CurrentUser, get_current_user
+from tz_utils import get_tenant_tz, now_in_tenant
 
 
 stats_router = APIRouter(prefix="/api/v1")
@@ -61,7 +62,21 @@ async def dashboard_stats(
 ) -> Dict[str, Any]:
     db = request.app.state.db
     now = datetime.now(timezone.utc)
-    today_iso = now.date().isoformat()
+    # IMPORTANT — the operational "today" must be computed in the
+    # tenant's local timezone, not UTC. Otherwise officers in Panama
+    # (UTC-5) creating an asignación at 8 PM local will store
+    # fecha="2026-06-10" while the dashboard, computing UTC today
+    # at "2026-06-11", will not count it (and a "tomorrow" assignment
+    # would falsely appear). For super_admin (cross-tenant by design)
+    # we fall back to UTC since there is no single tenant tz.
+    if user.role != "super_admin" and user.empresa_id:
+        tz = await get_tenant_tz(db, user.empresa_id)
+        today_iso = now_in_tenant(tz).date().isoformat()
+    else:
+        today_iso = now.date().isoformat()
+    # 12-hour rolling window for "Incidencias totales" — the user only
+    # wants to surface very recent incidents on the dashboard tile.
+    cutoff_12h = now - timedelta(hours=12)
 
     async def count(col: str, extra: dict | None = None) -> int:
         return await db[col].count_documents(_scope(user, extra))
@@ -74,7 +89,11 @@ async def dashboard_stats(
         # Empleados: todos los roles del tenant excepto super_admin (que es
         # cross-tenant). Coherente con GET /api/v1/empleados.
         "empleados": await count("usuarios", {"role": {"$ne": "super_admin"}, "is_active": True}),
-        "incidencias_total": await count("incidencias"),
+        # Incidencias totales (dashboard tile): rolling 12-hour window
+        # only. The user wants the tile to reflect "what's happening now"
+        # rather than an all-time count. Historic incidents are still
+        # accessible through the Incidencias list with date filters.
+        "incidencias_total": await count("incidencias", {"created_at": {"$gte": cutoff_12h}}),
         "incidencias_hoy": await count("incidencias", {"fecha_operativa": today_iso}),
         "capacitaciones": await count("capacitaciones", {"habilitado": True}),
         "oficiales_activos": await count("usuarios", {"role": "agente_seguridad", "is_active": True}),
