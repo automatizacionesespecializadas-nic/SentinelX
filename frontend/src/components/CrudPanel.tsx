@@ -234,6 +234,9 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
       const today = new Date().toISOString().slice(0, 10);
       const in30 = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
       const presets: Record<string, (it: any) => boolean> = {
+        // Active officers — matches the dashboard tile by role + is_active.
+        oficiales_activos: (it) =>
+          it.role === "agente_seguridad" && it.is_active !== false,
         portaciones_vencidas: (it) =>
           !!it.fecha_vencimiento_portacion && it.fecha_vencimiento_portacion < today,
         portaciones_30d: (it) =>

@@ -474,6 +474,14 @@ function AdminTabsView({ role }: { role: string }) {
   //  - clicking a notification banner chip (with optional `preset` to
   //    pre-filter the destination CRUD list, e.g. expired permits only).
   const navigateToTab = (target: string, preset?: string) => {
+    // Allow callers to encode a preset in the target string ("tab::preset")
+    // so the dashboard tiles can pass a filter without changing the
+    // navigation contract — used e.g. by the "Oficiales activos" KPI.
+    if (target.includes("::")) {
+      const [tgt, pre] = target.split("::");
+      target = tgt;
+      preset = preset || pre;
+    }
     setPresetFilter(preset || null);
     // Special targets: deep-link inside LivePanel.
     if (target === "live-incidencias") {
@@ -726,7 +734,10 @@ function SuperAdminPanel({ stats, onNavigate }: { stats: Record<string, number>;
 
 function AdminPanel({ stats, onNavigate }: { stats: Record<string, number>; onNavigate?: (key: string) => void }) {
   const v = (k: string) => (stats[k] != null ? String(stats[k]) : "—");
-  const go = (k: string) => onNavigate ? () => onNavigate(k) : undefined;
+  // `preset` is forwarded to navigateToTab so e.g. the "Oficiales activos"
+  // chip lands the user on Empleados already filtered by that subset.
+  const go = (k: string, preset?: string) =>
+    onNavigate ? () => onNavigate(preset ? `${k}::${preset}` : k) : undefined;
   return (
     <>
       <View style={styles.grid}>
@@ -734,7 +745,7 @@ function AdminPanel({ stats, onNavigate }: { stats: Record<string, number>; onNa
         <StatCard icon={AlertTriangle} label="Incidencias total" value={v("incidencias_total")} color={colors.tactical.panic} testID="stat-incidencias" onPress={go("live-incidencias")} />
         <StatCard icon={MapPin} label="Puestos" value={v("puestos")} color={colors.tactical.telemetry} testID="stat-puestos" onPress={go("puestos")} />
         <StatCard icon={GraduationCap} label="Capacitaciones" value={v("capacitaciones")} color={colors.tactical.warning} testID="stat-capacitaciones" onPress={go("capacitaciones")} />
-        <StatCard icon={Users} label="Oficiales activos" value={v("oficiales_activos")} color={colors.tactical.safe} testID="stat-oficiales" onPress={go("empleados")} />
+        <StatCard icon={Users} label="Oficiales activos" value={v("oficiales_activos")} color={colors.tactical.safe} testID="stat-oficiales" onPress={go("empleados", "oficiales_activos")} />
         <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.safe} testID="stat-asignaciones" onPress={go("asignaciones")} />
         <StatCard icon={ClipboardList} label="Bitácora hoy" value={v("bitacora_hoy")} color={colors.text.secondary} testID="stat-bitacora" onPress={go("live")} />
         <StatCard icon={ClipboardList} label="Rondines hoy" value={v("rondines_hoy")} color={colors.tactical.warning} testID="stat-rondines" onPress={go("live-rondines")} />

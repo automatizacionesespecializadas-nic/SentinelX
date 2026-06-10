@@ -177,11 +177,17 @@ async def dashboard_notifications(
     panic_activas = await db.alertas_panico.count_documents({**scope, "estado": "activa"})
 
     # --- Asignaciones faltantes hoy: puestos habilitados sin asignación de hoy ---
+    # Use DISTINCT puesto_id so the math stays correct even when multiple
+    # asignaciones (different shifts) land on the same puesto on the same
+    # day. Previously the simple `puestos − count(asignaciones)` would
+    # produce a negative number (clamped to 0) on rotation days, masking
+    # actually-uncovered puestos.
     puestos_habilitados = await db.puestos.count_documents({**scope, "habilitado": True})
-    asign_hoy = await db.asignaciones.count_documents(
-        {**scope, "fecha": today_iso, "habilitado": True}
+    assigned_puesto_ids = await db.asignaciones.distinct(
+        "puesto_id",
+        {**scope, "fecha": today_iso, "habilitado": True, "puesto_id": {"$ne": None}},
     )
-    puestos_sin_asignacion = max(puestos_habilitados - asign_hoy, 0)
+    puestos_sin_asignacion = max(puestos_habilitados - len(assigned_puesto_ids), 0)
 
     # --- Portaciones de armas por vencer ---
     arma_scope = {**scope, "habilitado": True, "fecha_vencimiento_portacion": {"$ne": None}}
