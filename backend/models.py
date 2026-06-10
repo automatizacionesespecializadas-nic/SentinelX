@@ -127,6 +127,11 @@ class TokenResponse(BaseModel):
     token_type: str = "bearer"
     user: UsuarioPublic
     empresa: EmpresaPublic
+    # Effective permission snapshot at login time.
+    # Shape: { "<resource_key>": { "view": bool, "create": bool, "edit": bool, "delete": bool } }
+    # Empty dict means "use legacy role-based gating" (back-compat). `super_admin`
+    # and `admin_empresa` get a flag rather than a full matrix.
+    permisos: dict = {}
 
 
 # ======================== TENANT RESOLUTION ========================

@@ -59,8 +59,14 @@ type ConfirmState = {
 } | null;
 
 export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAfterSave, extraRowActions, presetFilter }: Props) {
-  const { user, empresa } = useAuth();
+  const { user, empresa, permisos } = useAuth();
   const tz = empresa?.timezone || null;
+  // Permission gate for this resource (bypass for super_admin / admin_empresa).
+  const isAdminBypass = user?.role === "super_admin" || user?.role === "admin_empresa";
+  const resPerms = permisos?.[resource.name];
+  const canCreate = isAdminBypass || (resPerms ? resPerms.create === true : true);
+  const canEdit = isAdminBypass || (resPerms ? resPerms.edit === true : true);
+  const canDelete = isAdminBypass || (resPerms ? resPerms.delete === true : true);
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -441,13 +447,13 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
           </>
         ) : null}
         <TouchableOpacity
-          style={[styles.addBtn, resource.noCreate && { display: "none" }]}
+          style={[styles.addBtn, (resource.noCreate || !canCreate) && { display: "none" }]}
           onPress={() => {
             setEditing({});
             setShowForm(true);
           }}
           testID={`crud-${resource.name}-add`}
-          disabled={resource.noCreate}
+          disabled={resource.noCreate || !canCreate}
         >
           <Plus size={18} color={colors.bg.obsidian} />
           <Text style={styles.addText}>Nuevo</Text>
@@ -520,15 +526,17 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
                         setEditing(item);
                         setShowForm(true);
                       }}
-                      style={styles.actionBtn}
+                      style={[styles.actionBtn, !canEdit && { opacity: 0.35 }]}
                       testID={`crud-${resource.name}-edit-${item.id}`}
+                      disabled={!canEdit}
                     >
                       <Edit3 size={16} color={colors.tactical.telemetry} />
                     </TouchableOpacity>
                     <TouchableOpacity
                       onPress={() => onToggle(item)}
-                      style={styles.actionBtn}
+                      style={[styles.actionBtn, !canEdit && { opacity: 0.35 }]}
                       testID={`crud-${resource.name}-toggle-${item.id}`}
+                      disabled={!canEdit}
                     >
                       <Power
                         size={16}
@@ -541,8 +549,9 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
                     </TouchableOpacity>
                     <TouchableOpacity
                       onPress={() => onDelete(item)}
-                      style={styles.actionBtn}
+                      style={[styles.actionBtn, !canDelete && { opacity: 0.35 }]}
                       testID={`crud-${resource.name}-delete-${item.id}`}
+                      disabled={!canDelete}
                     >
                       <Trash2 size={16} color={colors.tactical.panic} />
                     </TouchableOpacity>

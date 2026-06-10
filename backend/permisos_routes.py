@@ -159,7 +159,6 @@ def _normalize(payload: Dict[str, Any]) -> Dict[str, Dict[str, Dict[str, bool]]]
     valid_roles = {r["key"] for r in EDITABLE_ROLES}
     valid_res = {r["key"] for r in RESOURCE_CATALOG}
     out: Dict[str, Dict[str, Dict[str, bool]]] = {}
-    no_access = {a: False for a in ACTIONS}
     for role in valid_roles:
         role_block = payload.get(role) or {}
         out[role] = {}

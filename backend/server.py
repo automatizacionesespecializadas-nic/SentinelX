@@ -31,6 +31,7 @@ from auth import (  # noqa: E402
 )
 from seed import ensure_seed  # noqa: E402
 from audit import audit, audit_anonymous  # noqa: E402
+from permisos_routes import get_user_permissions  # noqa: E402
 
 
 # ---------------- App setup ----------------
@@ -177,6 +178,7 @@ async def admin_login(payload: AdminLoginRequest, request: Request):
         access_token=token,
         user=_user_public(user),
         empresa=_empresa_public(emp),
+        permisos=await get_user_permissions(db, user["empresa_id"], user["role"]),
     )
 
 
@@ -286,6 +288,7 @@ async def field_login(payload: FieldLoginRequest, request: Request):
         access_token=token,
         user=_user_public(user),
         empresa=_empresa_public(emp),
+        permisos=await get_user_permissions(db, user["empresa_id"], user["role"]),
     )
 
 
@@ -322,6 +325,7 @@ async def me(request: Request, current: CurrentUser = Depends(get_current_user))
         access_token="",  # not re-issued
         user=_user_public(user),
         empresa=_empresa_public(emp),
+        permisos=await get_user_permissions(db, user["empresa_id"], user["role"]),
     )
 
 

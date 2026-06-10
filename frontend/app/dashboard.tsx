@@ -423,7 +423,19 @@ const ADMIN_TABS: TabDef[] = [
 ];
 
 function AdminTabsView({ role }: { role: string }) {
-  const visibleTabs = ADMIN_TABS.filter((t) => !t.roles || t.roles.includes(role));
+  const { permisos } = useAuth();
+  // Effective gate combines: legacy `roles` whitelist AND the matrix `view` flag.
+  // super_admin / admin_empresa bypass the matrix and only respect `roles`.
+  const isBypass = role === "super_admin" || role === "admin_empresa";
+  const visibleTabs = ADMIN_TABS.filter((t) => {
+    if (t.roles && !t.roles.includes(role)) return false;
+    if (isBypass) return true;
+    // If the matrix has no entry for this tab (legacy tabs like overview /
+    // not-in-catalog items), allow it. Otherwise gate by `view`.
+    const cell = permisos?.[t.key];
+    if (!cell) return true;
+    return cell.view === true;
+  });
   // Default: open Dashboard → overview
   const [group, setGroup] = useState("dashboard");
   const [tab, setTab] = useState("overview");

@@ -7,11 +7,15 @@ import { storage } from "@/src/utils/storage";
 import { api, TOKEN_KEY, TENANT_KEY, EmpresaPublic, UsuarioPublic } from "@/src/api/client";
 import { offlineQueue } from "@/src/utils/offlineQueue";
 
+type CrudAction = "view" | "create" | "edit" | "delete";
+export type PermisosMap = Record<string, Record<CrudAction, boolean>>;
+
 type AuthState = {
   user: UsuarioPublic | null;
   empresa: EmpresaPublic | null;
+  permisos: PermisosMap;
   loading: boolean;
-  setSession: (token: string, user: UsuarioPublic, empresa: EmpresaPublic) => Promise<void>;
+  setSession: (token: string, user: UsuarioPublic, empresa: EmpresaPublic, permisos?: PermisosMap) => Promise<void>;
   setTenant: (empresa: EmpresaPublic) => Promise<void>;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
@@ -29,6 +33,7 @@ const INSTALL_MARKER_KEY = "sentinelx_install_marker";
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<UsuarioPublic | null>(null);
   const [empresa, setEmpresa] = useState<EmpresaPublic | null>(null);
+  const [permisos, setPermisos] = useState<PermisosMap>({});
   const [loading, setLoading] = useState(true);
 
   // bootstrap: read token, hydrate session
@@ -69,6 +74,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (res.ok) {
           setUser(res.data.user);
           setEmpresa(res.data.empresa);
+          setPermisos((res.data as any).permisos || {});
           await storage.setItem(TENANT_KEY, JSON.stringify(res.data.empresa));
         } else {
           // Token invalid/expired or its tenant was deleted — clear
@@ -126,11 +132,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => { unsub(); };
   }, []);
 
-  const setSession = async (token: string, u: UsuarioPublic, e: EmpresaPublic) => {
+  const setSession = async (token: string, u: UsuarioPublic, e: EmpresaPublic, p?: PermisosMap) => {
     await storage.secureSet(TOKEN_KEY, token);
     await storage.setItem(TENANT_KEY, JSON.stringify(e));
     setUser(u);
     setEmpresa(e);
+    setPermisos(p || {});
   };
 
   const setTenant = async (e: EmpresaPublic) => {
@@ -147,6 +154,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await storage.removeItem(TENANT_KEY);
     setUser(null);
     setEmpresa(null);
+    setPermisos({});
   };
 
   const refreshUser = async () => {
@@ -156,11 +164,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (res.ok) {
       setUser(res.data.user);
       setEmpresa(res.data.empresa);
+      setPermisos((res.data as any).permisos || {});
     }
   };
 
   return (
-    <AuthCtx.Provider value={{ user, empresa, loading, setSession, setTenant, logout, refreshUser }}>
+    <AuthCtx.Provider value={{ user, empresa, permisos, loading, setSession, setTenant, logout, refreshUser }}>
       {children}
     </AuthCtx.Provider>
   );
@@ -170,4 +179,24 @@ export function useAuth(): AuthState {
   const ctx = useContext(AuthCtx);
   if (!ctx) throw new Error("useAuth must be inside AuthProvider");
   return ctx;
+}
+
+/**
+ * Check whether the current user is allowed to perform an action on a resource.
+ *
+ * Resolution order:
+ *   1. super_admin and admin_empresa always allowed (full bypass).
+ *   2. If the permisos map contains the resource, use the cell value.
+ *   3. Default DENY (safer than allow when the backend was bumped but the user
+ *      hasn't logged out/in yet).
+ *
+ * Example:  if (can("empleados", "create")) { ...show button... }
+ */
+export function useCan(resource: string, action: CrudAction = "view"): boolean {
+  const { user, permisos } = useAuth();
+  if (!user) return false;
+  if (user.role === "super_admin" || user.role === "admin_empresa") return true;
+  const cell = permisos?.[resource];
+  if (!cell) return false;
+  return Boolean(cell[action]);
 }

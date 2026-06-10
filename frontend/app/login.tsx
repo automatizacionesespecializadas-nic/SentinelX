@@ -56,8 +56,8 @@ export default function Login() {
           <AdminLoginForm
             empresa={empresa}
             onBack={isWeb ? () => router.replace("/tenant-access") : () => setMobileAdminMode(false)}
-            onSuccess={async (token, user, emp) => {
-              await setSession(token, user, emp);
+            onSuccess={async (token, user, emp, permisos) => {
+              await setSession(token, user, emp, permisos);
               router.replace("/dashboard");
             }}
           />
@@ -66,8 +66,8 @@ export default function Login() {
             empresa={empresa}
             onAdminMode={() => setMobileAdminMode(true)}
             onChangeTenant={() => router.replace("/tenant-access")}
-            onSuccess={async (token, user, emp) => {
-              await setSession(token, user, emp);
+            onSuccess={async (token, user, emp, permisos) => {
+              await setSession(token, user, emp, permisos);
               router.replace("/dashboard");
             }}
           />
@@ -85,7 +85,7 @@ function AdminLoginForm({
 }: {
   empresa: any;
   onBack: () => void;
-  onSuccess: (token: string, user: any, emp: any) => void;
+  onSuccess: (token: string, user: any, emp: any, permisos?: any) => void;
 }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -106,7 +106,7 @@ function AdminLoginForm({
       setError(res.error);
       return;
     }
-    onSuccess(res.data.access_token, res.data.user, res.data.empresa);
+    onSuccess(res.data.access_token, res.data.user, res.data.empresa, (res.data as any).permisos);
   };
 
   return (
@@ -404,7 +404,7 @@ function MobilePinForm({
   empresa: any;
   onAdminMode: () => void;
   onChangeTenant: () => void;
-  onSuccess: (token: string, user: any, emp: any) => void;
+  onSuccess: (token: string, user: any, emp: any, permisos?: any) => void;
 }) {
   const [codigo, setCodigo] = useState("");
   const [pin, setPin] = useState("");
@@ -423,7 +423,7 @@ function MobilePinForm({
       setPin("");
       return;
     }
-    onSuccess(res.data.access_token, res.data.user, res.data.empresa);
+    onSuccess(res.data.access_token, res.data.user, res.data.empresa, (res.data as any).permisos);
   };
 
   const onDigit = (d: string) => {
