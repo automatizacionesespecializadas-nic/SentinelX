@@ -78,6 +78,21 @@ async def dashboard_stats(
     # wants to surface very recent incidents on the dashboard tile.
     cutoff_12h = now - timedelta(hours=12)
 
+    # Today's window in the TENANT's local timezone, expressed as UTC
+    # ISO strings so we can range-filter traslados.fecha (stored as
+    # ISO-8601 UTC). 00:00:00 → 23:59:59.999 local time, converted to
+    # UTC. For super_admin (cross-tenant) we fall back to UTC midnight.
+    if user.role != "super_admin" and user.empresa_id:
+        tz_loc = await get_tenant_tz(db, user.empresa_id)
+        local_now = now_in_tenant(tz_loc)
+        day_start_local = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        day_end_local = local_now.replace(hour=23, minute=59, second=59, microsecond=999000)
+        day_start_iso = day_start_local.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        day_end_iso = day_end_local.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    else:
+        day_start_iso = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat().replace("+00:00", "Z")
+        day_end_iso = now.replace(hour=23, minute=59, second=59, microsecond=999000).isoformat().replace("+00:00", "Z")
+
     async def count(col: str, extra: dict | None = None) -> int:
         return await db[col].count_documents(_scope(user, extra))
 
@@ -103,7 +118,14 @@ async def dashboard_stats(
         "armas_disponibles": await count("armas", {"estado": "disponible"}),
         "armas_asignadas": await count("armas", {"estado": "asignada"}),
         "nylon_total": await count("nylon"),
-        "traslados_activos": await count("traslados", {"estado": {"$in": ["programado", "en_ruta"]}}),
+        # Only traslados in TODAY (tenant local 00:00:00 → 23:59:59) AND
+        # in active estados (programado or en_ruta). Finalizados,
+        # cancelados, incidentes, or scheduled for other days are
+        # excluded from this "live operations" tile.
+        "traslados_activos": await count("traslados", {
+            "estado": {"$in": ["programado", "en_ruta"]},
+            "fecha": {"$gte": day_start_iso, "$lte": day_end_iso},
+        }),
         "bitacora_hoy": await count("bitacora", {"fecha_operativa": today_iso}),
         # Session-based patrols (post-refactor). The legacy `rondines`
         # collection is not written to anymore — keep this in sync with

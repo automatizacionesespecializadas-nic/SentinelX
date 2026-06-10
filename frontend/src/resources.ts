@@ -324,6 +324,7 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "custodio_2_id", label: "Custodio 2", type: "ref", refResource: "empleados", refLabelKey: "nombre" },
       { key: "vehiculo", label: "Vehículo", type: "text" },
       { key: "placa", label: "Placa", type: "text" },
+      { key: "descripcion", label: "Descripción", type: "text" },
       { key: "habilitado", label: "Habilitado", type: "boolean" },
       { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
       { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
