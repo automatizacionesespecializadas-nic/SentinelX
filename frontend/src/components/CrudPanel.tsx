@@ -23,6 +23,18 @@ import { resizeBase64 } from "@/src/utils/imageResize";
 import { Plus, Edit3, Trash2, X, Power, AlertTriangle, Image as ImageIcon, Camera, FolderOpen, ChevronDown, Search, Check, QrCode, Download, Upload, FileSpreadsheet } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
+
+// --- Web tooltip helper ------------------------------------------------------
+// react-native-web doesn't forward the HTML `title` attribute on
+// TouchableOpacity, so we set it through a ref on web. No-op on native.
+function setTitleAttr(node: any, title?: string) {
+  if (Platform.OS !== "web" || !node) return;
+  try {
+    const dom = (node as any) as HTMLElement;
+    if (title) dom.setAttribute("title", title);
+    else dom.removeAttribute("title");
+  } catch {}
+}
 import { formatDateTime, normalizeIsoToUtc } from "@/src/utils/datetime";
 import { FieldDef, ResourceDef, RESOURCES } from "@/src/resources";
 import { colors, spacing, radius, typography } from "@/src/theme";
@@ -447,13 +459,19 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
           </>
         ) : null}
         <TouchableOpacity
-          style={[styles.addBtn, (resource.noCreate || !canCreate) && { display: "none" }]}
+          ref={(n) => setTitleAttr(n, !canCreate ? "No tienes permiso para crear" : undefined)}
+          style={[
+            styles.addBtn,
+            resource.noCreate && { display: "none" },
+            !canCreate && { opacity: 0.45 },
+          ]}
           onPress={() => {
             setEditing({});
             setShowForm(true);
           }}
           testID={`crud-${resource.name}-add`}
           disabled={resource.noCreate || !canCreate}
+          accessibilityLabel={!canCreate ? "Sin permiso para crear" : "Nuevo"}
         >
           <Plus size={18} color={colors.bg.obsidian} />
           <Text style={styles.addText}>Nuevo</Text>
@@ -522,6 +540,7 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
                       </TouchableOpacity>
                     )}
                     <TouchableOpacity
+                      ref={(n) => setTitleAttr(n, !canEdit ? "No tienes permiso para editar" : "Editar")}
                       onPress={() => {
                         setEditing(item);
                         setShowForm(true);
@@ -529,14 +548,17 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
                       style={[styles.actionBtn, !canEdit && { opacity: 0.35 }]}
                       testID={`crud-${resource.name}-edit-${item.id}`}
                       disabled={!canEdit}
+                      accessibilityLabel={!canEdit ? "Sin permiso para editar" : "Editar"}
                     >
                       <Edit3 size={16} color={colors.tactical.telemetry} />
                     </TouchableOpacity>
                     <TouchableOpacity
+                      ref={(n) => setTitleAttr(n, !canEdit ? "No tienes permiso para activar/desactivar" : "Activar / Desactivar")}
                       onPress={() => onToggle(item)}
                       style={[styles.actionBtn, !canEdit && { opacity: 0.35 }]}
                       testID={`crud-${resource.name}-toggle-${item.id}`}
                       disabled={!canEdit}
+                      accessibilityLabel={!canEdit ? "Sin permiso para activar/desactivar" : "Activar / Desactivar"}
                     >
                       <Power
                         size={16}
@@ -548,10 +570,12 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
                       />
                     </TouchableOpacity>
                     <TouchableOpacity
+                      ref={(n) => setTitleAttr(n, !canDelete ? "No tienes permiso para eliminar" : "Eliminar")}
                       onPress={() => onDelete(item)}
                       style={[styles.actionBtn, !canDelete && { opacity: 0.35 }]}
                       testID={`crud-${resource.name}-delete-${item.id}`}
                       disabled={!canDelete}
+                      accessibilityLabel={!canDelete ? "Sin permiso para eliminar" : "Eliminar"}
                     >
                       <Trash2 size={16} color={colors.tactical.panic} />
                     </TouchableOpacity>

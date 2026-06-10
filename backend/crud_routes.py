@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Query
 
 from auth import CurrentUser, get_current_user, require_roles
 from audit import audit
+from permisos_routes import enforce_perm
 from tz_utils import tenant_tz, compute_fecha_operativa, COMMON_TIMEZONES
 from models import (
     Cargo,
@@ -157,6 +158,7 @@ def _make_routes(resource: str, model_cls, col: str, body_required: list):
         request: Request,
         user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
     ):
+        await enforce_perm(request.app.state.db, user, resource, "create")
         for f in body_required:
             if not payload.get(f):
                 raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
@@ -181,6 +183,7 @@ def _make_routes(resource: str, model_cls, col: str, body_required: list):
         request: Request,
         user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
     ):
+        await enforce_perm(request.app.state.db, user, resource, "edit")
         return await _update(request.app.state.db, col, item_id, payload, user)
 
     update_item.__name__ = f"update_{resource}"
@@ -191,6 +194,7 @@ def _make_routes(resource: str, model_cls, col: str, body_required: list):
         request: Request,
         user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
     ):
+        await enforce_perm(request.app.state.db, user, resource, "delete")
         return await _delete(request.app.state.db, col, item_id, user)
 
     delete_item.__name__ = f"delete_{resource}"
@@ -201,6 +205,7 @@ def _make_routes(resource: str, model_cls, col: str, body_required: list):
         request: Request,
         user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
     ):
+        await enforce_perm(request.app.state.db, user, resource, "edit")
         return await _toggle(request.app.state.db, col, item_id, user)
 
     toggle_item.__name__ = f"toggle_{resource}"
@@ -410,6 +415,7 @@ async def create_empleado(
     request: Request,
     user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
 ):
+    await enforce_perm(request.app.state.db, user, "empleados", "create")
     """Create an employee.
 
     PIN policy:
@@ -566,6 +572,7 @@ async def update_empleado(
     request: Request,
     user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
 ):
+    await enforce_perm(request.app.state.db, user, "empleados", "edit")
     """Update employee. Whitelisted fields only.
 
     NOTE: This endpoint NEVER modifies `pin_hash`. The guard's PIN is
@@ -673,6 +680,7 @@ async def delete_empleado(
     request: Request,
     user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
 ):
+    await enforce_perm(request.app.state.db, user, "empleados", "delete")
     return await _delete(request.app.state.db, "usuarios", item_id, user)
 
 
@@ -682,6 +690,7 @@ async def toggle_empleado(
     request: Request,
     user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
 ):
+    await enforce_perm(request.app.state.db, user, "empleados", "edit")
     """Toggle empleado active state.
 
     Deactivation must be done via POST /empleados/{id}/dar-de-baja which

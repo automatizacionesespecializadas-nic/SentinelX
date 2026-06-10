@@ -265,3 +265,25 @@ async def get_user_permissions(db, empresa_id: str, role: str) -> Dict[str, Dict
         return defaults.get(role, {r["key"]: {a: False for a in ACTIONS} for r in RESOURCE_CATALOG})
     perms = _normalize(doc.get("permisos") or {})
     return perms.get(role, {r["key"]: {a: False for a in ACTIONS} for r in RESOURCE_CATALOG})
+
+
+async def enforce_perm(db, user, resource: str, action: str) -> None:
+    """Backend gate: raise HTTPException(403) if the user is NOT allowed to
+    perform `action` on `resource`. super_admin / admin_empresa always pass.
+
+    Resources NOT in the catalog (e.g. ad-hoc endpoints) are allowed by default
+    to keep back-compat — the legacy `require_roles` guards already cover them.
+    """
+    role = getattr(user, "role", None)
+    if role in ("super_admin", "admin_empresa"):
+        return
+    valid_res = {r["key"] for r in RESOURCE_CATALOG}
+    if resource not in valid_res:
+        return  # unknown resource: leave it to legacy guards
+    perms = await get_user_permissions(db, user.empresa_id, role)
+    cell = perms.get(resource) or {}
+    if not cell.get(action):
+        raise HTTPException(
+            status_code=403,
+            detail=f"No tienes permiso para {action} en {resource}.",
+        )
