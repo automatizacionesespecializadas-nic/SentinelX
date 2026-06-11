@@ -17,6 +17,7 @@ import {
   FileClock,
 } from "lucide-react-native";
 import { api } from "@/src/api/client";
+import { useAuth } from "@/src/context/AuthContext";
 import { colors, spacing, radius } from "@/src/theme";
 import { createThemedStyles } from "@/src/utils/themedStyles";
 
@@ -45,23 +46,25 @@ type SlotDef = {
   color: string;
   Icon: any;
   target: string;
-  preset?: string;  // preset filter key applied on the destination CRUD list
+  preset?: string;          // preset filter key applied on the destination CRUD list
+  resource: string;         // permission catalog key — banner shown only if user has view
   resolve: (n: Notif) => number;
 };
 const SLOTS: SlotDef[] = [
-  { key: "panic", label: "Pánico sin atender", color: "#B91C1C", Icon: AlertTriangle, target: "panico", resolve: (n) => n.panico_activas },
-  { key: "cap_v", label: "Capacitaciones vencidas", color: "#991B1B", Icon: BookOpen, target: "capacitaciones", resolve: (n) => n.capacitaciones_vencidas },
-  { key: "cap_30", label: "Capac. vencen ≤ 30 días", color: "#A16207", Icon: CalendarClock, target: "capacitaciones", resolve: (n) => n.capacitaciones_30d + n.capacitaciones_7d },
-  { key: "asg", label: "Puestos sin asignación hoy", color: "#1D4ED8", Icon: UserX, target: "puestos", preset: "puestos_sin_asignacion_hoy", resolve: (n) => n.puestos_sin_asignacion_hoy },
-  { key: "port_v", label: "Portaciones vencidas", color: "#7F1D1D", Icon: ShieldAlert, target: "armas", preset: "portaciones_vencidas", resolve: (n) => n.portaciones_vencidas ?? 0 },
-  { key: "port_30", label: "Armas por vencer ≤ 30 días", color: "#92400E", Icon: Crosshair, target: "armas", preset: "portaciones_30d", resolve: (n) => n.portaciones_30d ?? 0 },
-  { key: "daem_v", label: "DAEM vencidas", color: "#9F1239", Icon: FileWarning, target: "empleados", preset: "daem_vencidas", resolve: (n) => n.daem_vencidas ?? 0 },
-  { key: "daem_30", label: "DAEM por vencer ≤ 30 días", color: "#C2410C", Icon: FileClock, target: "empleados", preset: "daem_30d", resolve: (n) => n.daem_30d ?? 0 },
-  { key: "acr_v", label: "Acreditaciones vencidas", color: "#5B21B6", Icon: FileWarning, target: "empleados", preset: "acreditacion_vencidas", resolve: (n) => n.acreditacion_vencidas ?? 0 },
-  { key: "acr_30", label: "Acreditación por vencer ≤ 30 días", color: "#7C3AED", Icon: FileClock, target: "empleados", preset: "acreditacion_30d", resolve: (n) => n.acreditacion_30d ?? 0 },
+  { key: "panic", label: "Pánico sin atender", color: "#B91C1C", Icon: AlertTriangle, target: "panico", resource: "panico", resolve: (n) => n.panico_activas },
+  { key: "cap_v", label: "Capacitaciones vencidas", color: "#991B1B", Icon: BookOpen, target: "capacitaciones", resource: "capacitaciones", resolve: (n) => n.capacitaciones_vencidas },
+  { key: "cap_30", label: "Capac. vencen ≤ 30 días", color: "#A16207", Icon: CalendarClock, target: "capacitaciones", resource: "capacitaciones", resolve: (n) => n.capacitaciones_30d + n.capacitaciones_7d },
+  { key: "asg", label: "Puestos sin asignación hoy", color: "#1D4ED8", Icon: UserX, target: "puestos", preset: "puestos_sin_asignacion_hoy", resource: "puestos", resolve: (n) => n.puestos_sin_asignacion_hoy },
+  { key: "port_v", label: "Portaciones vencidas", color: "#7F1D1D", Icon: ShieldAlert, target: "armas", preset: "portaciones_vencidas", resource: "armas", resolve: (n) => n.portaciones_vencidas ?? 0 },
+  { key: "port_30", label: "Armas por vencer ≤ 30 días", color: "#92400E", Icon: Crosshair, target: "armas", preset: "portaciones_30d", resource: "armas", resolve: (n) => n.portaciones_30d ?? 0 },
+  { key: "daem_v", label: "DAEM vencidas", color: "#9F1239", Icon: FileWarning, target: "empleados", preset: "daem_vencidas", resource: "empleados", resolve: (n) => n.daem_vencidas ?? 0 },
+  { key: "daem_30", label: "DAEM por vencer ≤ 30 días", color: "#C2410C", Icon: FileClock, target: "empleados", preset: "daem_30d", resource: "empleados", resolve: (n) => n.daem_30d ?? 0 },
+  { key: "acr_v", label: "Acreditaciones vencidas", color: "#5B21B6", Icon: FileWarning, target: "empleados", preset: "acreditacion_vencidas", resource: "empleados", resolve: (n) => n.acreditacion_vencidas ?? 0 },
+  { key: "acr_30", label: "Acreditación por vencer ≤ 30 días", color: "#7C3AED", Icon: FileClock, target: "empleados", preset: "acreditacion_30d", resource: "empleados", resolve: (n) => n.acreditacion_30d ?? 0 },
 ];
 
 export default function DashboardNotifications({ onNavigate }: { onNavigate?: (target: string, preset?: string) => void }) {
+  const { user, permisos } = useAuth();
   const [data, setData] = useState<Notif | null>(null);
 
   const load = useCallback(async () => {
@@ -77,9 +80,20 @@ export default function DashboardNotifications({ onNavigate }: { onNavigate?: (t
 
   if (!data) return null;
 
+  // Filter banners by the same permission matrix used for the KPI grid.
+  // super_admin and admin_empresa bypass the matrix (always see everything).
+  const isBypass = user?.role === "super_admin" || user?.role === "admin_empresa";
+  const visibleSlots = SLOTS.filter((s) => {
+    if (isBypass) return true;
+    return permisos?.[s.resource]?.view === true;
+  });
+
+  // If no banner is allowed for this user, render nothing (don't take up vertical space).
+  if (visibleSlots.length === 0) return null;
+
   return (
     <View style={styles.gridWrap} testID="dashboard-notifications">
-      {SLOTS.map(({ key, label, color, Icon, target, preset, resolve }) => {
+      {visibleSlots.map(({ key, label, color, Icon, target, preset, resolve }) => {
         const n = resolve(data);
         const muted = n === 0;
         return (
