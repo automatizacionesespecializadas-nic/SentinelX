@@ -159,7 +159,7 @@ export default function Dashboard() {
   // - cliente: solo Vivo + Reportes (scoped a su cliente_id).
   const isAdminLike = [
     "super_admin", "admin_empresa", "supervisor",
-    "gerente", "jefe", "monitoreo", "cliente",
+    "gerente", "jefe", "monitoreo", "rrhh", "cliente",
   ].includes(user.role);
 
   // Force the user to change their password if the backend flagged them
