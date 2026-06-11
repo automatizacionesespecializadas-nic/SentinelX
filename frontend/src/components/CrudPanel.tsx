@@ -92,10 +92,11 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
   const [search, setSearch] = useState("");
   // QR modal (only used when resource.name === "puntos-control")
   const [qrPunto, setQrPunto] = useState<any | null>(null);
-  // Empleados import/export: visible only for admin roles
+  // Empleados import/export: visible when the user has create permission
+  // on empleados (super_admin / admin_empresa always do, and any role
+  // explicitly granted `create` via the Permisos matrix — e.g. RRHH).
   const showEmpImportExport = (
-    resource.name === "empleados" &&
-    (user?.role === "super_admin" || user?.role === "admin_empresa" || user?.role === "gerente")
+    resource.name === "empleados" && (isAdminBypass || canCreate)
   );
   const [importBusy, setImportBusy] = useState(false);
   const [importResult, setImportResult] = useState<null | {

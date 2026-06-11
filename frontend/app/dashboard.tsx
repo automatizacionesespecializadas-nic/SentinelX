@@ -424,17 +424,21 @@ const ADMIN_TABS: TabDef[] = [
 
 function AdminTabsView({ role }: { role: string }) {
   const { permisos } = useAuth();
-  // Effective gate combines: legacy `roles` whitelist AND the matrix `view` flag.
-  // super_admin / admin_empresa bypass the matrix and only respect `roles`.
+  // Effective gate: the Permisos matrix has precedence over the legacy
+  // `roles` whitelist. If the matrix knows the resource, it decides;
+  // otherwise we fall back to the legacy gate (for tabs that are NOT in
+  // the matrix catalog, like overview / ejecutivo / horas-trabajadas).
   const isBypass = role === "super_admin" || role === "admin_empresa";
   const visibleTabs = ADMIN_TABS.filter((t) => {
-    if (t.roles && !t.roles.includes(role)) return false;
-    if (isBypass) return true;
-    // If the matrix has no entry for this tab (legacy tabs like overview /
-    // not-in-catalog items), allow it. Otherwise gate by `view`.
+    if (isBypass) return !t.roles || t.roles.includes(role);
     const cell = permisos?.[t.key];
-    if (!cell) return true;
-    return cell.view === true;
+    if (cell) {
+      // Matrix RULES — ignore the legacy roles whitelist completely.
+      return cell.view === true;
+    }
+    // Not in matrix → legacy fallback.
+    if (t.roles && !t.roles.includes(role)) return false;
+    return true;
   });
   // Default: open Dashboard → overview
   const [group, setGroup] = useState("dashboard");
@@ -799,6 +803,11 @@ const KPI_CATALOG: KpiSpec[] = [
   { key: "gps_activos",               resource: "gps-map",      label: "GPS activos",               icon: Activity,        color: colors.tactical.telemetry, target: "gps-map" },
   { key: "capacitaciones",            resource: "capacitaciones",label:"Capacitaciones",            icon: GraduationCap,   color: colors.tactical.warning,   target: "capacitaciones" },
   { key: "clientes",                  resource: "clientes",     label: "Clientes",                  icon: Building2,       color: colors.tactical.telemetry, target: "clientes" },
+  // RRHH / catálogos
+  { key: "cargos",                    resource: "cargos",       label: "Cargos",                    icon: Briefcase,       color: colors.tactical.telemetry, target: "cargos" },
+  { key: "turnos",                    resource: "turnos",       label: "Turnos",                    icon: Clock,           color: colors.tactical.warning,   target: "turnos" },
+  { key: "vendedores",                resource: "vendedores",   label: "Vendedores",                icon: UserCircle2,     color: colors.tactical.safe,      target: "vendedores" },
+  { key: "nylon",                     resource: "nylon",        label: "Nylon",                     icon: Crosshair,       color: colors.tactical.warning,   target: "nylon" },
 ];
 
 function DynamicDashboard({

@@ -138,6 +138,13 @@ async def dashboard_stats(
     }
     out["gps_activos"] = await _gps_active_count(db, user)
     out["usuarios_totales"] = await count("usuarios", {"is_active": True})
+    # RRHH / Catálogos básicos — habilitados para los dashboards dinámicos.
+    out["cargos"] = await count("cargos", {"habilitado": True})
+    out["turnos"] = await count("turnos", {"habilitado": True})
+    out["vendedores"] = await count("vendedores", {"habilitado": True})
+    out["nylon"] = out.get("nylon_total", 0)
+    out["clientes"] = await count("clientes", {"habilitado": True})
+    out["objetivos"] = await count("objetivos", {"habilitado": True})
 
     # Puestos sin asignación hoy — distinct puesto_id with an asignación
     # today; the difference vs. enabled puestos is the "uncovered" count.
