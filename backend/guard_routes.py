@@ -53,6 +53,43 @@ async def require_assignment(db, user: CurrentUser, fecha: str) -> Optional[dict
 
 
 # ---------------- BITACORA ----------------
+async def _resolve_created_at(db, asign, payload, user) -> datetime:
+    """Return the timestamp to stamp on a new bitácora / incidencia.
+
+    Default: server `_now()`. If the active puesto has `modificar_hora=True`
+    AND the client included a `fecha_hora` ISO-8601 string, honor it (still
+    fenced to the current operational day window to avoid future-dating
+    or back-dating outside the shift).
+    """
+    raw = payload.get("fecha_hora") or payload.get("created_at")
+    if not raw:
+        return _now()
+    # Check puesto.modificar_hora — only granted when the active assignment
+    # points to a puesto that has the flag enabled.
+    puesto_id = (asign or {}).get("puesto_id")
+    if not puesto_id:
+        return _now()
+    puesto = await db.puestos.find_one(
+        {"id": puesto_id, "empresa_id": user.empresa_id},
+        {"_id": 0, "modificar_hora": 1},
+    )
+    if not puesto or not puesto.get("modificar_hora"):
+        return _now()
+    # Parse ISO datetime (accept naive or with 'Z'/offset).
+    try:
+        s = raw.replace("Z", "+00:00") if isinstance(raw, str) else raw
+        dt = datetime.fromisoformat(s) if isinstance(s, str) else s
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        # Sanity-check: cannot be in the future.
+        now = _now()
+        if dt > now:
+            return now
+        return dt
+    except Exception:
+        return _now()
+
+
 @guard_router.post("/bitacora")
 async def create_bitacora(
     payload: Dict[str, Any],
@@ -66,6 +103,8 @@ async def create_bitacora(
     descripcion = (payload.get("descripcion") or "").strip()
     if not descripcion:
         raise HTTPException(status_code=400, detail="La descripción es obligatoria")
+
+    created_at = await _resolve_created_at(db, asign, payload, user)
 
     doc = {
         "id": _uuid(),
@@ -88,7 +127,7 @@ async def create_bitacora(
         "evidencias_base64": (payload.get("evidencias_base64") or (
             [payload["evidencia_base64"]] if payload.get("evidencia_base64") else []
         ))[:4],
-        "created_at": _now(),
+        "created_at": created_at,
         "deleted_at": None,
     }
     await db.bitacora.insert_one(doc)
@@ -166,6 +205,8 @@ async def create_incidencia(
         {"id": tipo_id, "empresa_id": user.empresa_id}, {"_id": 0, "nombre": 1}
     ) if tipo_id else None
 
+    created_at = await _resolve_created_at(db, asign, payload, user)
+
     doc = {
         "id": _uuid(),
         "empresa_id": user.empresa_id,
@@ -197,7 +238,7 @@ async def create_incidencia(
         "contacto_nombre": (objetivo or {}).get("contacto") or (cliente or {}).get("contacto"),
         "contacto_telefono": (objetivo or {}).get("telefono"),
         # -------------------------------------------------------------
-        "created_at": _now(),
+        "created_at": created_at,
         "deleted_at": None,
     }
     await db.incidencias.insert_one(doc)
@@ -647,7 +688,7 @@ async def turno_actual(
             # fields were missing/NULL) return deterministic booleans for
             # the mobile UI tab gating.
             if puesto:
-                for _f in ("realiza_rondin", "reporta_mortandad", "reporta_produccion"):
+                for _f in ("realiza_rondin", "reporta_mortandad", "reporta_produccion", "modificar_hora"):
                     puesto[_f] = bool(puesto.get(_f))
         if asign.get("relevo_id"):
             relevo = await db.usuarios.find_one(

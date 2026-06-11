@@ -250,6 +250,9 @@ class Puesto(BaseModel):
     realiza_rondin: bool = False
     reporta_mortandad: bool = False
     reporta_produccion: bool = False
+    # When True, the mobile app lets the officer override the timestamp on
+    # new Bitácoras / Incidencias (default is server-side `now`).
+    modificar_hora: bool = False
     habilitado: bool = True
     created_at: datetime = Field(default_factory=_now)
     updated_at: Optional[datetime] = None

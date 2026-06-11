@@ -773,7 +773,7 @@ async def regenerar_pin_empleado(
 
 
 # ---------------- PUESTOS (catálogo per Objetivo) ----------------
-_PUESTO_FLAGS = ("realiza_rondin", "reporta_mortandad", "reporta_produccion")
+_PUESTO_FLAGS = ("realiza_rondin", "reporta_mortandad", "reporta_produccion", "modificar_hora")
 
 
 def _normalize_puesto_flags(doc: dict) -> dict:

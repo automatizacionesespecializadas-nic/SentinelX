@@ -211,6 +211,7 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "realiza_rondin", label: "Realiza rondín", type: "boolean" },
       { key: "reporta_mortandad", label: "Reporta mortandad", type: "boolean" },
       { key: "reporta_produccion", label: "Reporta producción", type: "boolean" },
+      { key: "modificar_hora", label: "Modificar hora", type: "boolean", help: "Permite que el oficial seleccione manualmente la hora al crear bitácoras / incidencias en la app móvil." },
       { key: "habilitado", label: "Habilitado", type: "boolean" },
       { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
       { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },

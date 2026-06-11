@@ -58,6 +58,7 @@ import { formatDateTime, formatIsoDate } from "@/src/utils/datetime";
 import { useMobileAutoRefresh } from "@/src/utils/useMobileAutoRefresh";
 import { offlineQueue } from "@/src/utils/offlineQueue";
 import RondinSession from "@/src/components/RondinSession";
+import { DateTimePickerField } from "@/src/components/CrudPanel";
 import { colors, spacing, radius, typography } from "@/src/theme";
 
 // Helper: take a raw base64 from ImagePicker and return a resized raw
@@ -75,7 +76,7 @@ type Turno = {
   objetivo: any | null;
   cliente: any | null;
   turno?: { nombre: string; hora_inicio: string; hora_fin: string; duracion_horas: number; cruza_medianoche?: boolean } | null;
-  puesto?: { nombre: string; descripcion?: string | null } | null;
+  puesto?: { nombre: string; descripcion?: string | null; realiza_rondin?: boolean; reporta_mortandad?: boolean; reporta_produccion?: boolean; modificar_hora?: boolean } | null;
   relevo?: { nombre: string; codigo_empleado?: string | null; telefono?: string | null } | null;
 };
 
@@ -820,7 +821,7 @@ function BitacoraTab({ turno }: { turno: Turno | null }) {
         </ScrollView>
       )}
       <Modal visible={showForm} animationType="slide" transparent onRequestClose={() => setShowForm(false)}>
-        <BitacoraForm onClose={() => { setShowForm(false); load(); }} />
+        <BitacoraForm turno={turno} onClose={() => { setShowForm(false); load(); }} />
       </Modal>
       <EditTextModal
         visible={!!editing}
@@ -832,7 +833,7 @@ function BitacoraTab({ turno }: { turno: Turno | null }) {
   );
 }
 
-function BitacoraForm({ onClose }: { onClose: () => void }) {
+function BitacoraForm({ turno, onClose }: { turno: Turno | null; onClose: () => void }) {
   const [text, setText] = useState("");
   // Up to 4 photos per entry (server enforces the cap as well). We store
   // the raw base64 strings here — they have already been resized by the
@@ -842,6 +843,11 @@ function BitacoraForm({ onClose }: { onClose: () => void }) {
   const [submitting, setSubmitting] = useState(false);
   const [recording, setRecording] = useState<Audio.Recording | null>(null);
   const [transcribing, setTranscribing] = useState(false);
+  // Manual time override — only used when the assigned puesto has
+  // `modificar_hora: true`. Default is the moment the modal opened so the
+  // user only has to *adjust* (the common case is a few minutes earlier).
+  const allowModificarHora = !!turno?.puesto?.modificar_hora;
+  const [manualTime, setManualTime] = useState<string>(() => new Date().toISOString());
 
   const pickPhoto = async () => {
     if (photos.length >= 4) {
@@ -930,12 +936,15 @@ function BitacoraForm({ onClose }: { onClose: () => void }) {
     // array; `evidencia_base64` (single) is kept for backwards
     // compatibility with any older client/reader that hasn't been
     // updated yet (also enforced server-side).
-    const body = {
+    const body: Record<string, any> = {
       descripcion: text.trim(),
       origen,
       evidencia_base64: photos[0] || null,
       evidencias_base64: photos,
     };
+    if (allowModificarHora && manualTime) {
+      body.fecha_hora = manualTime;
+    }
     if (offlineQueue.isOnline()) {
       const res = await api.create("bitacora", body);
       if (!res.ok) {
@@ -956,6 +965,19 @@ function BitacoraForm({ onClose }: { onClose: () => void }) {
           <TouchableOpacity onPress={onClose}><X size={22} color={colors.text.secondary} /></TouchableOpacity>
         </View>
         <ScrollView contentContainerStyle={{ padding: spacing.md, gap: spacing.md }}>
+          {allowModificarHora && (
+            <View style={{ gap: 4 }}>
+              <Text style={{ color: colors.text.secondary, fontSize: 12, fontWeight: "600" }}>
+                Hora de la entrada
+              </Text>
+              <DateTimePickerField
+                value={manualTime}
+                onChange={(v) => setManualTime(v || new Date().toISOString())}
+                mode="datetime"
+                placeholder="Seleccione fecha y hora"
+              />
+            </View>
+          )}
           <TextInput
             multiline
             style={styles.textArea}
@@ -1135,6 +1157,9 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
   const [tipos, setTipos] = useState<Array<{ id: string; nombre: string }>>([]);
   const [tipoId, setTipoId] = useState<string | null>(null);
   const [tipoMenuOpen, setTipoMenuOpen] = useState(false);
+  // Hora manual cuando el puesto tiene `modificar_hora`
+  const allowModificarHora = !!turno?.puesto?.modificar_hora;
+  const [manualTime, setManualTime] = useState<string>(() => new Date().toISOString());
 
   // Load tipos de incidencia for the dropdown
   useEffect(() => {
@@ -1240,6 +1265,7 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
       evidencias_base64: photos,
     };
     if (tipoId) body.tipo_incidencia_id = tipoId;
+    if (allowModificarHora && manualTime) body.fecha_hora = manualTime;
     if (offlineQueue.isOnline()) {
       const res = await api.create("incidencias", body);
       if (!res.ok) await offlineQueue.enqueue("/incidencias", body);
@@ -1290,6 +1316,20 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
             <ContextRow icon={UserIcon} label="Contacto" value={objetivo?.contacto || cliente?.contacto} />
             <ContextRow icon={Phone} label="Teléfono" value={objetivo?.telefono} />
           </View>
+
+          {allowModificarHora && (
+            <View style={{ gap: 4 }}>
+              <Text style={{ color: colors.text.secondary, fontSize: 12, fontWeight: "600" }}>
+                Hora del incidente
+              </Text>
+              <DateTimePickerField
+                value={manualTime}
+                onChange={(v) => setManualTime(v || new Date().toISOString())}
+                mode="datetime"
+                placeholder="Seleccione fecha y hora"
+              />
+            </View>
+          )}
 
           <TextInput
             multiline
