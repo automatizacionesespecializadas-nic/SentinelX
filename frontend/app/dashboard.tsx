@@ -589,10 +589,14 @@ function AdminTabsView({ role }: { role: string }) {
                 <Text style={styles.refreshBtnText}>{refreshing ? "Actualizando…" : "Refrescar"}</Text>
               </TouchableOpacity>
             </View>
-            <DashboardNotifications onNavigate={navigateToTab} />
+            {role !== "cliente" && <DashboardNotifications onNavigate={navigateToTab} />}
+            {/* DashboardNotifications muestra alertas admin (capacitaciones,
+                DAEM, portaciones, pánico). Los clientes solo ven KPIs
+                operacionales de sus servicios — sin banners admin. */}
             {role === "super_admin" && <SuperAdminPanel stats={stats} onNavigate={navigateToTab} />}
             {role === "admin_empresa" && <AdminPanel stats={stats} onNavigate={navigateToTab} />}
             {role === "supervisor" && <SupervisorPanel stats={stats} onNavigate={navigateToTab} />}
+            {role === "cliente" && <ClientePanel stats={stats} onNavigate={navigateToTab} />}
           </ScrollView>
         ) : tab === "live" ? (
           <LivePanel initialTab={liveInitialTab} />
@@ -783,6 +787,32 @@ function SupervisorPanel({ stats, onNavigate }: { stats: Record<string, number>;
         <StatCard icon={Users} label="Oficiales en zona" value={v("oficiales_activos")} color={colors.tactical.safe} testID="stat-oficiales" onPress={go("empleados")} />
         <StatCard icon={MapPin} label="GPS en línea" value={v("gps_activos")} color={colors.tactical.telemetry} testID="stat-gps" onPress={go("gps-map")} />
         <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.warning} testID="stat-asignaciones" onPress={go("asignaciones")} />
+      </View>
+    </>
+  );
+}
+
+/**
+ * Panel para el rol `cliente` — solo ve operación de su(s) Objetivo(s)
+ * vinculados al `cliente_id` del usuario. El backend ya hace el scoping
+ * automático en /dashboard/stats (ver `_scope` en stats_routes.py).
+ */
+function ClientePanel({ stats, onNavigate }: { stats: Record<string, number>; onNavigate?: (key: string) => void }) {
+  const v = (k: string) => (stats[k] != null ? String(stats[k]) : "—");
+  const go = (k: string) => onNavigate ? () => onNavigate(k) : undefined;
+  return (
+    <>
+      <SectionTitle title="Operación de tu empresa" subtitle="Indicadores filtrados a tus objetivos y servicios" />
+      <View style={styles.grid}>
+        <StatCard icon={MapPin} label="Objetivos" value={v("objetivos")} color={colors.tactical.telemetry} testID="stat-objetivos" onPress={go("objetivos")} />
+        <StatCard icon={MapPin} label="Puestos" value={v("puestos")} color={colors.tactical.warning} testID="stat-puestos" onPress={go("puestos")} />
+        <StatCard icon={Users} label="Oficiales activos" value={v("oficiales_activos")} color={colors.tactical.safe} testID="stat-oficiales" onPress={go("empleados")} />
+        <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.safe} testID="stat-asignaciones" onPress={go("asignaciones")} />
+        <StatCard icon={AlertTriangle} label="Puestos sin asignación hoy" value={v("puestos_sin_asignacion_hoy")} color={colors.tactical.panic} testID="stat-puestos-sin-asig" onPress={go("puestos")} />
+        <StatCard icon={ClipboardList} label="Bitácora hoy" value={v("bitacora_hoy")} color={colors.text.secondary} testID="stat-bitacora" onPress={go("live")} />
+        <StatCard icon={ClipboardList} label="Rondines hoy" value={v("rondines_hoy")} color={colors.tactical.warning} testID="stat-rondines" onPress={go("live-rondines")} />
+        <StatCard icon={AlertTriangle} label="Incidencias" value={v("incidencias_total")} color={colors.tactical.panic} testID="stat-incidencias" onPress={go("live-incidencias")} />
+        <StatCard icon={Truck} label="Traslados activos" value={v("traslados_activos")} color={colors.tactical.telemetry} testID="stat-traslados" onPress={go("traslados")} />
       </View>
     </>
   );

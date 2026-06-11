@@ -138,6 +138,16 @@ async def dashboard_stats(
     }
     out["gps_activos"] = await _gps_active_count(db, user)
     out["usuarios_totales"] = await count("usuarios", {"is_active": True})
+
+    # Puestos sin asignación hoy — distinct puesto_id with an asignación
+    # today; the difference vs. enabled puestos is the "uncovered" count.
+    # Same logic as `/dashboard/notifications` to keep the two endpoints
+    # consistent. Cliente role is auto-scoped via _scope().
+    assigned_puesto_ids = await db.asignaciones.distinct(
+        "puesto_id",
+        _scope(user, {"fecha": today_iso, "habilitado": True, "puesto_id": {"$ne": None}}),
+    )
+    out["puestos_sin_asignacion_hoy"] = max(out["puestos"] - len(assigned_puesto_ids), 0)
     return out
 
 
