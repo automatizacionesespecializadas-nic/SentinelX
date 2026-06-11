@@ -594,9 +594,16 @@ function AdminTabsView({ role }: { role: string }) {
                 DAEM, portaciones, pánico). Los clientes solo ven KPIs
                 operacionales de sus servicios — sin banners admin. */}
             {role === "super_admin" && <SuperAdminPanel stats={stats} onNavigate={navigateToTab} />}
-            {role === "admin_empresa" && <AdminPanel stats={stats} onNavigate={navigateToTab} />}
-            {role === "supervisor" && <SupervisorPanel stats={stats} onNavigate={navigateToTab} />}
-            {role === "cliente" && <ClientePanel stats={stats} onNavigate={navigateToTab} />}
+            {/* Roles que NO son super_admin usan el dashboard dinámico,
+                generado en base a la matriz de Permisos por Rol. */}
+            {role !== "super_admin" && role !== "agente_seguridad" && (
+              <DynamicDashboard
+                stats={stats}
+                permisos={permisos}
+                role={role}
+                onNavigate={navigateToTab}
+              />
+            )}
           </ScrollView>
         ) : tab === "live" ? (
           <LivePanel initialTab={liveInitialTab} />
@@ -753,66 +760,88 @@ function SuperAdminPanel({ stats, onNavigate }: { stats: Record<string, number>;
   );
 }
 
-function AdminPanel({ stats, onNavigate }: { stats: Record<string, number>; onNavigate?: (key: string) => void }) {
+/**
+ * DynamicDashboard — panel único basado en la matriz de permisos.
+ *
+ * Reemplaza AdminPanel + SupervisorPanel + ClientePanel.
+ * SuperAdminPanel se mantiene aparte porque incluye KPIs cross-tenant
+ * que NO están en la matriz por-empresa (ej. "Empresas activas").
+ *
+ * Cada KPI declara su `resource` (clave del catálogo de permisos) y se
+ * muestra sólo si `user.permisos[resource].view === true`.
+ *
+ * Para agregar un KPI nuevo: añadir una entrada a KPI_CATALOG.
+ * Para esconder/mostrarlo a un rol: cambiar la matriz desde el panel
+ * "Permisos" (los cambios aplican al próximo login del usuario).
+ */
+type KpiSpec = {
+  key: string;          // clave en stats
+  resource: string;     // clave en el catálogo de permisos (RESOURCE_CATALOG backend)
+  label: string;
+  icon: any;
+  color: string;
+  target: string;       // tab al que navega al hacer click
+  preset?: string;      // filtro opcional para EmpleadosPanel u otros
+};
+
+const KPI_CATALOG: KpiSpec[] = [
+  { key: "objetivos",                 resource: "objetivos",    label: "Objetivos",                 icon: MapPin,          color: colors.tactical.telemetry, target: "objetivos" },
+  { key: "puestos",                   resource: "puestos",      label: "Puestos",                   icon: MapPin,          color: colors.tactical.warning,   target: "puestos" },
+  { key: "puestos_sin_asignacion_hoy",resource: "puestos",      label: "Puestos sin asignación hoy",icon: AlertTriangle,   color: colors.tactical.panic,     target: "puestos" },
+  { key: "empleados",                 resource: "empleados",    label: "Empleados",                 icon: UserCircle2,     color: colors.tactical.safe,      target: "empleados" },
+  { key: "oficiales_activos",         resource: "empleados",    label: "Oficiales activos",         icon: Users,           color: colors.tactical.safe,      target: "empleados", preset: "oficiales_activos" },
+  { key: "asignaciones_hoy",          resource: "asignaciones", label: "Asignaciones hoy",          icon: ListTodo,        color: colors.tactical.safe,      target: "asignaciones" },
+  { key: "bitacora_hoy",              resource: "bitacora",     label: "Bitácora hoy",              icon: ClipboardList,   color: colors.text.secondary,     target: "live" },
+  { key: "rondines_hoy",              resource: "bitacora",     label: "Rondines hoy",              icon: ClipboardList,   color: colors.tactical.warning,   target: "live-rondines" },
+  { key: "incidencias_total",         resource: "incidencias",  label: "Incidencias",               icon: AlertTriangle,   color: colors.tactical.panic,     target: "live-incidencias" },
+  { key: "traslados_activos",         resource: "traslados",    label: "Traslados activos",         icon: Truck,           color: colors.tactical.telemetry, target: "traslados" },
+  { key: "armas_asignadas",           resource: "armas",        label: "Armas asignadas",           icon: Crosshair,       color: colors.tactical.warning,   target: "armas", preset: "armas_asignadas" },
+  { key: "gps_activos",               resource: "gps-map",      label: "GPS activos",               icon: Activity,        color: colors.tactical.telemetry, target: "gps-map" },
+  { key: "capacitaciones",            resource: "capacitaciones",label:"Capacitaciones",            icon: GraduationCap,   color: colors.tactical.warning,   target: "capacitaciones" },
+  { key: "clientes",                  resource: "clientes",     label: "Clientes",                  icon: Building2,       color: colors.tactical.telemetry, target: "clientes" },
+];
+
+function DynamicDashboard({
+  stats,
+  permisos,
+  role,
+  onNavigate,
+}: {
+  stats: Record<string, number>;
+  permisos: any;
+  role: string;
+  onNavigate?: (key: string) => void;
+}) {
   const v = (k: string) => (stats[k] != null ? String(stats[k]) : "—");
-  // `preset` is forwarded to navigateToTab so e.g. the "Oficiales activos"
-  // chip lands the user on Empleados already filtered by that subset.
   const go = (k: string, preset?: string) =>
     onNavigate ? () => onNavigate(preset ? `${k}::${preset}` : k) : undefined;
+  // admin_empresa y super_admin tienen bypass (todos los KPIs visibles).
+  const isBypass = role === "super_admin" || role === "admin_empresa";
+  const visible = KPI_CATALOG.filter(kpi => {
+    if (isBypass) return true;
+    return permisos?.[kpi.resource]?.view === true;
+  });
+  const isCliente = role === "cliente";
   return (
     <>
+      {isCliente && (
+        <SectionTitle
+          title="Operación de tu empresa"
+          subtitle="Indicadores filtrados a tus objetivos y servicios"
+        />
+      )}
       <View style={styles.grid}>
-        <StatCard icon={UserCircle2} label="Empleados" value={v("empleados")} color={colors.tactical.safe} testID="stat-empleados" onPress={go("empleados")} />
-        <StatCard icon={AlertTriangle} label="Incidencias total" value={v("incidencias_total")} color={colors.tactical.panic} testID="stat-incidencias" onPress={go("live-incidencias")} />
-        <StatCard icon={MapPin} label="Puestos" value={v("puestos")} color={colors.tactical.telemetry} testID="stat-puestos" onPress={go("puestos")} />
-        <StatCard icon={GraduationCap} label="Capacitaciones" value={v("capacitaciones")} color={colors.tactical.warning} testID="stat-capacitaciones" onPress={go("capacitaciones")} />
-        <StatCard icon={Users} label="Oficiales activos" value={v("oficiales_activos")} color={colors.tactical.safe} testID="stat-oficiales" onPress={go("empleados", "oficiales_activos")} />
-        <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.safe} testID="stat-asignaciones" onPress={go("asignaciones")} />
-        <StatCard icon={ClipboardList} label="Bitácora hoy" value={v("bitacora_hoy")} color={colors.text.secondary} testID="stat-bitacora" onPress={go("live")} />
-        <StatCard icon={ClipboardList} label="Rondines hoy" value={v("rondines_hoy")} color={colors.tactical.warning} testID="stat-rondines" onPress={go("live-rondines")} />
-        <StatCard icon={Crosshair} label="Armas asignadas" value={v("armas_asignadas")} color={colors.tactical.warning} testID="stat-armas" onPress={go("armas", "armas_asignadas")} />
-        <StatCard icon={Truck} label="Traslados activos" value={v("traslados_activos")} color={colors.tactical.telemetry} testID="stat-traslados" onPress={go("traslados")} />
-        <StatCard icon={Activity} label="GPS activos" value={v("gps_activos")} color={colors.tactical.telemetry} testID="stat-gps" onPress={go("gps-map")} />
-      </View>
-    </>
-  );
-}
-
-function SupervisorPanel({ stats, onNavigate }: { stats: Record<string, number>; onNavigate?: (key: string) => void }) {
-  const v = (k: string) => (stats[k] != null ? String(stats[k]) : "—");
-  const go = (k: string) => onNavigate ? () => onNavigate(k) : undefined;
-  return (
-    <>
-      <View style={styles.grid}>
-        <StatCard icon={Users} label="Oficiales en zona" value={v("oficiales_activos")} color={colors.tactical.safe} testID="stat-oficiales" onPress={go("empleados")} />
-        <StatCard icon={MapPin} label="GPS en línea" value={v("gps_activos")} color={colors.tactical.telemetry} testID="stat-gps" onPress={go("gps-map")} />
-        <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.warning} testID="stat-asignaciones" onPress={go("asignaciones")} />
-      </View>
-    </>
-  );
-}
-
-/**
- * Panel para el rol `cliente` — solo ve operación de su(s) Objetivo(s)
- * vinculados al `cliente_id` del usuario. El backend ya hace el scoping
- * automático en /dashboard/stats (ver `_scope` en stats_routes.py).
- */
-function ClientePanel({ stats, onNavigate }: { stats: Record<string, number>; onNavigate?: (key: string) => void }) {
-  const v = (k: string) => (stats[k] != null ? String(stats[k]) : "—");
-  const go = (k: string) => onNavigate ? () => onNavigate(k) : undefined;
-  return (
-    <>
-      <SectionTitle title="Operación de tu empresa" subtitle="Indicadores filtrados a tus objetivos y servicios" />
-      <View style={styles.grid}>
-        <StatCard icon={MapPin} label="Objetivos" value={v("objetivos")} color={colors.tactical.telemetry} testID="stat-objetivos" onPress={go("objetivos")} />
-        <StatCard icon={MapPin} label="Puestos" value={v("puestos")} color={colors.tactical.warning} testID="stat-puestos" onPress={go("puestos")} />
-        <StatCard icon={Users} label="Oficiales activos" value={v("oficiales_activos")} color={colors.tactical.safe} testID="stat-oficiales" onPress={go("empleados")} />
-        <StatCard icon={ListTodo} label="Asignaciones hoy" value={v("asignaciones_hoy")} color={colors.tactical.safe} testID="stat-asignaciones" onPress={go("asignaciones")} />
-        <StatCard icon={AlertTriangle} label="Puestos sin asignación hoy" value={v("puestos_sin_asignacion_hoy")} color={colors.tactical.panic} testID="stat-puestos-sin-asig" onPress={go("puestos")} />
-        <StatCard icon={ClipboardList} label="Bitácora hoy" value={v("bitacora_hoy")} color={colors.text.secondary} testID="stat-bitacora" onPress={go("live")} />
-        <StatCard icon={ClipboardList} label="Rondines hoy" value={v("rondines_hoy")} color={colors.tactical.warning} testID="stat-rondines" onPress={go("live-rondines")} />
-        <StatCard icon={AlertTriangle} label="Incidencias" value={v("incidencias_total")} color={colors.tactical.panic} testID="stat-incidencias" onPress={go("live-incidencias")} />
-        <StatCard icon={Truck} label="Traslados activos" value={v("traslados_activos")} color={colors.tactical.telemetry} testID="stat-traslados" onPress={go("traslados")} />
+        {visible.map(kpi => (
+          <StatCard
+            key={kpi.key}
+            icon={kpi.icon}
+            label={kpi.label}
+            value={v(kpi.key)}
+            color={kpi.color}
+            testID={`stat-${kpi.key}`}
+            onPress={go(kpi.target, kpi.preset)}
+          />
+        ))}
       </View>
     </>
   );
