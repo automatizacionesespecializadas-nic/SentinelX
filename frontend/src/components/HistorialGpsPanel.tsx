@@ -320,11 +320,68 @@ L.control.layers({'Mapa':street,'Satélite':sat}, null, {position:'topright',col
 const data = ${JSON.stringify(points)};
 const latlngs = data.map(p => [p.lat, p.lng]);
 
-// Full track (faint, always visible).
-const fullLine = L.polyline(latlngs, {color:'#00E5FF', weight:2, opacity:0.30}).addTo(m);
+// Full track (faint, always visible). Will be replaced by the
+// snap-to-road geometry once OSRM responds (street-aligned route).
+let fullLine = L.polyline(latlngs, {color:'#00E5FF', weight:2, opacity:0.30}).addTo(m);
 
 // Trail up to the current playback position (bright cyan).
-const trail = L.polyline([latlngs[0]], {color:'#00E5FF', weight:4, opacity:0.95}).addTo(m);
+let trail = L.polyline([latlngs[0]], {color:'#00E5FF', weight:4, opacity:0.95}).addTo(m);
+
+// ----- Snap-to-road via OSRM Match API (free public server) -----
+// We request the route to be aligned to the actual streets the user
+// traveled, rather than drawing straight chords between GPS samples.
+// Profile: 'driving' (default) — also supports 'foot' / 'bike'.
+// We batch in chunks of <=100 points (OSRM limit) and stitch results.
+let snappedSegments = [];   // array of L.LatLng[] per matched batch
+async function fetchOsrmMatch(chunk) {
+  if (chunk.length < 2) return null;
+  const coords = chunk.map(p => p.lng + ',' + p.lat).join(';');
+  // No timestamps because GPS samples may not be uniform; OSRM does fine without.
+  const url = 'https://router.project-osrm.org/match/v1/driving/' + coords
+            + '?geometries=geojson&overview=full&tidy=true&radiuses='
+            + chunk.map(() => '50').join(';');
+  try {
+    const r = await fetch(url);
+    if (!r.ok) return null;
+    const json = await r.json();
+    if (json.code !== 'Ok' || !json.matchings || !json.matchings.length) return null;
+    // Concatenate every matching's geometry coords into one array of [lng,lat].
+    const out = [];
+    for (const m of json.matchings) {
+      if (m.geometry && m.geometry.coordinates) {
+        for (const c of m.geometry.coordinates) out.push([c[1], c[0]]); // → [lat,lng]
+      }
+    }
+    return out;
+  } catch (e) { return null; }
+}
+async function snapAndDraw() {
+  const BATCH = 95;
+  const merged = [];
+  for (let i = 0; i < data.length; i += BATCH) {
+    const slice = data.slice(i, i + BATCH);
+    const seg = await fetchOsrmMatch(slice);
+    if (seg && seg.length) {
+      merged.push(...seg);
+      snappedSegments.push(seg);
+    } else {
+      // Fallback for this batch: use raw points so we don't lose continuity.
+      const raw = slice.map(p => [p.lat, p.lng]);
+      merged.push(...raw);
+      snappedSegments.push(raw);
+    }
+  }
+  if (merged.length >= 2) {
+    // Swap straight-line polylines for the street-aligned route.
+    m.removeLayer(fullLine);
+    m.removeLayer(trail);
+    fullLine = L.polyline(merged, {color:'#00E5FF', weight:2, opacity:0.30}).addTo(m);
+    trail    = L.polyline([merged[0]], {color:'#00E5FF', weight:4, opacity:0.95}).addTo(m);
+    m.fitBounds(fullLine.getBounds(), {padding:[40,40]});
+  }
+}
+// Fire-and-forget — playback still works on raw line until snap completes.
+snapAndDraw();
 
 // Start + End markers
 L.circleMarker(latlngs[0], {radius:7, color:'#22C55E', fillColor:'#22C55E', fillOpacity:0.95, weight:2})

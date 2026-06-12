@@ -3,7 +3,7 @@
  * - GpsMapPanel: live officer positions; embeds Leaflet map on web via iframe srcdoc.
  * - PanicAlertsPanel: list of active alerts with atender/cerrar actions.
  */
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   View,
   Text,
@@ -14,7 +14,7 @@ import {
   ActivityIndicator,
   Alert,
 } from "react-native";
-import { Siren, MapPin, RefreshCw, CheckCircle2, XCircle } from "lucide-react-native";
+import { Siren, MapPin, RefreshCw, CheckCircle2, XCircle, Volume2, VolumeX } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 import { formatDateTime, formatTime } from "@/src/utils/datetime";
@@ -194,6 +194,15 @@ export function PanicAlertsPanel() {
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<"activa" | "atendida" | "cerrada" | "">("activa");
+  // Audio alarma: suena solo mientras haya alertas activas. El usuario
+  // puede silenciarlo con el checkbox (persistido en localStorage para no
+  // volver a sonar tras refresh). El audio se detiene automáticamente
+  // cuando todas las alertas pasan a atendida/cerrada.
+  const [muted, setMuted] = useState<boolean>(() => {
+    if (Platform.OS !== "web") return false;
+    try { return localStorage.getItem("sx_panic_muted") === "1"; } catch { return false; }
+  });
+  const audioRef = useRef<any>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -208,6 +217,57 @@ export function PanicAlertsPanel() {
     return () => clearInterval(id);
   }, [load]);
 
+  // Active count drives the alarm — we always look at the "activa" subset
+  // regardless of the current filter, so muting/unmuting works the same
+  // whether the admin is viewing "Todas" or only "Activas".
+  const activeCount = items.filter((x) => x.estado === "activa").length;
+  // Persist mute state in localStorage so a refresh doesn't bring it back.
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    try { localStorage.setItem("sx_panic_muted", muted ? "1" : "0"); } catch {}
+  }, [muted]);
+  // Start / stop / mute the alarm based on activeCount + muted flag.
+  // We synthesize the siren via Web Audio API (no external file/CDN), so
+  // it works offline and never has 404s. Frequency oscillates between
+  // 600 Hz and 900 Hz every 500 ms for a classic 2-tone alarm.
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    type SirenHandle = { ctx: AudioContext; osc: OscillatorNode; gain: GainNode; timer: any };
+    const stop = () => {
+      const h: SirenHandle | null = audioRef.current;
+      if (!h) return;
+      try { h.osc.stop(); } catch {}
+      try { clearInterval(h.timer); } catch {}
+      try { h.ctx.close(); } catch {}
+      audioRef.current = null;
+    };
+    if (activeCount > 0 && !muted) {
+      try {
+        const Ctx = (window as any).AudioContext || (window as any).webkitAudioContext;
+        if (!Ctx) return;
+        const ctx = new Ctx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "square";
+        osc.frequency.value = 600;
+        gain.gain.value = 0.0001;          // start silent to avoid pop
+        osc.connect(gain).connect(ctx.destination);
+        osc.start();
+        // Ramp to audible (-15 dB ≈ 0.18) so it's clearly heard without being painful.
+        gain.gain.exponentialRampToValueAtTime(0.18, ctx.currentTime + 0.05);
+        let high = false;
+        const timer = setInterval(() => {
+          osc.frequency.setValueAtTime(high ? 600 : 900, ctx.currentTime);
+          high = !high;
+        }, 500);
+        audioRef.current = { ctx, osc, gain, timer } as SirenHandle;
+      } catch {}
+    } else {
+      stop();
+    }
+    return stop;
+  }, [activeCount, muted]);
+
   const atender = async (id: string) => {
     const r = await api.atenderPanico(id);
     if (!r.ok) return Alert.alert("Error", r.error);
@@ -219,14 +279,30 @@ export function PanicAlertsPanel() {
     await load();
   };
 
-  const activeCount = items.filter((x) => x.estado === "activa").length;
-
   return (
     <View style={styles.container} testID="panic-alerts-panel">
       <View style={styles.toolbar}>
         <Siren size={18} color={colors.tactical.panic} />
         <Text style={styles.title}>Alertas de Pánico</Text>
         <View style={{ flex: 1 }} />
+        {/* Toggle de audio — solo visible cuando hay alertas activas */}
+        {activeCount > 0 && Platform.OS === "web" && (
+          <TouchableOpacity
+            onPress={() => setMuted((m) => !m)}
+            style={[styles.filterChip, !muted && styles.filterChipActive, { flexDirection: "row", alignItems: "center", gap: 4 }]}
+            testID="panic-audio-toggle"
+            accessibilityLabel={muted ? "Activar audio de alarma" : "Silenciar audio de alarma"}
+          >
+            {muted ? (
+              <VolumeX size={14} color={colors.text.secondary} />
+            ) : (
+              <Volume2 size={14} color="#fff" />
+            )}
+            <Text style={[styles.filterText, !muted && styles.filterTextActive]}>
+              {muted ? "AUDIO OFF" : "AUDIO ON"}
+            </Text>
+          </TouchableOpacity>
+        )}
         {(["activa", "atendida", "cerrada", ""] as const).map((f) => (
           <TouchableOpacity
             key={f || "todas"}
