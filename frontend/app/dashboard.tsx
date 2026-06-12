@@ -414,6 +414,7 @@ const ADMIN_TABS: TabDef[] = [
   { key: "armas", label: "Armas", icon: Crosshair, group: "activos", roles: _FULL_ADMIN },
   { key: "nylon", label: "Nylon", icon: Package, group: "activos", roles: _FULL_ADMIN },
   { key: "traslados", label: "Traslados", icon: Truck, group: "activos", roles: _ADMIN_WRITE },
+  { key: "camaras", label: "Cámaras", icon: Camera, group: "activos", roles: _ADMIN_WRITE },
   // Reportes (analytics / read-only). Cliente can see (scoped to cliente_id).
   { key: "ejecutivo", label: "Ejecutivo", icon: BarChart3, group: "reportes", roles: _REPORTS_VIEW },
   { key: "horas-trabajadas", label: "Horas Trabajadas", icon: Clock, group: "reportes", roles: _REPORTS_VIEW },
@@ -799,6 +800,7 @@ const KPI_CATALOG: KpiSpec[] = [
   { key: "rondines_hoy",              resource: "bitacora",     label: "Rondines hoy",              icon: ClipboardList,   color: colors.tactical.warning,   target: "live-rondines" },
   { key: "incidencias_total",         resource: "incidencias",  label: "Incidencias",               icon: AlertTriangle,   color: colors.tactical.panic,     target: "live-incidencias" },
   { key: "traslados_activos",         resource: "traslados",    label: "Traslados activos",         icon: Truck,           color: colors.tactical.telemetry, target: "traslados" },
+  { key: "camaras_danadas",           resource: "camaras",      label: "Cámaras dañadas",           icon: Camera,          color: colors.tactical.panic,     target: "camaras" },
   { key: "armas_asignadas",           resource: "armas",        label: "Armas asignadas",           icon: Crosshair,       color: colors.tactical.warning,   target: "armas", preset: "armas_asignadas" },
   { key: "gps_activos",               resource: "gps-map",      label: "GPS activos",               icon: Activity,        color: colors.tactical.telemetry, target: "gps-map" },
   { key: "capacitaciones",            resource: "capacitaciones",label:"Capacitaciones",            icon: GraduationCap,   color: colors.tactical.warning,   target: "capacitaciones" },

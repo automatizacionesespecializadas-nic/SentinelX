@@ -419,4 +419,20 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "contacto_telefono", label: "Tel. contacto", type: "text" },
     ],
   },
+  camaras: {
+    name: "camaras",
+    label: "Cámaras",
+    primaryLabel: "marca",
+    secondaryLabel: "modelo",
+    fields: [
+      { key: "cliente_id", label: "Cliente", type: "ref", refResource: "clientes", refLabelKey: "nombre", required: true },
+      { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre", required: true, scopedBy: { field: "cliente_id", refField: "cliente_id" } },
+      { key: "marca", label: "Marca", type: "text", required: true },
+      { key: "modelo", label: "Modelo", type: "text", required: true },
+      { key: "ubicacion_fisica", label: "Ubicación física", type: "text", required: true },
+      { key: "status", label: "Estado", type: "select", options: [{ value: "danada", label: "Dañada" }, { value: "reparada", label: "Reparada" }], required: true },
+      { key: "fecha_reporte", label: "Reportada", type: "date", listOnly: true },
+      { key: "fecha_reparacion", label: "Reparada el", type: "date", listOnly: true },
+    ],
+  },
 };

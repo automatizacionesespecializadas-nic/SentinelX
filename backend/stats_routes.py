@@ -145,6 +145,13 @@ async def dashboard_stats(
     out["nylon"] = out.get("nylon_total", 0)
     out["clientes"] = await count("clientes", {"habilitado": True})
     out["objetivos"] = await count("objetivos", {"habilitado": True})
+    # Cámaras dañadas (banner + KPI; el helper aplica scope cliente_id).
+    try:
+        from camaras_routes import count_camaras_danadas
+        cli = user.cliente_id if user.role == "cliente" else None
+        out["camaras_danadas"] = await count_camaras_danadas(db, user.empresa_id, cli)
+    except Exception:
+        out["camaras_danadas"] = 0
 
     # Puestos sin asignación hoy — distinct puesto_id with an asignación
     # today; the difference vs. enabled puestos is the "uncovered" count.
@@ -243,6 +250,11 @@ async def dashboard_notifications(
         {**acr_scope, "acreditacion_fecha_vencimiento": {"$gte": today_iso, "$lte": in_30}}
     )
 
+    # Cámaras dañadas — banner con borde rojo en el dashboard
+    from camaras_routes import count_camaras_danadas
+    cli = user.cliente_id if user.role == "cliente" else None
+    camaras_danadas = await count_camaras_danadas(db, user.empresa_id, cli)
+
     return {
         "capacitaciones_vencidas": cap_vencidas,
         "capacitaciones_7d": cap_7,
@@ -255,4 +267,5 @@ async def dashboard_notifications(
         "daem_30d": daem_30d,
         "acreditacion_vencidas": acreditacion_vencidas,
         "acreditacion_30d": acreditacion_30d,
+        "camaras_danadas": camaras_danadas,
     }

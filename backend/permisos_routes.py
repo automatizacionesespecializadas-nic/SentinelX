@@ -80,6 +80,7 @@ RESOURCE_CATALOG: List[Dict[str, Any]] = [
     {"group": "Activos",     "key": "armas",           "label": "Armas"},
     {"group": "Activos",     "key": "nylon",           "label": "Nylon"},
     {"group": "Activos",     "key": "traslados",       "label": "Traslados"},
+    {"group": "Activos",     "key": "camaras",         "label": "Cámaras (reportes)"},
     # Reportes
     {"group": "Reportes",    "key": "ejecutivo",         "label": "Ejecutivo"},
     {"group": "Reportes",    "key": "horas-trabajadas",  "label": "Horas Trabajadas"},

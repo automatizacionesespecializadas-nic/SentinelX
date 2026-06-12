@@ -15,6 +15,7 @@ import {
   ShieldAlert,
   FileWarning,
   FileClock,
+  Camera,
 } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
@@ -61,6 +62,7 @@ const SLOTS: SlotDef[] = [
   { key: "daem_30", label: "DAEM por vencer ≤ 30 días", color: "#C2410C", Icon: FileClock, target: "empleados", preset: "daem_30d", resource: "empleados", resolve: (n) => n.daem_30d ?? 0 },
   { key: "acr_v", label: "Acreditaciones vencidas", color: "#5B21B6", Icon: FileWarning, target: "empleados", preset: "acreditacion_vencidas", resource: "empleados", resolve: (n) => n.acreditacion_vencidas ?? 0 },
   { key: "acr_30", label: "Acreditación por vencer ≤ 30 días", color: "#7C3AED", Icon: FileClock, target: "empleados", preset: "acreditacion_30d", resource: "empleados", resolve: (n) => n.acreditacion_30d ?? 0 },
+  { key: "cam", label: "Cámaras dañadas", color: "#B91C1C", Icon: Camera, target: "camaras", resource: "camaras", resolve: (n) => (n as any).camaras_danadas ?? 0 },
 ];
 
 export default function DashboardNotifications({ onNavigate }: { onNavigate?: (target: string, preset?: string) => void }) {

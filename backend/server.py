@@ -385,6 +385,9 @@ app.include_router(password_router)
 from permisos_routes import router as permisos_router  # noqa: E402
 app.include_router(permisos_router, prefix="/api/v1")
 
+from camaras_routes import router as camaras_router, count_camaras_danadas  # noqa: E402
+app.include_router(camaras_router, prefix="/api/v1")
+
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
