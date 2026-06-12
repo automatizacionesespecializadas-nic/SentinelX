@@ -241,13 +241,69 @@ export function HistorialGpsPanel() {
 
 // ---------------- Leaflet renderer ----------------
 function HistorialMap({ items }: { items: Punto[] }) {
-  if (!isWeb) return null;
   const points = items.map((p) => ({
     lat: p.ubicacion.coordinates[1],
     lng: p.ubicacion.coordinates[0],
     t: p.fecha_hora,
     r: p.regime || "",
   }));
+  // Snap to road OUTSIDE the iframe (CORS sandbox in srcdoc blocks fetch).
+  // We hit OSRM Match first; if it returns NoMatch, fall back to Route.
+  // The result is injected into the iframe as a precomputed polyline.
+  const [snappedPath, setSnappedPath] = React.useState<number[][] | null>(null);
+  React.useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      if (points.length < 2) return;
+      const BATCH = 95;
+      const out: number[][] = [];
+      const fetchMatch = async (slice: any[]) => {
+        const coords = slice.map((p) => p.lng + "," + p.lat).join(";");
+        const ts = slice.map((p) => Math.floor(new Date(p.t).getTime() / 1000)).join(";");
+        const rad = slice.map(() => "60").join(";");
+        const url = `https://router.project-osrm.org/match/v1/driving/${coords}?geometries=geojson&overview=full&tidy=true&radiuses=${rad}&timestamps=${ts}`;
+        try {
+          const r = await fetch(url);
+          if (!r.ok) return null;
+          const j = await r.json();
+          if (j.code !== "Ok" || !j.matchings?.length) return null;
+          const acc: number[][] = [];
+          for (const m of j.matchings) {
+            if (m.geometry?.coordinates) {
+              for (const c of m.geometry.coordinates) acc.push([c[1], c[0]]);
+            }
+          }
+          return acc;
+        } catch { return null; }
+      };
+      const fetchRoute = async (slice: any[]) => {
+        const sample: any[] = [];
+        const step = Math.max(1, Math.ceil(slice.length / 25));
+        for (let i = 0; i < slice.length; i += step) sample.push(slice[i]);
+        if (sample[sample.length - 1] !== slice[slice.length - 1]) sample.push(slice[slice.length - 1]);
+        const coords = sample.map((p: any) => p.lng + "," + p.lat).join(";");
+        const url = `https://router.project-osrm.org/route/v1/driving/${coords}?geometries=geojson&overview=full`;
+        try {
+          const r = await fetch(url);
+          if (!r.ok) return null;
+          const j = await r.json();
+          if (j.code !== "Ok" || !j.routes?.length) return null;
+          return j.routes[0].geometry.coordinates.map((c: number[]) => [c[1], c[0]]);
+        } catch { return null; }
+      };
+      for (let i = 0; i < points.length; i += BATCH) {
+        const slice = points.slice(i, i + BATCH);
+        let seg = await fetchMatch(slice);
+        if (!seg || seg.length < 2) seg = await fetchRoute(slice);
+        if (seg && seg.length >= 2) out.push(...seg);
+        else out.push(...slice.map((p) => [p.lat, p.lng]));
+      }
+      if (!cancelled && out.length >= 2) setSnappedPath(out);
+    })();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [items]);
+  if (!isWeb) return null;
   const first = points[0];
   const html = `<!DOCTYPE html><html><head>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
@@ -318,69 +374,24 @@ street.addTo(m);
 L.control.layers({'Mapa':street,'Satélite':sat}, null, {position:'topright',collapsed:true}).addTo(m);
 
 const data = ${JSON.stringify(points)};
+const SNAPPED = ${JSON.stringify(snappedPath || [])};
 const latlngs = data.map(p => [p.lat, p.lng]);
 
-// Full track (faint, always visible). Will be replaced by the
-// snap-to-road geometry once OSRM responds (street-aligned route).
-let fullLine = L.polyline(latlngs, {color:'#00E5FF', weight:2, opacity:0.30}).addTo(m);
+// Full track (faint, always visible). If the parent React component
+// already computed a street-aligned snap via OSRM (recommended), we use
+// that polyline. Otherwise the raw straight-line path is shown.
+const pathForLine = (SNAPPED && SNAPPED.length >= 2) ? SNAPPED : latlngs;
+let fullLine = L.polyline(pathForLine, {color:'#00E5FF', weight:3, opacity:0.55}).addTo(m);
 
-// Trail up to the current playback position (bright cyan).
-let trail = L.polyline([latlngs[0]], {color:'#00E5FF', weight:4, opacity:0.95}).addTo(m);
+// Trail up to the current playback position (yellow).
+let trail = L.polyline([pathForLine[0]], {color:'#FFD60A', weight:5, opacity:0.95}).addTo(m);
 
-// ----- Snap-to-road via OSRM Match API (free public server) -----
-// We request the route to be aligned to the actual streets the user
-// traveled, rather than drawing straight chords between GPS samples.
-// Profile: 'driving' (default) — also supports 'foot' / 'bike'.
-// We batch in chunks of <=100 points (OSRM limit) and stitch results.
-let snappedSegments = [];   // array of L.LatLng[] per matched batch
-async function fetchOsrmMatch(chunk) {
-  if (chunk.length < 2) return null;
-  const coords = chunk.map(p => p.lng + ',' + p.lat).join(';');
-  // No timestamps because GPS samples may not be uniform; OSRM does fine without.
-  const url = 'https://router.project-osrm.org/match/v1/driving/' + coords
-            + '?geometries=geojson&overview=full&tidy=true&radiuses='
-            + chunk.map(() => '50').join(';');
-  try {
-    const r = await fetch(url);
-    if (!r.ok) return null;
-    const json = await r.json();
-    if (json.code !== 'Ok' || !json.matchings || !json.matchings.length) return null;
-    // Concatenate every matching's geometry coords into one array of [lng,lat].
-    const out = [];
-    for (const m of json.matchings) {
-      if (m.geometry && m.geometry.coordinates) {
-        for (const c of m.geometry.coordinates) out.push([c[1], c[0]]); // → [lat,lng]
-      }
-    }
-    return out;
-  } catch (e) { return null; }
-}
-async function snapAndDraw() {
-  const BATCH = 95;
-  const merged = [];
-  for (let i = 0; i < data.length; i += BATCH) {
-    const slice = data.slice(i, i + BATCH);
-    const seg = await fetchOsrmMatch(slice);
-    if (seg && seg.length) {
-      merged.push(...seg);
-      snappedSegments.push(seg);
-    } else {
-      // Fallback for this batch: use raw points so we don't lose continuity.
-      const raw = slice.map(p => [p.lat, p.lng]);
-      merged.push(...raw);
-      snappedSegments.push(raw);
-    }
-  }
-  if (merged.length >= 2) {
-    // Swap straight-line polylines for the street-aligned route.
-    m.removeLayer(fullLine);
-    m.removeLayer(trail);
-    fullLine = L.polyline(merged, {color:'#00E5FF', weight:2, opacity:0.30}).addTo(m);
-    trail    = L.polyline([merged[0]], {color:'#00E5FF', weight:4, opacity:0.95}).addTo(m);
-    m.fitBounds(fullLine.getBounds(), {padding:[40,40]});
-  }
-}
-// Fire-and-forget — playback still works on raw line until snap completes.
+// ----- Snap-to-road already computed by the parent React component
+// and injected as SNAPPED above. The iframe no longer fetches OSRM
+// (CORS sandbox in srcdoc blocks cross-origin fetches in many browsers).
+// If SNAPPED is empty (no internet / OSRM down), we fall back to the
+// raw straight-line latlngs automatically (see fullLine init above).
+async function snapAndDraw(){ /* no-op — snap is now done in React parent */ }
 snapAndDraw();
 
 // Start + End markers

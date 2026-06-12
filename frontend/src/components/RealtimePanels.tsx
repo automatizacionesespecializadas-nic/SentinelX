@@ -197,7 +197,25 @@ export function PanicAlertsPanel() {
   // Per-alert mute state. NEW alerts are never in this set, so by default
   // they trigger the siren (always-on for fresh incidents). When the user
   // mutes a specific alert, only that one stops contributing to the audio.
-  const [mutedIds, setMutedIds] = useState<Set<string>>(new Set());
+  // Persisted in localStorage so a page refresh keeps the silenced alerts
+  // silenced (until they pass to atendida/cerrada and get auto-pruned).
+  const MUTE_STORAGE_KEY = "sx_panico_muted_ids";
+  const [mutedIds, setMutedIds] = useState<Set<string>>(() => {
+    if (Platform.OS !== "web") return new Set();
+    try {
+      const raw = localStorage.getItem(MUTE_STORAGE_KEY);
+      if (!raw) return new Set();
+      const arr = JSON.parse(raw);
+      return new Set(Array.isArray(arr) ? arr : []);
+    } catch {
+      return new Set();
+    }
+  });
+  // Persist any change to mutedIds.
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    try { localStorage.setItem(MUTE_STORAGE_KEY, JSON.stringify(Array.from(mutedIds))); } catch {}
+  }, [mutedIds]);
   const audioRef = useRef<any>(null);
 
   const load = useCallback(async () => {
