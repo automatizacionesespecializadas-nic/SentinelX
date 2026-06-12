@@ -21,7 +21,11 @@ async def _find_today_asignacion(db, empresa_id: str, oficial_id: str, fecha: st
         {
             "empresa_id": empresa_id,
             "oficial_id": oficial_id,
-            "fecha": fecha,
+            "fecha": {"$lte": fecha},
+            "$or": [
+                {"fecha_fin": {"$gte": fecha}},
+                {"fecha_fin": {"$in": [None, ""]}, "fecha": fecha},
+            ],
             "habilitado": True,
             "deleted_at": None,
         },

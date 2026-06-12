@@ -34,11 +34,18 @@ async def require_assignment(db, user: CurrentUser, fecha: str) -> Optional[dict
     """Return active assignment for officer on fecha (only enforced for guards)."""
     if user.role != "agente_seguridad":
         return None
+    # Asignaciones ahora son por rango [fecha, fecha_fin]. La asignación
+    # vigente para `fecha` es la que cumple fecha <= fecha <= fecha_fin.
+    # Legacy: documentos sin fecha_fin caen a fecha (single-day).
     asign = await db.asignaciones.find_one(
         {
             "empresa_id": user.empresa_id,
             "oficial_id": user.user_id,
-            "fecha": fecha,
+            "fecha": {"$lte": fecha},
+            "$or": [
+                {"fecha_fin": {"$gte": fecha}},
+                {"fecha_fin": {"$in": [None, ""]}, "fecha": fecha},
+            ],
             "habilitado": True,
             "deleted_at": None,
         },
@@ -666,7 +673,11 @@ async def turno_actual(
         {
             "empresa_id": user.empresa_id,
             "oficial_id": user.user_id,
-            "fecha": fecha_op,
+            "fecha": {"$lte": fecha_op},
+            "$or": [
+                {"fecha_fin": {"$gte": fecha_op}},
+                {"fecha_fin": {"$in": [None, ""]}, "fecha": fecha_op},
+            ],
             "habilitado": True,
             "deleted_at": None,
         },

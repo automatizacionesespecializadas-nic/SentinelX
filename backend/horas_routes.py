@@ -246,8 +246,18 @@ async def _build_dataset(
     to render Excel / PDF / JSON preview."""
     tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
 
-    # 1. Pull asignaciones in range
-    q: Dict[str, Any] = _scope(user, {"fecha": {"$gte": desde, "$lte": hasta}, "habilitado": True})
+    # 1. Pull asignaciones que se cruzan con el rango [desde, hasta]
+    #    (rango asignación = [fecha, fecha_fin]). Una asignación intersecta
+    #    el rango del reporte si fecha <= hasta AND fecha_fin >= desde.
+    q: Dict[str, Any] = _scope(user, {
+        "habilitado": True,
+        "fecha": {"$lte": hasta},
+        "$or": [
+            {"fecha_fin": {"$gte": desde}},
+            # Legacy: documentos sin fecha_fin → tratar como single-day.
+            {"fecha_fin": {"$in": [None, ""]}, "fecha": {"$gte": desde, "$lte": hasta}},
+        ],
+    })
     if oficial_id:
         q["oficial_id"] = oficial_id
     if puesto_id:
@@ -257,7 +267,36 @@ async def _build_dataset(
     if objetivo_id:
         q["objetivo_id"] = objetivo_id
 
-    asigns = [d async for d in db.asignaciones.find(q, {"_id": 0})]
+    asigns_raw = [d async for d in db.asignaciones.find(q, {"_id": 0})]
+    # Expandir cada asignación en N filas (una por día del rango intersectado
+    # con [desde, hasta]). Esto preserva el resto de la lógica de cómputo
+    # que opera por (oficial, fecha) sin cambios.
+    from datetime import date as _d, timedelta as _td
+    try:
+        desde_d = _d.fromisoformat(desde)
+        hasta_d = _d.fromisoformat(hasta)
+    except Exception:
+        desde_d = hasta_d = None
+    asigns: List[Dict[str, Any]] = []
+    if desde_d and hasta_d:
+        for a in asigns_raw:
+            try:
+                ai = _d.fromisoformat(a.get("fecha"))
+                af_raw = a.get("fecha_fin") or a.get("fecha")
+                af = _d.fromisoformat(af_raw)
+            except Exception:
+                continue
+            day = max(ai, desde_d)
+            end = min(af, hasta_d)
+            while day <= end:
+                row = dict(a)
+                row["fecha"] = day.isoformat()
+                row["_rango_inicio"] = a.get("fecha")
+                row["_rango_fin"] = a.get("fecha_fin") or a.get("fecha")
+                asigns.append(row)
+                day += _td(days=1)
+    else:
+        asigns = asigns_raw
     if not asigns:
         return {
             "filters": {"desde": desde, "hasta": hasta, "tolerance_min": tolerance_min,

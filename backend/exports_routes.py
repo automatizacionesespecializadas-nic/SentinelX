@@ -201,7 +201,15 @@ async def export_asignaciones_xlsx(
 ):
     db = request.app.state.db
     fecha = fecha or datetime.now(timezone.utc).date().isoformat()
-    q = _scope(user, {"fecha": fecha, "habilitado": True})
+    # Asignaciones vigentes en `fecha`: fecha_inicio <= fecha <= fecha_fin.
+    q = _scope(user, {
+        "habilitado": True,
+        "fecha": {"$lte": fecha},
+        "$or": [
+            {"fecha_fin": {"$gte": fecha}},
+            {"fecha_fin": {"$in": [None, ""]}, "fecha": fecha},
+        ],
+    })
     rows = [d async for d in db.asignaciones.find(q, {"_id": 0})]
 
     objetivos = {d["id"]: d["nombre"] async for d in db.objetivos.find(_scope(user, {}), {"_id": 0, "id": 1, "nombre": 1})}
@@ -672,7 +680,17 @@ async def _personal_assigned(
         q = dict(base, **extra_filter)
         return [d async for d in db.asignaciones.find(q, {"_id": 0, "oficial_id": 1, "puesto_id": 1})]
 
-    asignaciones = await _fetch({"fecha": {"$gte": start, "$lte": end}})
+    def _range_filter(s: str, e: str) -> Dict[str, Any]:
+        # Asignación (rango fecha..fecha_fin) que intersecta [s, e].
+        return {
+            "fecha": {"$lte": e},
+            "$or": [
+                {"fecha_fin": {"$gte": s}},
+                {"fecha_fin": {"$in": [None, ""]}, "fecha": {"$gte": s, "$lte": e}},
+            ],
+        }
+
+    asignaciones = await _fetch(_range_filter(start, end))
     if not asignaciones:
         # Wider ±15-day window
         try:
@@ -680,7 +698,7 @@ async def _personal_assigned(
             e_dt = datetime(*[int(x) for x in end.split("-")])
             s_w = (s_dt - timedelta(days=15)).date().isoformat()
             e_w = (e_dt + timedelta(days=15)).date().isoformat()
-            asignaciones = await _fetch({"fecha": {"$gte": s_w, "$lte": e_w}})
+            asignaciones = await _fetch(_range_filter(s_w, e_w))
         except Exception:
             asignaciones = []
     if not asignaciones:
@@ -742,8 +760,14 @@ async def _resolve_jornada(
         base["objetivo_id"] = objetivo_id
 
     asig = None
-    # 1) Exact range
-    q1 = dict(base, **{"fecha": {"$gte": start, "$lte": end}})
+    # 1) Exact range (intersección rango asignación con [start, end])
+    q1 = dict(base, **{
+        "fecha": {"$lte": end},
+        "$or": [
+            {"fecha_fin": {"$gte": start}},
+            {"fecha_fin": {"$in": [None, ""]}, "fecha": {"$gte": start, "$lte": end}},
+        ],
+    })
     asig = await db.asignaciones.find_one(q1, {"_id": 0}, sort=[("fecha", 1)])
 
     # 2) Wider window (±15 days)
@@ -753,7 +777,13 @@ async def _resolve_jornada(
             e_dt = datetime(*[int(x) for x in end.split("-")])
             s_w = (s_dt - timedelta(days=15)).date().isoformat()
             e_w = (e_dt + timedelta(days=15)).date().isoformat()
-            q2 = dict(base, **{"fecha": {"$gte": s_w, "$lte": e_w}})
+            q2 = dict(base, **{
+                "fecha": {"$lte": e_w},
+                "$or": [
+                    {"fecha_fin": {"$gte": s_w}},
+                    {"fecha_fin": {"$in": [None, ""]}, "fecha": {"$gte": s_w, "$lte": e_w}},
+                ],
+            })
             asig = await db.asignaciones.find_one(q2, {"_id": 0}, sort=[("fecha", -1)])
         except Exception:
             pass

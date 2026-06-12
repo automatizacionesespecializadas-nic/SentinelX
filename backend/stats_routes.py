@@ -113,7 +113,16 @@ async def dashboard_stats(
         "capacitaciones": await count("capacitaciones", {"habilitado": True}),
         "oficiales_activos": await count("usuarios", {"role": "agente_seguridad", "is_active": True}),
         "supervisores": await count("usuarios", {"role": "supervisor", "is_active": True}),
-        "asignaciones_hoy": await count("asignaciones", {"fecha": today_iso, "habilitado": True}),
+        # Asignaciones vigentes hoy: rango fecha <= today <= fecha_fin.
+        # Soporta legacy sin fecha_fin (cae a fecha == today).
+        "asignaciones_hoy": await count("asignaciones", {
+            "habilitado": True,
+            "fecha": {"$lte": today_iso},
+            "$or": [
+                {"fecha_fin": {"$gte": today_iso}},
+                {"fecha_fin": {"$in": [None, ""]}, "fecha": today_iso},
+            ],
+        }),
         "armas_total": await count("armas"),
         "armas_disponibles": await count("armas", {"estado": "disponible"}),
         "armas_asignadas": await count("armas", {"estado": "asignada"}),
@@ -159,7 +168,15 @@ async def dashboard_stats(
     # consistent. Cliente role is auto-scoped via _scope().
     assigned_puesto_ids = await db.asignaciones.distinct(
         "puesto_id",
-        _scope(user, {"fecha": today_iso, "habilitado": True, "puesto_id": {"$ne": None}}),
+        _scope(user, {
+            "fecha": {"$lte": today_iso},
+            "$or": [
+                {"fecha_fin": {"$gte": today_iso}},
+                {"fecha_fin": {"$in": [None, ""]}, "fecha": today_iso},
+            ],
+            "habilitado": True,
+            "puesto_id": {"$ne": None},
+        }),
     )
     out["puestos_sin_asignacion_hoy"] = max(out["puestos"] - len(assigned_puesto_ids), 0)
     return out
@@ -209,7 +226,16 @@ async def dashboard_notifications(
     puestos_habilitados = await db.puestos.count_documents({**scope, "habilitado": True})
     assigned_puesto_ids = await db.asignaciones.distinct(
         "puesto_id",
-        {**scope, "fecha": today_iso, "habilitado": True, "puesto_id": {"$ne": None}},
+        {
+            **scope,
+            "fecha": {"$lte": today_iso},
+            "$or": [
+                {"fecha_fin": {"$gte": today_iso}},
+                {"fecha_fin": {"$in": [None, ""]}, "fecha": today_iso},
+            ],
+            "habilitado": True,
+            "puesto_id": {"$ne": None},
+        },
     )
     puestos_sin_asignacion = max(puestos_habilitados - len(assigned_puesto_ids), 0)
 

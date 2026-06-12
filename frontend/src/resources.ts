@@ -238,7 +238,8 @@ export const RESOURCES: Record<string, ResourceDef> = {
     label: "Asignaciones",
     singular: "Asignación",
     fields: [
-      { key: "fecha", label: "Fecha operativa", type: "date", required: true },
+      { key: "fecha", label: "Fecha inicio", type: "date", required: true },
+      { key: "fecha_fin", label: "Fecha fin", type: "date", required: true, help: "Último día inclusivo del rango. Igual a fecha inicio para asignación de 1 solo día." },
       { key: "oficial_id", label: "Oficial", type: "ref", refResource: "empleados", refLabelKey: "nombre", required: true },
       { key: "cliente_id", label: "Cliente", type: "ref", refResource: "clientes", refLabelKey: "nombre", required: true },
       { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre", required: true, filterBy: { source: "cliente_id", refKey: "cliente_id" } },
@@ -426,7 +427,7 @@ export const RESOURCES: Record<string, ResourceDef> = {
     secondaryLabel: "modelo",
     fields: [
       { key: "cliente_id", label: "Cliente", type: "ref", refResource: "clientes", refLabelKey: "nombre", required: true },
-      { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre", required: true, scopedBy: { field: "cliente_id", refField: "cliente_id" } },
+      { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre", required: true, filterBy: { source: "cliente_id", refKey: "cliente_id" } },
       { key: "marca", label: "Marca", type: "text", required: true },
       { key: "modelo", label: "Modelo", type: "text", required: true },
       { key: "ubicacion_fisica", label: "Ubicación física", type: "text", required: true },

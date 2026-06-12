@@ -946,7 +946,13 @@ async def list_asignaciones(
 ):
     extra: Dict[str, Any] = {}
     if fecha:
-        extra["fecha"] = fecha
+        # Una asignación está "vigente" en la fecha si fecha <= fecha <= fecha_fin.
+        # Legacy: documentos sin fecha_fin solo coinciden si fecha == param.
+        extra["fecha"] = {"$lte": fecha}
+        extra["$or"] = [
+            {"fecha_fin": {"$gte": fecha}},
+            {"fecha_fin": {"$in": [None, ""]}, "fecha": fecha},
+        ]
     if oficial_id:
         extra["oficial_id"] = oficial_id
     return await _list(request.app.state.db, "asignaciones", user, extra or None)
@@ -961,23 +967,37 @@ async def create_asignacion(
     for f in ("oficial_id", "cliente_id", "objetivo_id", "fecha"):
         if not payload.get(f):
             raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
-    # Normalize fecha to YYYY-MM-DD (operational date). Accept either a plain
-    # date string or a full ISO datetime — only the first 10 chars are used.
-    fecha_raw = str(payload["fecha"])
-    payload["fecha"] = fecha_raw[:10]
+    # Normalize fechas to YYYY-MM-DD. fecha_fin defaults to fecha (single-day).
+    fecha_raw = str(payload["fecha"])[:10]
+    payload["fecha"] = fecha_raw
+    fecha_fin_raw = str(payload.get("fecha_fin") or fecha_raw)[:10]
+    if fecha_fin_raw < fecha_raw:
+        raise HTTPException(status_code=400, detail="fecha_fin no puede ser anterior a fecha de inicio.")
+    payload["fecha_fin"] = fecha_fin_raw
     db = request.app.state.db
-    # CRITICAL RULE: only 1 active assignment per officer per fecha
-    existing = await db.asignaciones.find_one({
+    # Solapamiento por rango: rechazar si hay otra asignación del mismo
+    # oficial con (cliente_id distinto OR objetivo_id distinto) cuyo rango
+    # [fecha, fecha_fin] se cruce con el nuevo. Misma combinación
+    # cliente_id+objetivo_id está permitida (extender / dividir turnos).
+    overlap = await db.asignaciones.find_one({
         "empresa_id": user.empresa_id,
         "oficial_id": payload["oficial_id"],
-        "fecha": payload["fecha"],
         "habilitado": True,
         "deleted_at": None,
+        "fecha": {"$lte": fecha_fin_raw},
+        "fecha_fin": {"$gte": fecha_raw},
+        "$or": [
+            {"cliente_id": {"$ne": payload["cliente_id"]}},
+            {"objetivo_id": {"$ne": payload["objetivo_id"]}},
+        ],
     })
-    if existing:
+    if overlap:
         raise HTTPException(
-            status_code=400,
-            detail="El oficial ya tiene una asignación activa para esa fecha",
+            status_code=409,
+            detail=(
+                f"El oficial ya tiene una asignación a otro objetivo/cliente "
+                f"entre {overlap.get('fecha')} y {overlap.get('fecha_fin') or overlap.get('fecha')}."
+            ),
         )
     return await _create(db, "asignaciones", Asignacion, payload, user)
 
@@ -991,7 +1011,40 @@ async def update_asignacion(
 ):
     if "fecha" in payload and payload["fecha"]:
         payload["fecha"] = str(payload["fecha"])[:10]
-    return await _update(request.app.state.db, "asignaciones", item_id, payload, user)
+    if "fecha_fin" in payload and payload["fecha_fin"]:
+        payload["fecha_fin"] = str(payload["fecha_fin"])[:10]
+    # Range overlap validation on edit
+    db = request.app.state.db
+    existing = await db.asignaciones.find_one({"id": item_id, "empresa_id": user.empresa_id})
+    if existing:
+        new_fecha = payload.get("fecha", existing.get("fecha"))
+        new_fin = payload.get("fecha_fin", existing.get("fecha_fin") or new_fecha)
+        new_cli = payload.get("cliente_id", existing.get("cliente_id"))
+        new_obj = payload.get("objetivo_id", existing.get("objetivo_id"))
+        if new_fin < new_fecha:
+            raise HTTPException(status_code=400, detail="fecha_fin no puede ser anterior a fecha de inicio.")
+        overlap = await db.asignaciones.find_one({
+            "id": {"$ne": item_id},
+            "empresa_id": user.empresa_id,
+            "oficial_id": existing["oficial_id"],
+            "habilitado": True,
+            "deleted_at": None,
+            "fecha": {"$lte": new_fin},
+            "fecha_fin": {"$gte": new_fecha},
+            "$or": [
+                {"cliente_id": {"$ne": new_cli}},
+                {"objetivo_id": {"$ne": new_obj}},
+            ],
+        })
+        if overlap:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"El oficial ya tiene una asignación a otro objetivo/cliente "
+                    f"entre {overlap.get('fecha')} y {overlap.get('fecha_fin') or overlap.get('fecha')}."
+                ),
+            )
+    return await _update(db, "asignaciones", item_id, payload, user)
 
 
 @crud_router.delete("/asignaciones/{item_id}")

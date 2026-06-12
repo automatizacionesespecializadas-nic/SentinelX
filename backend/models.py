@@ -288,7 +288,8 @@ class Asignacion(BaseModel):
     turno_id: Optional[str] = None  # ref to Turno catalog
     puesto_id: Optional[str] = None  # ref to Puesto catalog (filtered by objetivo)
     relevo_id: Optional[str] = None  # ref to Empleado (usuarios collection)
-    fecha: str  # ISO date YYYY-MM-DD (fecha_operativa)
+    fecha: str  # ISO date YYYY-MM-DD (fecha_operativa de inicio)
+    fecha_fin: str  # ISO date YYYY-MM-DD (último día inclusivo del rango)
     habilitado: bool = True
     created_at: datetime = Field(default_factory=_now)
     deleted_at: Optional[datetime] = None

@@ -76,7 +76,11 @@ async def _active_assignment(db, user: CurrentUser, fecha: str) -> Optional[dict
         {
             "empresa_id": user.empresa_id,
             "oficial_id": user.user_id,
-            "fecha": fecha,
+            "fecha": {"$lte": fecha},
+            "$or": [
+                {"fecha_fin": {"$gte": fecha}},
+                {"fecha_fin": {"$in": [None, ""]}, "fecha": fecha},
+            ],
             "habilitado": True,
             "deleted_at": None,
         },
