@@ -194,14 +194,10 @@ export function PanicAlertsPanel() {
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<"activa" | "atendida" | "cerrada" | "">("activa");
-  // Audio alarma: suena solo mientras haya alertas activas. El usuario
-  // puede silenciarlo con el checkbox (persistido en localStorage para no
-  // volver a sonar tras refresh). El audio se detiene automáticamente
-  // cuando todas las alertas pasan a atendida/cerrada.
-  const [muted, setMuted] = useState<boolean>(() => {
-    if (Platform.OS !== "web") return false;
-    try { return localStorage.getItem("sx_panic_muted") === "1"; } catch { return false; }
-  });
+  // Per-alert mute state. NEW alerts are never in this set, so by default
+  // they trigger the siren (always-on for fresh incidents). When the user
+  // mutes a specific alert, only that one stops contributing to the audio.
+  const [mutedIds, setMutedIds] = useState<Set<string>>(new Set());
   const audioRef = useRef<any>(null);
 
   const load = useCallback(async () => {
@@ -218,14 +214,32 @@ export function PanicAlertsPanel() {
   }, [load]);
 
   // Active count drives the alarm — we always look at the "activa" subset
-  // regardless of the current filter, so muting/unmuting works the same
-  // whether the admin is viewing "Todas" or only "Activas".
+  // regardless of the current filter, so per-alert mute toggles keep
+  // working the same whether the admin is viewing "Todas" or only "Activas".
   const activeCount = items.filter((x) => x.estado === "activa").length;
-  // Persist mute state in localStorage so a refresh doesn't bring it back.
+  // Audible = active AND not muted by the operator. New alerts are never
+  // pre-muted (mutedIds starts empty), so they ALWAYS contribute sound
+  // when they arrive — the user explicitly silences each one.
+  const audibleCount = items.filter(
+    (x) => x.estado === "activa" && !mutedIds.has(x.id),
+  ).length;
+  // Garbage-collect mutedIds: drop any id that is no longer active in the
+  // current dataset, so a re-opened alert (rare) starts un-muted again.
   useEffect(() => {
-    if (Platform.OS !== "web") return;
-    try { localStorage.setItem("sx_panic_muted", muted ? "1" : "0"); } catch {}
-  }, [muted]);
+    setMutedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const activeIds = new Set(
+        items.filter((x) => x.estado === "activa").map((x) => x.id),
+      );
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((id) => {
+        if (activeIds.has(id)) next.add(id);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [items]);
   // Start / stop / mute the alarm based on activeCount + muted flag.
   // We synthesize the siren via Web Audio API (no external file/CDN), so
   // it works offline and never has 404s. Frequency oscillates between
@@ -241,7 +255,7 @@ export function PanicAlertsPanel() {
       try { h.ctx.close(); } catch {}
       audioRef.current = null;
     };
-    if (activeCount > 0 && !muted) {
+    if (audibleCount > 0) {
       try {
         const Ctx = (window as any).AudioContext || (window as any).webkitAudioContext;
         if (!Ctx) return;
@@ -266,7 +280,7 @@ export function PanicAlertsPanel() {
       stop();
     }
     return stop;
-  }, [activeCount, muted]);
+  }, [audibleCount]);
 
   const atender = async (id: string) => {
     const r = await api.atenderPanico(id);
@@ -285,24 +299,6 @@ export function PanicAlertsPanel() {
         <Siren size={18} color={colors.tactical.panic} />
         <Text style={styles.title}>Alertas de Pánico</Text>
         <View style={{ flex: 1 }} />
-        {/* Toggle de audio — solo visible cuando hay alertas activas */}
-        {activeCount > 0 && Platform.OS === "web" && (
-          <TouchableOpacity
-            onPress={() => setMuted((m) => !m)}
-            style={[styles.filterChip, !muted && styles.filterChipActive, { flexDirection: "row", alignItems: "center", gap: 4 }]}
-            testID="panic-audio-toggle"
-            accessibilityLabel={muted ? "Activar audio de alarma" : "Silenciar audio de alarma"}
-          >
-            {muted ? (
-              <VolumeX size={14} color={colors.text.secondary} />
-            ) : (
-              <Volume2 size={14} color="#fff" />
-            )}
-            <Text style={[styles.filterText, !muted && styles.filterTextActive]}>
-              {muted ? "AUDIO OFF" : "AUDIO ON"}
-            </Text>
-          </TouchableOpacity>
-        )}
         {(["activa", "atendida", "cerrada", ""] as const).map((f) => (
           <TouchableOpacity
             key={f || "todas"}
@@ -380,6 +376,31 @@ export function PanicAlertsPanel() {
                     >
                       <MapPin size={16} color={colors.tactical.telemetry} />
                       <Text style={[styles.btnGhostText, { color: colors.tactical.telemetry }]}>Ver mapa</Text>
+                    </TouchableOpacity>
+                  )}
+                  {a.estado === "activa" && Platform.OS === "web" && (
+                    <TouchableOpacity
+                      onPress={() => setMutedIds((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(a.id)) next.delete(a.id);
+                        else next.add(a.id);
+                        return next;
+                      })}
+                      style={styles.btnGhost}
+                      testID={`audio-toggle-${a.id}`}
+                      accessibilityLabel={mutedIds.has(a.id) ? "Activar audio" : "Silenciar esta alerta"}
+                    >
+                      {mutedIds.has(a.id) ? (
+                        <>
+                          <VolumeX size={16} color={colors.text.muted} />
+                          <Text style={[styles.btnGhostText, { color: colors.text.muted }]}>Audio off</Text>
+                        </>
+                      ) : (
+                        <>
+                          <Volume2 size={16} color={colors.tactical.panic} />
+                          <Text style={[styles.btnGhostText, { color: colors.tactical.panic }]}>Audio on</Text>
+                        </>
+                      )}
                     </TouchableOpacity>
                   )}
                 </View>
