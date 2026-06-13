@@ -286,6 +286,38 @@ async def list_incidencias(
 
 
 # ---------------- WHISPER transcription ----------------
+# Frases que Whisper "alucina" en audios silenciosos / con ruido — patrón
+# heredado de su corpus (subtítulos de YouTube etc.). Se eliminan con
+# match case-insensitive, palabra-aproximada, sobre el texto final.
+_HALLUCINATION_PATTERNS = [
+    r"sub[tí]tulos? (creados? )?por la comunidad (de )?amara[\.,]?org",
+    r"subt[ií]tulos? por la comunidad de amara[\.,]?org",
+    r"www\.amara\.org",
+    r"amara\.org",
+    r"subt[ií]tulos? realizados? por la comunidad de amara[\.,]?org",
+    r"subtitled? by.*amara",
+    r"subt[ií]tulos? por.*amara",
+    r"transcripci[oó]n por.*amara",
+    r"gracias por (ver|mirar) (el|este) video",
+    r"thanks for watching",
+    r"\u00a1?\s*suscr[ií]bete\s*!?",
+]
+
+
+def _strip_hallucinations(text: str) -> str:
+    """Remove known Whisper hallucinations (amara.org, etc.). Idempotent."""
+    import re
+    if not text:
+        return text
+    out = text
+    for pat in _HALLUCINATION_PATTERNS:
+        out = re.sub(pat, "", out, flags=re.IGNORECASE)
+    # Limpieza de espacios/puntuación huérfana tras el strip.
+    out = re.sub(r"\s+", " ", out)
+    out = re.sub(r"\s+([\.,;:!?])", r"\1", out)
+    return out.strip()
+
+
 def _capitalize_transcript(text: str, proper_nouns: list[str]) -> str:
     """Light post-processing for Spanish transcripts.
 
@@ -358,33 +390,34 @@ async def transcribe_audio(
     # capitalized (empleados, clientes, objetivos). Cheap query, runs once
     # per transcription. Falls back silently to an empty list if anything
     # goes wrong — never blocks the transcription itself.
+    # OPTIMIZATION: Limitamos a 60 docs por catálogo y top 40 nombres en el
+    # prompt — el bias_prompt largo aumenta la latencia del modelo y la
+    # ganancia es marginal después de ~40 términos.
     db = request.app.state.db
     proper_nouns: list[str] = []
     try:
         scope = {"deleted_at": None}
         if user.role != "super_admin":
             scope["empresa_id"] = user.empresa_id
-        async for u in db.usuarios.find(scope, {"_id": 0, "nombre": 1}):
+        async for u in db.usuarios.find(scope, {"_id": 0, "nombre": 1}).limit(60):
             n = (u.get("nombre") or "").strip()
             if n: proper_nouns.extend(n.split())
-        async for c in db.clientes.find(scope, {"_id": 0, "nombre": 1}):
+        async for c in db.clientes.find(scope, {"_id": 0, "nombre": 1}).limit(40):
             n = (c.get("nombre") or "").strip()
             if n: proper_nouns.append(n)
-        async for o in db.objetivos.find(scope, {"_id": 0, "nombre": 1}):
+        async for o in db.objetivos.find(scope, {"_id": 0, "nombre": 1}).limit(40):
             n = (o.get("nombre") or "").strip()
             if n: proper_nouns.append(n)
     except Exception:
         proper_nouns = []
     # De-dup, keep words with length ≥ 2 (avoid noise like "El"/"La" articles)
-    proper_nouns = sorted({w for w in proper_nouns if len(w) >= 2}, key=lambda s: -len(s))[:120]
-    hint = ", ".join(proper_nouns[:60]) if proper_nouns else ""
-    bias_prompt = (
-        "Bitácora de seguridad en español de Nicaragua. "
-        "Capitalizar nombres propios, apellidos, lugares y empresas. "
-        "Puntuación normal con mayúsculas iniciales en cada oración."
-    )
+    proper_nouns = sorted({w for w in proper_nouns if len(w) >= 2}, key=lambda s: -len(s))[:80]
+    # Prompt corto: lo más pequeño posible. El "hint" largo aumenta latencia
+    # de Whisper sin mejorar mucho. Sólo top 25 nombres.
+    hint = ", ".join(proper_nouns[:25]) if proper_nouns else ""
+    bias_prompt = "Bitácora de seguridad en español."
     if hint:
-        bias_prompt += f" Nombres frecuentes: {hint}."
+        bias_prompt += f" Nombres: {hint}."
 
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
     try:
@@ -441,8 +474,10 @@ async def transcribe_audio(
         else:
             text = getattr(resp, "text", "") or str(resp)
 
-        # ---- Post-processing: rule-based capitalization. Cheap, no LLM.
-        text = _capitalize_transcript(text or "", proper_nouns)
+        # ---- Post-processing: rule-based capitalization + strip
+        # hallucinations comunes (amara.org, "gracias por ver", etc.).
+        text = _strip_hallucinations(text or "")
+        text = _capitalize_transcript(text, proper_nouns)
 
         # Diagnostic timing log (helps debug perceived slowness)
         try:

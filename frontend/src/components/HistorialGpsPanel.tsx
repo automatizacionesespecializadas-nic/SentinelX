@@ -150,9 +150,7 @@ export function HistorialGpsPanel() {
         <Text style={styles.title}>Historial GPS</Text>
       </View>
       <Text style={styles.subtitle}>
-        Recorrido auditado por empleado. Datos persistidos en la colección{" "}
-        <Text style={{ color: colors.tactical.telemetry, fontFamily: "monospace" }}>historial_gps</Text>{" "}
-        — aislados por tenant.
+        Recorrido auditado por empleado.
       </Text>
 
       {/* Filters */}
