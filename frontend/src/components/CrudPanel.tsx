@@ -8,7 +8,6 @@ import {
   Text,
   TextInput,
   TouchableOpacity,
-  Pressable,
   StyleSheet,
   ScrollView,
   Modal,
@@ -16,11 +15,8 @@ import {
   Switch,
   Platform,
   Alert,
-  Image,
 } from "react-native";
-import * as ImagePicker from "expo-image-picker";
-import { resizeBase64 } from "@/src/utils/imageResize";
-import { Plus, Edit3, Trash2, X, Power, AlertTriangle, Image as ImageIcon, Camera, FolderOpen, ChevronDown, Search, Check, QrCode, Download, Upload, FileSpreadsheet } from "lucide-react-native";
+import { Plus, Edit3, Trash2, X, Power, AlertTriangle, Search, QrCode, Download, Upload, FileSpreadsheet } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 
@@ -40,6 +36,14 @@ import { FieldDef, ResourceDef, RESOURCES } from "@/src/resources";
 import { colors, spacing, radius, typography } from "@/src/theme";
 import { createThemedStyles } from "@/src/utils/themedStyles";
 import PuntoControlQRModal from "@/src/components/PuntoControlQRModal";
+import TimezoneSelectField from "@/src/components/crud/TimezoneSelectField";
+import SearchableRefSelect from "@/src/components/crud/SearchableRefSelect";
+import ImagePickerField from "@/src/components/crud/ImagePickerField";
+import {
+  toLocalInputValue,
+  toTenantInputValue,
+  tenantWallClockToUtcIso,
+} from "@/src/components/crud/dateHelpers";
 
 type Props = {
   resource: ResourceDef;
@@ -964,7 +968,7 @@ function FormField({
       ) : field.type === "date" ? (
         <DateTimePickerField value={value} onChange={onChange} mode="date" placeholder={field.placeholder} />
       ) : field.type === "timezone" ? (
-        <TimezoneSelectField value={value} onChange={onChange} />
+        <TimezoneSelectField value={value} onChange={onChange} inputStyle={styles.input} />
       ) : field.type === "time" ? (
         // Web: native HTML time picker with seconds support (step=1).
         // Native fallback: plain text input HH:MM:SS.
@@ -1024,372 +1028,9 @@ function FormField({
   );
 }
 
-// ============== SearchableRefSelect ==============
-// A searchable dropdown menu for "ref" fields (clientes, cargos, empleados, objetivos…).
-// Cross-platform: opens a modal with a search input that filters options live as you type.
-function SearchableRefSelect({
-  value,
-  options,
-  labelKey,
-  placeholder,
-  testID,
-  onChange,
-}: {
-  value: any;
-  options: any[];
-  labelKey: string;
-  placeholder?: string;
-  testID?: string;
-  onChange: (v: any) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
+// SearchableRefSelect extraído a /src/components/crud/SearchableRefSelect.tsx
 
-  const selected = useMemo(
-    () => options.find((o) => o.id === value),
-    [options, value],
-  );
-
-  // Filter active options (don't show disabled records unless already selected)
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return options
-      .filter((o) => {
-        // include selected even if disabled, so user can see/keep current value
-        if (o.id === value) return true;
-        if (o.habilitado === false || o.is_active === false) return false;
-        if (!q) return true;
-        const label = String(o[labelKey] ?? "").toLowerCase();
-        const codigo = String(o.codigo_empleado ?? o.codigo ?? o.ruc ?? "").toLowerCase();
-        return label.includes(q) || codigo.includes(q);
-      })
-      // selected first, then alphabetical
-      .sort((a, b) => {
-        if (a.id === value) return -1;
-        if (b.id === value) return 1;
-        return String(a[labelKey] ?? "").localeCompare(String(b[labelKey] ?? ""));
-      });
-  }, [options, query, labelKey, value]);
-
-  const openModal = () => {
-    setQuery("");
-    setOpen(true);
-  };
-
-  return (
-    <View>
-      <TouchableOpacity
-        style={refSelectStyles.trigger}
-        onPress={openModal}
-        testID={testID}
-        activeOpacity={0.7}
-      >
-        <Text
-          style={[
-            refSelectStyles.triggerText,
-            !selected && refSelectStyles.triggerPlaceholder,
-          ]}
-          numberOfLines={1}
-        >
-          {selected ? selected[labelKey] : placeholder || "Seleccionar…"}
-        </Text>
-        <ChevronDown size={16} color={colors.text.muted} />
-      </TouchableOpacity>
-
-      <Modal
-        visible={open}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setOpen(false)}
-      >
-        <View style={refSelectStyles.overlay}>
-          {/* Backdrop sibling - clicking it closes the modal.
-              Placed BEHIND the card so clicks inside the card don't bubble to it.
-              This fixes the issue on react-native-web where TouchableOpacity
-              nesting caused the modal to close when clicking the search input. */}
-          <Pressable
-            style={StyleSheet.absoluteFill}
-            onPress={() => setOpen(false)}
-          />
-          <View style={refSelectStyles.card}>
-            <View style={refSelectStyles.searchRow}>
-              <Search size={16} color={colors.text.muted} />
-              <TextInput
-                style={refSelectStyles.searchInput}
-                value={query}
-                onChangeText={setQuery}
-                placeholder={placeholder || "Buscar…"}
-                placeholderTextColor={colors.text.muted}
-                autoFocus
-                testID={`${testID}-search`}
-              />
-              {query.length > 0 && (
-                <TouchableOpacity onPress={() => setQuery("")} hitSlop={8}>
-                  <X size={16} color={colors.text.muted} />
-                </TouchableOpacity>
-              )}
-            </View>
-
-            <Text style={refSelectStyles.count}>
-              {filtered.length} {filtered.length === 1 ? "resultado" : "resultados"}
-            </Text>
-
-            <ScrollView
-              style={{ maxHeight: 320 }}
-              keyboardShouldPersistTaps="handled"
-            >
-              {/* Clear selection option */}
-              <TouchableOpacity
-                style={[refSelectStyles.opt, !value && refSelectStyles.optActive]}
-                onPress={() => {
-                  onChange("");
-                  setOpen(false);
-                }}
-              >
-                <Text style={refSelectStyles.optDim}>— Sin selección —</Text>
-                {!value && <Check size={16} color={colors.tactical.telemetry} />}
-              </TouchableOpacity>
-
-              {filtered.length === 0 ? (
-                <Text style={refSelectStyles.empty}>Sin coincidencias</Text>
-              ) : (
-                filtered.map((opt) => {
-                  const isSelected = opt.id === value;
-                  const disabled = opt.habilitado === false || opt.is_active === false;
-                  return (
-                    <TouchableOpacity
-                      key={opt.id}
-                      style={[
-                        refSelectStyles.opt,
-                        isSelected && refSelectStyles.optActive,
-                      ]}
-                      onPress={() => {
-                        onChange(opt.id);
-                        setOpen(false);
-                      }}
-                      testID={`${testID}-opt-${opt.id}`}
-                    >
-                      <View style={{ flex: 1 }}>
-                        <Text
-                          style={[
-                            refSelectStyles.optText,
-                            isSelected && refSelectStyles.optTextActive,
-                            disabled && { color: colors.text.muted },
-                          ]}
-                          numberOfLines={1}
-                        >
-                          {opt[labelKey]}
-                          {disabled ? "  (deshabilitado)" : ""}
-                        </Text>
-                        {(opt.codigo_empleado || opt.codigo || opt.ruc) && (
-                          <Text style={refSelectStyles.optMeta} numberOfLines={1}>
-                            {opt.codigo_empleado || opt.codigo || opt.ruc}
-                          </Text>
-                        )}
-                      </View>
-                      {isSelected && (
-                        <Check size={16} color={colors.tactical.telemetry} />
-                      )}
-                    </TouchableOpacity>
-                  );
-                })
-              )}
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
-    </View>
-  );
-}
-
-const refSelectStyles: any = createThemedStyles(() => StyleSheet.create({
-  trigger: {
-    flexDirection: "row",
-    alignItems: "center",
-    backgroundColor: colors.bg.obsidian,
-    borderWidth: 1,
-    borderColor: colors.surface.border,
-    borderRadius: radius.sm,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: spacing.sm,
-    minHeight: 40,
-    gap: spacing.xs,
-  },
-  triggerText: {
-    flex: 1,
-    color: colors.text.primary,
-    fontSize: 14,
-  },
-  triggerPlaceholder: {
-    color: colors.text.muted,
-  },
-  overlay: {
-    flex: 1,
-    backgroundColor: "rgba(0,0,0,0.55)",
-    alignItems: "center",
-    justifyContent: "center",
-    padding: spacing.lg,
-  },
-  card: {
-    width: "100%",
-    maxWidth: 480,
-    backgroundColor: colors.surface.card,
-    borderWidth: 1,
-    borderColor: colors.surface.border,
-    borderRadius: radius.lg,
-    padding: spacing.md,
-    gap: spacing.sm,
-  },
-  searchRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.sm,
-    backgroundColor: colors.bg.obsidian,
-    borderWidth: 1,
-    borderColor: colors.surface.border,
-    borderRadius: radius.sm,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 4,
-  },
-  searchInput: {
-    flex: 1,
-    color: colors.text.primary,
-    fontSize: 14,
-    paddingVertical: spacing.sm,
-    ...(Platform.OS === "web" ? ({ outlineStyle: "none" } as any) : {}),
-  },
-  count: {
-    color: colors.text.muted,
-    fontSize: 11,
-    letterSpacing: 0.5,
-    paddingHorizontal: spacing.xs,
-  },
-  opt: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.sm,
-    paddingHorizontal: spacing.md,
-    paddingVertical: 10,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    borderColor: "transparent",
-  },
-  optActive: {
-    borderColor: colors.tactical.telemetry,
-    backgroundColor: colors.tactical.telemetry + "15",
-  },
-  optText: {
-    color: colors.text.primary,
-    fontSize: 13,
-    fontWeight: "600",
-  },
-  optTextActive: {
-    color: colors.tactical.telemetry,
-    fontWeight: "800",
-  },
-  optDim: {
-    flex: 1,
-    color: colors.text.muted,
-    fontSize: 13,
-    fontStyle: "italic",
-  },
-  optMeta: {
-    color: colors.text.muted,
-    fontSize: 11,
-    marginTop: 2,
-  },
-  empty: {
-    color: colors.text.muted,
-    textAlign: "center",
-    paddingVertical: spacing.lg,
-    fontStyle: "italic",
-  },
-}));
-
-function ImagePickerField({ value, onChange, label }: { value: string | null; onChange: (v: string | null) => void; label: string }) {
-  const [busy, setBusy] = useState(false);
-  const pickFromLibrary = async () => {
-    setBusy(true);
-    try {
-      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!perm.granted) {
-        Alert.alert("Permiso requerido", "Habilite el acceso a fotos para seleccionar una imagen.");
-        return;
-      }
-      const res = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ImagePicker.MediaTypeOptions.Images,
-        allowsEditing: true,
-        aspect: [1, 1],
-        quality: 0.7,
-        base64: true,
-      });
-      if (!res.canceled && res.assets?.[0]?.base64) {
-        // Resize before storing so the form payload stays small.
-        // Profile preset (≤512 px, 70% JPEG) is sized for the thumbnail
-        // and detail-zoom use cases in CrudPanel.
-        const out = await resizeBase64(res.assets[0].base64, "profile");
-        onChange(out);
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
-  const takePhoto = async () => {
-    setBusy(true);
-    try {
-      const perm = await ImagePicker.requestCameraPermissionsAsync();
-      if (!perm.granted) {
-        Alert.alert("Permiso requerido", "Habilite el acceso a la cámara para tomar una foto.");
-        return;
-      }
-      const res = await ImagePicker.launchCameraAsync({
-        allowsEditing: true,
-        aspect: [1, 1],
-        quality: 0.7,
-        base64: true,
-      });
-      if (!res.canceled && res.assets?.[0]?.base64) {
-        const out = await resizeBase64(res.assets[0].base64, "profile");
-        onChange(out);
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <View style={imgPickerStyles.container}>
-      <View style={imgPickerStyles.preview}>
-        {value ? (
-          <Image source={{ uri: value }} style={imgPickerStyles.thumb} resizeMode="cover" />
-        ) : (
-          <View style={imgPickerStyles.placeholder}>
-            <ImageIcon size={28} color={colors.text.muted} />
-          </View>
-        )}
-      </View>
-      <View style={imgPickerStyles.actions}>
-        <TouchableOpacity style={imgPickerStyles.btn} onPress={pickFromLibrary} disabled={busy}>
-          <FolderOpen size={14} color={colors.text.primary} />
-          <Text style={imgPickerStyles.btnText}>Galería</Text>
-        </TouchableOpacity>
-        {Platform.OS !== "web" && (
-          <TouchableOpacity style={imgPickerStyles.btn} onPress={takePhoto} disabled={busy}>
-            <Camera size={14} color={colors.text.primary} />
-            <Text style={imgPickerStyles.btnText}>Cámara</Text>
-          </TouchableOpacity>
-        )}
-        {value && (
-          <TouchableOpacity style={[imgPickerStyles.btn, imgPickerStyles.btnDanger]} onPress={() => onChange(null)} disabled={busy}>
-            <X size={14} color={colors.tactical.panic} />
-            <Text style={[imgPickerStyles.btnText, { color: colors.tactical.panic }]}>Quitar</Text>
-          </TouchableOpacity>
-        )}
-        {busy && <ActivityIndicator size="small" color={colors.tactical.telemetry} />}
-      </View>
-    </View>
-  );
-}
-
+// ImagePickerField extraído a /src/components/crud/ImagePickerField.tsx
 
 // ============== DateTimePickerField (web: input, native: modal picker) ==============
 export function DateTimePickerField({
@@ -1478,164 +1119,10 @@ export function DateTimePickerField({
   );
 }
 
-function toLocalInputValue(iso: string, dateOnly: boolean): string {
-  try {
-    // If value is already a pure date (YYYY-MM-DD) or starts with a date,
-    // honour it as-is to avoid the UTC→local off-by-one bug (a "2026-05-23"
-    // gets parsed as UTC midnight, then shifted backwards in negative TZ).
-    if (dateOnly && typeof iso === "string") {
-      const m = iso.match(/^(\d{4}-\d{2}-\d{2})/);
-      if (m) return m[1];
-    }
-    const d = new Date(iso);
-    if (isNaN(d.getTime())) return "";
-    const pad = (n: number) => String(n).padStart(2, "0");
-    const ymd = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-    if (dateOnly) return ymd;
-    return `${ymd}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  } catch { return ""; }
-}
+// Date helpers (toLocalInputValue, toTenantInputValue, tenantWallClockToUtcIso)
+// y TimezoneSelectField fueron extraídos a /src/components/crud/.
 
-// ----- Tenant-timezone aware helpers (for datetime-local inputs) -----
-// Returns the wall-clock value (YYYY-MM-DDTHH:mm) that an HTML
-// datetime-local input should display so it shows the TENANT's local time,
-// regardless of the browser timezone.
-function toTenantInputValue(iso: string, dateOnly: boolean, tz: string | null): string {
-  if (!tz) return toLocalInputValue(iso, dateOnly);
-  try {
-    // Pure date strings: respect as-is.
-    if (dateOnly && typeof iso === "string") {
-      const m = iso.match(/^(\d{4}-\d{2}-\d{2})/);
-      if (m) return m[1];
-    }
-    // CRITICAL: backend sends naive UTC strings (no "Z"). Without normalization
-    // `new Date()` parses them as browser-local, causing wrong wall-clock.
-    const d = new Date(normalizeIsoToUtc(iso));
-    if (isNaN(d.getTime())) return "";
-    const fmt = new Intl.DateTimeFormat("en-CA", {
-      timeZone: tz,
-      year: "numeric", month: "2-digit", day: "2-digit",
-      hour: "2-digit", minute: "2-digit", hour12: false,
-    });
-    const parts = fmt.formatToParts(d);
-    const get = (t: string) => parts.find((p) => p.type === t)?.value || "00";
-    // en-CA returns hour "24" instead of "00" for midnight in some browsers.
-    const hh = get("hour") === "24" ? "00" : get("hour");
-    const ymd = `${get("year")}-${get("month")}-${get("day")}`;
-    if (dateOnly) return ymd;
-    return `${ymd}T${hh}:${get("minute")}`;
-  } catch { return toLocalInputValue(iso, dateOnly); }
-}
-
-// Convert a wall-clock string (YYYY-MM-DDTHH:mm) interpreted in `tz`
-// into a UTC ISO instant. The trick: pretend the wall clock is UTC to get a
-// candidate, measure how that candidate looks in `tz`, then correct by the
-// delta. This is DST-safe for one round of adjustment (sufficient for all
-// non-Lord-Howe zones).
-function tenantWallClockToUtcIso(wall: string, tz: string | null): string {
-  if (!tz) return new Date(wall).toISOString();
-  try {
-    const normalized = wall.length === 16 ? wall + ":00" : wall;
-    // 1) Treat `wall` as if it were UTC → candidate UTC instant.
-    const candidateUtcMs = Date.parse(normalized + "Z");
-    if (isNaN(candidateUtcMs)) return new Date(wall).toISOString();
-    // 2) Read that instant back through `tz`.
-    const fmt = new Intl.DateTimeFormat("en-CA", {
-      timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit",
-      hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
-    });
-    const parts = fmt.formatToParts(new Date(candidateUtcMs));
-    const get = (t: string) => parts.find((p) => p.type === t)?.value || "00";
-    const hh = get("hour") === "24" ? "00" : get("hour");
-    const tzWall = `${get("year")}-${get("month")}-${get("day")}T${hh}:${get("minute")}:${get("second")}Z`;
-    const tzWallMs = Date.parse(tzWall);
-    if (isNaN(tzWallMs)) return new Date(candidateUtcMs).toISOString();
-    // 3) Delta is the tz offset. Apply it to candidate → real UTC instant.
-    const offsetMs = candidateUtcMs - tzWallMs;
-    return new Date(candidateUtcMs + offsetMs).toISOString();
-  } catch { return new Date(wall).toISOString(); }
-}
-
-// ============== TimezoneSelectField ==============
-function TimezoneSelectField({ value, onChange }: { value: string | null; onChange: (v: string) => void }) {
-  const [open, setOpen] = useState(false);
-  const [items, setItems] = useState<string[]>([]);
-  useEffect(() => {
-    (async () => {
-      const r = await api.timezones();
-      if (r.ok) setItems(r.data.items);
-    })();
-  }, []);
-  const filtered = items;
-  return (
-    <View>
-      <TouchableOpacity style={styles.input} onPress={() => setOpen(true)}>
-        <Text style={{ color: value ? colors.text.primary : colors.text.muted, fontSize: 14 }}>
-          {value || "America/Panama"}
-        </Text>
-      </TouchableOpacity>
-      <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
-        <TouchableOpacity activeOpacity={1} style={tzStyles.overlay} onPress={() => setOpen(false)}>
-          <View style={tzStyles.card} onStartShouldSetResponder={() => true}>
-            <Text style={tzStyles.title}>Selecciona zona horaria</Text>
-            <ScrollView style={{ maxHeight: 360 }}>
-              {filtered.map((tz) => (
-                <TouchableOpacity
-                  key={tz}
-                  style={[tzStyles.opt, value === tz && tzStyles.optActive]}
-                  onPress={() => { onChange(tz); setOpen(false); }}
-                >
-                  <Text style={[tzStyles.optText, value === tz && tzStyles.optTextActive]}>{tz}</Text>
-                </TouchableOpacity>
-              ))}
-            </ScrollView>
-          </View>
-        </TouchableOpacity>
-      </Modal>
-    </View>
-  );
-}
-
-const tzStyles: any = createThemedStyles(() => StyleSheet.create({
-  overlay: { flex: 1, backgroundColor: "rgba(0,0,0,0.55)", alignItems: "center", justifyContent: "center", padding: spacing.lg },
-  card: { width: "100%", maxWidth: 480, backgroundColor: colors.surface.card, borderWidth: 1, borderColor: colors.surface.border, borderRadius: radius.lg, padding: spacing.md, gap: spacing.sm },
-  title: { color: colors.text.primary, fontSize: 15, fontWeight: "800", marginBottom: spacing.xs },
-  opt: { paddingHorizontal: spacing.md, paddingVertical: 10, borderRadius: radius.sm, borderWidth: 1, borderColor: "transparent" },
-  optActive: { borderColor: colors.tactical.telemetry, backgroundColor: colors.tactical.telemetry + "15" },
-  optText: { color: colors.text.primary, fontSize: 13, fontWeight: "600" },
-  optTextActive: { color: colors.tactical.telemetry, fontWeight: "800" },
-}));
-
-const imgPickerStyles = StyleSheet.create({
-  container: { flexDirection: "row", gap: spacing.md, alignItems: "center" },
-  preview: {
-    width: 88,
-    height: 88,
-    borderRadius: radius.md,
-    backgroundColor: colors.bg.charcoal,
-    borderWidth: 1,
-    borderColor: colors.surface.border,
-    overflow: "hidden",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  thumb: { width: "100%", height: "100%" },
-  placeholder: { alignItems: "center", justifyContent: "center" },
-  actions: { flex: 1, flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" },
-  btn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: spacing.md,
-    paddingVertical: 7,
-    borderRadius: radius.sm,
-    backgroundColor: colors.surface.card,
-    borderWidth: 1,
-    borderColor: colors.surface.border,
-  },
-  btnDanger: { borderColor: colors.tactical.panic + "55" },
-  btnText: { color: colors.text.primary, fontSize: 12, fontWeight: "700" },
-});
+// imgPickerStyles eliminado: pertenece ahora a /src/components/crud/ImagePickerField.tsx
 
 const styles: any = createThemedStyles(() => StyleSheet.create({
   container: { flex: 1, padding: spacing.md },
