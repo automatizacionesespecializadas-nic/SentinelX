@@ -431,10 +431,7 @@ const latlngs = data.map(p => [p.lat, p.lng]);
 
 // Línea de ruta: SNAPPED si OSRM la calculó, si no el path crudo.
 const pathForLine = (SNAPPED && SNAPPED.length >= 2) ? SNAPPED : latlngs;
-let fullLine = L.polyline(pathForLine, {color:'#00E5FF', weight:3, opacity:0.55}).addTo(m);
-
-// Trail amarillo hasta la posición actual del playback.
-let trail = L.polyline([pathForLine[0]], {color:'#FFD60A', weight:5, opacity:0.95}).addTo(m);
+let fullLine = L.polyline(pathForLine, {color:'#00E5FF', weight:4, opacity:0.85}).addTo(m);
 
 // Marcadores Inicio + Fin
 L.circleMarker(latlngs[0], {radius:7, color:'#22C55E', fillColor:'#22C55E', fillOpacity:0.95, weight:2})
@@ -480,9 +477,11 @@ function regimeBadge(r) {
 
 function render(i) {
   idx = Math.max(0, Math.min(data.length - 1, i));
-  const slice = latlngs.slice(0, idx + 1);
-  trail.setLatLngs(slice);
-  nowMarker.setLatLng(latlngs[idx]);
+  // Posición proporcional sobre la ruta cyan (snap-to-road).
+  // No usamos latlngs[idx] porque podría caer fuera de la calle.
+  const ratio = data.length > 1 ? idx / (data.length - 1) : 0;
+  const k = Math.min(pathForLine.length - 1, Math.floor(ratio * (pathForLine.length - 1)));
+  nowMarker.setLatLng(pathForLine[k]);
   scrub.value = String(idx);
   timeLabel.textContent = fmtTime(data[idx].t);
   progressInfo.textContent = (idx + 1) + ' / ' + data.length;
