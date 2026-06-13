@@ -245,36 +245,15 @@ function HistorialMap({ items }: { items: Punto[] }) {
     t: p.fecha_hora,
     r: p.regime || "",
   }));
-  // Default = "snap" (ruta ajustada a calles — versión que el usuario
-  // reportó como la más precisa). Toggle a "raw" disponible para el
-  // usuario que quiera ver puntos GPS exactos sin transformación.
-  const [mode, setMode] = React.useState<"raw" | "snap">("snap");
   const [snappedPath, setSnappedPath] = React.useState<number[][] | null>(null);
   React.useEffect(() => {
-    if (mode !== "snap") return;
-    if (snappedPath && snappedPath.length >= 2) return;
     let cancelled = false;
     (async () => {
       if (points.length < 2) return;
-      // Pre-filtro suave: eliminar duplicados cercanos (≥4 m) para que
-      // OSRM no serpentee sobre el mismo punto.
-      const haversine = (a: any, b: any) => {
-        const R = 6371000;
-        const toR = (x: number) => (x * Math.PI) / 180;
-        const dLat = toR(b.lat - a.lat);
-        const dLng = toR(b.lng - a.lng);
-        const s = Math.sin(dLat / 2) ** 2 +
-                  Math.cos(toR(a.lat)) * Math.cos(toR(b.lat)) * Math.sin(dLng / 2) ** 2;
-        return 2 * R * Math.asin(Math.sqrt(s));
-      };
-      const cleaned: any[] = [];
-      for (const p of points) {
-        if (cleaned.length === 0) { cleaned.push(p); continue; }
-        if (haversine(cleaned[cleaned.length - 1], p) >= 4) cleaned.push(p);
-      }
-      if (cleaned[cleaned.length - 1] !== points[points.length - 1]) {
-        cleaned.push(points[points.length - 1]);
-      }
+      // Sin pre-filtro: preservar TODOS los puntos para no omitir tramos
+      // (un recorrido de 3+ h a baja velocidad genera puntos < 4 m entre sí
+      // que antes eran descartados y causaban "huecos" en el trazo).
+      const cleaned = points;
       // Configuración que el usuario aprobó como "la más precisa":
       // batches grandes para preservar contexto + radio 25 m + tidy=true
       // + fallback a Route cuando Match falla.
@@ -325,7 +304,7 @@ function HistorialMap({ items }: { items: Punto[] }) {
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items, mode]);
+  }, [items]);
   if (!isWeb) return null;
   const first = points[0];
   const html = `<!DOCTYPE html><html><head>
@@ -400,9 +379,8 @@ const data = ${JSON.stringify(points)};
 const SNAPPED = ${JSON.stringify(snappedPath || [])};
 const latlngs = data.map(p => [p.lat, p.lng]);
 
-// Línea de ruta. RAW por defecto (fiel al recorrido). Si el usuario
-// activa "Snap-to-road" y OSRM responde con confianza, se usa esa versión.
-const pathForLine = ${JSON.stringify(mode === "snap")} && (SNAPPED && SNAPPED.length >= 2) ? SNAPPED : latlngs;
+// Línea de ruta: SNAPPED si OSRM la calculó, si no el path crudo.
+const pathForLine = (SNAPPED && SNAPPED.length >= 2) ? SNAPPED : latlngs;
 let fullLine = L.polyline(pathForLine, {color:'#00E5FF', weight:3, opacity:0.55}).addTo(m);
 
 // Trail amarillo hasta la posición actual del playback.
@@ -496,52 +474,16 @@ render(0);
 </script></body></html>`;
 
   return (
-    <View>
-      {/* Toggle de modo de visualización */}
-      <View style={{ flexDirection: "row", gap: 8, alignItems: "center", marginTop: spacing.md }}>
-        <Text style={{ color: colors.text.secondary, fontSize: 12, fontWeight: "600", letterSpacing: 0.5 }}>MODO:</Text>
-        <TouchableOpacity
-          onPress={() => setMode("raw")}
-          style={{
-            paddingHorizontal: 12, paddingVertical: 6, borderRadius: 6,
-            borderWidth: 1,
-            borderColor: mode === "raw" ? colors.tactical.telemetry : colors.surface.border,
-            backgroundColor: mode === "raw" ? colors.tactical.telemetry + "20" : "transparent",
-          }}
-        >
-          <Text style={{ color: mode === "raw" ? colors.tactical.telemetry : colors.text.secondary, fontSize: 12, fontWeight: "700" }}>
-            Trazo crudo (fiel)
-          </Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          onPress={() => setMode("snap")}
-          style={{
-            paddingHorizontal: 12, paddingVertical: 6, borderRadius: 6,
-            borderWidth: 1,
-            borderColor: mode === "snap" ? colors.tactical.telemetry : colors.surface.border,
-            backgroundColor: mode === "snap" ? colors.tactical.telemetry + "20" : "transparent",
-          }}
-        >
-          <Text style={{ color: mode === "snap" ? colors.tactical.telemetry : colors.text.secondary, fontSize: 12, fontWeight: "700" }}>
-            Snap a calles (suavizado)
-          </Text>
-        </TouchableOpacity>
-        <Text style={{ color: colors.text.muted, fontSize: 11, flex: 1 }} numberOfLines={1}>
-          {mode === "raw"
-            ? "Muestra los puntos GPS exactos registrados — sin transformación."
-            : "Ajusta la ruta a calles vía OSRM; puede divergir en zonas con baja precisión."}
-        </Text>
-      </View>
-      {/* Force a clean iframe remount on every new dataset OR mode change. */}
-      {/* @ts-ignore */}
-      <iframe
-        key={`${points[0].t}|${points[points.length - 1].t}|${points.length}|${mode}`}
-        // @ts-ignore — srcDoc is the standard way to inline HTML into an iframe
-        srcDoc={html}
-        style={{ width: "100%", height: 620, border: `1px solid ${colors.surface.border}`, borderRadius: 8, marginTop: spacing.sm }}
-        title="Historial GPS Map"
-      />
-    </View>
+    // Force a clean iframe remount on every new dataset so the polyline
+    // does not stack on top of the previous query.
+    // @ts-ignore
+    <iframe
+      key={`${points[0].t}|${points[points.length - 1].t}|${points.length}`}
+      // @ts-ignore — srcDoc is the standard way to inline HTML into an iframe
+      srcDoc={html}
+      style={{ width: "100%", height: 620, border: `1px solid ${colors.surface.border}`, borderRadius: 8, marginTop: spacing.md }}
+      title="Historial GPS Map"
+    />
   );
 }
 
