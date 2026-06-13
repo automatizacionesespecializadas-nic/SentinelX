@@ -63,8 +63,8 @@ type SlotDef = {
 
 const SLOTS: SlotDef[] = [
   // Capacitaciones
-  { key: "cap_v",  label: "Capacitaciones vencidas",         Icon: BookOpen,      target: "capacitaciones", resource: "capacitaciones", kind: "vencidas",  resolve: (n) => n.capacitaciones_vencidas ?? 0 },
-  { key: "cap_30", label: "Capac. vencen ≤ 30 días",         Icon: CalendarClock, target: "capacitaciones", resource: "capacitaciones", kind: "porvencer", resolve: (n) => (n.capacitaciones_7d ?? 0) + (n.capacitaciones_30d ?? 0) },
+  { key: "cap_v",  label: "Capacitaciones vencidas",         Icon: BookOpen,      target: "capacitaciones", preset: "capacitaciones_vencidas", resource: "capacitaciones", kind: "vencidas",  resolve: (n) => n.capacitaciones_vencidas ?? 0 },
+  { key: "cap_30", label: "Capac. vencen ≤ 30 días",         Icon: CalendarClock, target: "capacitaciones", preset: "capacitaciones_30d",      resource: "capacitaciones", kind: "porvencer", resolve: (n) => (n.capacitaciones_7d ?? 0) + (n.capacitaciones_30d ?? 0) },
   // Portaciones
   { key: "port_v",  label: "Portaciones vencidas",            Icon: ShieldAlert, target: "armas", preset: "portaciones_vencidas", resource: "armas", kind: "vencidas",  resolve: (n) => n.portaciones_vencidas ?? 0 },
   { key: "port_30", label: "Portaciones por vencer ≤ 30 días", Icon: Crosshair,  target: "armas", preset: "portaciones_30d",      resource: "armas", kind: "porvencer", resolve: (n) => n.portaciones_30d ?? 0 },

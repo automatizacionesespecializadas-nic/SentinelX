@@ -318,6 +318,15 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
           !!it.acreditacion_fecha_vencimiento &&
           it.acreditacion_fecha_vencimiento >= today &&
           it.acreditacion_fecha_vencimiento <= in30,
+        capacitaciones_vencidas: (it) =>
+          it.habilitado !== false &&
+          !!it.fecha_vencimiento &&
+          it.fecha_vencimiento < today,
+        capacitaciones_30d: (it) =>
+          it.habilitado !== false &&
+          !!it.fecha_vencimiento &&
+          it.fecha_vencimiento >= today &&
+          it.fecha_vencimiento <= in30,
       };
       const pred = presets[presetFilter];
       if (pred) base = base.filter(pred);
