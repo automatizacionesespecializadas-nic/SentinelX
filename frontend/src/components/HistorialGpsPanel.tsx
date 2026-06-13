@@ -245,11 +245,15 @@ function HistorialMap({ items }: { items: Punto[] }) {
     t: p.fecha_hora,
     r: p.regime || "",
   }));
-  // Snap to road OUTSIDE the iframe (CORS sandbox in srcdoc blocks fetch).
-  // We hit OSRM Match first; if it returns NoMatch, fall back to Route.
-  // The result is injected into the iframe as a precomputed polyline.
+  // Modo de visualización:
+  //   - "raw"  → trazo GPS crudo (FIEL al recorrido real, default)
+  //   - "snap" → ruta ajustada a calles vía OSRM (más limpio, puede divergir)
+  const [mode, setMode] = React.useState<"raw" | "snap">("raw");
   const [snappedPath, setSnappedPath] = React.useState<number[][] | null>(null);
   React.useEffect(() => {
+    // Sólo computar snap si el usuario lo solicita.
+    if (mode !== "snap") return;
+    if (snappedPath && snappedPath.length >= 2) return;
     let cancelled = false;
     (async () => {
       if (points.length < 2) return;
@@ -331,7 +335,7 @@ function HistorialMap({ items }: { items: Punto[] }) {
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items]);
+  }, [items, mode]);
   if (!isWeb) return null;
   const first = points[0];
   const html = `<!DOCTYPE html><html><head>
@@ -406,9 +410,9 @@ const data = ${JSON.stringify(points)};
 const SNAPPED = ${JSON.stringify(snappedPath || [])};
 const latlngs = data.map(p => [p.lat, p.lng]);
 
-// Línea de ruta completa (cyan tenue). Si el padre React calculó snap-to-road
-// vía OSRM, usamos esa polilínea; de lo contrario el path crudo.
-const pathForLine = (SNAPPED && SNAPPED.length >= 2) ? SNAPPED : latlngs;
+// Línea de ruta. RAW por defecto (fiel al recorrido). Si el usuario
+// activa "Snap-to-road" y OSRM responde con confianza, se usa esa versión.
+const pathForLine = ${JSON.stringify(mode === "snap")} && (SNAPPED && SNAPPED.length >= 2) ? SNAPPED : latlngs;
 let fullLine = L.polyline(pathForLine, {color:'#00E5FF', weight:3, opacity:0.55}).addTo(m);
 
 // Trail amarillo hasta la posición actual del playback.
@@ -502,16 +506,52 @@ render(0);
 </script></body></html>`;
 
   return (
-    // Force a clean iframe remount on every new dataset so the polyline
-    // does not stack on top of the previous query.
-    // @ts-ignore
-    <iframe
-      key={`${points[0].t}|${points[points.length - 1].t}|${points.length}`}
-      // @ts-ignore — srcDoc is the standard way to inline HTML into an iframe
-      srcDoc={html}
-      style={{ width: "100%", height: 620, border: `1px solid ${colors.surface.border}`, borderRadius: 8, marginTop: spacing.md }}
-      title="Historial GPS Map"
-    />
+    <View>
+      {/* Toggle de modo de visualización */}
+      <View style={{ flexDirection: "row", gap: 8, alignItems: "center", marginTop: spacing.md }}>
+        <Text style={{ color: colors.text.secondary, fontSize: 12, fontWeight: "600", letterSpacing: 0.5 }}>MODO:</Text>
+        <TouchableOpacity
+          onPress={() => setMode("raw")}
+          style={{
+            paddingHorizontal: 12, paddingVertical: 6, borderRadius: 6,
+            borderWidth: 1,
+            borderColor: mode === "raw" ? colors.tactical.telemetry : colors.surface.border,
+            backgroundColor: mode === "raw" ? colors.tactical.telemetry + "20" : "transparent",
+          }}
+        >
+          <Text style={{ color: mode === "raw" ? colors.tactical.telemetry : colors.text.secondary, fontSize: 12, fontWeight: "700" }}>
+            Trazo crudo (fiel)
+          </Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          onPress={() => setMode("snap")}
+          style={{
+            paddingHorizontal: 12, paddingVertical: 6, borderRadius: 6,
+            borderWidth: 1,
+            borderColor: mode === "snap" ? colors.tactical.telemetry : colors.surface.border,
+            backgroundColor: mode === "snap" ? colors.tactical.telemetry + "20" : "transparent",
+          }}
+        >
+          <Text style={{ color: mode === "snap" ? colors.tactical.telemetry : colors.text.secondary, fontSize: 12, fontWeight: "700" }}>
+            Snap a calles (suavizado)
+          </Text>
+        </TouchableOpacity>
+        <Text style={{ color: colors.text.muted, fontSize: 11, flex: 1 }} numberOfLines={1}>
+          {mode === "raw"
+            ? "Muestra los puntos GPS exactos registrados — sin transformación."
+            : "Ajusta la ruta a calles vía OSRM; puede divergir en zonas con baja precisión."}
+        </Text>
+      </View>
+      {/* Force a clean iframe remount on every new dataset OR mode change. */}
+      {/* @ts-ignore */}
+      <iframe
+        key={`${points[0].t}|${points[points.length - 1].t}|${points.length}|${mode}`}
+        // @ts-ignore — srcDoc is the standard way to inline HTML into an iframe
+        srcDoc={html}
+        style={{ width: "100%", height: 620, border: `1px solid ${colors.surface.border}`, borderRadius: 8, marginTop: spacing.sm }}
+        title="Historial GPS Map"
+      />
+    </View>
   );
 }
 
