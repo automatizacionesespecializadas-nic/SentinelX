@@ -33,6 +33,8 @@ import {
   MapPin,
   ClipboardList,
   Siren,
+  Bell,
+  BellOff,
   Camera,
   QrCode,
   Mic,
@@ -77,6 +79,7 @@ import { CapacitacionesPorEmpleado } from "@/src/components/CapacitacionesPorEmp
 import EmpleadosPanel from "@/src/components/EmpleadosPanel";
 import PermisosPanel from "@/src/components/PermisosPanel";
 import DashboardNotifications from "@/src/components/DashboardNotifications";
+import PanicNotifier, { isPanicNotifMuted, setPanicNotifMuted } from "@/src/components/PanicNotifier";
 
 const isWeb = Platform.OS === "web";
 
@@ -528,6 +531,16 @@ function AdminTabsView({ role }: { role: string }) {
   };
   return (
     <View style={{ flex: 1 }}>
+      {/* Aviso emergente de Pánico (global) — sólo visible para roles con
+          permiso `notif_panico.view` (super_admin/admin_empresa hacen bypass).
+          Cada usuario puede silenciarlo con el ícono campana del header.   */}
+      <PanicNotifier
+        onOpen={() => {
+          setPresetFilter(null);
+          setGroup("operaciones");
+          setTab("panico");
+        }}
+      />
       {/* Top-level group nav */}
       <View style={styles.groupBar}>
         {visibleGroups.map((g) => {
@@ -648,6 +661,18 @@ function Header({ empresa, user, onLogout }: any) {
   const logoUri = empresa.logo_url || media.logo;
   const { mode, setMode, isDark } = useTheme();
   const [themeOpen, setThemeOpen] = useState(false);
+  const { permisos } = useAuth();
+  const canNotifPanic =
+    user?.role === "super_admin" || user?.role === "admin_empresa" ||
+    permisos?.notif_panico?.view === true;
+  // Estado local del toggle de silencio (sincronizado con localStorage).
+  const [panicMuted, setPanicMutedState] = useState<boolean>(isPanicNotifMuted());
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const onChange = () => setPanicMutedState(isPanicNotifMuted());
+    window.addEventListener("sx_panic_notif_change", onChange);
+    return () => window.removeEventListener("sx_panic_notif_change", onChange);
+  }, []);
   return (
     <View style={[styles.header, { borderBottomColor: colors.surface.border }]}>
       <View style={styles.headerLeft}>
@@ -664,6 +689,17 @@ function Header({ empresa, user, onLogout }: any) {
         </View>
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        {canNotifPanic && (
+          <TouchableOpacity
+            onPress={() => { const m = !panicMuted; setPanicNotifMuted(m); setPanicMutedState(m); }}
+            style={styles.iconBtn}
+            testID="header-panic-notif-toggle"
+          >
+            {panicMuted
+              ? <BellOff size={20} color={colors.text.muted} />
+              : <Bell size={20} color={colors.tactical.panic} />}
+          </TouchableOpacity>
+        )}
         {Platform.OS === "web" && (
           <TouchableOpacity onPress={() => setThemeOpen(true)} style={styles.iconBtn} testID="header-theme">
             {isDark ? <Moon size={20} color={colors.text.secondary} /> : <Sun size={20} color={colors.text.secondary} />}

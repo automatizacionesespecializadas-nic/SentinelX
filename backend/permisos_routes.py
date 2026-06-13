@@ -62,6 +62,7 @@ RESOURCE_CATALOG: List[Dict[str, Any]] = [
     {"group": "Operaciones", "key": "gps-map",         "label": "Mapa GPS"},
     {"group": "Operaciones", "key": "historial-gps",   "label": "Historial GPS"},
     {"group": "Operaciones", "key": "panico",          "label": "Pánico"},
+    {"group": "Operaciones", "key": "notif_panico",    "label": "Aviso emergente Pánico"},
     {"group": "Operaciones", "key": "puestos",         "label": "Puestos"},
     {"group": "Operaciones", "key": "puntos-control",  "label": "Puntos de Control"},
     {"group": "Operaciones", "key": "tipos-incidencia","label": "Tipos Incidencia"},
@@ -112,6 +113,7 @@ def _default_matrix() -> Dict[str, Dict[str, Dict[str, bool]]]:
     for res in ("live", "bitacora", "incidencias", "asignaciones", "gps-map",
                 "historial-gps", "panico", "puestos", "traslados"):
         setp("supervisor", res, full)
+    setp("supervisor", "notif_panico", view_only)
     for res in ("clientes", "objetivos", "empleados", "cargos", "vendedores",
                 "turnos", "armas", "nylon"):
         setp("supervisor", res, view_only)
@@ -123,6 +125,7 @@ def _default_matrix() -> Dict[str, Dict[str, Dict[str, bool]]]:
         setp("monitoreo", res, view_only)
     for res in ("bitacora", "incidencias"):
         setp("monitoreo", res, view_only)
+    setp("monitoreo", "notif_panico", view_only)
 
     # RRHH: gestión completa de empleados/cargos/capacitaciones
     for res in ("empleados", "cargos", "capacitaciones", "cap-empleado"):
@@ -136,6 +139,7 @@ def _default_matrix() -> Dict[str, Dict[str, Dict[str, bool]]]:
         setp("jefe", res, view_only)
     for res in ("ejecutivo", "horas-trabajadas"):
         setp("jefe", res, view_only)
+    setp("jefe", "notif_panico", view_only)
 
     # Gerente: lectura ejecutiva
     for res in ("live", "bitacora", "incidencias", "asignaciones",

@@ -355,10 +355,12 @@ async def list_panic(
         q["estado"] = estado
     items: List[dict] = []
     async for a in db.alertas_panico.find(q, {"_id": 0}).sort("created_at", -1).limit(200):
-        u = await db.usuarios.find_one({"id": a["oficial_id"]}, {"_id": 0, "nombre": 1, "codigo_empleado": 1})
-        if u:
-            a["oficial_nombre"] = u.get("nombre")
-            a["oficial_codigo"] = u.get("codigo_empleado")
+        oficial_id = a.get("oficial_id") or a.get("empleado_id")
+        if oficial_id:
+            u = await db.usuarios.find_one({"id": oficial_id}, {"_id": 0, "nombre": 1, "codigo_empleado": 1})
+            if u:
+                a["oficial_nombre"] = u.get("nombre")
+                a["oficial_codigo"] = u.get("codigo_empleado")
         for k in ("created_at", "atendida_at", "cerrada_at"):
             if isinstance(a.get(k), datetime):
                 a[k] = a[k].isoformat()
