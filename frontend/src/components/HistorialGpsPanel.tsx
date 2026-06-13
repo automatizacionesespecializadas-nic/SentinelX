@@ -245,20 +245,19 @@ function HistorialMap({ items }: { items: Punto[] }) {
     t: p.fecha_hora,
     r: p.regime || "",
   }));
-  // Modo de visualización:
-  //   - "raw"  → trazo GPS crudo (FIEL al recorrido real, default)
-  //   - "snap" → ruta ajustada a calles vía OSRM (más limpio, puede divergir)
-  const [mode, setMode] = React.useState<"raw" | "snap">("raw");
+  // Default = "snap" (ruta ajustada a calles — versión que el usuario
+  // reportó como la más precisa). Toggle a "raw" disponible para el
+  // usuario que quiera ver puntos GPS exactos sin transformación.
+  const [mode, setMode] = React.useState<"raw" | "snap">("snap");
   const [snappedPath, setSnappedPath] = React.useState<number[][] | null>(null);
   React.useEffect(() => {
-    // Sólo computar snap si el usuario lo solicita.
     if (mode !== "snap") return;
     if (snappedPath && snappedPath.length >= 2) return;
     let cancelled = false;
     (async () => {
       if (points.length < 2) return;
-      // PRECISIÓN MÁXIMA: pre-filtrar duplicados >= 4 m (antes 6 m) para
-      // preservar más detalle del trazo real sin desbordar OSRM.
+      // Pre-filtro suave: eliminar duplicados cercanos (≥4 m) para que
+      // OSRM no serpentee sobre el mismo punto.
       const haversine = (a: any, b: any) => {
         const R = 6371000;
         const toR = (x: number) => (x * Math.PI) / 180;
@@ -276,31 +275,21 @@ function HistorialMap({ items }: { items: Punto[] }) {
       if (cleaned[cleaned.length - 1] !== points[points.length - 1]) {
         cleaned.push(points[points.length - 1]);
       }
-      // CLAVE: batches PEQUEÑOS con OVERLAP. Match es más preciso con pocos
-      // puntos a la vez (evita "saltos" a calles paralelas en tramos largos).
-      // Overlap de 4 puntos = continuidad entre segmentos sin huecos.
-      const BATCH = 30;
-      const OVERLAP = 4;
+      // Configuración que el usuario aprobó como "la más precisa":
+      // batches grandes para preservar contexto + radio 25 m + tidy=true
+      // + fallback a Route cuando Match falla.
+      const BATCH = 80;
       const out: number[][] = [];
       const fetchMatch = async (slice: any[]) => {
         const coords = slice.map((p) => p.lng + "," + p.lat).join(";");
         const ts = slice.map((p) => Math.floor(new Date(p.t).getTime() / 1000)).join(";");
-        // Radio 15 m: muy ajustado → OSRM SOLO snap si está muy seguro;
-        // si no, devuelve NoMatch y caemos al trazo crudo (más fiel).
-        // SIN `tidy=true`: tidy elimina puntos "ruidosos" y suaviza curvas
-        // reales (deriva la ruta hacia atajos imaginarios). Mejor preservar.
-        const rad = slice.map(() => "15").join(";");
-        const url = `https://router.project-osrm.org/match/v1/driving/${coords}?geometries=geojson&overview=full&gaps=split&radiuses=${rad}&timestamps=${ts}`;
+        const rad = slice.map(() => "25").join(";");
+        const url = `https://router.project-osrm.org/match/v1/driving/${coords}?geometries=geojson&overview=full&tidy=true&gaps=split&radiuses=${rad}&timestamps=${ts}`;
         try {
           const r = await fetch(url);
           if (!r.ok) return null;
           const j = await r.json();
           if (j.code !== "Ok" || !j.matchings?.length) return null;
-          // Confianza promedio: si <0.5, descartamos el match (es probable
-          // que OSRM esté forzando una ruta poco fiable).
-          const confidences = j.matchings.map((m: any) => m.confidence ?? 1);
-          const avgConf = confidences.reduce((a: number, b: number) => a + b, 0) / confidences.length;
-          if (avgConf < 0.5) return null;
           const acc: number[][] = [];
           for (const m of j.matchings) {
             if (m.geometry?.coordinates) {
@@ -310,26 +299,27 @@ function HistorialMap({ items }: { items: Punto[] }) {
           return acc;
         } catch { return null; }
       };
-      // CAMBIO IMPORTANTE: eliminamos el fallback a OSRM Route (calculaba
-      // el camino MÁS CORTO entre puntos muestreados, no la ruta real
-      // recorrida → causaba "inventos" de calles distintas).
-      // Cuando Match falla, usamos los puntos GPS CRUDOS de ese tramo.
-      for (let i = 0; i < cleaned.length; i += (BATCH - OVERLAP)) {
-        const slice = cleaned.slice(i, Math.min(cleaned.length, i + BATCH));
-        if (slice.length < 2) {
-          out.push(...slice.map((p) => [p.lat, p.lng]));
-          break;
-        }
-        const seg = await fetchMatch(slice);
-        if (seg && seg.length >= 2) {
-          // En batches con overlap, evitar duplicar el último tramo solapado.
-          const skip = (i > 0 && out.length > 0) ? Math.min(5, seg.length - 1) : 0;
-          out.push(...seg.slice(skip));
-        } else {
-          // Match falló o baja confianza → preservar trazo crudo (fiel).
-          const skip = (i > 0 && out.length > 0) ? Math.min(OVERLAP, slice.length - 1) : 0;
-          out.push(...slice.slice(skip).map((p) => [p.lat, p.lng]));
-        }
+      const fetchRoute = async (slice: any[]) => {
+        const sample: any[] = [];
+        const step = Math.max(1, Math.ceil(slice.length / 50));
+        for (let i = 0; i < slice.length; i += step) sample.push(slice[i]);
+        if (sample[sample.length - 1] !== slice[slice.length - 1]) sample.push(slice[slice.length - 1]);
+        const coords = sample.map((p: any) => p.lng + "," + p.lat).join(";");
+        const url = `https://router.project-osrm.org/route/v1/driving/${coords}?geometries=geojson&overview=full`;
+        try {
+          const r = await fetch(url);
+          if (!r.ok) return null;
+          const j = await r.json();
+          if (j.code !== "Ok" || !j.routes?.length) return null;
+          return j.routes[0].geometry.coordinates.map((c: number[]) => [c[1], c[0]]);
+        } catch { return null; }
+      };
+      for (let i = 0; i < cleaned.length; i += BATCH) {
+        const slice = cleaned.slice(i, i + BATCH);
+        let seg = await fetchMatch(slice);
+        if (!seg || seg.length < 2) seg = await fetchRoute(slice);
+        if (seg && seg.length >= 2) out.push(...seg);
+        else out.push(...slice.map((p) => [p.lat, p.lng]));
       }
       if (!cancelled && out.length >= 2) setSnappedPath(out);
     })();
