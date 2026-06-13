@@ -253,13 +253,37 @@ function HistorialMap({ items }: { items: Punto[] }) {
     let cancelled = false;
     (async () => {
       if (points.length < 2) return;
-      const BATCH = 95;
+      // PRECISIÓN: pre-filtrar duplicados/punto-a-punto muy cercanos (< 6 m).
+      // OSRM rinde mejor con muestras "limpias" — los duplicados generan
+      // segmentos que serpentean sobre la misma cuadra.
+      const haversine = (a: any, b: any) => {
+        const R = 6371000;
+        const toR = (x: number) => (x * Math.PI) / 180;
+        const dLat = toR(b.lat - a.lat);
+        const dLng = toR(b.lng - a.lng);
+        const s = Math.sin(dLat / 2) ** 2 +
+                  Math.cos(toR(a.lat)) * Math.cos(toR(b.lat)) * Math.sin(dLng / 2) ** 2;
+        return 2 * R * Math.asin(Math.sqrt(s));
+      };
+      const cleaned: any[] = [];
+      for (const p of points) {
+        if (cleaned.length === 0) { cleaned.push(p); continue; }
+        if (haversine(cleaned[cleaned.length - 1], p) >= 6) cleaned.push(p);
+      }
+      // Garantizar primer y último puntos exactos
+      if (cleaned[cleaned.length - 1] !== points[points.length - 1]) {
+        cleaned.push(points[points.length - 1]);
+      }
+      const BATCH = 80;
       const out: number[][] = [];
       const fetchMatch = async (slice: any[]) => {
         const coords = slice.map((p) => p.lng + "," + p.lat).join(";");
         const ts = slice.map((p) => Math.floor(new Date(p.t).getTime() / 1000)).join(";");
-        const rad = slice.map(() => "60").join(";");
-        const url = `https://router.project-osrm.org/match/v1/driving/${coords}?geometries=geojson&overview=full&tidy=true&radiuses=${rad}&timestamps=${ts}`;
+        // PRECISIÓN: radio 25 m (era 60) para snapping ajustado a la calle.
+        // gaps=split: trata huecos temporales como segmentos separados en
+        // lugar de unirlos en línea recta sobre el mapa.
+        const rad = slice.map(() => "25").join(";");
+        const url = `https://router.project-osrm.org/match/v1/driving/${coords}?geometries=geojson&overview=full&tidy=true&gaps=split&radiuses=${rad}&timestamps=${ts}`;
         try {
           const r = await fetch(url);
           if (!r.ok) return null;
@@ -275,8 +299,10 @@ function HistorialMap({ items }: { items: Punto[] }) {
         } catch { return null; }
       };
       const fetchRoute = async (slice: any[]) => {
+        // PRECISIÓN: 50 muestras intermedias (era 25) → menos cortes
+        // estilo "atajo" entre puntos lejanos en la ruta de fallback.
         const sample: any[] = [];
-        const step = Math.max(1, Math.ceil(slice.length / 25));
+        const step = Math.max(1, Math.ceil(slice.length / 50));
         for (let i = 0; i < slice.length; i += step) sample.push(slice[i]);
         if (sample[sample.length - 1] !== slice[slice.length - 1]) sample.push(slice[slice.length - 1]);
         const coords = sample.map((p: any) => p.lng + "," + p.lat).join(";");
@@ -289,8 +315,8 @@ function HistorialMap({ items }: { items: Punto[] }) {
           return j.routes[0].geometry.coordinates.map((c: number[]) => [c[1], c[0]]);
         } catch { return null; }
       };
-      for (let i = 0; i < points.length; i += BATCH) {
-        const slice = points.slice(i, i + BATCH);
+      for (let i = 0; i < cleaned.length; i += BATCH) {
+        const slice = cleaned.slice(i, i + BATCH);
         let seg = await fetchMatch(slice);
         if (!seg || seg.length < 2) seg = await fetchRoute(slice);
         if (seg && seg.length >= 2) out.push(...seg);
@@ -314,51 +340,11 @@ html,body{margin:0;padding:0;height:100%;background:#050505;font-family:system-u
 .legend{position:absolute;top:10px;left:10px;z-index:1000;background:#0f1418;border:1px solid #1f2933;
   padding:8px 12px;border-radius:6px;font:12px system-ui,-apple-system,sans-serif;}
 .legend .dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;vertical-align:middle;}
-/* Playback bar */
-#playback{position:absolute;bottom:0;left:0;right:0;height:88px;background:#0f1418;
-  border-top:1px solid #1f2933;padding:10px 14px;box-sizing:border-box;display:flex;flex-direction:column;gap:6px;}
-.row{display:flex;align-items:center;gap:10px;}
-#playBtn{background:#00E5FF;color:#050505;border:none;border-radius:6px;font-weight:700;
-  padding:6px 14px;cursor:pointer;font-size:13px;min-width:88px;}
-#playBtn:hover{filter:brightness(1.1);}
-#playBtn.playing{background:#F1C40F;}
-#timeLabel{font-family:monospace;font-size:13px;color:#00E5FF;min-width:200px;}
-#progressInfo{color:#9aa6b2;font-size:11px;}
-#scrub{flex:1;-webkit-appearance:none;appearance:none;height:6px;background:#1f2933;border-radius:3px;outline:none;}
-#scrub::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:18px;height:18px;
-  border-radius:50%;background:#00E5FF;cursor:pointer;border:2px solid #050505;box-shadow:0 0 6px #00E5FF;}
-#scrub::-moz-range-thumb{width:18px;height:18px;border-radius:50%;background:#00E5FF;
-  cursor:pointer;border:2px solid #050505;}
-.speedBtn{background:#1f2933;color:#e6edf3;border:1px solid #2c3540;padding:3px 9px;
-  border-radius:4px;font-size:11px;cursor:pointer;}
-.speedBtn.active{background:#00E5FF;color:#050505;border-color:#00E5FF;font-weight:700;}
-.regimeBadge{padding:2px 8px;border-radius:4px;font-size:10px;text-transform:uppercase;letter-spacing:1px;}
-.regimeBadge.vehicle{background:rgba(0,229,255,0.22);color:#00E5FF;}
-.regimeBadge.pedestrian{background:rgba(46,204,113,0.22);color:#2ECC71;}
-.regimeBadge.static_heartbeat{background:rgba(241,196,15,0.22);color:#F1C40F;}
 </style></head><body>
-<div id="map"></div>
+<div id="map" style="position:absolute;top:0;left:0;right:0;bottom:0;"></div>
 <div class="legend">
   <div><span class="dot" style="background:#22C55E"></span>Inicio</div>
   <div><span class="dot" style="background:#EF4444"></span>Fin</div>
-  <div><span class="dot" style="background:#00E5FF"></span>Posición actual</div>
-</div>
-<div id="playback">
-  <div class="row">
-    <button id="playBtn">▶ Reproducir</button>
-    <input id="scrub" type="range" min="0" max="0" value="0" step="1" />
-    <span id="timeLabel">—</span>
-  </div>
-  <div class="row">
-    <span id="progressInfo">0 / 0</span>
-    <span id="regimeLabel"></span>
-    <div style="flex:1"></div>
-    <span style="color:#9aa6b2;font-size:11px;">Velocidad:</span>
-    <button class="speedBtn" data-speed="1">1x</button>
-    <button class="speedBtn active" data-speed="4">4x</button>
-    <button class="speedBtn" data-speed="16">16x</button>
-    <button class="speedBtn" data-speed="64">64x</button>
-  </div>
 </div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
@@ -375,110 +361,22 @@ const data = ${JSON.stringify(points)};
 const SNAPPED = ${JSON.stringify(snappedPath || [])};
 const latlngs = data.map(p => [p.lat, p.lng]);
 
-// Full track (faint, always visible). If the parent React component
-// already computed a street-aligned snap via OSRM (recommended), we use
-// that polyline. Otherwise the raw straight-line path is shown.
+// Trazo único: ruta snap-to-road (calle real) si está disponible, de lo
+// contrario la línea recta entre puntos GPS. Sin animación: el panel
+// "Mapa GPS" ya muestra la posición actual en tiempo real.
 const pathForLine = (SNAPPED && SNAPPED.length >= 2) ? SNAPPED : latlngs;
-let fullLine = L.polyline(pathForLine, {color:'#00E5FF', weight:3, opacity:0.55}).addTo(m);
+L.polyline(pathForLine, {color:'#00E5FF', weight:4, opacity:0.9}).addTo(m);
+const fullLine = L.polyline(pathForLine, {opacity:0});  // bounds helper
 
-// Trail up to the current playback position (yellow).
-let trail = L.polyline([pathForLine[0]], {color:'#FFD60A', weight:5, opacity:0.95}).addTo(m);
-
-// ----- Snap-to-road already computed by the parent React component
-// and injected as SNAPPED above. The iframe no longer fetches OSRM
-// (CORS sandbox in srcdoc blocks cross-origin fetches in many browsers).
-// If SNAPPED is empty (no internet / OSRM down), we fall back to the
-// raw straight-line latlngs automatically (see fullLine init above).
-async function snapAndDraw(){ /* no-op — snap is now done in React parent */ }
-snapAndDraw();
-
-// Start + End markers
-L.circleMarker(latlngs[0], {radius:7, color:'#22C55E', fillColor:'#22C55E', fillOpacity:0.95, weight:2})
+// Marcadores Inicio + Fin
+L.circleMarker(latlngs[0], {radius:8, color:'#22C55E', fillColor:'#22C55E', fillOpacity:0.95, weight:2})
   .addTo(m).bindPopup('<b>Inicio</b><br>' + data[0].t);
 if (data.length > 1) {
-  L.circleMarker(latlngs[data.length-1], {radius:7, color:'#EF4444', fillColor:'#EF4444', fillOpacity:0.95, weight:2})
+  L.circleMarker(latlngs[data.length-1], {radius:8, color:'#EF4444', fillColor:'#EF4444', fillOpacity:0.95, weight:2})
     .addTo(m).bindPopup('<b>Fin</b><br>' + data[data.length-1].t);
 }
 
-// "Now" marker — moves with the scrub.
-const nowIcon = L.divIcon({className:'',
-  html:'<div style="width:18px;height:18px;border-radius:50%;background:#00E5FF;border:3px solid #050505;box-shadow:0 0 12px #00E5FF"></div>',
-  iconSize:[18,18], iconAnchor:[9,9]});
-const nowMarker = L.marker(latlngs[0], {icon: nowIcon}).addTo(m);
-
-// Fit map to the whole track initially.
-m.fitBounds(fullLine.getBounds(), {padding:[40,40]});
-
-// ----- Playback controller -----
-const scrub = document.getElementById('scrub');
-const playBtn = document.getElementById('playBtn');
-const timeLabel = document.getElementById('timeLabel');
-const progressInfo = document.getElementById('progressInfo');
-const regimeLabel = document.getElementById('regimeLabel');
-scrub.max = String(data.length - 1);
-
-let idx = 0;
-let playing = false;
-let speed = 4;       // ticks (= points) per second
-let timer = null;
-
-function fmtTime(iso) {
-  try {
-    const d = new Date(iso);
-    return d.toLocaleString('es-PA', {dateStyle:'short', timeStyle:'medium'});
-  } catch(_) { return iso; }
-}
-
-function regimeBadge(r) {
-  if (!r) return '';
-  const cls = (r === 'vehicle' || r === 'pedestrian' || r === 'static_heartbeat') ? r : '';
-  return '<span class="regimeBadge ' + cls + '">' + r + '</span>';
-}
-
-function render(i) {
-  idx = Math.max(0, Math.min(data.length - 1, i));
-  const slice = latlngs.slice(0, idx + 1);
-  trail.setLatLngs(slice);
-  nowMarker.setLatLng(latlngs[idx]);
-  scrub.value = String(idx);
-  timeLabel.textContent = fmtTime(data[idx].t);
-  progressInfo.textContent = (idx + 1) + ' / ' + data.length;
-  regimeLabel.innerHTML = regimeBadge(data[idx].r);
-}
-
-function play() {
-  if (playing) return;
-  if (idx >= data.length - 1) idx = 0;  // restart from beginning
-  playing = true;
-  playBtn.textContent = '⏸ Pausa';
-  playBtn.classList.add('playing');
-  timer = setInterval(() => {
-    if (idx >= data.length - 1) { pause(); return; }
-    render(idx + 1);
-  }, Math.max(20, 1000 / speed));
-}
-
-function pause() {
-  playing = false;
-  playBtn.textContent = '▶ Reproducir';
-  playBtn.classList.remove('playing');
-  if (timer) { clearInterval(timer); timer = null; }
-}
-
-playBtn.addEventListener('click', () => { playing ? pause() : play(); });
-scrub.addEventListener('input', (e) => { pause(); render(parseInt(e.target.value || '0', 10)); });
-
-document.querySelectorAll('.speedBtn').forEach(btn => {
-  btn.addEventListener('click', () => {
-    document.querySelectorAll('.speedBtn').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    speed = parseInt(btn.dataset.speed, 10);
-    if (playing) { pause(); play(); }  // restart with new cadence
-  });
-});
-
-// Initial paint at the first point
-render(0);
+m.fitBounds(L.polyline(pathForLine).getBounds(), {padding:[40,40]});
 </script></body></html>`;
 
   return (
@@ -489,7 +387,7 @@ render(0);
       key={`${points[0].t}|${points[points.length - 1].t}|${points.length}`}
       // @ts-ignore — srcDoc is the standard way to inline HTML into an iframe
       srcDoc={html}
-      style={{ width: "100%", height: 620, border: `1px solid ${colors.surface.border}`, borderRadius: 8, marginTop: spacing.md }}
+      style={{ width: "100%", height: 540, border: `1px solid ${colors.surface.border}`, borderRadius: 8, marginTop: spacing.md }}
       title="Historial GPS Map"
     />
   );
