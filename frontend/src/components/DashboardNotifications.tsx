@@ -1,23 +1,22 @@
 /**
- * DashboardNotifications — Semáforo de indicadores con vencimiento.
- * Cada tarjeta consolida (vencidas + por vencer ≤ 30d) en un único chip
- * con barra lateral coloreada según el estado:
- *   - Verde:   0 vencidas y 0 por vencer
- *   - Naranja: 0 vencidas y >0 por vencer
- *   - Rojo:    >0 vencidas (independiente de por vencer)
+ * DashboardNotifications — Semáforo individual por etiqueta.
+ * Una tarjeta por indicador, color de barra lateral según estado:
+ *   - Vencidas:      verde si 0, rojo si >0
+ *   - ≤ 30 días:     verde si 0, naranja si >0
+ *   - Cámaras:       verde si 0 reportadas, rojo si >0
  *
- * Cámaras dañadas usa lógica simple binaria: verde si 0, rojo si >0.
- *
- * Filas/columnas se ajustan según el número de tarjetas permitidas por
- * la matriz de permisos del usuario (super_admin / admin_empresa bypass).
+ * El layout mantiene la rejilla 4×N de antes. Las tarjetas en verde se
+ * muestran con opacidad ligera para destacar las que requieren acción.
  */
 import React, { useCallback, useEffect, useState } from "react";
 import { View, Text, TouchableOpacity, StyleSheet } from "react-native";
 import {
   BookOpen,
+  CalendarClock,
+  Crosshair,
   ShieldAlert,
   FileWarning,
-  BadgeCheck,
+  FileClock,
   Camera,
 } from "lucide-react-native";
 import { api } from "@/src/api/client";
@@ -43,82 +42,46 @@ type Notif = {
 const POLL_MS = 60_000;
 
 // Paleta semáforo
-const SEM_OK = "#16A34A";     // verde — sin vencidos ni por vencer
-const SEM_WARN = "#EA580C";   // naranja — sólo por vencer
-const SEM_BAD = "#DC2626";    // rojo — al menos 1 vencido
+const SEM_OK = "#16A34A";    // verde
+const SEM_WARN = "#EA580C";  // naranja
+const SEM_BAD = "#DC2626";   // rojo
 
+// kind:
+//  - 'vencidas' → verde si 0, rojo si >0
+//  - 'porvencer'→ verde si 0, naranja si >0
+//  - 'binary'   → verde si 0, rojo si >0 (cámaras)
 type SlotDef = {
   key: string;
   label: string;
   Icon: any;
   target: string;
+  preset?: string;
   resource: string;
-  // Resolvers
-  resolveVencidas: (n: Notif) => number;
-  resolvePorVencer?: (n: Notif) => number; // ausente para indicadores binarios (cámaras)
-  presetVencidas?: string;
-  presetPorVencer?: string;
+  kind: "vencidas" | "porvencer" | "binary";
+  resolve: (n: Notif) => number;
 };
 
 const SLOTS: SlotDef[] = [
-  {
-    key: "capacitaciones",
-    label: "Capacitaciones",
-    Icon: BookOpen,
-    target: "capacitaciones",
-    resource: "capacitaciones",
-    resolveVencidas: (n) => n.capacitaciones_vencidas ?? 0,
-    resolvePorVencer: (n) => (n.capacitaciones_7d ?? 0) + (n.capacitaciones_30d ?? 0),
-  },
-  {
-    key: "portaciones",
-    label: "Portaciones de armas",
-    Icon: ShieldAlert,
-    target: "armas",
-    resource: "armas",
-    resolveVencidas: (n) => n.portaciones_vencidas ?? 0,
-    resolvePorVencer: (n) => n.portaciones_30d ?? 0,
-    presetVencidas: "portaciones_vencidas",
-    presetPorVencer: "portaciones_30d",
-  },
-  {
-    key: "daem",
-    label: "DAEM",
-    Icon: FileWarning,
-    target: "empleados",
-    resource: "empleados",
-    resolveVencidas: (n) => n.daem_vencidas ?? 0,
-    resolvePorVencer: (n) => n.daem_30d ?? 0,
-    presetVencidas: "daem_vencidas",
-    presetPorVencer: "daem_30d",
-  },
-  {
-    key: "acreditaciones",
-    label: "Acreditaciones",
-    Icon: BadgeCheck,
-    target: "empleados",
-    resource: "empleados",
-    resolveVencidas: (n) => n.acreditacion_vencidas ?? 0,
-    resolvePorVencer: (n) => n.acreditacion_30d ?? 0,
-    presetVencidas: "acreditacion_vencidas",
-    presetPorVencer: "acreditacion_30d",
-  },
-  {
-    key: "camaras",
-    label: "Cámaras dañadas",
-    Icon: Camera,
-    target: "camaras",
-    resource: "camaras",
-    resolveVencidas: (n) => n.camaras_danadas ?? 0,
-    // resolvePorVencer omitido → tarjeta binaria (verde/rojo)
-  },
+  // Capacitaciones
+  { key: "cap_v",  label: "Capacitaciones vencidas",         Icon: BookOpen,      target: "capacitaciones", resource: "capacitaciones", kind: "vencidas",  resolve: (n) => n.capacitaciones_vencidas ?? 0 },
+  { key: "cap_30", label: "Capac. vencen ≤ 30 días",         Icon: CalendarClock, target: "capacitaciones", resource: "capacitaciones", kind: "porvencer", resolve: (n) => (n.capacitaciones_7d ?? 0) + (n.capacitaciones_30d ?? 0) },
+  // Portaciones
+  { key: "port_v",  label: "Portaciones vencidas",            Icon: ShieldAlert, target: "armas", preset: "portaciones_vencidas", resource: "armas", kind: "vencidas",  resolve: (n) => n.portaciones_vencidas ?? 0 },
+  { key: "port_30", label: "Portaciones por vencer ≤ 30 días", Icon: Crosshair,  target: "armas", preset: "portaciones_30d",      resource: "armas", kind: "porvencer", resolve: (n) => n.portaciones_30d ?? 0 },
+  // DAEM
+  { key: "daem_v",  label: "DAEM vencidas",                   Icon: FileWarning, target: "empleados", preset: "daem_vencidas", resource: "empleados", kind: "vencidas",  resolve: (n) => n.daem_vencidas ?? 0 },
+  { key: "daem_30", label: "DAEM por vencer ≤ 30 días",       Icon: FileClock,   target: "empleados", preset: "daem_30d",      resource: "empleados", kind: "porvencer", resolve: (n) => n.daem_30d ?? 0 },
+  // Acreditaciones
+  { key: "acr_v",  label: "Acreditaciones vencidas",          Icon: FileWarning, target: "empleados", preset: "acreditacion_vencidas", resource: "empleados", kind: "vencidas",  resolve: (n) => n.acreditacion_vencidas ?? 0 },
+  { key: "acr_30", label: "Acreditación por vencer ≤ 30 días", Icon: FileClock,  target: "empleados", preset: "acreditacion_30d",      resource: "empleados", kind: "porvencer", resolve: (n) => n.acreditacion_30d ?? 0 },
+  // Cámaras dañadas
+  { key: "cam",    label: "Cámaras dañadas",                  Icon: Camera,      target: "camaras", resource: "camaras", kind: "binary",  resolve: (n) => n.camaras_danadas ?? 0 },
 ];
 
-function statusColor(vencidas: number, porVencer: number, binary: boolean): string {
-  if (binary) return vencidas > 0 ? SEM_BAD : SEM_OK;
-  if (vencidas > 0) return SEM_BAD;
-  if (porVencer > 0) return SEM_WARN;
-  return SEM_OK;
+function statusColor(value: number, kind: SlotDef["kind"]): string {
+  if (value === 0) return SEM_OK;
+  if (kind === "porvencer") return SEM_WARN;
+  return SEM_BAD; // vencidas | binary
 }
 
 export default function DashboardNotifications({
@@ -152,50 +115,26 @@ export default function DashboardNotifications({
 
   return (
     <View style={styles.gridWrap} testID="dashboard-notifications">
-      {visibleSlots.map((slot) => {
-        const { key, label, Icon, target, resolveVencidas, resolvePorVencer, presetVencidas, presetPorVencer } = slot;
-        const vencidas = resolveVencidas(data);
-        const porVencer = resolvePorVencer ? resolvePorVencer(data) : 0;
-        const binary = !resolvePorVencer;
-        const color = statusColor(vencidas, porVencer, binary);
-        const muted = color === SEM_OK;
-        const preset = vencidas > 0 ? presetVencidas : porVencer > 0 ? presetPorVencer : undefined;
+      {visibleSlots.map(({ key, label, Icon, target, preset, kind, resolve }) => {
+        const n = resolve(data);
+        const color = statusColor(n, kind);
+        const isOk = color === SEM_OK;
         return (
           <TouchableOpacity
             key={key}
-            disabled={muted}
+            disabled={isOk}
             style={[
-              styles.card,
+              styles.chip,
               { borderLeftColor: color },
-              muted && { opacity: 0.7 },
+              isOk && { opacity: 0.55 },
             ]}
             onPress={() => onNavigate && onNavigate(target, preset)}
             testID={`notif-${key}`}
           >
-            <View style={[styles.iconWrap, { backgroundColor: `${color}22` }]}>
-              <Icon size={20} color={color} />
-            </View>
-            <View style={{ marginLeft: 12, flex: 1 }}>
-              <Text style={styles.label} numberOfLines={1}>{label}</Text>
-              {binary ? (
-                <View style={styles.row}>
-                  <Text style={[styles.bigNum, { color }]}>{vencidas}</Text>
-                  <Text style={styles.subLabel}>
-                    {vencidas === 0 ? "Sin reportes" : vencidas === 1 ? "reportada" : "reportadas"}
-                  </Text>
-                </View>
-              ) : (
-                <View style={styles.row}>
-                  <View style={styles.pill}>
-                    <Text style={[styles.pillNum, { color: vencidas > 0 ? SEM_BAD : colors.text.muted }]}>{vencidas}</Text>
-                    <Text style={styles.pillLbl}>vencidas</Text>
-                  </View>
-                  <View style={styles.pill}>
-                    <Text style={[styles.pillNum, { color: porVencer > 0 ? SEM_WARN : colors.text.muted }]}>{porVencer}</Text>
-                    <Text style={styles.pillLbl}>≤ 30 días</Text>
-                  </View>
-                </View>
-              )}
+            <Icon size={18} color={color} />
+            <View style={{ marginLeft: 10, flex: 1 }}>
+              <Text style={[styles.chipCount, { color }]}>{n}</Text>
+              <Text style={styles.chipLabel} numberOfLines={1}>{label}</Text>
             </View>
           </TouchableOpacity>
         );
@@ -211,48 +150,22 @@ const styles = createThemedStyles(() => StyleSheet.create({
     paddingHorizontal: spacing.sm,
     paddingTop: 0,
     paddingBottom: 4,
-    gap: 8,
+    gap: 6,
   },
-  card: {
-    flexBasis: "19%",
+  chip: {
+    flexBasis: "23.5%",
     flexGrow: 1,
-    minWidth: 220,
+    minWidth: 200,
     flexDirection: "row",
     alignItems: "center",
     backgroundColor: colors.surface.card,
     borderWidth: 1,
     borderColor: colors.surface.border,
-    borderLeftWidth: 5,
+    borderLeftWidth: 4,
     borderRadius: radius.md,
     paddingHorizontal: 12,
     paddingVertical: 10,
   },
-  iconWrap: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  label: {
-    color: colors.text.primary,
-    fontSize: 12,
-    fontWeight: "700",
-    letterSpacing: 0.3,
-    marginBottom: 4,
-  },
-  row: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-  },
-  bigNum: { fontSize: 22, fontWeight: "800", lineHeight: 24 },
-  subLabel: { color: colors.text.muted, fontSize: 11, fontWeight: "600" },
-  pill: {
-    flexDirection: "row",
-    alignItems: "baseline",
-    gap: 4,
-  },
-  pillNum: { fontSize: 18, fontWeight: "800", lineHeight: 20 },
-  pillLbl: { color: colors.text.muted, fontSize: 10, fontWeight: "600", letterSpacing: 0.2 },
+  chipCount: { fontSize: 19, fontWeight: "800", lineHeight: 22 },
+  chipLabel: { color: colors.text.secondary, fontSize: 11, fontWeight: "600", letterSpacing: 0.3 },
 }));
