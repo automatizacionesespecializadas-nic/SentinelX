@@ -41,6 +41,9 @@ type Punto = {
   ubicacion: { type: string; coordinates: [number, number] };
   fecha_hora: string;
   regime?: string;
+  /** Precisión GPS en metros (accuracy del dispositivo) — radios dinámicos OSRM. */
+  precision?: number | null;
+  velocidad?: number | null;
 };
 
 /** Convert a JS Date → local-time string suitable for <input type="datetime-local"> */
@@ -49,21 +52,56 @@ function toLocalInput(d: Date): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-/** Convert a "YYYY-MM-DDTHH:MM" local string → ISO-8601 UTC for the API. */
-function localInputToIsoUtc(local: string): string {
-  // new Date("YYYY-MM-DDTHH:MM") is interpreted as local time by browsers.
-  return new Date(local).toISOString();
+/** Convert "YYYY-MM-DDTHH:MM" interpretado en `tz` → ISO-8601 UTC.
+ *  Si no hay tz disponible, usa la del browser (comportamiento previo).
+ *  Algoritmo DST-safe: tratamos el wall-clock como UTC para obtener un
+ *  candidato, leemos cómo se ve en `tz`, y aplicamos la delta como offset.
+ */
+function localInputToIsoUtc(local: string, tz?: string | null): string {
+  if (!tz) return new Date(local).toISOString();
+  try {
+    const normalized = local.length === 16 ? local + ":00" : local;
+    const candidateMs = Date.parse(normalized + "Z");
+    if (isNaN(candidateMs)) return new Date(local).toISOString();
+    const fmt = new Intl.DateTimeFormat("en-CA", {
+      timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+    });
+    const parts = fmt.formatToParts(new Date(candidateMs));
+    const get = (t: string) => parts.find((p) => p.type === t)?.value || "00";
+    const hh = get("hour") === "24" ? "00" : get("hour");
+    const tzWall = `${get("year")}-${get("month")}-${get("day")}T${hh}:${get("minute")}:${get("second")}Z`;
+    const tzWallMs = Date.parse(tzWall);
+    if (isNaN(tzWallMs)) return new Date(candidateMs).toISOString();
+    return new Date(candidateMs + (candidateMs - tzWallMs)).toISOString();
+  } catch { return new Date(local).toISOString(); }
 }
 
 export function HistorialGpsPanel() {
-  const { user } = useAuth();
+  const { user, empresa } = useAuth();
+  const tenantTz = empresa?.timezone || null;
   // Filter state — default to "last 24 h" ending now.
   const now = useMemo(() => new Date(), []);
   const yest = useMemo(() => new Date(now.getTime() - 24 * 60 * 60 * 1000), [now]);
+  // Defaults: last 24 h ending now, EXPRESADO en la zona horaria del tenant
+  // (no del browser). Usamos toLocaleString para obtener wall-clock en tz.
+  const tzFmt = (d: Date) => {
+    if (!tenantTz) return toLocalInput(d);
+    try {
+      const fmt = new Intl.DateTimeFormat("en-CA", {
+        timeZone: tenantTz, year: "numeric", month: "2-digit", day: "2-digit",
+        hour: "2-digit", minute: "2-digit", hour12: false,
+      });
+      const parts = fmt.formatToParts(d);
+      const g = (t: string) => parts.find((p) => p.type === t)?.value || "00";
+      const hh = g("hour") === "24" ? "00" : g("hour");
+      return `${g("year")}-${g("month")}-${g("day")}T${hh}:${g("minute")}`;
+    } catch { return toLocalInput(d); }
+  };
   const [empleados, setEmpleados] = useState<Empleado[]>([]);
   const [empleadoId, setEmpleadoId] = useState<string>("");
-  const [desde, setDesde] = useState<string>(toLocalInput(yest));
-  const [hasta, setHasta] = useState<string>(toLocalInput(now));
+  const [desde, setDesde] = useState<string>(() => tzFmt(yest));
+  const [hasta, setHasta] = useState<string>(() => tzFmt(now));
   const [busy, setBusy] = useState(false);
   const [data, setData] = useState<{
     nombre: string | null;
@@ -94,8 +132,8 @@ export function HistorialGpsPanel() {
     }
     setBusy(true);
     const r = await api.historialGps(empleadoId, {
-      desde: localInputToIsoUtc(desde),
-      hasta: localInputToIsoUtc(hasta),
+      desde: localInputToIsoUtc(desde, tenantTz),
+      hasta: localInputToIsoUtc(hasta, tenantTz),
       limit: 10000,
     });
     setBusy(false);
@@ -244,6 +282,9 @@ function HistorialMap({ items }: { items: Punto[] }) {
     lng: p.ubicacion.coordinates[0],
     t: p.fecha_hora,
     r: p.regime || "",
+    // Precisión (accuracy del GPS). Si el dispositivo no la envía,
+    // usamos 8 m como fallback razonable.
+    acc: typeof p.precision === "number" && p.precision > 0 ? p.precision : 8,
   }));
   const [snappedPath, setSnappedPath] = React.useState<number[][] | null>(null);
   React.useEffect(() => {
@@ -262,7 +303,16 @@ function HistorialMap({ items }: { items: Punto[] }) {
       const fetchMatch = async (slice: any[]) => {
         const coords = slice.map((p) => p.lng + "," + p.lat).join(";");
         const ts = slice.map((p) => Math.floor(new Date(p.t).getTime() / 1000)).join(";");
-        const rad = slice.map(() => "25").join(";");
+        // RADIOS DINÁMICOS por punto: usa la `accuracy` real del GPS del
+        // dispositivo, clamped a [4, 20] m. Esto fuerza a OSRM a:
+        //   - pegarse a la calle del giro real cuando la señal es buena
+        //     (radio ≤ 6 m → no puede saltar a una avenida paralela)
+        //   - tolerar puntos imprecisos sin descartarlos cuando hay deriva.
+        // Antes: radio constante 25 m permitía "saltos" a calles principales.
+        const rad = slice.map((p: any) => {
+          const a = typeof p.acc === "number" ? p.acc : 8;
+          return String(Math.min(20, Math.max(4, Math.round(a))));
+        }).join(";");
         const url = `https://router.project-osrm.org/match/v1/driving/${coords}?geometries=geojson&overview=full&tidy=true&gaps=split&radiuses=${rad}&timestamps=${ts}`;
         try {
           const r = await fetch(url);

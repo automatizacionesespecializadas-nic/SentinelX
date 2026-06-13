@@ -124,6 +124,10 @@ async def gps_ping(
             # Lightweight context — keeps the document under ~200 bytes.
             "empresa_id": user.empresa_id,
             "regime": payload.get("regime"),
+            # Precision (metros HDOP/accuracy del dispositivo) — habilita
+            # radios dinámicos en OSRM Match (snap más preciso).
+            "precision": payload.get("precision"),
+            "velocidad": payload.get("velocidad"),
         })
     except Exception:
         logging.exception("historial_gps insert failed")
@@ -269,7 +273,7 @@ async def historial_gps(
     items: List[Dict[str, Any]] = []
     cursor = db.historial_gps.find(
         q,
-        {"_id": 0, "usuario_id": 1, "ubicacion": 1, "fecha_hora": 1, "regime": 1},
+        {"_id": 0, "usuario_id": 1, "ubicacion": 1, "fecha_hora": 1, "regime": 1, "precision": 1, "velocidad": 1},
     ).sort("fecha_hora", 1).limit(limit)
     async for d in cursor:
         # Serialise datetime to ISO-8601 with Z for the wire.
