@@ -96,17 +96,30 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
   const [search, setSearch] = useState("");
   // QR modal (only used when resource.name === "puntos-control")
   const [qrPunto, setQrPunto] = useState<any | null>(null);
-  // Empleados import/export: visible when the user has create permission
-  // on empleados (super_admin / admin_empresa always do, and any role
-  // explicitly granted `create` via the Permisos matrix — e.g. RRHH).
-  const showEmpImportExport = (
-    resource.name === "empleados" && (isAdminBypass || canCreate)
+  // Import/Export XLSX: visible para empleados y asignaciones cuando el
+  // usuario tiene permiso de crear (super_admin / admin_empresa bypass).
+  // Mapea cada recurso a sus paths del backend de export/import.
+  const importExportConfig: Record<string, { exportPath: string; templatePath: string; importFn: (f: File) => Promise<any> }> = {
+    empleados: {
+      exportPath: "/export/empleados.xlsx",
+      templatePath: "/export/empleados-template.xlsx",
+      importFn: (f: File) => api.importEmpleados(f, f.name),
+    },
+    asignaciones: {
+      exportPath: "/export/asignaciones.xlsx",
+      templatePath: "/export/asignaciones-template.xlsx",
+      importFn: (f: File) => api.importAsignaciones(f, f.name),
+    },
+  };
+  const showImportExport = (
+    !!importExportConfig[resource.name] && (isAdminBypass || canCreate)
   );
+  const ieConfig = importExportConfig[resource.name];
   const [importBusy, setImportBusy] = useState(false);
   const [importResult, setImportResult] = useState<null | {
     created: number; skipped: number;
-    errors: { row: number; codigo: string; message: string }[];
-    pins: { codigo: string; nombre: string; pin: string }[];
+    errors: { row: number; codigo?: string; oficial?: string; message: string }[];
+    pins?: { codigo: string; nombre: string; pin: string }[];
   }>(null);
   const fileInputRef = React.useRef<any>(null);
 
@@ -138,24 +151,20 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
     loadRefs();
   }, [load, loadRefs]);
 
-  // ----- Empleados import/export handlers (after `load` is declared) -----
-  const handleExportEmpleados = useCallback(async () => {
-    const url = await api.exportUrl("/export/empleados.xlsx");
-    if (Platform.OS === "web") {
-      window.open(url, "_blank");
-    } else {
-      Alert.alert("Exportar", "La exportación a Excel está disponible en la versión web.");
-    }
-  }, []);
+  // ----- Import/Export handlers (resource-aware) -----
+  const handleExport = useCallback(async () => {
+    if (!ieConfig) return;
+    const url = await api.exportUrl(ieConfig.exportPath);
+    if (Platform.OS === "web") window.open(url, "_blank");
+    else Alert.alert("Exportar", "La exportación a Excel está disponible en la versión web.");
+  }, [ieConfig]);
 
   const handleDownloadTemplate = useCallback(async () => {
-    const url = await api.exportUrl("/export/empleados-template.xlsx");
-    if (Platform.OS === "web") {
-      window.open(url, "_blank");
-    } else {
-      Alert.alert("Plantilla", "La descarga de plantilla está disponible en la versión web.");
-    }
-  }, []);
+    if (!ieConfig) return;
+    const url = await api.exportUrl(ieConfig.templatePath);
+    if (Platform.OS === "web") window.open(url, "_blank");
+    else Alert.alert("Plantilla", "La descarga de plantilla está disponible en la versión web.");
+  }, [ieConfig]);
 
   const handlePickImportFile = useCallback(() => {
     if (Platform.OS !== "web") {
@@ -166,19 +175,19 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
   }, []);
 
   const handleImportFile = useCallback(async (file: File) => {
+    if (!ieConfig) return;
     setImportBusy(true);
     setImportResult(null);
-    const res = await api.importEmpleados(file, file.name);
+    const res = await ieConfig.importFn(file);
     setImportBusy(false);
     if (!res.ok) {
       Alert.alert("Error al importar", res.error);
       return;
     }
     setImportResult(res.data);
-    // Refresh the list so newly imported employees appear immediately
     await load();
     onChanged?.();
-  }, [load, onChanged]);
+  }, [ieConfig, load, onChanged]);
 
 
   const onSave = async (data: Record<string, any>) => {
@@ -421,11 +430,11 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
             ? `${filteredItems.length} / ${items.length}`
             : `${items.length} registros`}
         </Text>
-        {showEmpImportExport ? (
+        {showImportExport ? (
           <>
             <TouchableOpacity
               style={styles.secondaryBtn}
-              onPress={handleExportEmpleados}
+              onPress={handleExport}
               testID="emp-export-btn"
             >
               <Download size={16} color={colors.text.primary} />
@@ -768,7 +777,7 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
                   {importResult.errors.map((e, i) => (
                     <View key={i} style={styles.importErrorRow}>
                       <Text style={styles.importErrorMsg}>
-                        Fila {e.row}{e.codigo ? ` · ${e.codigo}` : ""}: {e.message}
+                        Fila {e.row}{(e.codigo || e.oficial) ? ` · ${e.codigo || e.oficial}` : ""}: {e.message}
                       </Text>
                     </View>
                   ))}

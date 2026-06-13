@@ -335,30 +335,43 @@ export const api = {
     skipped: number;
     errors: { row: number; codigo: string; message: string }[];
     pins: { codigo: string; nombre: string; pin: string }[];
-  }>> => {
-    const token = await storage.secureGet<string>(TOKEN_KEY, "");
-    const fd = new FormData();
-    fd.append("file", file as any, filename);
-    try {
-      const res = await fetch(`${BASE_URL}${API_PREFIX}/export/empleados/import`, {
-        method: "POST",
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-        body: fd,
-      });
-      const text = await res.text();
-      let data: any = null;
-      try { data = text ? JSON.parse(text) : null; } catch { data = { detail: text }; }
-      if (!res.ok) {
-        const detail = data?.detail;
-        const msg = typeof detail === "string" ? detail : (Array.isArray(detail) ? detail.map((d:any)=>d?.msg||JSON.stringify(d)).join(" · ") : "Error al importar");
-        return { ok: false, error: msg, status: res.status };
-      }
-      return { ok: true, data };
-    } catch (e: any) {
-      return { ok: false, error: e?.message || "Error de red", status: 0 };
-    }
-  },
+  }>> => importBulk(file, filename, "/export/empleados/import"),
+
+  /** Bulk-import assignments from an XLSX file (FormData upload). */
+  importAsignaciones: async (
+    file: File | Blob,
+    filename: string = "asignaciones.xlsx",
+  ): Promise<ApiResult<{
+    created: number;
+    skipped: number;
+    errors: { row: number; oficial: string; message: string }[];
+  }>> => importBulk(file, filename, "/export/asignaciones/import"),
 };
+
+// Helper compartido para imports XLSX (empleados, asignaciones, etc.)
+async function importBulk(file: File | Blob, filename: string, endpoint: string): Promise<ApiResult<any>> {
+  const token = await storage.secureGet<string>(TOKEN_KEY, "");
+  const fd = new FormData();
+  fd.append("file", file as any, filename);
+  try {
+    const res = await fetch(`${BASE_URL}${API_PREFIX}${endpoint}`, {
+      method: "POST",
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      body: fd,
+    });
+    const text = await res.text();
+    let data: any = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = { detail: text }; }
+    if (!res.ok) {
+      const detail = data?.detail;
+      const msg = typeof detail === "string" ? detail : (Array.isArray(detail) ? detail.map((d:any)=>d?.msg||JSON.stringify(d)).join(" · ") : "Error al importar");
+      return { ok: false, error: msg, status: res.status };
+    }
+    return { ok: true, data };
+  } catch (e: any) {
+    return { ok: false, error: e?.message || "Error de red", status: 0 };
+  }
+}
 
 // ---------------- Types ----------------
 export type EmpresaPublic = {
