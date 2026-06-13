@@ -800,7 +800,6 @@ const KPI_CATALOG: KpiSpec[] = [
   { key: "rondines_hoy",              resource: "bitacora",     label: "Rondines hoy",              icon: ClipboardList,   color: colors.tactical.warning,   target: "live-rondines" },
   { key: "incidencias_total",         resource: "incidencias",  label: "Incidencias",               icon: AlertTriangle,   color: colors.tactical.panic,     target: "live-incidencias" },
   { key: "traslados_activos",         resource: "traslados",    label: "Traslados activos",         icon: Truck,           color: colors.tactical.telemetry, target: "traslados" },
-  { key: "camaras_danadas",           resource: "camaras",      label: "Cámaras dañadas",           icon: Camera,          color: colors.tactical.panic,     target: "camaras" },
   { key: "armas_asignadas",           resource: "armas",        label: "Armas asignadas",           icon: Crosshair,       color: colors.tactical.warning,   target: "armas", preset: "armas_asignadas" },
   { key: "gps_activos",               resource: "gps-map",      label: "GPS activos",               icon: Activity,        color: colors.tactical.telemetry, target: "gps-map" },
   { key: "capacitaciones",            resource: "capacitaciones",label:"Capacitaciones",            icon: GraduationCap,   color: colors.tactical.warning,   target: "capacitaciones" },
@@ -809,7 +808,6 @@ const KPI_CATALOG: KpiSpec[] = [
   { key: "cargos",                    resource: "cargos",       label: "Cargos",                    icon: Briefcase,       color: colors.tactical.telemetry, target: "cargos" },
   { key: "turnos",                    resource: "turnos",       label: "Turnos",                    icon: Clock,           color: colors.tactical.warning,   target: "turnos" },
   { key: "vendedores",                resource: "vendedores",   label: "Vendedores",                icon: UserCircle2,     color: colors.tactical.safe,      target: "vendedores" },
-  { key: "nylon",                     resource: "nylon",        label: "Nylon",                     icon: Crosshair,       color: colors.tactical.warning,   target: "nylon" },
 ];
 
 function DynamicDashboard({

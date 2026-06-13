@@ -1,20 +1,23 @@
 /**
- * DashboardNotifications — fixed 4×2 grid of alert chips above the
- * "Panel Administrativo" header. Layout never scrolls; cells that have
- * a zero counter render as muted placeholders so the grid stays aligned.
- * KPI cards below are intentionally untouched.
+ * DashboardNotifications — Semáforo de indicadores con vencimiento.
+ * Cada tarjeta consolida (vencidas + por vencer ≤ 30d) en un único chip
+ * con barra lateral coloreada según el estado:
+ *   - Verde:   0 vencidas y 0 por vencer
+ *   - Naranja: 0 vencidas y >0 por vencer
+ *   - Rojo:    >0 vencidas (independiente de por vencer)
+ *
+ * Cámaras dañadas usa lógica simple binaria: verde si 0, rojo si >0.
+ *
+ * Filas/columnas se ajustan según el número de tarjetas permitidas por
+ * la matriz de permisos del usuario (super_admin / admin_empresa bypass).
  */
 import React, { useCallback, useEffect, useState } from "react";
 import { View, Text, TouchableOpacity, StyleSheet } from "react-native";
 import {
-  AlertTriangle,
   BookOpen,
-  CalendarClock,
-  UserX,
-  Crosshair,
   ShieldAlert,
   FileWarning,
-  FileClock,
+  BadgeCheck,
   Camera,
 } from "lucide-react-native";
 import { api } from "@/src/api/client";
@@ -34,38 +37,95 @@ type Notif = {
   daem_30d?: number;
   acreditacion_vencidas?: number;
   acreditacion_30d?: number;
+  camaras_danadas?: number;
 };
 
 const POLL_MS = 60_000;
 
-// Fixed slot order — 8 cells in a 4×2 grid (4 above, 4 below).
-// Each item declares its color, label and resolver. Cells with n=0 are
-// rendered as muted placeholders so the matrix stays aligned at all times.
+// Paleta semáforo
+const SEM_OK = "#16A34A";     // verde — sin vencidos ni por vencer
+const SEM_WARN = "#EA580C";   // naranja — sólo por vencer
+const SEM_BAD = "#DC2626";    // rojo — al menos 1 vencido
+
 type SlotDef = {
   key: string;
   label: string;
-  color: string;
   Icon: any;
   target: string;
-  preset?: string;          // preset filter key applied on the destination CRUD list
-  resource: string;         // permission catalog key — banner shown only if user has view
-  resolve: (n: Notif) => number;
+  resource: string;
+  // Resolvers
+  resolveVencidas: (n: Notif) => number;
+  resolvePorVencer?: (n: Notif) => number; // ausente para indicadores binarios (cámaras)
+  presetVencidas?: string;
+  presetPorVencer?: string;
 };
+
 const SLOTS: SlotDef[] = [
-  { key: "panic", label: "Pánico sin atender", color: "#B91C1C", Icon: AlertTriangle, target: "panico", resource: "panico", resolve: (n) => n.panico_activas },
-  { key: "cap_v", label: "Capacitaciones vencidas", color: "#991B1B", Icon: BookOpen, target: "capacitaciones", resource: "capacitaciones", resolve: (n) => n.capacitaciones_vencidas },
-  { key: "cap_30", label: "Capac. vencen ≤ 30 días", color: "#A16207", Icon: CalendarClock, target: "capacitaciones", resource: "capacitaciones", resolve: (n) => n.capacitaciones_30d + n.capacitaciones_7d },
-  { key: "asg", label: "Puestos sin asignación hoy", color: "#1D4ED8", Icon: UserX, target: "puestos", preset: "puestos_sin_asignacion_hoy", resource: "puestos", resolve: (n) => n.puestos_sin_asignacion_hoy },
-  { key: "port_v", label: "Portaciones vencidas", color: "#7F1D1D", Icon: ShieldAlert, target: "armas", preset: "portaciones_vencidas", resource: "armas", resolve: (n) => n.portaciones_vencidas ?? 0 },
-  { key: "port_30", label: "Armas por vencer ≤ 30 días", color: "#92400E", Icon: Crosshair, target: "armas", preset: "portaciones_30d", resource: "armas", resolve: (n) => n.portaciones_30d ?? 0 },
-  { key: "daem_v", label: "DAEM vencidas", color: "#9F1239", Icon: FileWarning, target: "empleados", preset: "daem_vencidas", resource: "empleados", resolve: (n) => n.daem_vencidas ?? 0 },
-  { key: "daem_30", label: "DAEM por vencer ≤ 30 días", color: "#C2410C", Icon: FileClock, target: "empleados", preset: "daem_30d", resource: "empleados", resolve: (n) => n.daem_30d ?? 0 },
-  { key: "acr_v", label: "Acreditaciones vencidas", color: "#5B21B6", Icon: FileWarning, target: "empleados", preset: "acreditacion_vencidas", resource: "empleados", resolve: (n) => n.acreditacion_vencidas ?? 0 },
-  { key: "acr_30", label: "Acreditación por vencer ≤ 30 días", color: "#7C3AED", Icon: FileClock, target: "empleados", preset: "acreditacion_30d", resource: "empleados", resolve: (n) => n.acreditacion_30d ?? 0 },
-  { key: "cam", label: "Cámaras dañadas", color: "#B91C1C", Icon: Camera, target: "camaras", resource: "camaras", resolve: (n) => (n as any).camaras_danadas ?? 0 },
+  {
+    key: "capacitaciones",
+    label: "Capacitaciones",
+    Icon: BookOpen,
+    target: "capacitaciones",
+    resource: "capacitaciones",
+    resolveVencidas: (n) => n.capacitaciones_vencidas ?? 0,
+    resolvePorVencer: (n) => (n.capacitaciones_7d ?? 0) + (n.capacitaciones_30d ?? 0),
+  },
+  {
+    key: "portaciones",
+    label: "Portaciones de armas",
+    Icon: ShieldAlert,
+    target: "armas",
+    resource: "armas",
+    resolveVencidas: (n) => n.portaciones_vencidas ?? 0,
+    resolvePorVencer: (n) => n.portaciones_30d ?? 0,
+    presetVencidas: "portaciones_vencidas",
+    presetPorVencer: "portaciones_30d",
+  },
+  {
+    key: "daem",
+    label: "DAEM",
+    Icon: FileWarning,
+    target: "empleados",
+    resource: "empleados",
+    resolveVencidas: (n) => n.daem_vencidas ?? 0,
+    resolvePorVencer: (n) => n.daem_30d ?? 0,
+    presetVencidas: "daem_vencidas",
+    presetPorVencer: "daem_30d",
+  },
+  {
+    key: "acreditaciones",
+    label: "Acreditaciones",
+    Icon: BadgeCheck,
+    target: "empleados",
+    resource: "empleados",
+    resolveVencidas: (n) => n.acreditacion_vencidas ?? 0,
+    resolvePorVencer: (n) => n.acreditacion_30d ?? 0,
+    presetVencidas: "acreditacion_vencidas",
+    presetPorVencer: "acreditacion_30d",
+  },
+  {
+    key: "camaras",
+    label: "Cámaras dañadas",
+    Icon: Camera,
+    target: "camaras",
+    resource: "camaras",
+    resolveVencidas: (n) => n.camaras_danadas ?? 0,
+    // resolvePorVencer omitido → tarjeta binaria (verde/rojo)
+  },
 ];
 
-export default function DashboardNotifications({ onNavigate }: { onNavigate?: (target: string, preset?: string) => void }) {
+function statusColor(vencidas: number, porVencer: number, binary: boolean): string {
+  if (binary) return vencidas > 0 ? SEM_BAD : SEM_OK;
+  if (vencidas > 0) return SEM_BAD;
+  if (porVencer > 0) return SEM_WARN;
+  return SEM_OK;
+}
+
+export default function DashboardNotifications({
+  onNavigate,
+}: {
+  onNavigate?: (target: string, preset?: string) => void;
+}) {
   const { user, permisos } = useAuth();
   const [data, setData] = useState<Notif | null>(null);
 
@@ -82,38 +142,60 @@ export default function DashboardNotifications({ onNavigate }: { onNavigate?: (t
 
   if (!data) return null;
 
-  // Filter banners by the same permission matrix used for the KPI grid.
-  // super_admin and admin_empresa bypass the matrix (always see everything).
   const isBypass = user?.role === "super_admin" || user?.role === "admin_empresa";
   const visibleSlots = SLOTS.filter((s) => {
     if (isBypass) return true;
     return permisos?.[s.resource]?.view === true;
   });
 
-  // If no banner is allowed for this user, render nothing (don't take up vertical space).
   if (visibleSlots.length === 0) return null;
 
   return (
     <View style={styles.gridWrap} testID="dashboard-notifications">
-      {visibleSlots.map(({ key, label, color, Icon, target, preset, resolve }) => {
-        const n = resolve(data);
-        const muted = n === 0;
+      {visibleSlots.map((slot) => {
+        const { key, label, Icon, target, resolveVencidas, resolvePorVencer, presetVencidas, presetPorVencer } = slot;
+        const vencidas = resolveVencidas(data);
+        const porVencer = resolvePorVencer ? resolvePorVencer(data) : 0;
+        const binary = !resolvePorVencer;
+        const color = statusColor(vencidas, porVencer, binary);
+        const muted = color === SEM_OK;
+        const preset = vencidas > 0 ? presetVencidas : porVencer > 0 ? presetPorVencer : undefined;
         return (
           <TouchableOpacity
             key={key}
             disabled={muted}
             style={[
-              styles.chip,
-              { borderLeftColor: muted ? colors.surface.border : color },
-              muted && { opacity: 0.45 },
+              styles.card,
+              { borderLeftColor: color },
+              muted && { opacity: 0.7 },
             ]}
             onPress={() => onNavigate && onNavigate(target, preset)}
             testID={`notif-${key}`}
           >
-            <Icon size={18} color={muted ? colors.text.muted : color} />
-            <View style={{ marginLeft: 10, flex: 1 }}>
-              <Text style={[styles.chipCount, { color: muted ? colors.text.muted : color }]}>{n}</Text>
-              <Text style={styles.chipLabel} numberOfLines={1}>{label}</Text>
+            <View style={[styles.iconWrap, { backgroundColor: `${color}22` }]}>
+              <Icon size={20} color={color} />
+            </View>
+            <View style={{ marginLeft: 12, flex: 1 }}>
+              <Text style={styles.label} numberOfLines={1}>{label}</Text>
+              {binary ? (
+                <View style={styles.row}>
+                  <Text style={[styles.bigNum, { color }]}>{vencidas}</Text>
+                  <Text style={styles.subLabel}>
+                    {vencidas === 0 ? "Sin reportes" : vencidas === 1 ? "reportada" : "reportadas"}
+                  </Text>
+                </View>
+              ) : (
+                <View style={styles.row}>
+                  <View style={styles.pill}>
+                    <Text style={[styles.pillNum, { color: vencidas > 0 ? SEM_BAD : colors.text.muted }]}>{vencidas}</Text>
+                    <Text style={styles.pillLbl}>vencidas</Text>
+                  </View>
+                  <View style={styles.pill}>
+                    <Text style={[styles.pillNum, { color: porVencer > 0 ? SEM_WARN : colors.text.muted }]}>{porVencer}</Text>
+                    <Text style={styles.pillLbl}>≤ 30 días</Text>
+                  </View>
+                </View>
+              )}
             </View>
           </TouchableOpacity>
         );
@@ -129,22 +211,48 @@ const styles = createThemedStyles(() => StyleSheet.create({
     paddingHorizontal: spacing.sm,
     paddingTop: 0,
     paddingBottom: 4,
-    gap: 6,
+    gap: 8,
   },
-  chip: {
-    flexBasis: "23.5%",
+  card: {
+    flexBasis: "19%",
     flexGrow: 1,
-    minWidth: 200,
+    minWidth: 220,
     flexDirection: "row",
     alignItems: "center",
     backgroundColor: colors.surface.card,
     borderWidth: 1,
     borderColor: colors.surface.border,
-    borderLeftWidth: 4,
+    borderLeftWidth: 5,
     borderRadius: radius.md,
     paddingHorizontal: 12,
     paddingVertical: 10,
   },
-  chipCount: { fontSize: 19, fontWeight: "800", lineHeight: 22 },
-  chipLabel: { color: colors.text.secondary, fontSize: 11, fontWeight: "600", letterSpacing: 0.3 },
+  iconWrap: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  label: {
+    color: colors.text.primary,
+    fontSize: 12,
+    fontWeight: "700",
+    letterSpacing: 0.3,
+    marginBottom: 4,
+  },
+  row: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  bigNum: { fontSize: 22, fontWeight: "800", lineHeight: 24 },
+  subLabel: { color: colors.text.muted, fontSize: 11, fontWeight: "600" },
+  pill: {
+    flexDirection: "row",
+    alignItems: "baseline",
+    gap: 4,
+  },
+  pillNum: { fontSize: 18, fontWeight: "800", lineHeight: 20 },
+  pillLbl: { color: colors.text.muted, fontSize: 10, fontWeight: "600", letterSpacing: 0.2 },
 }));
