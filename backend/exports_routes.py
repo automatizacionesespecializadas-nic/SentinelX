@@ -1203,14 +1203,14 @@ async def export_rondines_pdf(
     db = request.app.state.db
     tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
     start, end = _resolve_range(desde, hasta, days)
-    # Query sessions (new model) instead of legacy events
+    # Query sessions (new model). Incluimos hasta 4 fotos por sesión para
+    # poder renderizarlas como bloque de evidencia al final del reporte.
     q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})
     if cliente_id:
         q["cliente_id"] = cliente_id
     if objetivo_id:
         q["objetivo_id"] = objetivo_id
-    # Exclude foto_base64 to keep memory low — counts only
-    sesiones = [d async for d in db.rondines_sesiones.find(q, {"_id": 0, "fotos.foto_base64": 0}).sort("fecha_inicio", -1).limit(500)]
+    sesiones = [d async for d in db.rondines_sesiones.find(q, {"_id": 0}).sort("fecha_inicio", -1).limit(500)]
 
     obj_ids = list({s.get("objetivo_id") for s in sesiones if s.get("objetivo_id")})
     emp_ids = list({s.get("empleado_id") for s in sesiones if s.get("empleado_id")})
@@ -1241,6 +1241,7 @@ async def export_rondines_pdf(
     styles = getSampleStyleSheet()
 
     rows_data: List[List[Any]] = []
+    photo_blocks: List[Dict[str, Any]] = []
     for s in sesiones:
         fi_d, fi_t = _fmt_dt(s.get("fecha_inicio"), tz)
         if s.get("fecha_fin"):
@@ -1250,6 +1251,8 @@ async def export_rondines_pdf(
             fin_str = "En curso"
         puesto_doc = puestos.get(s.get("puesto_id") or "")
         puesto_name = puesto_doc.get("nombre") if puesto_doc else "—"
+        oficial_name = oficiales.get(s.get("empleado_id"), "—")
+        objetivo_name = objetivos.get(s.get("objetivo_id"), "—")
         leidos = s.get("puntos_leidos") or []
         total_leidos = len(leidos)
         expected = expected_per_puesto.get(s.get("puesto_id") or "", 0)
@@ -1270,13 +1273,23 @@ async def export_rondines_pdf(
         rows_data.append([
             f"{fi_d} {fi_t}",
             fin_str,
-            oficiales.get(s.get("empleado_id"), "—"),
-            f"{puesto_name} · {objetivos.get(s.get('objetivo_id'), '—')}",
+            oficial_name,
+            f"{puesto_name} · {objetivo_name}",
             progreso,
             str(len(s.get("fotos") or [])),
             dur_txt,
             Paragraph(detalle, styles["Normal"]),
         ])
+        # Collect up to 4 photos per session to render as evidence grid.
+        fotos = s.get("fotos") or []
+        photo_b64s: List[str] = []
+        for f in fotos[:4]:
+            b = f.get("foto_base64") if isinstance(f, dict) else None
+            if b:
+                photo_b64s.append(b)
+        if photo_b64s:
+            header = f"{fi_d} {fi_t} · {oficial_name} · {puesto_name}"
+            photo_blocks.append({"header": header, "photos": photo_b64s})
 
     return _build_pdf(
         title="Reporte de Rondines",
@@ -1289,6 +1302,7 @@ async def export_rondines_pdf(
         headers=["Inicio", "Fin", "Oficial", "Puesto · Objetivo", "Puntos", "Fotos", "Duración", "Detalle de puntos leídos"],
         rows_data=rows_data,
         col_widths=[26 * mm, 26 * mm, 36 * mm, 56 * mm, 16 * mm, 14 * mm, 20 * mm, 84 * mm],
+        photo_blocks=photo_blocks,
         filename=f"rondines_{start}_{end}.pdf",
     )
 

@@ -112,6 +112,9 @@ export const guardStyles = StyleSheet.create({
   entryMeta: { color: colors.text.muted, fontSize: 11 },
   entryText: { color: colors.text.primary, fontSize: 14, lineHeight: 20 },
   entryPhoto: { width: "100%", height: 160, borderRadius: radius.sm, marginTop: spacing.xs },
+  /** Miniatura compacta que muestra la imagen completa (resizeMode contain).
+   *  Usada en la lista de Incidencias para visualizar evidencia sin recortar. */
+  entryPhotoSmall: { width: 120, height: 90, borderRadius: radius.sm, backgroundColor: "#000" },
   previewPhoto: { width: "100%", height: 180, borderRadius: radius.sm },
   modalRoot: { flex: 1, backgroundColor: "rgba(0,0,0,0.7)", justifyContent: "flex-end" },
   modalSheet: { backgroundColor: colors.bg.charcoal, borderTopLeftRadius: 20, borderTopRightRadius: 20, maxHeight: "92%" },

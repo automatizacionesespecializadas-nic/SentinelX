@@ -437,12 +437,23 @@ export function LivePanel({ initialTab }: { initialTab?: "bitacora" | "incidenci
                 <Text style={styles.cardBody}>
                   {it.descripcion || it.texto || it.qr_contenido || "—"}
                 </Text>
-                {it.evidencia_base64 ? (
-                  <Image
-                    source={{ uri: `data:image/jpeg;base64,${it.evidencia_base64}` }}
-                    style={styles.cardPhoto}
-                  />
-                ) : null}
+                {(() => {
+                  const ev: string[] = Array.isArray((it as any).evidencias_base64) && (it as any).evidencias_base64.length
+                    ? (it as any).evidencias_base64
+                    : (it.evidencia_base64 ? [it.evidencia_base64] : []);
+                  return ev.length ? (
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: spacing.sm }}>
+                      {ev.slice(0, 4).map((p: string, idx: number) => (
+                        <Image
+                          key={idx}
+                          source={{ uri: `data:image/jpeg;base64,${p}` }}
+                          style={styles.cardPhoto}
+                          resizeMode="contain"
+                        />
+                      ))}
+                    </View>
+                  ) : null;
+                })()}
               </View>
             );
           })}
@@ -663,7 +674,9 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
   cardSnapshot: { color: colors.text.primary, fontSize: 12, fontWeight: "700" },
   cardSnapshot2: { color: colors.text.secondary, fontSize: 11 },
   cardBody: { color: colors.text.primary, fontSize: 13, lineHeight: 18, marginTop: 4 },
-  cardPhoto: { width: "100%", height: 150, borderRadius: radius.sm, marginTop: spacing.sm },
+  // Foto compacta que muestra la imagen COMPLETA (resizeMode contain)
+  // sin recortar, para visualizar evidencia en el panel en vivo.
+  cardPhoto: { width: 140, height: 105, borderRadius: radius.sm, backgroundColor: "#000" },
   empty: { padding: spacing.xl, alignItems: "center" },
   emptyText: { color: colors.text.muted, fontSize: 13, fontStyle: "italic" },
   modalBg: { flex: 1, backgroundColor: "rgba(0,0,0,0.55)", alignItems: "center", justifyContent: "center", padding: spacing.lg },

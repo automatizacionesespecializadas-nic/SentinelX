@@ -86,7 +86,12 @@ export default function IncidenciasTab({ turno }: { turno: Turno | null }) {
                 return ev.length ? (
                   <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
                     {ev.map((p: string, idx: number) => (
-                      <Image key={idx} source={{ uri: `data:image/jpeg;base64,${p}` }} style={styles.entryPhoto} />
+                      <Image
+                        key={idx}
+                        source={{ uri: `data:image/jpeg;base64,${p}` }}
+                        style={styles.entryPhotoSmall}
+                        resizeMode="contain"
+                      />
                     ))}
                   </View>
                 ) : null;
