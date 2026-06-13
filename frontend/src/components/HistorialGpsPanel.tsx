@@ -253,9 +253,8 @@ function HistorialMap({ items }: { items: Punto[] }) {
     let cancelled = false;
     (async () => {
       if (points.length < 2) return;
-      // PRECISIÓN: pre-filtrar duplicados/punto-a-punto muy cercanos (< 6 m).
-      // OSRM rinde mejor con muestras "limpias" — los duplicados generan
-      // segmentos que serpentean sobre la misma cuadra.
+      // PRECISIÓN MÁXIMA: pre-filtrar duplicados >= 4 m (antes 6 m) para
+      // preservar más detalle del trazo real sin desbordar OSRM.
       const haversine = (a: any, b: any) => {
         const R = 6371000;
         const toR = (x: number) => (x * Math.PI) / 180;
@@ -268,27 +267,36 @@ function HistorialMap({ items }: { items: Punto[] }) {
       const cleaned: any[] = [];
       for (const p of points) {
         if (cleaned.length === 0) { cleaned.push(p); continue; }
-        if (haversine(cleaned[cleaned.length - 1], p) >= 6) cleaned.push(p);
+        if (haversine(cleaned[cleaned.length - 1], p) >= 4) cleaned.push(p);
       }
-      // Garantizar primer y último puntos exactos
       if (cleaned[cleaned.length - 1] !== points[points.length - 1]) {
         cleaned.push(points[points.length - 1]);
       }
-      const BATCH = 80;
+      // CLAVE: batches PEQUEÑOS con OVERLAP. Match es más preciso con pocos
+      // puntos a la vez (evita "saltos" a calles paralelas en tramos largos).
+      // Overlap de 4 puntos = continuidad entre segmentos sin huecos.
+      const BATCH = 30;
+      const OVERLAP = 4;
       const out: number[][] = [];
       const fetchMatch = async (slice: any[]) => {
         const coords = slice.map((p) => p.lng + "," + p.lat).join(";");
         const ts = slice.map((p) => Math.floor(new Date(p.t).getTime() / 1000)).join(";");
-        // PRECISIÓN: radio 25 m (era 60) para snapping ajustado a la calle.
-        // gaps=split: trata huecos temporales como segmentos separados en
-        // lugar de unirlos en línea recta sobre el mapa.
-        const rad = slice.map(() => "25").join(";");
-        const url = `https://router.project-osrm.org/match/v1/driving/${coords}?geometries=geojson&overview=full&tidy=true&gaps=split&radiuses=${rad}&timestamps=${ts}`;
+        // Radio 15 m: muy ajustado → OSRM SOLO snap si está muy seguro;
+        // si no, devuelve NoMatch y caemos al trazo crudo (más fiel).
+        // SIN `tidy=true`: tidy elimina puntos "ruidosos" y suaviza curvas
+        // reales (deriva la ruta hacia atajos imaginarios). Mejor preservar.
+        const rad = slice.map(() => "15").join(";");
+        const url = `https://router.project-osrm.org/match/v1/driving/${coords}?geometries=geojson&overview=full&gaps=split&radiuses=${rad}&timestamps=${ts}`;
         try {
           const r = await fetch(url);
           if (!r.ok) return null;
           const j = await r.json();
           if (j.code !== "Ok" || !j.matchings?.length) return null;
+          // Confianza promedio: si <0.5, descartamos el match (es probable
+          // que OSRM esté forzando una ruta poco fiable).
+          const confidences = j.matchings.map((m: any) => m.confidence ?? 1);
+          const avgConf = confidences.reduce((a: number, b: number) => a + b, 0) / confidences.length;
+          if (avgConf < 0.5) return null;
           const acc: number[][] = [];
           for (const m of j.matchings) {
             if (m.geometry?.coordinates) {
@@ -298,29 +306,26 @@ function HistorialMap({ items }: { items: Punto[] }) {
           return acc;
         } catch { return null; }
       };
-      const fetchRoute = async (slice: any[]) => {
-        // PRECISIÓN: 50 muestras intermedias (era 25) → menos cortes
-        // estilo "atajo" entre puntos lejanos en la ruta de fallback.
-        const sample: any[] = [];
-        const step = Math.max(1, Math.ceil(slice.length / 50));
-        for (let i = 0; i < slice.length; i += step) sample.push(slice[i]);
-        if (sample[sample.length - 1] !== slice[slice.length - 1]) sample.push(slice[slice.length - 1]);
-        const coords = sample.map((p: any) => p.lng + "," + p.lat).join(";");
-        const url = `https://router.project-osrm.org/route/v1/driving/${coords}?geometries=geojson&overview=full`;
-        try {
-          const r = await fetch(url);
-          if (!r.ok) return null;
-          const j = await r.json();
-          if (j.code !== "Ok" || !j.routes?.length) return null;
-          return j.routes[0].geometry.coordinates.map((c: number[]) => [c[1], c[0]]);
-        } catch { return null; }
-      };
-      for (let i = 0; i < cleaned.length; i += BATCH) {
-        const slice = cleaned.slice(i, i + BATCH);
-        let seg = await fetchMatch(slice);
-        if (!seg || seg.length < 2) seg = await fetchRoute(slice);
-        if (seg && seg.length >= 2) out.push(...seg);
-        else out.push(...slice.map((p) => [p.lat, p.lng]));
+      // CAMBIO IMPORTANTE: eliminamos el fallback a OSRM Route (calculaba
+      // el camino MÁS CORTO entre puntos muestreados, no la ruta real
+      // recorrida → causaba "inventos" de calles distintas).
+      // Cuando Match falla, usamos los puntos GPS CRUDOS de ese tramo.
+      for (let i = 0; i < cleaned.length; i += (BATCH - OVERLAP)) {
+        const slice = cleaned.slice(i, Math.min(cleaned.length, i + BATCH));
+        if (slice.length < 2) {
+          out.push(...slice.map((p) => [p.lat, p.lng]));
+          break;
+        }
+        const seg = await fetchMatch(slice);
+        if (seg && seg.length >= 2) {
+          // En batches con overlap, evitar duplicar el último tramo solapado.
+          const skip = (i > 0 && out.length > 0) ? Math.min(5, seg.length - 1) : 0;
+          out.push(...seg.slice(skip));
+        } else {
+          // Match falló o baja confianza → preservar trazo crudo (fiel).
+          const skip = (i > 0 && out.length > 0) ? Math.min(OVERLAP, slice.length - 1) : 0;
+          out.push(...slice.slice(skip).map((p) => [p.lat, p.lng]));
+        }
       }
       if (!cancelled && out.length >= 2) setSnappedPath(out);
     })();
