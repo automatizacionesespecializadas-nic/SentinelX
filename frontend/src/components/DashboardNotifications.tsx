@@ -43,7 +43,7 @@ const POLL_MS = 60_000;
 
 // Paleta semáforo
 const SEM_OK = "#16A34A";    // verde
-const SEM_WARN = "#EA580C";  // naranja
+const SEM_WARN = "#EAB308";  // amarillo — sólo "por vencer" (≤ 30 días)
 const SEM_BAD = "#DC2626";   // rojo
 
 // kind:
