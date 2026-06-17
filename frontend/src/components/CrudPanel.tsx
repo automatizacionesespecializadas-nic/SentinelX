@@ -984,12 +984,17 @@ function FormField({
       ) : field.type === "timezone" ? (
         <TimezoneSelectField value={value} onChange={onChange} inputStyle={styles.input} />
       ) : field.type === "time" ? (
-        // Web: native HTML time picker with seconds support (step=1).
-        // Native fallback: plain text input HH:MM:SS.
+        // Web: native HTML time picker. Forzamos formato 24 h
+        // independiente de la configuración regional del SO mediante
+        // `lang="en-GB"` (locale que usa 24 h universalmente en todos
+        // los navegadores modernos). Esto evita que aparezca AM/PM en
+        // PCs con locale 12 h o "--:--:--" en algunas combinaciones.
+        // Native fallback: TextInput plano HH:MM:SS.
         Platform.OS === "web" ? (
           React.createElement("input", {
             type: "time",
-            step: 1, // enable seconds
+            lang: "en-GB",
+            step: 1, // habilita segundos manteniendo 24 h
             value: value || "",
             onChange: (e: any) => onChange(e.target.value),
             style: {
