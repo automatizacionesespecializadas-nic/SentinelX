@@ -526,7 +526,12 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
                 <Text style={styles.headerCell}>Acciones</Text>
               </View>
             </View>
-            <ScrollView>
+            <ScrollView
+              showsVerticalScrollIndicator={true}
+              style={Platform.OS === "web"
+                ? ({ overflowY: "scroll", scrollbarWidth: "thin" } as any)
+                : undefined}
+            >
               {filteredItems.map((item, idx) => (
                 <View key={item.id} style={[styles.row, idx % 2 === 1 && styles.rowAlt]}>
                   {listFields.map((f) => (
