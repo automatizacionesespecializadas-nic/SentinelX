@@ -180,7 +180,7 @@ def _make_routes(resource: str, model_cls, col: str, body_required: list):
     async def create_item(
         payload: Dict[str, Any],
         request: Request,
-        user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+        user: CurrentUser = Depends(get_current_user),
     ):
         await enforce_perm(request.app.state.db, user, resource, "create")
         for f in body_required:
@@ -205,7 +205,7 @@ def _make_routes(resource: str, model_cls, col: str, body_required: list):
         item_id: str,
         payload: Dict[str, Any],
         request: Request,
-        user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+        user: CurrentUser = Depends(get_current_user),
     ):
         await enforce_perm(request.app.state.db, user, resource, "edit")
         return await _update(request.app.state.db, col, item_id, payload, user)
@@ -216,7 +216,7 @@ def _make_routes(resource: str, model_cls, col: str, body_required: list):
     async def delete_item(
         item_id: str,
         request: Request,
-        user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+        user: CurrentUser = Depends(get_current_user),
     ):
         await enforce_perm(request.app.state.db, user, resource, "delete")
         return await _delete(request.app.state.db, col, item_id, user)
@@ -227,7 +227,7 @@ def _make_routes(resource: str, model_cls, col: str, body_required: list):
     async def toggle_item(
         item_id: str,
         request: Request,
-        user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+        user: CurrentUser = Depends(get_current_user),
     ):
         await enforce_perm(request.app.state.db, user, resource, "edit")
         return await _toggle(request.app.state.db, col, item_id, user)
@@ -407,7 +407,7 @@ async def admin_update_bitacora(
 async def admin_delete_bitacora(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     return await _delete(request.app.state.db, "bitacora", item_id, user)
 
@@ -428,7 +428,7 @@ async def admin_update_incidencia(
 async def admin_delete_incidencia(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     return await _delete(request.app.state.db, "incidencias", item_id, user)
 
@@ -437,7 +437,7 @@ async def admin_delete_incidencia(
 async def create_empleado(
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     await enforce_perm(request.app.state.db, user, "empleados", "create")
     """Create an employee.
@@ -594,7 +594,7 @@ async def update_empleado(
     item_id: str,
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     await enforce_perm(request.app.state.db, user, "empleados", "edit")
     """Update employee. Whitelisted fields only.
@@ -702,7 +702,7 @@ async def update_empleado(
 async def delete_empleado(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     await enforce_perm(request.app.state.db, user, "empleados", "delete")
     return await _delete(request.app.state.db, "usuarios", item_id, user)
@@ -712,7 +712,7 @@ async def delete_empleado(
 async def toggle_empleado(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     await enforce_perm(request.app.state.db, user, "empleados", "edit")
     """Toggle empleado active state.
@@ -762,7 +762,7 @@ async def toggle_empleado(
 async def regenerar_pin_empleado(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     """Generate a brand-new random 5-digit PIN for an `agente_seguridad`.
     Returns the plaintext PIN ONCE so the admin can deliver it to the
@@ -829,7 +829,7 @@ async def list_puestos(
 async def create_puesto(
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     for f in ("nombre", "objetivo_id"):
         if not payload.get(f):
@@ -854,7 +854,7 @@ async def update_puesto(
     item_id: str,
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     for f in _PUESTO_FLAGS:
         if f in payload:
@@ -867,7 +867,7 @@ async def update_puesto(
 async def delete_puesto(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     return await _delete(request.app.state.db, "puestos", item_id, user)
 
@@ -876,7 +876,7 @@ async def delete_puesto(
 async def toggle_puesto(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     return await _toggle(request.app.state.db, "puestos", item_id, user)
 
@@ -986,7 +986,7 @@ async def list_asignaciones(
 async def create_asignacion(
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     for f in ("oficial_id", "cliente_id", "objetivo_id", "fecha"):
         if not payload.get(f):
@@ -1031,7 +1031,7 @@ async def update_asignacion(
     item_id: str,
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     if "fecha" in payload and payload["fecha"]:
         payload["fecha"] = str(payload["fecha"])[:10]
@@ -1075,7 +1075,7 @@ async def update_asignacion(
 async def delete_asignacion(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     return await _delete(request.app.state.db, "asignaciones", item_id, user)
 
@@ -1084,7 +1084,7 @@ async def delete_asignacion(
 async def toggle_asignacion(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     return await _toggle(request.app.state.db, "asignaciones", item_id, user)
 
