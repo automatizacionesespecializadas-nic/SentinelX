@@ -913,8 +913,9 @@ async def list_turnos(
 async def create_turno(
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_perm("turnos", "create")),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "turnos", "create")
     for f in ("nombre", "hora_inicio", "hora_fin"):
         if not payload.get(f):
             raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
@@ -931,8 +932,9 @@ async def update_turno(
     item_id: str,
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_perm("turnos", "edit")),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "turnos", "edit")
     # Recompute duration when hours change
     if payload.get("hora_inicio") and payload.get("hora_fin"):
         dur, cruza = _compute_turno_duration(payload["hora_inicio"], payload["hora_fin"])
@@ -946,7 +948,7 @@ async def update_turno(
 async def delete_turno(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_perm("turnos", "delete")),
+    user: CurrentUser = Depends(get_current_user),
 ):
     return await _delete(request.app.state.db, "turnos", item_id, user)
 
@@ -955,7 +957,7 @@ async def delete_turno(
 async def toggle_turno(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_perm("turnos", "edit")),
+    user: CurrentUser = Depends(get_current_user),
 ):
     return await _toggle(request.app.state.db, "turnos", item_id, user)
 
