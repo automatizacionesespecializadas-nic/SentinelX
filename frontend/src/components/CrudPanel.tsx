@@ -1086,9 +1086,13 @@ export function DateTimePickerField({
   if (Platform.OS === "web") {
     return (
       <View>
-        {/* @ts-ignore — native HTML input on web */}
+        {/* @ts-ignore — native HTML input on web.
+            `lang="es"` fuerza formato dd/mm/yyyy (estándar Latam/Europa)
+            independiente de la configuración regional del SO del usuario.
+            Igual que el input type="time" usa `lang="en-GB"` para 24h. */}
         <input
           type={mode === "date" ? "date" : "datetime-local"}
+          lang="es"
           value={value ? toTenantInputValue(value, mode === "date", tz) : ""}
           onChange={(e: any) => {
             const v = e.target.value;
