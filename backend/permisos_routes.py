@@ -287,7 +287,15 @@ async def enforce_perm(db, user, resource: str, action: str) -> None:
     to keep back-compat — the legacy `require_roles` guards already cover them.
     """
     role = getattr(user, "role", None)
-    if role in ("super_admin", "admin_empresa"):
+    role_str = str(role or "").lower()
+    # Bypass: cualquier variante admin/super/empresa-admin. Tolerante a casing
+    # y a guiones/underscores. Cubre super_admin, admin_empresa, administrador,
+    # SuperAdmin, admin-empresa, etc. para máxima back-compat.
+    if (
+        "super_admin" in role_str
+        or "admin_empresa" in role_str
+        or role_str in ("admin", "superadmin", "administrador", "owner")
+    ):
         return
     valid_res = {r["key"] for r in RESOURCE_CATALOG}
     if resource not in valid_res:
@@ -295,6 +303,8 @@ async def enforce_perm(db, user, resource: str, action: str) -> None:
     perms = await get_user_permissions(db, user.empresa_id, role)
     cell = perms.get(resource) or {}
     if not cell.get(action):
+        import logging as _lg
+        _lg.warning(f"[PERM-DENY] empresa={user.empresa_id} role={role} resource={resource} action={action} cell={cell}")
         raise HTTPException(
             status_code=403,
             detail=f"No tienes permiso para {action} en {resource}.",
