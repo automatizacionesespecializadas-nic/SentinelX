@@ -36,6 +36,30 @@ ADMIN_ROLES = ("super_admin", "admin_empresa", "gerente", "supervisor")
 VIEW_ROLES = ADMIN_ROLES + ("jefe", "monitoreo", "cliente")
 
 
+def require_perm(resource: str, action: str):
+    """Permission guard que consulta la matriz `permisos_rol` del tenant.
+    - super_admin y admin_empresa: bypass (siempre OK)
+    - Otros roles: deben tener `permisos[resource][action] === True` en su
+      registro de la matriz; si no, 403.
+    Esto permite que RRHH/Jefe/etc. obtengan permisos granulares sin
+    necesidad de hardcodear roles en cada endpoint.
+    """
+    async def checker(request: Request, user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
+        if user.role in ("super_admin", "admin_empresa"):
+            return user
+        db = request.app.state.db
+        doc = await db.permisos_rol.find_one(
+            {"empresa_id": user.empresa_id, "role": user.role},
+            {"_id": 0, "permisos": 1},
+        )
+        permisos = (doc or {}).get("permisos") or {}
+        allowed = bool(((permisos.get(resource) or {}).get(action)))
+        if not allowed:
+            raise HTTPException(status_code=403, detail=f"Permisos insuficientes ({resource}.{action})")
+        return user
+    return checker
+
+
 # ---------------- Generic helpers ----------------
 def _strip(doc: dict) -> dict:
     """Mongo doc → clean dict (drop _id)."""
@@ -889,7 +913,7 @@ async def list_turnos(
 async def create_turno(
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(require_perm("turnos", "create")),
 ):
     for f in ("nombre", "hora_inicio", "hora_fin"):
         if not payload.get(f):
@@ -907,7 +931,7 @@ async def update_turno(
     item_id: str,
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(require_perm("turnos", "edit")),
 ):
     # Recompute duration when hours change
     if payload.get("hora_inicio") and payload.get("hora_fin"):
@@ -922,7 +946,7 @@ async def update_turno(
 async def delete_turno(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(require_perm("turnos", "delete")),
 ):
     return await _delete(request.app.state.db, "turnos", item_id, user)
 
@@ -931,7 +955,7 @@ async def delete_turno(
 async def toggle_turno(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(require_perm("turnos", "edit")),
 ):
     return await _toggle(request.app.state.db, "turnos", item_id, user)
 

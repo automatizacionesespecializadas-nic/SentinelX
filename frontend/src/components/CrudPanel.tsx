@@ -994,7 +994,7 @@ function FormField({
           React.createElement("input", {
             type: "time",
             lang: "en-GB",
-            step: 1, // habilita segundos manteniendo 24 h
+            step: 60, // sólo HH:MM (sin segundos) — match modelo Turno HH:MM
             value: value || "",
             onChange: (e: any) => onChange(e.target.value),
             style: {
