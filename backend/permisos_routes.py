@@ -265,11 +265,17 @@ async def get_user_permissions(db, empresa_id: str, role: str) -> Dict[str, Dict
     if role in ("super_admin", "admin_empresa"):
         return {r["key"]: {a: True for a in ACTIONS} for r in RESOURCE_CATALOG}
     doc = await db.permisos_rol.find_one({"empresa_id": empresa_id}, {"_id": 0, "permisos": 1})
+    defaults = _default_matrix()
     if not doc:
-        defaults = _default_matrix()
         return defaults.get(role, {r["key"]: {a: False for a in ACTIONS} for r in RESOURCE_CATALOG})
     perms = _normalize(doc.get("permisos") or {})
-    return perms.get(role, {r["key"]: {a: False for a in ACTIONS} for r in RESOURCE_CATALOG})
+    # Si el rol NO tiene entrada en la matriz guardada O su entrada está
+    # vacía, fallback a los defaults sembrados para ese rol. Esto evita
+    # que un documento corrupto/parcial bloquee a roles enteros.
+    role_perms = perms.get(role)
+    if not role_perms:
+        return defaults.get(role, {r["key"]: {a: False for a in ACTIONS} for r in RESOURCE_CATALOG})
+    return role_perms
 
 
 async def enforce_perm(db, user, resource: str, action: str) -> None:
