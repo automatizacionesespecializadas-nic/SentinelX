@@ -109,13 +109,15 @@ def _default_matrix() -> Dict[str, Dict[str, Dict[str, bool]]]:
         setp("agente_seguridad", res, create_only)
     setp("agente_seguridad", "live", view_only)
 
-    # Supervisor: amplio escritura sobre operaciones
+    # Supervisor: amplio escritura sobre operaciones + CRUD de catálogos
+    # operacionales (turnos, puestos, asignaciones) que históricamente
+    # estaban incluidos en ADMIN_ROLES.
     for res in ("live", "bitacora", "incidencias", "asignaciones", "gps-map",
-                "historial-gps", "panico", "puestos", "traslados"):
+                "historial-gps", "panico", "puestos", "traslados",
+                "turnos", "cargos", "vendedores"):
         setp("supervisor", res, full)
     setp("supervisor", "notif_panico", view_only)
-    for res in ("clientes", "objetivos", "empleados", "cargos", "vendedores",
-                "turnos", "armas", "nylon"):
+    for res in ("clientes", "objetivos", "empleados", "armas", "nylon"):
         setp("supervisor", res, view_only)
     for res in ("ejecutivo", "horas-trabajadas", "auditoria"):
         setp("supervisor", res, view_only)
@@ -127,11 +129,10 @@ def _default_matrix() -> Dict[str, Dict[str, Dict[str, bool]]]:
         setp("monitoreo", res, view_only)
     setp("monitoreo", "notif_panico", view_only)
 
-    # RRHH: gestión completa de empleados/cargos/capacitaciones
-    for res in ("empleados", "cargos", "capacitaciones", "cap-empleado"):
+    # RRHH: gestión completa de empleados/cargos/capacitaciones/turnos
+    for res in ("empleados", "cargos", "capacitaciones", "cap-empleado",
+                "turnos", "vendedores"):
         setp("rrhh", res, full)
-    for res in ("vendedores", "turnos"):
-        setp("rrhh", res, view_only)
 
     # Jefe: vista global de operaciones + reportes
     for res in ("live", "bitacora", "incidencias", "asignaciones", "gps-map",
@@ -141,10 +142,10 @@ def _default_matrix() -> Dict[str, Dict[str, Dict[str, bool]]]:
         setp("jefe", res, view_only)
     setp("jefe", "notif_panico", view_only)
 
-    # Gerente: lectura ejecutiva
-    for res in ("live", "bitacora", "incidencias", "asignaciones",
-                "ejecutivo", "horas-trabajadas", "auditoria"):
-        setp("gerente", res, view_only)
+    # Gerente: full access tipo admin_empresa (era ADMIN_ROL históricamente).
+    # Acceso completo a todo el catálogo operacional + reportes.
+    for r in RESOURCE_CATALOG:
+        matrix["gerente"][r["key"]] = dict(full)
 
     # Cliente: solo reportes scoped + En Vivo (scoped a su cliente_id)
     for res in ("live", "ejecutivo", "horas-trabajadas"):
