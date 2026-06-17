@@ -398,6 +398,9 @@ async def admin_update_bitacora(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    # Permiso granular por matriz; self-edit del autor sigue permitido dentro
+    # del helper interno _self_or_admin_update.
+    await enforce_perm(request.app.state.db, user, "bitacora", "edit")
     return await _self_or_admin_update(
         request.app.state.db, "bitacora", item_id, payload, user, _BITACORA_EDITABLE,
     )
@@ -409,6 +412,7 @@ async def admin_delete_bitacora(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "bitacora", "delete")
     return await _delete(request.app.state.db, "bitacora", item_id, user)
 
 
@@ -419,6 +423,7 @@ async def admin_update_incidencia(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "incidencias", "edit")
     return await _self_or_admin_update(
         request.app.state.db, "incidencias", item_id, payload, user, _INCIDENCIA_EDITABLE,
     )
@@ -430,6 +435,7 @@ async def admin_delete_incidencia(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "incidencias", "delete")
     return await _delete(request.app.state.db, "incidencias", item_id, user)
 
 
@@ -771,6 +777,7 @@ async def regenerar_pin_empleado(
     import secrets
     from auth import hash_secret
 
+    await enforce_perm(request.app.state.db, user, "empleados", "edit")
     db = request.app.state.db
     doc = await db.usuarios.find_one(
         _tenant_query(user, {"id": item_id}), {"_id": 0}
@@ -831,6 +838,7 @@ async def create_puesto(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "puestos", "create")
     for f in ("nombre", "objetivo_id"):
         if not payload.get(f):
             raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
@@ -856,6 +864,7 @@ async def update_puesto(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "puestos", "edit")
     for f in _PUESTO_FLAGS:
         if f in payload:
             payload[f] = bool(payload[f])
@@ -869,6 +878,7 @@ async def delete_puesto(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "puestos", "delete")
     return await _delete(request.app.state.db, "puestos", item_id, user)
 
 
@@ -878,6 +888,7 @@ async def toggle_puesto(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "puestos", "edit")
     return await _toggle(request.app.state.db, "puestos", item_id, user)
 
 
@@ -950,6 +961,7 @@ async def delete_turno(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "turnos", "delete")
     return await _delete(request.app.state.db, "turnos", item_id, user)
 
 
@@ -959,6 +971,7 @@ async def toggle_turno(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "turnos", "edit")
     return await _toggle(request.app.state.db, "turnos", item_id, user)
 
 
@@ -990,6 +1003,7 @@ async def create_asignacion(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "asignaciones", "create")
     for f in ("oficial_id", "cliente_id", "objetivo_id", "fecha"):
         if not payload.get(f):
             raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
@@ -1035,6 +1049,7 @@ async def update_asignacion(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "asignaciones", "edit")
     if "fecha" in payload and payload["fecha"]:
         payload["fecha"] = str(payload["fecha"])[:10]
     if "fecha_fin" in payload and payload["fecha_fin"]:
@@ -1079,6 +1094,7 @@ async def delete_asignacion(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "asignaciones", "delete")
     return await _delete(request.app.state.db, "asignaciones", item_id, user)
 
 
@@ -1088,6 +1104,7 @@ async def toggle_asignacion(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "asignaciones", "edit")
     return await _toggle(request.app.state.db, "asignaciones", item_id, user)
 
 

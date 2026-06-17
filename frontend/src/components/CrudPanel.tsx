@@ -526,11 +526,24 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
                 <Text style={styles.headerCell}>Acciones</Text>
               </View>
             </View>
+            {/* En Web: damos altura limitada al contenedor vertical y dejamos
+                que sea el SCROLLBAR NATIVO del navegador (thin / del SO) el que
+                se muestre cuando hay overflow. `minHeight: 0` es necesario para
+                que el flex hijo respete la altura del padre y aparezca overflow.
+                En native el ScrollView funciona normal. */}
             <ScrollView
               showsVerticalScrollIndicator={true}
-              style={Platform.OS === "web"
-                ? ({ overflowY: "scroll", scrollbarWidth: "thin" } as any)
-                : undefined}
+              style={
+                Platform.OS === "web"
+                  ? ({
+                      flex: 1,
+                      minHeight: 0,
+                      maxHeight: "calc(100vh - 320px)",
+                      overflowY: "auto",
+                      scrollbarWidth: "thin",
+                    } as any)
+                  : undefined
+              }
             >
               {filteredItems.map((item, idx) => (
                 <View key={item.id} style={[styles.row, idx % 2 === 1 && styles.rowAlt]}>

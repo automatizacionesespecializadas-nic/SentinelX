@@ -32,6 +32,7 @@ from reportlab.platypus import (
 from reportlab.lib.enums import TA_CENTER, TA_LEFT
 
 from auth import CurrentUser, get_current_user, require_roles
+from permisos_routes import enforce_perm
 from tz_utils import get_tenant_tz, to_tenant_local, now_in_tenant
 
 
@@ -1747,12 +1748,13 @@ async def export_empleados_template_xlsx(
 @exports_router.post("/empleados/import")
 async def import_empleados_xlsx(
     request: Request,
-    user: CurrentUser = Depends(require_roles(*EMP_IMPORT_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     """Bulk-import employees from an XLSX upload.
     Expects multipart/form-data with field `file`.
     Returns { created, skipped, errors: [{row, codigo, message}] }.
     """
+    await enforce_perm(request.app.state.db, user, "empleados", "create")
     import secrets
     from openpyxl import load_workbook
     from auth import hash_secret
@@ -2031,12 +2033,13 @@ async def export_asignaciones_template_xlsx(
 @exports_router.post("/asignaciones/import")
 async def import_asignaciones_xlsx(
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     """Bulk import de asignaciones desde XLSX.
     Multipart/form-data con campo `file`.
     Returns { created, skipped, errors: [{row, oficial, message}] }.
     """
+    await enforce_perm(request.app.state.db, user, "asignaciones", "create")
     from openpyxl import load_workbook
     from models import Asignacion
 
