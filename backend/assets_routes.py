@@ -10,6 +10,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from auth import CurrentUser, get_current_user, require_roles
+from permisos_routes import enforce_perm
 from crud_routes import _list, _get, _create, _update, _delete, _toggle, _tenant_query, ADMIN_ROLES
 from models import Arma, AsignacionArma, Nylon, AsignacionNylon, TipoArma, TipoObjetivo, TrasladoValor, _now, _uuid
 
@@ -30,8 +31,9 @@ async def list_tipos_arma(request: Request, user: CurrentUser = Depends(get_curr
 async def create_tipo_arma(
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "tipos-arma", "create")
     nombre = (payload.get("nombre") or "").strip()
     if not nombre:
         raise HTTPException(status_code=400, detail="Campo requerido: nombre")
@@ -52,8 +54,9 @@ async def update_tipo_arma(
     item_id: str,
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "tipos-arma", "edit")
     if "nombre" in payload and payload["nombre"]:
         payload["nombre"] = str(payload["nombre"]).strip()
     return await _update(request.app.state.db, "tipos_arma", item_id, payload, user)
@@ -63,8 +66,9 @@ async def update_tipo_arma(
 async def delete_tipo_arma(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "tipos-arma", "delete")
     # Soft-delete; we don't cascade — existing armas keep the stored display name.
     return await _delete(request.app.state.db, "tipos_arma", item_id, user)
 
@@ -73,8 +77,9 @@ async def delete_tipo_arma(
 async def toggle_tipo_arma(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "tipos-arma", "edit")
     return await _toggle(request.app.state.db, "tipos_arma", item_id, user)
 
 
@@ -88,8 +93,9 @@ async def list_tipos_objetivo(request: Request, user: CurrentUser = Depends(get_
 async def create_tipo_objetivo(
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "tipos-objetivo", "create")
     nombre = (payload.get("nombre") or "").strip()
     if not nombre:
         raise HTTPException(status_code=400, detail="Campo requerido: nombre")
@@ -109,8 +115,9 @@ async def update_tipo_objetivo(
     item_id: str,
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "tipos-objetivo", "edit")
     if "nombre" in payload and payload["nombre"]:
         payload["nombre"] = str(payload["nombre"]).strip()
     return await _update(request.app.state.db, "tipos_objetivo", item_id, payload, user)
@@ -120,8 +127,9 @@ async def update_tipo_objetivo(
 async def delete_tipo_objetivo(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "tipos-objetivo", "delete")
     return await _delete(request.app.state.db, "tipos_objetivo", item_id, user)
 
 
@@ -129,8 +137,9 @@ async def delete_tipo_objetivo(
 async def toggle_tipo_objetivo(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "tipos-objetivo", "edit")
     return await _toggle(request.app.state.db, "tipos_objetivo", item_id, user)
 
 
@@ -144,8 +153,9 @@ async def list_armas(request: Request, user: CurrentUser = Depends(get_current_u
 async def create_arma(
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "armas", "create")
     for f in ("tipo_arma", "serie"):
         if not payload.get(f):
             raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
@@ -167,8 +177,9 @@ async def update_arma(
     item_id: str,
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "armas", "edit")
     if "estado" in payload and payload["estado"] not in VALID_ARMA_ESTADOS:
         raise HTTPException(status_code=400, detail="Estado inválido")
     return await _update(request.app.state.db, "armas", item_id, payload, user)
@@ -178,8 +189,9 @@ async def update_arma(
 async def delete_arma(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "armas", "delete")
     return await _delete(request.app.state.db, "armas", item_id, user)
 
 
@@ -187,8 +199,9 @@ async def delete_arma(
 async def toggle_arma(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "armas", "edit")
     return await _toggle(request.app.state.db, "armas", item_id, user)
 
 
@@ -212,8 +225,9 @@ async def list_asign_armas(
 async def asignar_arma(
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "armas", "create")
     """Create chain-of-custody assignment. CRITICAL: no doble asignación."""
     for f in ("arma_id", "empleado_id", "fecha_asignacion"):
         if not payload.get(f):
@@ -255,8 +269,9 @@ async def devolver_arma(
     item_id: str,
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "armas", "edit")
     """Mark assignment as returned. Updates arma estado back to disponible."""
     db = request.app.state.db
     asign = await db.asignaciones_armas.find_one(
@@ -290,8 +305,9 @@ async def devolver_arma(
 async def delete_asign_arma(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "armas", "delete")
     return await _delete(request.app.state.db, "asignaciones_armas", item_id, user)
 
 
@@ -305,8 +321,9 @@ async def list_nylon(request: Request, user: CurrentUser = Depends(get_current_u
 async def create_nylon(
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "nylon", "create")
     if not payload.get("codigo"):
         raise HTTPException(status_code=400, detail="Código requerido")
     if payload.get("estado") and payload["estado"] not in VALID_NYLON_ESTADOS:
@@ -325,20 +342,23 @@ async def update_nylon(
     item_id: str,
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "nylon", "edit")
     if "estado" in payload and payload["estado"] not in VALID_NYLON_ESTADOS:
         raise HTTPException(status_code=400, detail="Estado inválido")
     return await _update(request.app.state.db, "nylon", item_id, payload, user)
 
 
 @assets_router.delete("/nylon/{item_id}")
-async def delete_nylon(item_id: str, request: Request, user: CurrentUser = Depends(require_roles(*ADMIN_ROLES))):
+async def delete_nylon(item_id: str, request: Request, user: CurrentUser = Depends(get_current_user)):
+    await enforce_perm(request.app.state.db, user, "nylon", "delete")
     return await _delete(request.app.state.db, "nylon", item_id, user)
 
 
 @assets_router.patch("/nylon/{item_id}/toggle")
-async def toggle_nylon(item_id: str, request: Request, user: CurrentUser = Depends(require_roles(*ADMIN_ROLES))):
+async def toggle_nylon(item_id: str, request: Request, user: CurrentUser = Depends(get_current_user)):
+    await enforce_perm(request.app.state.db, user, "nylon", "edit")
     return await _toggle(request.app.state.db, "nylon", item_id, user)
 
 
@@ -357,8 +377,9 @@ async def list_asign_nylon(
 async def asignar_nylon(
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "nylon", "create")
     for f in ("nylon_id", "empleado_id", "fecha_entrega"):
         if not payload.get(f):
             raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
@@ -373,7 +394,8 @@ async def asignar_nylon(
 
 
 @assets_router.delete("/asignaciones-nylon/{item_id}")
-async def delete_asign_nylon(item_id: str, request: Request, user: CurrentUser = Depends(require_roles(*ADMIN_ROLES))):
+async def delete_asign_nylon(item_id: str, request: Request, user: CurrentUser = Depends(get_current_user)):
+    await enforce_perm(request.app.state.db, user, "nylon", "delete")
     return await _delete(request.app.state.db, "asignaciones_nylon", item_id, user)
 
 
@@ -397,8 +419,9 @@ async def list_traslados(
 async def create_traslado(
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "traslados", "create")
     for f in ("codigo_servicio", "cliente_id", "objetivo_id", "fecha"):
         if not payload.get(f):
             raise HTTPException(status_code=400, detail=f"Campo requerido: {f}")
@@ -420,8 +443,9 @@ async def update_traslado(
     item_id: str,
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "traslados", "edit")
     if "estado" in payload and payload["estado"] not in VALID_TRASLADO_ESTADOS:
         raise HTTPException(status_code=400, detail="Estado inválido")
     return await _update(request.app.state.db, "traslados", item_id, payload, user)
@@ -432,8 +456,9 @@ async def transicion_traslado(
     item_id: str,
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "traslados", "edit")
     """State machine: programado→en_ruta→finalizado/incidente, programado→cancelado.
     Records hora_salida/hora_llegada automatically on transition.
     """
@@ -468,5 +493,6 @@ async def transicion_traslado(
 
 
 @assets_router.delete("/traslados/{item_id}")
-async def delete_traslado(item_id: str, request: Request, user: CurrentUser = Depends(require_roles(*ADMIN_ROLES))):
+async def delete_traslado(item_id: str, request: Request, user: CurrentUser = Depends(get_current_user)):
+    await enforce_perm(request.app.state.db, user, "traslados", "delete")
     return await _delete(request.app.state.db, "traslados", item_id, user)
