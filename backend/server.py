@@ -364,7 +364,7 @@ app.include_router(audit_router)
 from executive_routes import exec_router  # noqa: E402
 app.include_router(exec_router)
 
-from exports_routes import exports_router  # noqa: E402
+from exports import exports_router  # noqa: E402
 app.include_router(exports_router)
 
 from horas_routes import horas_router  # noqa: E402

@@ -28,10 +28,8 @@ from fastapi.responses import StreamingResponse
 
 from auth import CurrentUser, get_current_user, require_roles
 from tz_utils import get_tenant_tz, now_in_tenant
-from exports_routes import (
-    _xlsx_response, _style_header, _autosize, _fmt_iso_date,
-    _build_pdf,  # reuse standard PDF chrome
-)
+from exports._common import _xlsx_response, _style_header, _autosize, _fmt_iso_date
+from exports._pdf import _build_pdf  # reuse standard PDF chrome
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 
