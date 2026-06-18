@@ -17,6 +17,7 @@ from . import incidencias as _incidencias
 from . import rondines as _rondines
 from . import bajas as _bajas
 from . import empleados as _empleados
+from . import catalogos as _catalogos
 
 exports_router = APIRouter(prefix="/api/v1/export")
 exports_router.include_router(_bitacora.router)
@@ -26,5 +27,6 @@ exports_router.include_router(_incidencias.router)
 exports_router.include_router(_rondines.router)
 exports_router.include_router(_bajas.router)
 exports_router.include_router(_empleados.router)
+exports_router.include_router(_catalogos.router)
 
 __all__ = ["exports_router"]

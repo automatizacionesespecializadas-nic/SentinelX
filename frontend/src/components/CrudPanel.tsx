@@ -110,6 +110,26 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
       templatePath: "/export/asignaciones-template.xlsx",
       importFn: (f: File) => api.importAsignaciones(f, f.name),
     },
+    clientes: {
+      exportPath: "/export/clientes.xlsx",
+      templatePath: "/export/clientes-template.xlsx",
+      importFn: (f: File) => api.importClientes(f, f.name),
+    },
+    objetivos: {
+      exportPath: "/export/objetivos.xlsx",
+      templatePath: "/export/objetivos-template.xlsx",
+      importFn: (f: File) => api.importObjetivos(f, f.name),
+    },
+    puestos: {
+      exportPath: "/export/puestos.xlsx",
+      templatePath: "/export/puestos-template.xlsx",
+      importFn: (f: File) => api.importPuestos(f, f.name),
+    },
+    "puntos-control": {
+      exportPath: "/export/puntos-control.xlsx",
+      templatePath: "/export/puntos-control-template.xlsx",
+      importFn: (f: File) => api.importPuntosControl(f, f.name),
+    },
   };
   const showImportExport = (
     !!importExportConfig[resource.name] && (isAdminBypass || canCreate)

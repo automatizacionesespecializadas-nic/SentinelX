@@ -10,7 +10,7 @@ const API_PREFIX = "/api/v1";
 export const TOKEN_KEY = "sentinelx_token";
 export const TENANT_KEY = "sentinelx_tenant";
 
-export type ApiResult<T> = { ok: true; data: T } | { ok: false; error: string; status: number };
+export type ApiResult<T> = { ok: true; data: T } | { ok: false; error: string; status: number; code?: string };
 
 async function request<T>(
   method: string,
@@ -349,6 +349,15 @@ export const api = {
     skipped: number;
     errors: { row: number; oficial: string; message: string }[];
   }>> => importBulk(file, filename, "/export/asignaciones/import"),
+
+  importClientes: (file: File | Blob, filename: string = "clientes.xlsx") =>
+    importBulk(file, filename, "/export/clientes/import"),
+  importObjetivos: (file: File | Blob, filename: string = "objetivos.xlsx") =>
+    importBulk(file, filename, "/export/objetivos/import"),
+  importPuestos: (file: File | Blob, filename: string = "puestos.xlsx") =>
+    importBulk(file, filename, "/export/puestos/import"),
+  importPuntosControl: (file: File | Blob, filename: string = "puntos_control.xlsx") =>
+    importBulk(file, filename, "/export/puntos-control/import"),
 };
 
 // Helper compartido para imports XLSX (empleados, asignaciones, etc.)
