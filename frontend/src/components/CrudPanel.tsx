@@ -369,13 +369,26 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
 
   // Column width logic: booleans are narrow/centered, refs/selects get a bit more,
   // text columns flex. Actions column is fixed.
+  // NIVEL SENIOR: anchos optimizados por TIPO de dato para maximizar densidad
+  // visual y reducir scroll horizontal innecesario en Web.
   const colStyle = (f: FieldDef) => {
-    if (f.type === "boolean") return { width: 110, alignItems: "center" as const };
-    if (f.type === "select") return { width: 140 };
-    if (f.type === "ref") return { width: 180 };
-    // text default: long names need more space
-    if (f.key === "nombre" || f.key === "descripcion") return { width: 200 };
-    return { width: 150 };
+    if (f.type === "boolean") return { width: 90, alignItems: "center" as const };
+    if (f.type === "datetime") return { width: 140 };
+    if (f.type === "date") return { width: 110 };
+    if (f.type === "select") return { width: 130 };
+    if (f.type === "ref") return { width: 160 };
+    // Overrides finos por nombre conocido (UX-driven, no afecta DB ni form).
+    const k = f.key;
+    if (k === "nombre") return { width: 200 };
+    if (k === "descripcion" || k === "observaciones") return { width: 200 };
+    if (k === "telefono" || k === "contacto_telefono" || k === "telefono_contacto") return { width: 110 };
+    if (k === "ruc" || k === "cedula" || k === "codigo_empleado" || k === "codigo") return { width: 120 };
+    if (k === "seguro_social" || k === "daem_codigo" || k === "acreditacion_codigo") return { width: 130 };
+    if (k === "correo" || k === "email") return { width: 180 };
+    if (k === "marca" || k === "modelo") return { width: 130 };
+    if (k === "ubicacion_fisica" || k === "ubicacion_referencia") return { width: 160 };
+    // default text
+    return { width: 140 };
   };
   const ACTIONS_WIDTH = extraRowActions ? 200 : 140;
 
@@ -510,7 +523,123 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
             ? `Sin resultados para "${search}".`
             : "Sin registros. Cree el primero con \"Nuevo\"."}
         </Text>
+      ) : Platform.OS === "web" ? (
+        /* ---- WEB: UN solo contenedor con scroll en AMBOS ejes ----
+           Esto garantiza que el scrollbar VERTICAL nativo del navegador
+           quede pegado al borde derecho del VIEWPORT VISIBLE (no al final
+           del contenido horizontal). El header se mantiene sticky para que
+           el usuario nunca pierda el contexto al scrollear. */
+        <View
+          style={{
+            flex: 1,
+            minHeight: 0,
+            overflowX: "auto",
+            overflowY: "auto",
+            scrollbarWidth: "thin",
+          } as any}
+        >
+          <View>
+            {/* header sticky */}
+            <View
+              style={[
+                styles.row,
+                styles.headerRow,
+                { position: "sticky", top: 0, zIndex: 2, backgroundColor: colors.bg.charcoal } as any,
+              ]}
+            >
+              {listFields.map((f) => (
+                <View key={f.key} style={[styles.cellWrap, colStyle(f)]}>
+                  <Text style={styles.headerCell} numberOfLines={1}>
+                    {f.label}
+                  </Text>
+                </View>
+              ))}
+              <View style={[styles.cellWrap, { width: ACTIONS_WIDTH, alignItems: "flex-end" }]}>
+                <Text style={styles.headerCell}>Acciones</Text>
+              </View>
+            </View>
+            {filteredItems.map((item, idx) => (
+              <View key={item.id} style={[styles.row, idx % 2 === 1 && styles.rowAlt]}>
+                {listFields.map((f) => (
+                  <View key={f.key} style={[styles.cellWrap, colStyle(f)]}>
+                    <Text
+                      style={[
+                        styles.cell,
+                        f.type === "boolean" && styles.cellBool,
+                        (f.key === "habilitado" && item.habilitado === false) ||
+                        (f.key === "is_active" && item.is_active === false)
+                          ? styles.cellDim
+                          : null,
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {renderCell(item, f)}
+                    </Text>
+                  </View>
+                ))}
+                <View
+                  style={[
+                    styles.cellWrap,
+                    { width: ACTIONS_WIDTH, flexDirection: "row", justifyContent: "flex-end", gap: spacing.xs },
+                  ]}
+                >
+                  {extraRowActions ? extraRowActions(item) : null}
+                  {resource.name === "puntos-control" && (
+                    <TouchableOpacity
+                      onPress={() => setQrPunto(item)}
+                      style={styles.actionBtn}
+                      testID={`crud-${resource.name}-qr-${item.id}`}
+                    >
+                      <QrCode size={16} color={colors.tactical.warning} />
+                    </TouchableOpacity>
+                  )}
+                  <TouchableOpacity
+                    ref={(n) => setTitleAttr(n, !canEdit ? "No tienes permiso para editar" : "Editar")}
+                    onPress={() => {
+                      setEditing(item);
+                      setShowForm(true);
+                    }}
+                    style={[styles.actionBtn, !canEdit && { opacity: 0.35 }]}
+                    testID={`crud-${resource.name}-edit-${item.id}`}
+                    disabled={!canEdit}
+                    accessibilityLabel={!canEdit ? "Sin permiso para editar" : "Editar"}
+                  >
+                    <Edit3 size={16} color={colors.tactical.telemetry} />
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    ref={(n) => setTitleAttr(n, !canEdit ? "No tienes permiso para activar/desactivar" : "Activar / Desactivar")}
+                    onPress={() => onToggle(item)}
+                    style={[styles.actionBtn, !canEdit && { opacity: 0.35 }]}
+                    testID={`crud-${resource.name}-toggle-${item.id}`}
+                    disabled={!canEdit}
+                    accessibilityLabel={!canEdit ? "Sin permiso para activar/desactivar" : "Activar / Desactivar"}
+                  >
+                    <Power
+                      size={16}
+                      color={
+                        item.habilitado === false || item.is_active === false
+                          ? colors.text.muted
+                          : colors.tactical.safe
+                      }
+                    />
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    ref={(n) => setTitleAttr(n, !canDelete ? "No tienes permiso para eliminar" : "Eliminar")}
+                    onPress={() => onDelete(item)}
+                    style={[styles.actionBtn, !canDelete && { opacity: 0.35 }]}
+                    testID={`crud-${resource.name}-delete-${item.id}`}
+                    disabled={!canDelete}
+                    accessibilityLabel={!canDelete ? "Sin permiso para eliminar" : "Eliminar"}
+                  >
+                    <Trash2 size={16} color={colors.tactical.panic} />
+                  </TouchableOpacity>
+                </View>
+              </View>
+            ))}
+          </View>
+        </View>
       ) : (
+        /* ---- NATIVE (iOS/Android): ScrollViews anidados RN-compatibles ---- */
         <ScrollView style={{ flex: 1 }} horizontal showsHorizontalScrollIndicator>
           <View>
             {/* header */}
@@ -526,25 +655,7 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
                 <Text style={styles.headerCell}>Acciones</Text>
               </View>
             </View>
-            {/* En Web: damos altura limitada al contenedor vertical y dejamos
-                que sea el SCROLLBAR NATIVO del navegador (thin / del SO) el que
-                se muestre cuando hay overflow. `minHeight: 0` es necesario para
-                que el flex hijo respete la altura del padre y aparezca overflow.
-                En native el ScrollView funciona normal. */}
-            <ScrollView
-              showsVerticalScrollIndicator={true}
-              style={
-                Platform.OS === "web"
-                  ? ({
-                      flex: 1,
-                      minHeight: 0,
-                      maxHeight: "calc(100vh - 320px)",
-                      overflowY: "auto",
-                      scrollbarWidth: "thin",
-                    } as any)
-                  : undefined
-              }
-            >
+            <ScrollView showsVerticalScrollIndicator={true}>
               {filteredItems.map((item, idx) => (
                 <View key={item.id} style={[styles.row, idx % 2 === 1 && styles.rowAlt]}>
                   {listFields.map((f) => (
