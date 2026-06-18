@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from auth import CurrentUser, get_current_user, require_roles
+from permisos_routes import enforce_perm
 from models import (
     PuntoControl,
     RondinSesion,
@@ -113,8 +114,9 @@ async def list_puntos_control(
 async def create_punto_control(
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "puntos-control", "create")
     db = request.app.state.db
     for f in ("nombre", "puesto_id"):
         if not payload.get(f):
@@ -147,8 +149,9 @@ async def update_punto_control(
     item_id: str,
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "puntos-control", "edit")
     db = request.app.state.db
     updates: Dict[str, Any] = {}
     for k in ("nombre", "descripcion", "ubicacion_referencia", "lat", "lng", "habilitado"):
@@ -176,8 +179,9 @@ async def update_punto_control(
 async def delete_punto_control(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "puntos-control", "delete")
     db = request.app.state.db
     res = await db.puntos_control.update_one(_scope(user, {"id": item_id}), {"$set": {"deleted_at": _now()}})
     if res.matched_count == 0:
@@ -189,8 +193,9 @@ async def delete_punto_control(
 async def toggle_punto_control(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "puntos-control", "edit")
     db = request.app.state.db
     doc = await db.puntos_control.find_one(_scope(user, {"id": item_id}), {"_id": 0})
     if not doc:

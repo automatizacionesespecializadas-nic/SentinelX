@@ -588,7 +588,11 @@ function AdminTabsView({ role }: { role: string }) {
 
       <View style={{ flex: 1 }}>
         {tab === "overview" ? (
-          <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
+          <ScrollView
+            contentContainerStyle={styles.content}
+            showsVerticalScrollIndicator={true}
+            style={Platform.OS === "web" ? ({ scrollbarWidth: "thin" } as any) : undefined}
+          >
             <View style={styles.adminHeaderRow}>
               <View style={styles.adminHeaderSpacer} />
               <Text style={styles.adminHeaderTitle} testID="dashboard-title">

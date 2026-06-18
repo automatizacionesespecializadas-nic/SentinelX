@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from pydantic import BaseModel, Field
 
 from auth import CurrentUser, get_current_user, require_roles
+from permisos_routes import enforce_perm
 from audit import audit
 from models import BajaEmpleado, _now
 
@@ -68,8 +69,9 @@ async def dar_de_baja(
     empleado_id: str,
     payload: DarDeBajaRequest,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "empleados", "edit")
     db = request.app.state.db
     motivo = (payload.motivo or "").strip().lower()
     if motivo not in MOTIVOS_VALIDOS:
@@ -153,8 +155,9 @@ async def reactivar_empleado(
     empleado_id: str,
     payload: ReactivarRequest,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "empleados", "edit")
     db = request.app.state.db
     emp = await db.usuarios.find_one(
         _tenant_query(user, {"id": empleado_id}), {"_id": 0}

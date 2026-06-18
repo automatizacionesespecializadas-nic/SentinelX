@@ -117,8 +117,9 @@ def _default_matrix() -> Dict[str, Dict[str, Dict[str, bool]]]:
     # operacionales (turnos, puestos, asignaciones) que históricamente
     # estaban incluidos en ADMIN_ROLES.
     for res in ("live", "bitacora", "incidencias", "asignaciones", "gps-map",
-                "historial-gps", "panico", "puestos", "traslados",
-                "turnos", "cargos", "vendedores"):
+                "historial-gps", "panico", "puestos", "puntos-control", "traslados",
+                "turnos", "cargos", "vendedores", "tipos-incidencia", "tipos-arma",
+                "tipos-objetivo"):
         setp("supervisor", res, full)
     setp("supervisor", "notif_panico", view_only)
     for res in ("clientes", "objetivos", "empleados", "armas", "nylon"):
