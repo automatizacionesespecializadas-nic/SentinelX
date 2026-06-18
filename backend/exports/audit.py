@@ -5,7 +5,8 @@ from typing import Any, Dict
 from fastapi import APIRouter, Depends, Query, Request
 from openpyxl import Workbook
 
-from auth import CurrentUser, require_roles
+from auth import CurrentUser, get_current_user, require_roles
+from permisos_routes import enforce_perm
 from tz_utils import get_tenant_tz
 
 from ._common import (

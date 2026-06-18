@@ -88,15 +88,19 @@ RESOURCE_CATALOG: List[Dict[str, Any]] = [
     {"group": "Reportes",    "key": "auditoria",         "label": "Auditoría"},
 ]
 
-ACTIONS = ("view", "create", "edit", "delete")
+ACTIONS = ("view", "create", "edit", "delete", "export")
 
 
 # Sensible defaults so the system keeps working until an admin customizes the
 # matrix. Keys NOT listed below default to all-false for that role.
 def _default_matrix() -> Dict[str, Dict[str, Dict[str, bool]]]:
     full = {a: True for a in ACTIONS}
-    view_only = {"view": True, "create": False, "edit": False, "delete": False}
-    create_only = {"view": True, "create": True, "edit": False, "delete": False}
+    # `view_only` ahora incluye `export` = True porque quien puede ver un
+    # reporte normalmente puede descargar PDF/Excel del mismo. Admins pueden
+    # restringirlo manualmente en la UI si quieren.
+    view_only = {"view": True, "create": False, "edit": False, "delete": False, "export": True}
+    # `create_only` (caso Oficial registrando bitácora) NO debe exportar.
+    create_only = {"view": True, "create": True, "edit": False, "delete": False, "export": False}
     no_access = {a: False for a in ACTIONS}
 
     matrix: Dict[str, Dict[str, Dict[str, bool]]] = {r["key"]: {} for r in EDITABLE_ROLES}

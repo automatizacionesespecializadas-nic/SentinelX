@@ -22,11 +22,11 @@ import { api } from "@/src/api/client";
 import { colors, spacing, radius } from "@/src/theme";
 import { createThemedStyles } from "@/src/utils/themedStyles";
 
-type Action = "view" | "create" | "edit" | "delete";
+type Action = "view" | "create" | "edit" | "delete" | "export";
 
 type RoleDef = { key: string; label: string };
 type ResourceDef = { key: string; label: string; group: string };
-type Cell = { view: boolean; create: boolean; edit: boolean; delete: boolean };
+type Cell = { view: boolean; create: boolean; edit: boolean; delete: boolean; export: boolean };
 type Matrix = Record<string, Record<string, Cell>>;
 
 type PermisosResponse = {
@@ -42,12 +42,14 @@ const ACTION_LABELS: Record<Action, string> = {
   create: "C",
   edit: "E",
   delete: "D",
+  export: "X",
 };
 const ACTION_TOOLTIPS: Record<Action, string> = {
   view: "Ver",
   create: "Crear",
   edit: "Editar",
   delete: "Eliminar",
+  export: "Exportar (PDF/Excel)",
 };
 
 export default function PermisosPanel() {
@@ -93,7 +95,7 @@ export default function PermisosPanel() {
   const togglePermission = (role: string, resource: string, action: Action) => {
     setMatrix((prev) => {
       const next: Matrix = { ...prev, [role]: { ...prev[role] } };
-      const cell = { ...(next[role][resource] || { view: false, create: false, edit: false, delete: false }) };
+      const cell = { ...(next[role][resource] || { view: false, create: false, edit: false, delete: false, export: false }) };
       cell[action] = !cell[action];
       // Write implies read.
       if (action !== "view" && cell[action]) cell.view = true;
@@ -114,7 +116,7 @@ export default function PermisosPanel() {
     setMatrix((prev) => {
       const next: Matrix = { ...prev, [role]: { ...prev[role] } };
       for (const res of data.resources) {
-        next[role][res.key] = { view: value, create: value, edit: value, delete: value };
+        next[role][res.key] = { view: value, create: value, edit: value, delete: value, export: value };
       }
       return next;
     });
@@ -126,7 +128,7 @@ export default function PermisosPanel() {
       ...prev,
       [role]: {
         ...prev[role],
-        [resource]: { view: value, create: value, edit: value, delete: value },
+        [resource]: { view: value, create: value, edit: value, delete: value, export: value },
       },
     }));
     setDirty(true);
@@ -194,7 +196,7 @@ export default function PermisosPanel() {
       <View style={styles.legend}>
         <Info size={14} color={colors.text.tertiary} />
         <Text style={styles.legendText}>
-          V = Ver · C = Crear · E = Editar · D = Eliminar. Marcar cualquier acción de escritura
+          V = Ver · C = Crear · E = Editar · D = Eliminar · X = Exportar (PDF/Excel). Marcar cualquier acción de escritura
           activa automáticamente «Ver».
         </Text>
       </View>
@@ -262,7 +264,7 @@ export default function PermisosPanel() {
           <View key={group} style={styles.groupBlock}>
             <Text style={styles.groupTitle}>{group}</Text>
             {items.map((res) => {
-              const cell = matrix[activeRole]?.[res.key] || { view: false, create: false, edit: false, delete: false };
+              const cell = matrix[activeRole]?.[res.key] || { view: false, create: false, edit: false, delete: false, export: false };
               const allOn = cell.view && cell.create && cell.edit && cell.delete;
               return (
                 <View key={res.key} style={styles.row}>

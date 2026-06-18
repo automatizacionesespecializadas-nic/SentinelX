@@ -8,7 +8,8 @@ from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph
 
-from auth import CurrentUser, require_roles
+from auth import CurrentUser, get_current_user, require_roles
+from permisos_routes import enforce_perm
 from tz_utils import get_tenant_tz, now_in_tenant
 
 from ._common import (
@@ -135,9 +136,10 @@ async def export_incidencias_xlsx(
     hasta: Optional[str] = Query(None),
     cliente_id: Optional[str] = Query(None),
     objetivo_id: Optional[str] = Query(None),
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     db = request.app.state.db
+    await enforce_perm(db, user, "incidencias", "export")
     tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
     start, end = _resolve_range(desde, hasta, days)
     q = _scope(user, {"fecha_operativa": {"$gte": start, "$lte": end}})

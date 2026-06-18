@@ -6,7 +6,8 @@ from fastapi import APIRouter, Depends, Query, Request
 from openpyxl import Workbook
 from reportlab.lib.units import mm
 
-from auth import CurrentUser, require_roles
+from auth import CurrentUser, get_current_user, require_roles
+from permisos_routes import enforce_perm
 from tz_utils import get_tenant_tz, now_in_tenant
 
 from ._common import (
@@ -102,9 +103,10 @@ async def export_bajas_pdf(
     hasta: Optional[str] = Query(None),
     motivo: Optional[str] = Query(None),
     incluir_reactivadas: bool = Query(True),
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     db = request.app.state.db
+    await enforce_perm(db, user, "empleados", "export")
     rows = await _query_bajas(db, user, desde, hasta, motivo, incluir_reactivadas)
 
     empresa_nombre, empresa_logo, _, _, _ = await _resolve_branding(db, user, None, None)

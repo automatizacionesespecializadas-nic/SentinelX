@@ -48,7 +48,7 @@ EMP_IMPORT_HEADERS = [
 @router.get("/empleados.xlsx")
 async def export_empleados_xlsx(
     request: Request,
-    user: CurrentUser = Depends(require_roles(*EMP_IMPORT_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     """Export all employees of the current tenant (excluding super_admin
     cross-tenant users and soft-deleted ones)."""
@@ -97,8 +97,10 @@ async def export_empleados_xlsx(
 
 @router.get("/empleados-template.xlsx")
 async def export_empleados_template_xlsx(
-    user: CurrentUser = Depends(require_roles(*EMP_IMPORT_ROLES)),
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "empleados", "export")
     """Empty Excel template with the importable columns + one example row
     + a small instructions sheet."""
     wb = Workbook()

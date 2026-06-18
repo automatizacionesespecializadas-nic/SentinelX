@@ -74,8 +74,10 @@ async def export_asignaciones_xlsx(
 
 @router.get("/asignaciones-template.xlsx")
 async def export_asignaciones_template_xlsx(
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "asignaciones", "export")
     """Plantilla vacía con columnas y una fila de ejemplo + hoja de
     instrucciones para la importación masiva de asignaciones."""
     wb = Workbook()
