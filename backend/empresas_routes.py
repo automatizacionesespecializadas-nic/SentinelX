@@ -9,12 +9,60 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from auth import CurrentUser, require_roles
+from auth import CurrentUser, get_current_user, require_roles
 from audit import audit
 from models import Empresa
+from tenant_limits import (
+    _get_empresa_meta, count_active_users, count_active_gps_sessions,
+)
 
 
 empresas_router = APIRouter(prefix="/api/v1")
+
+
+@empresas_router.get("/tenant/limits")
+async def get_tenant_limits(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Devuelve el consumo actual de cuotas del tenant del usuario logueado.
+    Usado por el header del panel admin para mostrar los contadores
+    'X de Y usuarios' y 'X de Y GPS en vivo' en tiempo real.
+
+    Cualquier usuario autenticado puede consultarlo (la info es de su propio
+    tenant). `super_admin` sin empresa_id recibe ceros.
+    """
+    if not user.empresa_id:
+        return {
+            "tenant_nombre": "",
+            "users": {"current": 0, "limit": 0, "percent": 0},
+            "gps_live": {"current": 0, "limit": 0, "percent": 0},
+        }
+    db = request.app.state.db
+    meta = await _get_empresa_meta(db, user.empresa_id)
+    users_cur = await count_active_users(db, user.empresa_id)
+    gps_cur = await count_active_gps_sessions(db, user.empresa_id)
+
+    def _pct(cur: int, lim: int) -> int:
+        if lim <= 0:
+            return 0  # ilimitado
+        return min(100, int(round(cur * 100 / lim)))
+
+    return {
+        "tenant_nombre": meta["nombre"],
+        "users": {
+            "current": users_cur,
+            "limit": meta["max_usuarios"],
+            "percent": _pct(users_cur, meta["max_usuarios"]),
+            "unlimited": meta["max_usuarios"] <= 0,
+        },
+        "gps_live": {
+            "current": gps_cur,
+            "limit": meta["max_gps_vivo"],
+            "percent": _pct(gps_cur, meta["max_gps_vivo"]),
+            "unlimited": meta["max_gps_vivo"] <= 0,
+        },
+    }
 
 
 def _now() -> datetime:

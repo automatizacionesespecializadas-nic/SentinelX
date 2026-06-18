@@ -667,12 +667,42 @@ function Header({ empresa, user, onLogout }: any) {
     permisos?.notif_panico?.view === true;
   // Estado local del toggle de silencio (sincronizado con localStorage).
   const [panicMuted, setPanicMutedState] = useState<boolean>(isPanicNotifMuted());
+  // ---- Cuotas del tenant en vivo (X/Y) ----
+  // Se oculta en super_admin (no tiene tenant) y se refresca cada 30 s.
+  const [limits, setLimits] = useState<null | {
+    users: { current: number; limit: number; percent: number; unlimited: boolean };
+    gps_live: { current: number; limit: number; percent: number; unlimited: boolean };
+  }>(null);
+  useEffect(() => {
+    if (user?.role === "super_admin") return; // sin tenant, sin contador
+    let mounted = true;
+    const load = async () => {
+      try {
+        const res = await api.get<any>("/tenant/limits");
+        if (mounted && res.ok && res.data) {
+          setLimits(res.data);
+        }
+      } catch {
+        /* silenciar — el polling reintenta */
+      }
+    };
+    load();
+    const id = setInterval(load, 30_000);
+    return () => { mounted = false; clearInterval(id); };
+  }, [user?.role]);
   useEffect(() => {
     if (Platform.OS !== "web") return;
     const onChange = () => setPanicMutedState(isPanicNotifMuted());
     window.addEventListener("sx_panic_notif_change", onChange);
     return () => window.removeEventListener("sx_panic_notif_change", onChange);
   }, []);
+  // Color semáforo por consumo de cuota
+  const quotaColor = (pct: number, unlimited: boolean) => {
+    if (unlimited) return colors.text.muted;
+    if (pct >= 100) return colors.tactical.panic;
+    if (pct >= 80) return colors.tactical.warning;
+    return colors.tactical.safe;
+  };
   return (
     <View style={[styles.header, { borderBottomColor: colors.surface.border }]}>
       <View style={styles.headerLeft}>
@@ -689,6 +719,37 @@ function Header({ empresa, user, onLogout }: any) {
         </View>
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        {/* Contadores de cuota del tenant (X/Y usuarios + X/Y GPS activos) */}
+        {user?.role !== "super_admin" && Platform.OS === "web" && (
+          <View style={styles.quotaWrap} testID="header-quota">
+            <View style={[styles.quotaPill, { borderColor: quotaColor(limits?.users.percent ?? 0, !!limits?.users.unlimited) }]}>
+              <Users size={14} color={quotaColor(limits?.users.percent ?? 0, !!limits?.users.unlimited)} />
+              <Text
+                style={[styles.quotaText, { color: quotaColor(limits?.users.percent ?? 0, !!limits?.users.unlimited) }]}
+                testID="quota-users"
+              >
+                {!limits
+                  ? "…"
+                  : limits.users.unlimited
+                    ? `${limits.users.current}`
+                    : `${limits.users.current}/${limits.users.limit}`}
+              </Text>
+            </View>
+            <View style={[styles.quotaPill, { borderColor: quotaColor(limits?.gps_live.percent ?? 0, !!limits?.gps_live.unlimited) }]}>
+              <MapPin size={14} color={quotaColor(limits?.gps_live.percent ?? 0, !!limits?.gps_live.unlimited)} />
+              <Text
+                style={[styles.quotaText, { color: quotaColor(limits?.gps_live.percent ?? 0, !!limits?.gps_live.unlimited) }]}
+                testID="quota-gps"
+              >
+                {!limits
+                  ? "…"
+                  : limits.gps_live.unlimited
+                    ? `${limits.gps_live.current}`
+                    : `${limits.gps_live.current}/${limits.gps_live.limit}`}
+              </Text>
+            </View>
+          </View>
+        )}
         {canNotifPanic && (
           <TouchableOpacity
             onPress={() => { const m = !panicMuted; setPanicNotifMuted(m); setPanicMutedState(m); }}
@@ -1012,6 +1073,13 @@ const makeStyles = (c: typeof colors) => StyleSheet.create({
   headerTenant: { ...typography.h3, color: colors.text.primary },
   headerRole: { ...typography.small, color: colors.text.muted, letterSpacing: 0.5 },
   iconBtn: { padding: spacing.sm },
+  quotaWrap: { flexDirection: "row", alignItems: "center", gap: 6, marginRight: 4 },
+  quotaPill: {
+    flexDirection: "row", alignItems: "center", gap: 4,
+    paddingHorizontal: 8, paddingVertical: 4,
+    borderRadius: 999, borderWidth: 1, backgroundColor: "transparent",
+  },
+  quotaText: { ...typography.small, fontWeight: "700", fontVariant: ["tabular-nums"] },
   content: { padding: spacing.md, gap: spacing.sm, maxWidth: 1200, alignSelf: "center", width: "100%" },
   topRow: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginBottom: -4 },
   adminHeaderRow: {
@@ -1231,4 +1299,3 @@ const makeStyles = (c: typeof colors) => StyleSheet.create({
 
 // Themed styles: auto-rebuilt on theme change via shared registry.
 const styles: any = createThemedStyles(() => makeStyles(colors));
-
