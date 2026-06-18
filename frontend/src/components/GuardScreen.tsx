@@ -280,12 +280,34 @@ export default function GuardScreen() {
                 }
 
                 if (shouldSend) {
-                  await api.gpsPing(lat, lng, {
+                  const res = await api.gpsPing(lat, lng, {
                     precision: accuracy,
                     velocidad: speed,
                     regime,
                   });
-                  lastSentRef.current = { lat, lng, t: now };
+                  if (!res.ok) {
+                    // El backend devuelve 403 con `code: "GPS_LIMIT_REACHED"`
+                    // cuando el tenant ya saturó su cuota de GPS en vivo. En
+                    // ese caso desactivamos el toggle automáticamente para
+                    // que el oficial no siga reintentando indefinidamente y
+                    // le mostramos el mensaje (incluye el nombre del tenant).
+                    if ((res as any).code === "GPS_LIMIT_REACHED") {
+                      // Cortar el loop ANTES del Alert: anular el ref
+                      // hace que el próximo `tick` salga limpio.
+                      if (gpsIntervalRef.current) {
+                        clearTimeout(gpsIntervalRef.current);
+                        gpsIntervalRef.current = null;
+                      }
+                      setGpsActive(false);
+                      lastSentRef.current = null;
+                      Alert.alert("Límite de GPS alcanzado", res.error);
+                      return;
+                    }
+                    // Otros errores: dejar que el siguiente tick reintente
+                    // (mantiene el backoff implícito por STATIC_SAMPLE_MS).
+                  } else {
+                    lastSentRef.current = { lat, lng, t: now };
+                  }
                 }
 
                 nextDelay = regime === "vehicle"
