@@ -172,19 +172,55 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
   }, [load, loadRefs]);
 
   // ----- Import/Export handlers (resource-aware) -----
+  // Helper común: descarga el archivo vía fetch (no window.open) para poder
+  // interceptar 403 y mostrar un Alert amigable en vez de la pantalla raw
+  // JSON del backend `{"detail":"No tienes permiso..."}`.
+  const downloadFile = useCallback(async (path: string, fallbackName: string) => {
+    if (Platform.OS !== "web") {
+      Alert.alert("Disponible solo en Web", "Esta descarga está habilitada en la versión web.");
+      return;
+    }
+    try {
+      const url = await api.exportUrl(path);
+      const res = await fetch(url);
+      if (res.status === 403) {
+        Alert.alert(
+          "Sin permiso",
+          "No tienes permiso para esta acción. Solicita al administrador que la habilite en la matriz de Permisos.",
+        );
+        return;
+      }
+      if (!res.ok) {
+        Alert.alert("Error", `No se pudo descargar el archivo (${res.status}).`);
+        return;
+      }
+      // Inferir nombre del header `Content-Disposition`; si no, usar fallback.
+      const cd = res.headers.get("Content-Disposition") || "";
+      const match = cd.match(/filename="?([^";]+)"?/i);
+      const filename = match ? match[1] : fallbackName;
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 5_000);
+    } catch (e: any) {
+      Alert.alert("Error", e?.message || "Error al descargar el archivo.");
+    }
+  }, []);
+
   const handleExport = useCallback(async () => {
     if (!ieConfig) return;
-    const url = await api.exportUrl(ieConfig.exportPath);
-    if (Platform.OS === "web") window.open(url, "_blank");
-    else Alert.alert("Exportar", "La exportación a Excel está disponible en la versión web.");
-  }, [ieConfig]);
+    await downloadFile(ieConfig.exportPath, `${resource.name}.xlsx`);
+  }, [ieConfig, resource.name, downloadFile]);
 
   const handleDownloadTemplate = useCallback(async () => {
     if (!ieConfig) return;
-    const url = await api.exportUrl(ieConfig.templatePath);
-    if (Platform.OS === "web") window.open(url, "_blank");
-    else Alert.alert("Plantilla", "La descarga de plantilla está disponible en la versión web.");
-  }, [ieConfig]);
+    await downloadFile(ieConfig.templatePath, `${resource.name}_plantilla.xlsx`);
+  }, [ieConfig, resource.name, downloadFile]);
 
   const handlePickImportFile = useCallback(() => {
     if (Platform.OS !== "web") {
