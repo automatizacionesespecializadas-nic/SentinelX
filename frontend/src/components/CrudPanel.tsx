@@ -197,7 +197,12 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
       : api.create(resource.name, data);
     const res = await op;
     if (!res.ok) {
-      Alert.alert("Error", res.error);
+      // Errores de cuota del tenant (USER_LIMIT_REACHED / GPS_LIMIT_REACHED)
+      // se muestran con un título específico para que el usuario sepa
+      // que es una restricción comercial, no un bug.
+      const code = (res as any).code;
+      const isLimit = code === "USER_LIMIT_REACHED" || code === "GPS_LIMIT_REACHED";
+      Alert.alert(isLimit ? "Límite alcanzado" : "Error", res.error);
       return;
     }
     setShowForm(false);

@@ -107,6 +107,14 @@ async def create_empresa(
     admin_email_raw = (payload.pop("admin_email", "") or "").strip().lower()
     admin_password = payload.pop("admin_password", "") or ""
 
+    # Cast de cuotas a int (vienen como string del form HTML). 0 = ilimitado.
+    for k in ("max_usuarios", "max_gps_vivo"):
+        if k in payload and payload[k] not in (None, ""):
+            try:
+                payload[k] = int(str(payload[k]).strip())
+            except Exception:
+                raise HTTPException(status_code=400, detail=f"`{k}` debe ser un número entero")
+
     # Normalize domain
     payload["dominio_empresa"] = str(payload["dominio_empresa"]).strip().lower()
     # Uniqueness
@@ -182,6 +190,14 @@ async def update_empresa(
     admin_nombre_new = (payload.pop("admin_nombre", "") or "").strip()
     admin_email_new = (payload.pop("admin_email", "") or "").strip().lower()
     admin_password_new = payload.pop("admin_password", "") or ""
+
+    # Cast de cuotas a int (vienen como string del form HTML). 0 = ilimitado.
+    for k in ("max_usuarios", "max_gps_vivo"):
+        if k in payload and payload[k] not in (None, ""):
+            try:
+                payload[k] = int(str(payload[k]).strip())
+            except Exception:
+                raise HTTPException(status_code=400, detail=f"`{k}` debe ser un número entero")
 
     if "dominio_empresa" in payload:
         payload["dominio_empresa"] = str(payload["dominio_empresa"]).strip().lower()

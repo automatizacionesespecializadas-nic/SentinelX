@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from auth import CurrentUser, get_current_user, require_roles
 from audit import audit
 from permisos_routes import enforce_perm
+from tenant_limits import enforce_user_limit
 from tz_utils import tenant_tz, compute_fecha_operativa, COMMON_TIMEZONES
 from models import (
     Cargo,
@@ -446,6 +447,10 @@ async def create_empleado(
     user: CurrentUser = Depends(get_current_user),
 ):
     await enforce_perm(request.app.state.db, user, "empleados", "create")
+    # Cuota de licencia por tenant: bloquea ANTES de validar campos para
+    # devolver un 403 estructurado (USER_LIMIT_REACHED) que el front
+    # transforma en modal con el nombre del tenant.
+    await enforce_user_limit(request.app.state.db, user.empresa_id)
     """Create an employee.
 
     PIN policy:
@@ -743,6 +748,8 @@ async def toggle_empleado(
                 "(POST /empleados/{id}/dar-de-baja)."
             ),
         )
+    # Re-activar suma 1 al pool de usuarios activos → re-validar cuota.
+    await enforce_user_limit(db, user.empresa_id)
     # Re-activate: also close any open baja record.
     await db.usuarios.update_one(
         _tenant_query(user, {"id": item_id}),

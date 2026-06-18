@@ -52,9 +52,12 @@ async function request<T>(
           })
           .join(" · ");
       } else if (detail && typeof detail === "object") {
-        errMsg = detail.msg || JSON.stringify(detail);
+        // Errores estructurados (ej: cuotas de tenant) llegan como
+        // { code, message, tenant_nombre, limit, current }. Preferimos
+        // `message` (humano) sobre `msg` (legacy validación FastAPI).
+        errMsg = detail.message || detail.msg || JSON.stringify(detail);
       }
-      return { ok: false, error: errMsg, status: res.status };
+      return { ok: false, error: errMsg, status: res.status, code: data?.detail?.code };
     }
     return { ok: true, data: data as T };
   } catch (e: any) {

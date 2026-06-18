@@ -30,6 +30,13 @@ class Empresa(BaseModel):
     hora_fin_turno: str = "06:00"
     color_primario: Optional[str] = None  # tenant branding override
     timezone: str = "America/Panama"  # IANA timezone — all dates rendered in this TZ
+    # ---- Licencia / cuotas (solo `super_admin` puede modificar) ----
+    # `max_usuarios`: cantidad máxima de usuarios ACTIVOS (cualquier rol)
+    # `max_gps_vivo`: cantidad máxima de usuarios con sesión GPS activa en
+    # paralelo. 0 o negativo = ILIMITADO. Defaults amplios (999) para no
+    # romper tenants existentes; el super_admin los ajusta por contrato.
+    max_usuarios: int = 999
+    max_gps_vivo: int = 999
     created_at: datetime = Field(default_factory=_now)
     deleted_at: Optional[datetime] = None
 

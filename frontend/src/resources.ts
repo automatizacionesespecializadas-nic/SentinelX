@@ -355,6 +355,13 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "hora_inicio_turno", label: "Hora inicio turno", type: "text", placeholder: "06:00", formOnly: true },
       { key: "hora_fin_turno", label: "Hora fin turno", type: "text", placeholder: "06:00", formOnly: true },
       { key: "timezone", label: "Zona horaria", type: "timezone", placeholder: "America/Panama" },
+      // ---- Cuotas de licencia (solo super_admin las visualiza/edita en este panel) ----
+      { key: "max_usuarios", label: "Máx. usuarios", type: "number",
+        placeholder: "Ej: 50",
+        help: "Cantidad máxima de usuarios ACTIVOS (cualquier rol) en este tenant. Use 0 para ilimitado." },
+      { key: "max_gps_vivo", label: "Máx. GPS en vivo", type: "number",
+        placeholder: "Ej: 20",
+        help: "Cantidad máxima de usuarios con sesión GPS activa en paralelo. Use 0 para ilimitado." },
       // ---- Admin (gerente) — shown on CREATE and on EDIT (provisions or updates the admin_empresa user) ----
       { key: "admin_nombre", label: "Nombre del administrador", type: "text",
         placeholder: "Nombre completo del gerente / administrador",

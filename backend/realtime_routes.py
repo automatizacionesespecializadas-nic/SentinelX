@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from auth import CurrentUser, get_current_user, require_roles
 from crud_routes import _tenant_query, ADMIN_ROLES
 from models import _now, _uuid
+from tenant_limits import enforce_gps_limit
 
 
 rt_router = APIRouter(prefix="/api/v1")
@@ -91,6 +92,9 @@ async def gps_ping(
     if lat is None or lng is None:
         raise HTTPException(status_code=400, detail="lat y lng requeridos")
     db = request.app.state.db
+    # Cuota de GPS en vivo por tenant. Si el usuario YA está en el pool
+    # activo, el helper deja pasar el ping (no se duplica la cuota).
+    await enforce_gps_limit(db, user.empresa_id, user.user_id)
     doc = {
         "id": _uuid(),
         "empresa_id": user.empresa_id,
