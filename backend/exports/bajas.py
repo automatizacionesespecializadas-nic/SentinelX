@@ -57,8 +57,9 @@ async def export_bajas_xlsx(
     hasta: Optional[str] = Query(None),
     motivo: Optional[str] = Query(None),
     incluir_reactivadas: bool = Query(True),
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "empleados", "export")
     db = request.app.state.db
     rows = await _query_bajas(db, user, desde, hasta, motivo, incluir_reactivadas)
 

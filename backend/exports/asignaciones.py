@@ -33,8 +33,9 @@ ASIG_IMPORT_HEADERS = [
 async def export_asignaciones_xlsx(
     request: Request,
     fecha: Optional[str] = Query(None, description="YYYY-MM-DD; default = hoy"),
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "asignaciones", "export")
     db = request.app.state.db
     fecha = fecha or datetime.now(timezone.utc).date().isoformat()
     q = _scope(user, {

@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from auth import CurrentUser, get_current_user, require_roles
+from permisos_routes import enforce_perm
 
 
 audit_router = APIRouter(prefix="/api/v1")
@@ -100,8 +101,9 @@ async def list_audit(
     user_id: Optional[str] = Query(None),
     days: int = Query(7, ge=1, le=180),
     limit: int = Query(200, ge=1, le=1000),
-    user: CurrentUser = Depends(require_roles("super_admin", "admin_empresa", "supervisor")),
+    user: CurrentUser = Depends(get_current_user),
 ) -> Dict[str, Any]:
+    await enforce_perm(request.app.state.db, user, "auditoria", "view")
     db = request.app.state.db
     q: Dict[str, Any] = {}
     if user.role != "super_admin":
@@ -123,8 +125,9 @@ async def list_audit(
 async def audit_summary(
     request: Request,
     days: int = Query(7, ge=1, le=90),
-    user: CurrentUser = Depends(require_roles("super_admin", "admin_empresa", "supervisor")),
+    user: CurrentUser = Depends(get_current_user),
 ) -> Dict[str, Any]:
+    await enforce_perm(request.app.state.db, user, "auditoria", "view")
     db = request.app.state.db
     cutoff = _now() - timedelta(days=days)
     match: Dict[str, Any] = {"ts": {"$gte": cutoff}}

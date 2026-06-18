@@ -153,8 +153,9 @@ async def change_password_authenticated(
 async def reset_password_to_domain(
     user_id: str,
     request: Request,
-    current: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    current: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, current, "empleados", "edit")
     """Admin resets a user's password to the tenant's domain name in
     lowercase (e.g. tenant `ultraseguridad` → password `ultraseguridad`).
     Sets must_change_password=True so the user is forced to change it on

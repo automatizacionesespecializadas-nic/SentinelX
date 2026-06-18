@@ -17,6 +17,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from auth import CurrentUser, get_current_user, require_roles
+from permisos_routes import enforce_perm
 from crud_routes import _tenant_query, ADMIN_ROLES
 from models import _now, _uuid
 from tenant_limits import enforce_gps_limit
@@ -217,7 +218,7 @@ async def historial_gps(
     desde: Optional[str] = Query(None, description="ISO-8601 inclusive (UTC). Ej: 2026-06-08T00:00:00Z"),
     hasta: Optional[str] = Query(None, description="ISO-8601 exclusive (UTC). Ej: 2026-06-09T00:00:00Z"),
     limit: int = Query(5000, ge=1, le=20000),
-    user: CurrentUser = Depends(require_roles(*HIST_GPS_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     """Return the historical GPS track for a single user within a date range.
 
@@ -233,6 +234,7 @@ async def historial_gps(
     query is an O(log n) range scan regardless of collection size.
     """
     db = request.app.state.db
+    await enforce_perm(db, user, "historial-gps", "view")
 
     # 1) Tenant ownership check on the target user
     target = await db.usuarios.find_one(
@@ -380,8 +382,9 @@ async def list_panic(
 async def atender_panic(
     alert_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "panico", "edit")
     db = request.app.state.db
     q = _tenant_query(user, {"id": alert_id})
     q.pop("deleted_at", None)
@@ -398,8 +401,9 @@ async def atender_panic(
 async def cerrar_panic(
     alert_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "panico", "edit")
     db = request.app.state.db
     q = _tenant_query(user, {"id": alert_id})
     q.pop("deleted_at", None)

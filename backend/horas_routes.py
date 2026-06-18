@@ -27,6 +27,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from auth import CurrentUser, get_current_user, require_roles
+from permisos_routes import enforce_perm
 from tz_utils import get_tenant_tz, now_in_tenant
 from exports._common import _xlsx_response, _style_header, _autosize, _fmt_iso_date
 from exports._pdf import _build_pdf  # reuse standard PDF chrome
@@ -516,8 +517,9 @@ async def horas_json(
     cliente_id: Optional[str] = Query(None),
     objetivo_id: Optional[str] = Query(None),
     tolerance_min: int = Query(DEFAULT_TOLERANCE_MIN, ge=0, le=120),
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ) -> Dict[str, Any]:
+    await enforce_perm(request.app.state.db, user, "horas-trabajadas", "view")
     db = request.app.state.db
     tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
     today = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).date()
@@ -541,8 +543,9 @@ async def horas_xlsx(
     cliente_id: Optional[str] = Query(None),
     objetivo_id: Optional[str] = Query(None),
     tolerance_min: int = Query(DEFAULT_TOLERANCE_MIN, ge=0, le=120),
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "horas-trabajadas", "export")
     db = request.app.state.db
     tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
     today = (now_in_tenant(tz) if tz else datetime.now(timezone.utc)).date()
@@ -628,8 +631,9 @@ async def horas_pdf(
     cliente_id: Optional[str] = Query(None),
     objetivo_id: Optional[str] = Query(None),
     tolerance_min: int = Query(DEFAULT_TOLERANCE_MIN, ge=0, le=120),
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "horas-trabajadas", "export")
     """Renders a professional PDF report using ReportLab.
 
     The structure differs from the generic _build_pdf because horas trabajadas

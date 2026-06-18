@@ -20,8 +20,9 @@ router = APIRouter()
 async def export_audit_xlsx(
     request: Request,
     days: int = Query(30, ge=1, le=180),
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "auditoria", "export")
     db = request.app.state.db
     tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)

@@ -58,7 +58,7 @@ async def list_camaras(
 async def create_camara(
     payload: CamaraIn,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
     await enforce_perm(request.app.state.db, user, "camaras", "create")
     db = request.app.state.db
@@ -89,8 +89,9 @@ async def update_camara(
     item_id: str,
     payload: Dict[str, Any],
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "camaras", "edit")
     await enforce_perm(request.app.state.db, user, "camaras", "edit")
     db = request.app.state.db
     doc = await db.camaras.find_one({"id": item_id, "empresa_id": user.empresa_id}, {"_id": 0})
@@ -117,8 +118,9 @@ async def update_camara(
 async def marcar_reparada(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "camaras", "edit")
     await enforce_perm(request.app.state.db, user, "camaras", "edit")
     db = request.app.state.db
     r = await db.camaras.update_one(
@@ -134,8 +136,9 @@ async def marcar_reparada(
 async def delete_camara(
     item_id: str,
     request: Request,
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "camaras", "delete")
     await enforce_perm(request.app.state.db, user, "camaras", "delete")
     db = request.app.state.db
     r = await db.camaras.update_one(

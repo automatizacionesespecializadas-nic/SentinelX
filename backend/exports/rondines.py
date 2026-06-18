@@ -30,8 +30,9 @@ async def export_rondines_pdf(
     hasta: Optional[str] = Query(None),
     cliente_id: Optional[str] = Query(None),
     objetivo_id: Optional[str] = Query(None),
-    user: CurrentUser = Depends(require_roles(*ADMIN_ROLES)),
+    user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "bitacora", "export")
     db = request.app.state.db
     tz = await get_tenant_tz(db, user.empresa_id) if user.empresa_id else None
     start, end = _resolve_range(desde, hasta, days)
