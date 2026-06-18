@@ -134,7 +134,6 @@ function AdminLoginForm({
         </View>
 
         <Text style={styles.bigTitle}>Acceso Institucional</Text>
-        <Text style={styles.bigSubtitle}>Administradores y Supervisores</Text>
 
         <Text style={styles.label}>CORREO ELECTRÓNICO</Text>
         <View style={styles.inputContainer}>
@@ -210,7 +209,7 @@ function AdminLoginForm({
         </TouchableOpacity>
 
         <Text style={styles.footerSmall}>
-          Acceso para Super Administrador, Administrador de Empresa y Supervisor.
+          Transformando la operación tradicional de seguridad en una operación totalmente digital
         </Text>
       </ScrollView>
 
