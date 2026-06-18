@@ -192,19 +192,68 @@ export default function GuardScreen() {
             const HEARTBEAT_MS = 5 * 60_000;      // 5 min while static
             const ERROR_BACKOFF_MS = 30_000;
 
+            // -------- GPS DRIFT MITIGATION (Six Sigma, defense-in-depth) --------
+            // CAPA 1 (hardware): Accuracy.High abajo → mejor precisión nativa (~5–10 m).
+            // CAPA 2A (filtro precisión): descartar fix con accuracy > 30 m.
+            //   30 m es balance entre estrictez (20 m descarta demasiado en
+            //   urbe densa) y laxitud (50 m deja pasar drift). Cobertura típica
+            //   A-GPS en buen entorno: 5–15 m; en cañón urbano: 20–35 m; en
+            //   indoor: 50+ m → descartado.
+            // CAPA 2B (filtro velocidad adaptativo): descartar "teleports" cuya
+            //   velocidad implícita > umbral del régimen actual:
+            //     - vehículo: 160 km/h (autopista + margen)
+            //     - peatón:    25 km/h (trote/carrera + margen)
+            // CAPA 3 (renderizado): OSRM map-matching con `radiuses` dinámicos
+            //   basados en `precision` (ya implementado en HistorialGpsPanel).
+            const GPS_MAX_ACCURACY_M = 30;        // Filtro A
+            const GPS_MAX_VEHICLE_KMH = 160;      // Filtro B - régimen vehículo
+            const GPS_MAX_PEDESTRIAN_KMH = 25;    // Filtro B - régimen peatón
+
             const tick = async () => {
               // Loop terminator: nulled ref = user toggled OFF.
               if (!gpsIntervalRef.current) return;
               let nextDelay = STATIC_SAMPLE_MS;
               try {
-                const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+                // CAPA 1: Alta precisión (antes: Balanced). ~10–15 % más
+                // consumo de batería pero precisión decisiva para filtrar
+                // ruido aguas abajo.
+                const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
                 if (!gpsIntervalRef.current) return; // race-check after await
                 const lat = loc.coords.latitude;
                 const lng = loc.coords.longitude;
                 const speed = loc.coords.speed ?? 0; // m/s
+                const accuracy = loc.coords.accuracy ?? 9999;
                 const now = Date.now();
                 const last = lastSentRef.current;
                 const dist = last ? haversineMeters({ lat: last.lat, lng: last.lng }, { lat, lng }) : Infinity;
+
+                // -------- CAPA 2A: Filtro de PRECISIÓN ----------------------
+                // Si el fix viene con margen de error > 30 m, lo descartamos
+                // SIN actualizar `lastSentRef` (para que la próxima compare
+                // contra el último punto FIABLE, no contra un punto sucio).
+                if (accuracy > GPS_MAX_ACCURACY_M) {
+                  nextDelay = STATIC_SAMPLE_MS;
+                  if (gpsIntervalRef.current) gpsIntervalRef.current = setTimeout(tick, nextDelay);
+                  return;
+                }
+
+                // -------- CAPA 2B: Filtro de VELOCIDAD REALISTA -------------
+                // Detecta "teleports" (A-GPS reconectando, multipath en
+                // cañones urbanos) midiendo velocidad implícita entre el
+                // último punto confirmado y el actual. Umbral depende del
+                // régimen probable según `speed` reportado por el GPS.
+                if (last) {
+                  const dtSec = Math.max(0.5, (now - last.t) / 1000);
+                  const impliedKmH = (dist / 1000) / (dtSec / 3600);
+                  const isPedestrianContext = speed < VEHICLE_SPEED_MS;
+                  const maxKmH = isPedestrianContext ? GPS_MAX_PEDESTRIAN_KMH : GPS_MAX_VEHICLE_KMH;
+                  if (impliedKmH > maxKmH) {
+                    // Salto físicamente imposible → descartar.
+                    nextDelay = STATIC_SAMPLE_MS;
+                    if (gpsIntervalRef.current) gpsIntervalRef.current = setTimeout(tick, nextDelay);
+                    return;
+                  }
+                }
 
                 let regime: "vehicle" | "pedestrian" | "static" | "static_heartbeat" = "static";
                 let shouldSend = false;
@@ -232,7 +281,7 @@ export default function GuardScreen() {
 
                 if (shouldSend) {
                   await api.gpsPing(lat, lng, {
-                    precision: loc.coords.accuracy,
+                    precision: accuracy,
                     velocidad: speed,
                     regime,
                   });
