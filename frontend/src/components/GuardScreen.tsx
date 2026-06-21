@@ -240,14 +240,18 @@ export default function GuardScreen() {
                 // -------- CAPA 2B: Filtro de VELOCIDAD REALISTA -------------
                 // Detecta "teleports" (A-GPS reconectando, multipath en
                 // cañones urbanos) midiendo velocidad implícita entre el
-                // último punto confirmado y el actual. Umbral depende del
-                // régimen probable según `speed` reportado por el GPS.
+                // último punto confirmado y el actual. Umbral UNIVERSAL
+                // 160 km/h — independiente del `speed` del sensor (que es
+                // errático al inicio del fix y devuelve 0 para vehículos
+                // arrancando, lo que antes causaba descartar TODOS los pings
+                // al clasificar erróneamente como "peatón" con umbral 25 km/h).
+                // Cualquier vehículo terrestre real cabe en 160; un peatón
+                // moviéndose a >100 km/h es un teleport igual que un vehículo
+                // a 200, así que el umbral único no degrada protección.
                 if (last) {
                   const dtSec = Math.max(0.5, (now - last.t) / 1000);
                   const impliedKmH = (dist / 1000) / (dtSec / 3600);
-                  const isPedestrianContext = speed < VEHICLE_SPEED_MS;
-                  const maxKmH = isPedestrianContext ? GPS_MAX_PEDESTRIAN_KMH : GPS_MAX_VEHICLE_KMH;
-                  if (impliedKmH > maxKmH) {
+                  if (impliedKmH > GPS_MAX_VEHICLE_KMH) {
                     // Salto físicamente imposible → descartar.
                     nextDelay = STATIC_SAMPLE_MS;
                     if (gpsIntervalRef.current) gpsIntervalRef.current = setTimeout(tick, nextDelay);
