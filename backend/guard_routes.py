@@ -37,6 +37,11 @@ async def require_assignment(db, user: CurrentUser, fecha: str) -> Optional[dict
     # Asignaciones ahora son por rango [fecha, fecha_fin]. La asignación
     # vigente para `fecha` es la que cumple fecha <= fecha <= fecha_fin.
     # Legacy: documentos sin fecha_fin caen a fecha (single-day).
+    # NOCTURNO/24H: si el oficial está en el "colchón post-medianoche"
+    # (turno nocturno o 24h que aún no cierra), `fecha_operativa_efectiva`
+    # devuelve AYER para que el lookup encuentre la asignación correcta.
+    from asignacion_efectiva import fecha_operativa_efectiva
+    fecha = await fecha_operativa_efectiva(db, user.empresa_id, user.user_id) or fecha
     asign = await db.asignaciones.find_one(
         {
             "empresa_id": user.empresa_id,

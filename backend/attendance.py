@@ -17,6 +17,10 @@ async def _today_fecha_op(db, empresa_id: str) -> str:
 
 
 async def _find_today_asignacion(db, empresa_id: str, oficial_id: str, fecha: str) -> Optional[dict]:
+    # NOCTURNO/24H: ajusta `fecha` hacia atrás si el oficial está en
+    # el colchón post-medianoche del turno (ver `asignacion_efectiva.py`).
+    from asignacion_efectiva import fecha_operativa_efectiva
+    fecha = await fecha_operativa_efectiva(db, empresa_id, oficial_id) or fecha
     return await db.asignaciones.find_one(
         {
             "empresa_id": empresa_id,
