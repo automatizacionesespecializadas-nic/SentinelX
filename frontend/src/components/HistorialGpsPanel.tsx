@@ -153,17 +153,11 @@ export function HistorialGpsPanel() {
 
   const exportCsv = useCallback(() => {
     if (!data || data.items.length === 0) return;
-    // CSV con campos completos (F4): permite auditar offline la calidad
-    // de cada punto. `precision` (accuracy en metros) y `velocidad`
-    // (m/s) son las dos señales clave para entender por qué OSRM
-    // pudo o no proyectar correctamente cada coordenada.
     const lines = [
-      "fecha_hora,latitud,longitud,regime,precision_m,velocidad_ms",
+      "fecha_hora,latitud,longitud,regime",
       ...data.items.map((p) => {
         const [lng, lat] = p.ubicacion.coordinates;
-        const prec = typeof p.precision === "number" ? p.precision.toFixed(1) : "";
-        const vel = typeof p.velocidad === "number" ? p.velocidad.toFixed(2) : "";
-        return `${p.fecha_hora},${lat},${lng},${p.regime || ""},${prec},${vel}`;
+        return `${p.fecha_hora},${lat},${lng},${p.regime || ""}`;
       }),
     ].join("\n");
     if (!isWeb) return;
@@ -298,21 +292,11 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
     let cancelled = false;
     (async () => {
       if (points.length < 2) return;
-      // ───────────────────────────────────────────────────────────────
-      // CAPA 2 (Pre-OSRM): Pulido de la traza antes del map-matching.
-      // Tres pasos:
-      //   (a) Anti-zigzag: descarta puntos cuyo rumbo cambia >150° en
-      //       tramos cortos (<80 m). Físicamente imposible para un auto;
-      //       siempre es jitter del GPS que, sin filtrar, hacía que OSRM
-      //       proyectara al carril contrario → "ida y vuelta" falsa.
+      // Pulido mínimo de la traza antes del map-matching:
       //   (b) Stop collapse: cuando el guarda está parado (radio 20 m
       //       y duración >2 min) conservamos solo el primer y último
-      //       punto. Elimina las nubes de jitter en paradas que
-      //       parecían "vueltas pequeñas" en el mapa.
-      //   (c) Segmentación: dividimos la traza en sub-rutas si hay un
-      //       gap >120 s o >500 m. Evita que OSRM/match invente un
-      //       puente entre dos tramos discontinuos.
-      // ───────────────────────────────────────────────────────────────
+      //       punto del cluster y emitimos un marcador "Parada Xm"
+      //       (amarillo) en el mapa.
       const R_EARTH = 6371000;
       const toRad = (d: number) => (d * Math.PI) / 180;
       const hav = (la1: number, lo1: number, la2: number, lo2: number) => {
@@ -321,32 +305,7 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
           Math.cos(toRad(la1)) * Math.cos(toRad(la2)) * Math.sin(dLon / 2) ** 2;
         return 2 * R_EARTH * Math.asin(Math.sqrt(a));
       };
-      const brg = (la1: number, lo1: number, la2: number, lo2: number) => {
-        const φ1 = toRad(la1), φ2 = toRad(la2), Δλ = toRad(lo2 - lo1);
-        const y = Math.sin(Δλ) * Math.cos(φ2);
-        const x = Math.cos(φ1) * Math.sin(φ2) - Math.sin(φ1) * Math.cos(φ2) * Math.cos(Δλ);
-        return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
-      };
-      // (a) Anti-zigzag: vehicle/pedestrian no giran 180° en <80 m.
       let arr = points.slice();
-      if (arr.length >= 3) {
-        const out0: typeof arr = [arr[0]];
-        for (let i = 1; i < arr.length - 1; i++) {
-          const a = out0[out0.length - 1], b = arr[i], c = arr[i + 1];
-          const d1 = hav(a.lat, a.lng, b.lat, b.lng);
-          const d2 = hav(b.lat, b.lng, c.lat, c.lng);
-          if (d1 > 5 && d2 > 5 && (d1 < 80 || d2 < 80)) {
-            const h1 = brg(a.lat, a.lng, b.lat, b.lng);
-            const h2 = brg(b.lat, b.lng, c.lat, c.lng);
-            let dh = Math.abs(h1 - h2);
-            if (dh > 180) dh = 360 - dh;
-            if (dh > 150) continue; // descartar b — jitter
-          }
-          out0.push(b);
-        }
-        out0.push(arr[arr.length - 1]);
-        arr = out0;
-      }
       // (b) Stop collapse: paradas reales se reducen a 2 anclas.
       const stopList: { lat: number; lng: number; mins: number; t0: string; t1: string }[] = [];
       if (arr.length >= 2) {
@@ -362,7 +321,6 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
           if (j > i && dur > 120) {
             collapsed.push(arr[i]);
             collapsed.push(arr[j]);
-            // Centro aproximado del cluster para marcador "Parada".
             let cLat = 0, cLng = 0;
             for (let k = i; k <= j; k++) { cLat += arr[k].lat; cLng += arr[k].lng; }
             const n = j - i + 1;
@@ -381,90 +339,10 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
         arr = collapsed;
       }
       if (!cancelled) setStops(stopList);
-      // (b2) Kalman 1D ligero sobre lat/lon (suaviza ping-pong lateral
-      // entre carriles que OSRM proyectaría a calle opuesta). Aplicamos
-      // un filtro alpha-beta simple: el "estado" se mezcla con la
-      // observación según una ganancia derivada de accuracy. Puntos con
-      // mejor accuracy pesan más (ganancia alta); puntos imprecisos
-      // pesan menos (ganancia baja → conserva trayectoria previa).
-      if (arr.length >= 3) {
-        const k: typeof arr = [arr[0]];
-        let stLat = arr[0].lat, stLng = arr[0].lng;
-        for (let i = 1; i < arr.length; i++) {
-          const p = arr[i];
-          const a = typeof p.acc === "number" ? p.acc : 8;
-          // Ganancia: accuracy 4m → 0.85 (confiar), 30m → 0.30 (suavizar).
-          const gain = Math.min(0.85, Math.max(0.30, 1.05 - a / 35));
-          stLat = stLat + gain * (p.lat - stLat);
-          stLng = stLng + gain * (p.lng - stLng);
-          k.push({ ...p, lat: stLat, lng: stLng });
-        }
-        arr = k;
-      }
-      // (b3) Douglas-Peucker (tolerancia 3 m): elimina puntos casi
-      // colineales que no aportan información topológica pero sí
-      // generan oportunidades para que OSRM se equivoque lateralmente.
-      const dpTol = 3; // metros
-      const perpDist = (p: any, a: any, b: any) => {
-        // Distancia perpendicular punto-a-segmento en metros.
-        const dAB = hav(a.lat, a.lng, b.lat, b.lng);
-        if (dAB < 0.5) return hav(p.lat, p.lng, a.lat, a.lng);
-        const dAP = hav(a.lat, a.lng, p.lat, p.lng);
-        const dBP = hav(b.lat, b.lng, p.lat, p.lng);
-        // Heron's formula → altura del triángulo.
-        const s = (dAB + dAP + dBP) / 2;
-        const area2 = Math.max(0, s * (s - dAB) * (s - dAP) * (s - dBP));
-        return (2 * Math.sqrt(area2)) / dAB;
-      };
-      const dpSimplify = (pts: any[]): any[] => {
-        if (pts.length < 3) return pts;
-        const keep = new Array(pts.length).fill(false);
-        keep[0] = true;
-        keep[pts.length - 1] = true;
-        const stack: [number, number][] = [[0, pts.length - 1]];
-        while (stack.length) {
-          const [i0, i1] = stack.pop()!;
-          let maxD = 0, maxI = -1;
-          for (let i = i0 + 1; i < i1; i++) {
-            const d = perpDist(pts[i], pts[i0], pts[i1]);
-            if (d > maxD) { maxD = d; maxI = i; }
-          }
-          if (maxD > dpTol && maxI > -1) {
-            keep[maxI] = true;
-            stack.push([i0, maxI], [maxI, i1]);
-          }
-        }
-        return pts.filter((_, i) => keep[i]);
-      };
-      arr = dpSimplify(arr);
       const cleaned = arr;
-      // (c) Segmentación en discontinuidades temporales/espaciales.
-      const segments: (typeof cleaned)[] = [];
-      if (cleaned.length >= 2) {
-        let cur: typeof cleaned = [cleaned[0]];
-        for (let i = 1; i < cleaned.length; i++) {
-          const prev = cleaned[i - 1], p = cleaned[i];
-          const dt = (new Date(p.t).getTime() - new Date(prev.t).getTime()) / 1000;
-          const d = hav(prev.lat, prev.lng, p.lat, p.lng);
-          if (dt > 300 || d > 2000) {
-            // Solo cortar en discontinuidades OBVIAS: gap >5 min o
-            // teleport >2 km. Pausas naturales del recorrido (peatón
-            // quieto, semáforo, esquina) NO deben fragmentar el
-            // segmento — fragmentar destruye el contexto que OSRM/match
-            // necesita para Viterbi y genera "líneas rectas inventadas"
-            // entre tramos consecutivos. Umbrales subidos tras
-            // observación empírica del recorrido 21-jun-2026.
-            if (cur.length >= 2) segments.push(cur);
-            cur = [p];
-          } else {
-            cur.push(p);
-          }
-        }
-        if (cur.length >= 2) segments.push(cur);
-      }
-      // Configuración que el usuario aprobó como "la más precisa":
-      // batches grandes para preservar contexto + radio dinámico + tidy=true
-      // + fallback a Route cuando Match falla.
+      // Configuración aprobada por el usuario como "la más precisa":
+      // batches de 80 puntos + radio dinámico + tidy=true + fallback a
+      // /route cuando /match falla.
       const BATCH = 80;
       const out: number[][] = [];
       const fetchMatch = async (slice: any[]) => {
@@ -485,18 +363,10 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
           if (!r.ok) return null;
           const j = await r.json();
           if (j.code !== "Ok" || !j.matchings?.length) return null;
-          // CAPA F1 (Confidence-aware): si un matching tiene confidence
-          // bajo (<0.5), OSRM está adivinando — sustituimos su geometría
-          // por la línea cruda entre los tracepoints reales para no
-          // dibujar invenciones. Confianza alta (≥0.5) se respeta.
           const acc: number[][] = [];
           for (const m of j.matchings) {
-            const confidence = typeof m.confidence === "number" ? m.confidence : 0;
-            if (confidence >= 0.5 && m.geometry?.coordinates?.length) {
+            if (m.geometry?.coordinates) {
               for (const c of m.geometry.coordinates) acc.push([c[1], c[0]]);
-            } else {
-              // Línea cruda de fallback en este sub-matching.
-              acc.push(...slice.map((p: any) => [p.lat, p.lng]));
             }
           }
           return acc;
@@ -517,14 +387,12 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
           return j.routes[0].geometry.coordinates.map((c: number[]) => [c[1], c[0]]);
         } catch { return null; }
       };
-      for (const seg of segments) {
-        for (let i = 0; i < seg.length; i += BATCH) {
-          const slice = seg.slice(i, i + BATCH);
-          let segOut = await fetchMatch(slice);
-          if (!segOut || segOut.length < 2) segOut = await fetchRoute(slice);
-          if (segOut && segOut.length >= 2) out.push(...segOut);
-          else out.push(...slice.map((p) => [p.lat, p.lng]));
-        }
+      for (let i = 0; i < cleaned.length; i += BATCH) {
+        const slice = cleaned.slice(i, i + BATCH);
+        let seg = await fetchMatch(slice);
+        if (!seg || seg.length < 2) seg = await fetchRoute(slice);
+        if (seg && seg.length >= 2) out.push(...seg);
+        else out.push(...slice.map((p) => [p.lat, p.lng]));
       }
       if (!cancelled && out.length >= 2) setSnappedPath(out);
     })();
@@ -566,23 +434,13 @@ html,body{margin:0;padding:0;height:100%;background:#050505;font-family:system-u
 .regimeBadge.vehicle{background:rgba(0,229,255,0.22);color:#00E5FF;}
 .regimeBadge.pedestrian{background:rgba(46,204,113,0.22);color:#2ECC71;}
 .regimeBadge.static_heartbeat{background:rgba(241,196,15,0.22);color:#F1C40F;}
-/* Toggle modo crudo (F3) */
-#modeToggle{position:absolute;top:10px;right:60px;z-index:1000;background:#0f1418;
-  border:1px solid #1f2933;color:#e6edf3;padding:6px 12px;border-radius:6px;
-  font:12px system-ui,-apple-system,sans-serif;cursor:pointer;font-weight:600;
-  box-shadow:0 2px 8px rgba(0,0,0,0.5);}
-#modeToggle:hover{background:#1f2933;border-color:#00E5FF;}
-#modeToggle.raw{background:#F1C40F;color:#050505;border-color:#F1C40F;}
 </style></head><body>
 <div id="map" style="position:absolute;top:0;left:0;right:0;bottom:88px;"></div>
 <div class="legend">
   <div><span class="dot" style="background:#22C55E"></span>Inicio</div>
   <div><span class="dot" style="background:#EF4444"></span>Fin</div>
   <div><span class="dot" style="background:#00E5FF"></span>Posición actual</div>
-  <div><span style="display:inline-block;width:14px;height:2px;background:#00E5FF;margin-right:6px;vertical-align:middle;"></span>Snap a calle</div>
-  <div><span style="display:inline-block;width:14px;height:2px;background:#9aa6b2;margin-right:6px;vertical-align:middle;border-top:1px dashed #9aa6b2;"></span>GPS crudo</div>
 </div>
-<button id="modeToggle">🔬 Modo crudo</button>
 <div id="playback">
   <div class="row">
     <button id="playBtn">▶ Reproducir</button>
@@ -635,32 +493,7 @@ function fmtTime(iso) {
 
 // Línea de ruta: SNAPPED si OSRM la calculó, si no el path crudo.
 const pathForLine = (SNAPPED && SNAPPED.length >= 2) ? SNAPPED : latlngs;
-// CAPA F2 — Híbrida: SIEMPRE dibujamos la traza CRUDA (gris tenue,
-// punteada) por debajo. Sirve de "ground truth" auditable: el usuario
-// puede confirmar visualmente si OSRM proyectó correctamente.
-const rawLine = L.polyline(latlngs, {
-  color:'#9aa6b2', weight:2, opacity:0.65, dashArray:'4 4'
-}).addTo(m);
-let snapLine = L.polyline(pathForLine, {color:'#00E5FF', weight:4, opacity:0.85}).addTo(m);
-let fullLine = snapLine; // alias para playback marker logic
-
-// CAPA F3 — Toggle Modo Crudo: alterna visibilidad del snap.
-let rawMode = false;
-const modeBtn = document.getElementById('modeToggle');
-modeBtn.addEventListener('click', () => {
-  rawMode = !rawMode;
-  if (rawMode) {
-    m.removeLayer(snapLine);
-    rawLine.setStyle({color:'#00E5FF', weight:4, opacity:0.85, dashArray:null});
-    modeBtn.textContent = '🛣️ Modo snap';
-    modeBtn.classList.add('raw');
-  } else {
-    snapLine.addTo(m);
-    rawLine.setStyle({color:'#9aa6b2', weight:2, opacity:0.65, dashArray:'4 4'});
-    modeBtn.textContent = '🔬 Modo crudo';
-    modeBtn.classList.remove('raw');
-  }
-});
+let fullLine = L.polyline(pathForLine, {color:'#00E5FF', weight:4, opacity:0.85}).addTo(m);
 
 // Marcadores de paradas (clusters >2min en radio 20m) — popup con tz tenant.
 STOPS.forEach(s => {
