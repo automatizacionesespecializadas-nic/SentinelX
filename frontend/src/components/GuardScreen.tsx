@@ -90,6 +90,9 @@ export default function GuardScreen() {
   const gpsIntervalRef = useRef<any>(null);
   // Last position we ACTUALLY uploaded (used to detect movement of >=10m).
   const lastSentRef = useRef<{ lat: number; lng: number; t: number } | null>(null);
+  // Timestamp en que el guarda entró en régimen static (null si está
+  // en movimiento). Usado para escalonar la cadencia: 30 s → 60 s → 5 min.
+  const firstStaticAtRef = useRef<number | null>(null);
 
   // Haversine — meters between two lat/lng pairs.
   const haversineMeters = useCallback((a: { lat: number; lng: number }, b: { lat: number; lng: number }) => {
@@ -165,6 +168,7 @@ export default function GuardScreen() {
     if (gpsActive) {
       setGpsActive(false);
       lastSentRef.current = null;
+      firstStaticAtRef.current = null;
       // Native: además de cortar el loop foreground, detenemos la
       // background task para que el GPS no siga enviando con la app
       // cerrada/bloqueada.
@@ -193,15 +197,22 @@ export default function GuardScreen() {
           text: "Aceptar",
           onPress: async () => {
             // Movement thresholds — cadencias adaptativas por régimen
-            // (especificación validada con el usuario, jun-2026):
-            //   Vehículo:  timeInterval 5 s, distanceInterval 10 m
-            //   Peatón:    timeInterval 10 s, distanceInterval 5 m
+            // (validado con el usuario, jun-2026):
+            //   Vehículo:  5 s / 10 m
+            //   Peatón:    10 s / 7 m
+            //   Static escalonado (continuidad de ruta > ahorro extremo):
+            //     0–5 min : tick cada 30 s
+            //     5–30 min: tick cada 60 s
+            //     >30 min : heartbeat cada 5 min
             const VEHICLE_SPEED_MS = 1.67;        // 6 km/h
-            const PEDESTRIAN_DIST_M = 5;          // peatón: >=5 m considerado movimiento
+            const PEDESTRIAN_DIST_M = 7;          // peatón: >=7 m considerado movimiento
             const VEHICLE_DELAY_MS = 5_000;       // vehículo: cadencia 5 s
             const PEDESTRIAN_DELAY_MS = 10_000;   // peatón: cadencia 10 s
-            const STATIC_SAMPLE_MS = 15_000;      // cheap local sampling
-            const HEARTBEAT_MS = 5 * 60_000;      // 5 min while static
+            const STATIC_INIT_MS = 30_000;        // estático inicial (0-5 min)
+            const STATIC_MID_MS = 60_000;         // 5-30 min estático
+            const STATIC_HB_MS = 5 * 60_000;      // >30 min: heartbeat 5 min
+            const STATIC_ESCALATE_1_MS = 5 * 60_000;   // umbral 1 → 60 s
+            const STATIC_ESCALATE_2_MS = 30 * 60_000;  // umbral 2 → heartbeat
             const ERROR_BACKOFF_MS = 30_000;
 
             // -------- GPS DRIFT MITIGATION (Six Sigma, defense-in-depth) --------
@@ -224,7 +235,7 @@ export default function GuardScreen() {
             const tick = async () => {
               // Loop terminator: nulled ref = user toggled OFF.
               if (!gpsIntervalRef.current) return;
-              let nextDelay = STATIC_SAMPLE_MS;
+              let nextDelay = STATIC_INIT_MS;
               try {
                 // CAPA 1: BestForNavigation cuando esté disponible. En
                 // iOS habilita kCLLocationAccuracyBestForNavigation (fusión
@@ -243,8 +254,6 @@ export default function GuardScreen() {
                 // precisa de ruta y auditoría forense. expo-location
                 // devuelve `-1` cuando el dato no está disponible.
                 const headingRaw = loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null;
-                const heading = headingRaw;
-                const headingSource = headingRaw != null ? "gnss" : null;
                 const altitude = loc.coords.altitude ?? null;
                 const altitudeAccuracy = loc.coords.altitudeAccuracy ?? null;
                 const mocked = (loc as any).mocked === true; // Android-only
@@ -253,12 +262,29 @@ export default function GuardScreen() {
                 const last = lastSentRef.current;
                 const dist = last ? haversineMeters({ lat: last.lat, lng: last.lng }, { lat, lng }) : Infinity;
 
+                // -------- DERIVED HEADING (heading_source = "derived") -----
+                // Si el chip no entregó rumbo válido pero tenemos un punto
+                // anterior con desplazamiento >=5 m, derivamos el bearing
+                // por geometría (haversine inversa). El render OSRM puede
+                // usar este heading como input al parámetro `bearings`.
+                let heading: number | null = headingRaw;
+                let headingSource: "gnss" | "derived" | null = headingRaw != null ? "gnss" : null;
+                if (heading == null && last && dist >= 5) {
+                  const φ1 = (last.lat * Math.PI) / 180;
+                  const φ2 = (lat * Math.PI) / 180;
+                  const Δλ = ((lng - last.lng) * Math.PI) / 180;
+                  const y = Math.sin(Δλ) * Math.cos(φ2);
+                  const x = Math.cos(φ1) * Math.sin(φ2) - Math.sin(φ1) * Math.cos(φ2) * Math.cos(Δλ);
+                  heading = ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+                  headingSource = "derived";
+                }
+
                 // -------- CAPA 2A: Filtro de PRECISIÓN ----------------------
                 // Si el fix viene con margen de error > 30 m, lo descartamos
                 // SIN actualizar `lastSentRef` (para que la próxima compare
                 // contra el último punto FIABLE, no contra un punto sucio).
                 if (accuracy > GPS_MAX_ACCURACY_M) {
-                  nextDelay = STATIC_SAMPLE_MS;
+                  nextDelay = STATIC_INIT_MS;
                   if (gpsIntervalRef.current) gpsIntervalRef.current = setTimeout(tick, nextDelay);
                   return;
                 }
@@ -279,7 +305,7 @@ export default function GuardScreen() {
                   const impliedKmH = (dist / 1000) / (dtSec / 3600);
                   if (impliedKmH > GPS_MAX_VEHICLE_KMH) {
                     // Salto físicamente imposible → descartar.
-                    nextDelay = STATIC_SAMPLE_MS;
+                    nextDelay = STATIC_INIT_MS;
                     if (gpsIntervalRef.current) gpsIntervalRef.current = setTimeout(tick, nextDelay);
                     return;
                   }
@@ -287,26 +313,39 @@ export default function GuardScreen() {
 
                 let regime: "vehicle" | "pedestrian" | "static" | "static_heartbeat" = "static";
                 let shouldSend = false;
-
+                let staticGap = STATIC_INIT_MS; // cadencia objetivo si terminamos en static
                 if (!last) {
-                  // First ping always uploads so the admin map shows the
-                  // officer right away.
+                  // Primer ping siempre se sube (mapa de admin ve al oficial inmediatamente).
                   regime = speed >= VEHICLE_SPEED_MS ? "vehicle" : "pedestrian";
                   shouldSend = true;
+                  firstStaticAtRef.current = null;
                 } else if (speed >= VEHICLE_SPEED_MS) {
                   regime = "vehicle";
                   shouldSend = true;
+                  firstStaticAtRef.current = null;
                 } else if (dist >= PEDESTRIAN_DIST_M) {
                   regime = "pedestrian";
                   shouldSend = true;
-                } else if (last && now - last.t >= HEARTBEAT_MS) {
-                  // Stayed put for 5+ minutes — emit a heartbeat so the
-                  // map doesn't drop this officer as stale.
-                  regime = "static_heartbeat";
-                  shouldSend = true;
+                  firstStaticAtRef.current = null;
                 } else {
-                  regime = "static";
-                  shouldSend = false;
+                  // STATIC con cadencia ESCALONADA (30 s → 60 s → 5 min hb).
+                  // Continuidad de la ruta > ahorro extremo de batería: el
+                  // GNSS sigue muestreando, solo bajamos la cadencia de
+                  // upload conforme se prolonga el estado quieto.
+                  if (firstStaticAtRef.current == null) firstStaticAtRef.current = now;
+                  const staticAge = now - firstStaticAtRef.current;
+                  staticGap = staticAge < STATIC_ESCALATE_1_MS
+                    ? STATIC_INIT_MS
+                    : staticAge < STATIC_ESCALATE_2_MS
+                      ? STATIC_MID_MS
+                      : STATIC_HB_MS;
+                  if (now - last.t >= staticGap) {
+                    regime = staticAge >= STATIC_ESCALATE_2_MS ? "static_heartbeat" : "static";
+                    shouldSend = true;
+                  } else {
+                    regime = "static";
+                    shouldSend = false;
+                  }
                 }
 
                 if (shouldSend) {
@@ -338,6 +377,7 @@ export default function GuardScreen() {
                       }
                       setGpsActive(false);
                       lastSentRef.current = null;
+                      firstStaticAtRef.current = null;
                       Alert.alert("Límite de GPS alcanzado", res.error);
                       return;
                     }
@@ -352,7 +392,7 @@ export default function GuardScreen() {
                   ? VEHICLE_DELAY_MS
                   : regime === "pedestrian"
                     ? PEDESTRIAN_DELAY_MS
-                    : STATIC_SAMPLE_MS;
+                    : staticGap;
               } catch {
                 nextDelay = ERROR_BACKOFF_MS;
               }

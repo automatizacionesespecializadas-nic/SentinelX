@@ -21,21 +21,29 @@ import { Platform } from "react-native";
 
 export const GPS_BG_TASK = "sentinelx-gps-bg-task";
 const LAST_KEY = "sentinelx_gps_bg_last";   // último envío persistido
+const FIRST_STATIC_KEY = "sentinelx_gps_bg_first_static"; // timestamp inicio estático
 const TOKEN_KEY = "sentinelx_token";        // token JWT
 const BASE_URL_KEY = "sentinelx_base_url";  // backend URL (se setea en login)
 
 const MAX_ACCURACY_M = 30;
 const MAX_KMH = 160;
 // Cadencia adaptativa por régimen (validada con el usuario, jun-2026):
-//   Vehículo: timeInterval 5 s, distanceInterval 10 m  ← se aplica como
-//             filtro post-fix en el handler (el SO entrega más, descartamos).
-//   Peatón:   timeInterval 10 s, distanceInterval 5 m ← idem.
-// Configuramos el SO con la cadencia MÁS AGRESIVA (5 s/5 m) para no
+//   Vehículo: 5 s / 10 m
+//   Peatón:   10 s / 7 m
+//   Static escalonado (continuidad de ruta > ahorro extremo de batería):
+//     0–5 min : 30 s
+//     5–30 min: 60 s
+//     >30 min : heartbeat cada 5 min
+// El SO se configura con la cadencia MÁS AGRESIVA (5 s/5 m) para no
 // perder fixes; el filtro por régimen decide qué subir realmente.
-const PEDESTRIAN_DIST_M = 5;      // peatón: ≥5 m considerado movimiento
-const VEHICLE_DIST_M = 10;        // vehículo: ≥10 m considerado movimiento
+const PEDESTRIAN_DIST_M = 7;       // peatón: ≥7 m considerado movimiento
+const VEHICLE_DIST_M = 10;         // vehículo: ≥10 m considerado movimiento
 const VEHICLE_SPEED_MS = 1.67;
-const HEARTBEAT_MS = 5 * 60_000;
+const STATIC_INIT_MS = 30_000;
+const STATIC_MID_MS = 60_000;
+const STATIC_HB_MS = 5 * 60_000;
+const STATIC_ESCALATE_1_MS = 5 * 60_000;
+const STATIC_ESCALATE_2_MS = 30 * 60_000;
 
 function haversine(a: { lat: number; lng: number }, b: { lat: number; lng: number }): number {
   const R = 6371e3;
@@ -64,8 +72,6 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   // Fase 1 — telemetría GNSS adicional (heading, altitude, mocked)
   // para reconstrucción precisa de ruta + auditoría forense.
   const headingRaw = loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null;
-  const heading = headingRaw;
-  const headingSource = headingRaw != null ? "gnss" : null;
   const altitude = loc.coords.altitude ?? null;
   const altitudeAccuracy = loc.coords.altitudeAccuracy ?? null;
   const mocked = (loc as any).mocked === true;
@@ -80,6 +86,20 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
 
   const dist = last ? haversine(last, { lat, lng }) : Infinity;
 
+  // Derived heading: si el chip no entregó rumbo válido pero hubo
+  // desplazamiento >=5 m, lo derivamos por bearing geométrico.
+  let heading: number | null = headingRaw;
+  let headingSource: "gnss" | "derived" | null = headingRaw != null ? "gnss" : null;
+  if (heading == null && last && dist >= 5) {
+    const φ1 = (last.lat * Math.PI) / 180;
+    const φ2 = (lat * Math.PI) / 180;
+    const Δλ = ((lng - last.lng) * Math.PI) / 180;
+    const y = Math.sin(Δλ) * Math.cos(φ2);
+    const x = Math.cos(φ1) * Math.sin(φ2) - Math.sin(φ1) * Math.cos(φ2) * Math.cos(Δλ);
+    heading = ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+    headingSource = "derived";
+  }
+
   // Filtro velocidad: descartar teleports
   if (last) {
     const dtSec = Math.max(0.5, (now - last.t) / 1000);
@@ -87,15 +107,53 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
     if (impliedKmH > MAX_KMH) return;
   }
 
-  // Adaptive regime: vehicle / pedestrian / heartbeat
-  // Umbral de distancia adaptativo: 10 m vehículo, 5 m peatón.
+  // ----- Régimen escalonado (static con cadencia 30 s → 60 s → 5 min) -----
+  // Leemos timestamp en que el guarda empezó a estar quieto.
+  let firstStaticAt: number | null = null;
+  try {
+    const rawFs = await AsyncStorage.getItem(FIRST_STATIC_KEY);
+    if (rawFs) firstStaticAt = JSON.parse(rawFs);
+  } catch {}
+
   let regime: "vehicle" | "pedestrian" | "static_heartbeat" | "static" = "static";
-  if (!last) regime = speed >= VEHICLE_SPEED_MS ? "vehicle" : "pedestrian";
-  else if (speed >= VEHICLE_SPEED_MS) regime = dist >= VEHICLE_DIST_M ? "vehicle" : "static";
-  else if (dist >= PEDESTRIAN_DIST_M) regime = "pedestrian";
-  else if (now - last.t >= HEARTBEAT_MS) regime = "static_heartbeat";
-  else return; // estático sin movimiento ni heartbeat → no envía
-  if (regime === "static") return;
+  let shouldSend = false;
+  if (!last) {
+    regime = speed >= VEHICLE_SPEED_MS ? "vehicle" : "pedestrian";
+    shouldSend = true;
+    firstStaticAt = null;
+  } else if (speed >= VEHICLE_SPEED_MS && dist >= VEHICLE_DIST_M) {
+    regime = "vehicle";
+    shouldSend = true;
+    firstStaticAt = null;
+  } else if (dist >= PEDESTRIAN_DIST_M) {
+    regime = "pedestrian";
+    shouldSend = true;
+    firstStaticAt = null;
+  } else {
+    // STATIC con cadencia escalonada.
+    if (firstStaticAt == null) firstStaticAt = now;
+    const staticAge = now - firstStaticAt;
+    const staticGap = staticAge < STATIC_ESCALATE_1_MS
+      ? STATIC_INIT_MS
+      : staticAge < STATIC_ESCALATE_2_MS
+        ? STATIC_MID_MS
+        : STATIC_HB_MS;
+    if (now - last.t >= staticGap) {
+      regime = staticAge >= STATIC_ESCALATE_2_MS ? "static_heartbeat" : "static";
+      shouldSend = true;
+    } else {
+      // No upload aún — solo persistimos firstStaticAt y salimos.
+      try { await AsyncStorage.setItem(FIRST_STATIC_KEY, JSON.stringify(firstStaticAt)); } catch {}
+      return;
+    }
+  }
+
+  // Persistir/limpiar firstStaticAt según corresponda.
+  try {
+    if (firstStaticAt == null) await AsyncStorage.removeItem(FIRST_STATIC_KEY);
+    else await AsyncStorage.setItem(FIRST_STATIC_KEY, JSON.stringify(firstStaticAt));
+  } catch {}
+  if (!shouldSend) return;
 
   // Resolve URL + token
   const [token, baseUrl] = await Promise.all([
@@ -129,6 +187,7 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
       // GPS_LIMIT_REACHED u otro permiso denegado → apaga el tracking
       await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
       await AsyncStorage.removeItem(LAST_KEY);
+      await AsyncStorage.removeItem(FIRST_STATIC_KEY);
       return;
     }
     if (res.ok) {
@@ -144,6 +203,7 @@ export async function startBackgroundGps(opts: { baseUrl: string; token: string 
   await AsyncStorage.setItem(BASE_URL_KEY, opts.baseUrl);
   await AsyncStorage.setItem(TOKEN_KEY, opts.token);
   await AsyncStorage.removeItem(LAST_KEY);
+  await AsyncStorage.removeItem(FIRST_STATIC_KEY);
   const already = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
   if (already) return;
   await Location.startLocationUpdatesAsync(GPS_BG_TASK, {
@@ -169,6 +229,7 @@ export async function stopBackgroundGps() {
   const running = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
   if (running) await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
   await AsyncStorage.removeItem(LAST_KEY);
+  await AsyncStorage.removeItem(FIRST_STATIC_KEY);
 }
 
 export async function isBackgroundGpsRunning(): Promise<boolean> {
