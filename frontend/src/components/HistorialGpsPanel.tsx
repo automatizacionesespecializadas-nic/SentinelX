@@ -265,7 +265,7 @@ export function HistorialGpsPanel() {
 
       {/* Map */}
       {data && data.items.length > 0 ? (
-        <HistorialMap items={data.items} />
+        <HistorialMap items={data.items} tenantTz={tenantTz} />
       ) : data ? (
         <View style={styles.empty}>
           <Text style={styles.warn}>Sin datos en el rango seleccionado.</Text>
@@ -276,7 +276,7 @@ export function HistorialGpsPanel() {
 }
 
 // ---------------- Leaflet renderer ----------------
-function HistorialMap({ items }: { items: Punto[] }) {
+function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | null }) {
   const points = items.map((p) => ({
     lat: p.ubicacion.coordinates[1],
     lng: p.ubicacion.coordinates[0],
@@ -384,7 +384,14 @@ function HistorialMap({ items }: { items: Punto[] }) {
           const prev = cleaned[i - 1], p = cleaned[i];
           const dt = (new Date(p.t).getTime() - new Date(prev.t).getTime()) / 1000;
           const d = hav(prev.lat, prev.lng, p.lat, p.lng);
-          if (dt > 120 || d > 500) {
+          if (dt > 300 || d > 2000) {
+            // Solo cortar en discontinuidades OBVIAS: gap >5 min o
+            // teleport >2 km. Pausas naturales del recorrido (peatón
+            // quieto, semáforo, esquina) NO deben fragmentar el
+            // segmento — fragmentar destruye el contexto que OSRM/match
+            // necesita para Viterbi y genera "líneas rectas inventadas"
+            // entre tramos consecutivos. Umbrales subidos tras
+            // observación empírica del recorrido 21-jun-2026.
             if (cur.length >= 2) segments.push(cur);
             cur = [p];
           } else {
@@ -528,13 +535,30 @@ L.control.layers({'Mapa':street,'Satélite':sat}, null, {position:'topright',col
 const data = ${JSON.stringify(points)};
 const STOPS = ${JSON.stringify(stops || [])};
 const SNAPPED = ${JSON.stringify(snappedPath || [])};
+const TENANT_TZ = ${JSON.stringify(tenantTz || null)};
 const latlngs = data.map(p => [p.lat, p.lng]);
+
+// Formateador de fecha/hora EN ZONA HORARIA DEL TENANT (no del browser).
+// Si el tenant no tiene tz configurada, cae a la del navegador.
+function fmtTime(iso) {
+  try {
+    const d = new Date(iso);
+    if (TENANT_TZ) {
+      return d.toLocaleString('es-PA', {
+        timeZone: TENANT_TZ,
+        dateStyle: 'short',
+        timeStyle: 'medium',
+      });
+    }
+    return d.toLocaleString('es-PA', { dateStyle: 'short', timeStyle: 'medium' });
+  } catch (_) { return iso; }
+}
 
 // Línea de ruta: SNAPPED si OSRM la calculó, si no el path crudo.
 const pathForLine = (SNAPPED && SNAPPED.length >= 2) ? SNAPPED : latlngs;
 let fullLine = L.polyline(pathForLine, {color:'#00E5FF', weight:4, opacity:0.85}).addTo(m);
 
-// Marcadores de paradas (clusters >2min en radio 20m).
+// Marcadores de paradas (clusters >2min en radio 20m) — popup con tz tenant.
 STOPS.forEach(s => {
   const html = '<div style="background:#F1C40F;color:#050505;border-radius:50%;'
     + 'width:30px;height:30px;display:flex;align-items:center;justify-content:center;'
@@ -542,15 +566,15 @@ STOPS.forEach(s => {
     + 'box-shadow:0 0 8px rgba(241,196,15,0.8)">' + s.mins + 'm</div>';
   const icon = L.divIcon({ className:'', html, iconSize:[30,30], iconAnchor:[15,15] });
   L.marker([s.lat, s.lng], {icon}).addTo(m)
-    .bindPopup('<b>Parada · ' + s.mins + ' min</b><br>' + s.t0 + '<br>→ ' + s.t1);
+    .bindPopup('<b>Parada · ' + s.mins + ' min</b><br>' + fmtTime(s.t0) + '<br>→ ' + fmtTime(s.t1));
 });
 
-// Marcadores Inicio + Fin
+// Marcadores Inicio + Fin (popups con hora en zona del tenant).
 L.circleMarker(latlngs[0], {radius:7, color:'#22C55E', fillColor:'#22C55E', fillOpacity:0.95, weight:2})
-  .addTo(m).bindPopup('<b>Inicio</b><br>' + data[0].t);
+  .addTo(m).bindPopup('<b>Inicio</b><br>' + fmtTime(data[0].t));
 if (data.length > 1) {
   L.circleMarker(latlngs[data.length-1], {radius:7, color:'#EF4444', fillColor:'#EF4444', fillOpacity:0.95, weight:2})
-    .addTo(m).bindPopup('<b>Fin</b><br>' + data[data.length-1].t);
+    .addTo(m).bindPopup('<b>Fin</b><br>' + fmtTime(data[data.length-1].t));
 }
 
 // Marcador "Posición actual" — se mueve con el playback.
@@ -573,13 +597,6 @@ let idx = 0;
 let playing = false;
 let speed = 4;
 let timer = null;
-
-function fmtTime(iso) {
-  try {
-    const d = new Date(iso);
-    return d.toLocaleString('es-PA', {dateStyle:'short', timeStyle:'medium'});
-  } catch(_) { return iso; }
-}
 
 function regimeBadge(r) {
   if (!r) return '';
