@@ -88,11 +88,17 @@ export default function GuardScreen() {
   // Holds the active setTimeout handle for the adaptive GPS loop.
   // Setting this to `null` is the signal for the loop to terminate.
   const gpsIntervalRef = useRef<any>(null);
-  // Last position we ACTUALLY uploaded (used to detect movement of >=10m).
-  const lastSentRef = useRef<{ lat: number; lng: number; t: number } | null>(null);
+  // Last position we ACTUALLY uploaded (incluye accuracy para el filtro
+  // anti-drift en static: no contamos como movimiento real si la dist
+  // está dentro del margen de error del GPS).
+  const lastSentRef = useRef<{ lat: number; lng: number; t: number; acc: number } | null>(null);
   // Timestamp en que el guarda entró en régimen static (null si está
   // en movimiento). Usado para escalonar la cadencia: 30 s → 60 s → 5 min.
   const firstStaticAtRef = useRef<number | null>(null);
+  // Régimen vigente — alimenta la precisión solicitada al GNSS en el
+  // siguiente tick (vehicle→BestForNavigation, pedestrian→High,
+  // static/static_heartbeat→Balanced). Arranca alto por defecto.
+  const currentRegimeRef = useRef<"vehicle" | "pedestrian" | "static" | "static_heartbeat">("vehicle");
 
   // Haversine — meters between two lat/lng pairs.
   const haversineMeters = useCallback((a: { lat: number; lng: number }, b: { lat: number; lng: number }) => {
@@ -169,6 +175,7 @@ export default function GuardScreen() {
       setGpsActive(false);
       lastSentRef.current = null;
       firstStaticAtRef.current = null;
+      currentRegimeRef.current = "vehicle";
       // Native: además de cortar el loop foreground, detenemos la
       // background task para que el GPS no siga enviando con la app
       // cerrada/bloqueada.
@@ -237,14 +244,19 @@ export default function GuardScreen() {
               if (!gpsIntervalRef.current) return;
               let nextDelay = STATIC_INIT_MS;
               try {
-                // CAPA 1: BestForNavigation cuando esté disponible. En
-                // iOS habilita kCLLocationAccuracyBestForNavigation (fusión
-                // con sensores para navegación turn-by-turn). En Android se
-                // mapea internamente a PRIORITY_HIGH_ACCURACY → equivalente
-                // a High pero con la intención explícita declarada.
-                const loc = await Location.getCurrentPositionAsync({
-                  accuracy: Location.Accuracy.BestForNavigation,
-                });
+                // CAPA 1: Precisión ADAPTATIVA por régimen vigente.
+                //   vehicle           → BestForNavigation (máxima)
+                //   pedestrian        → High
+                //   static / heartbeat→ Balanced (ahorro batería)
+                // Mantiene el GNSS encendido en todos los casos; solo
+                // baja el modo cuando no se necesita precisión sub-10 m.
+                const reg = currentRegimeRef.current;
+                const acc = reg === "vehicle"
+                  ? Location.Accuracy.BestForNavigation
+                  : reg === "pedestrian"
+                    ? Location.Accuracy.High
+                    : Location.Accuracy.Balanced;
+                const loc = await Location.getCurrentPositionAsync({ accuracy: acc });
                 if (!gpsIntervalRef.current) return; // race-check after await
                 const lat = loc.coords.latitude;
                 const lng = loc.coords.longitude;
@@ -313,17 +325,28 @@ export default function GuardScreen() {
 
                 let regime: "vehicle" | "pedestrian" | "static" | "static_heartbeat" = "static";
                 let shouldSend = false;
-                let staticGap = STATIC_INIT_MS; // cadencia objetivo si terminamos en static
+                let staticGap = STATIC_INIT_MS;
+                // Filtro ANTI-DRIFT (solo aplica si actualmente estamos en
+                // static). No considerar movimiento real si:
+                //   - accuracy > 25 m (señal demasiado ruidosa), o
+                //   - dist <= max(lastAcc, currAcc) (dentro del margen de error)
+                // Esto evita falsos positivos donde el GPS "salta" 8–15 m
+                // estando el guarda quieto y clasifica como peatón.
+                const inStatic = firstStaticAtRef.current != null;
+                const lastAcc = last?.acc ?? Infinity;
+                const antiDrift = inStatic && (
+                  accuracy > 25 || dist <= Math.max(lastAcc, accuracy)
+                );
                 if (!last) {
                   // Primer ping siempre se sube (mapa de admin ve al oficial inmediatamente).
                   regime = speed >= VEHICLE_SPEED_MS ? "vehicle" : "pedestrian";
                   shouldSend = true;
                   firstStaticAtRef.current = null;
-                } else if (speed >= VEHICLE_SPEED_MS) {
+                } else if (speed >= VEHICLE_SPEED_MS && !antiDrift) {
                   regime = "vehicle";
                   shouldSend = true;
                   firstStaticAtRef.current = null;
-                } else if (dist >= PEDESTRIAN_DIST_M) {
+                } else if (dist >= PEDESTRIAN_DIST_M && !antiDrift) {
                   regime = "pedestrian";
                   shouldSend = true;
                   firstStaticAtRef.current = null;
@@ -347,6 +370,8 @@ export default function GuardScreen() {
                     shouldSend = false;
                   }
                 }
+                // Persistir régimen actual para la precisión adaptativa del siguiente tick.
+                currentRegimeRef.current = regime;
 
                 if (shouldSend) {
                   const res = await api.gpsPing(lat, lng, {
@@ -378,13 +403,14 @@ export default function GuardScreen() {
                       setGpsActive(false);
                       lastSentRef.current = null;
                       firstStaticAtRef.current = null;
+                      currentRegimeRef.current = "vehicle";
                       Alert.alert("Límite de GPS alcanzado", res.error);
                       return;
                     }
                     // Otros errores: dejar que el siguiente tick reintente
                     // (mantiene el backoff implícito por STATIC_SAMPLE_MS).
                   } else {
-                    lastSentRef.current = { lat, lng, t: now };
+                    lastSentRef.current = { lat, lng, t: now, acc: accuracy };
                   }
                 }
 

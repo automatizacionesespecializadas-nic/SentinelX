@@ -22,6 +22,7 @@ import { Platform } from "react-native";
 export const GPS_BG_TASK = "sentinelx-gps-bg-task";
 const LAST_KEY = "sentinelx_gps_bg_last";   // último envío persistido
 const FIRST_STATIC_KEY = "sentinelx_gps_bg_first_static"; // timestamp inicio estático
+const ACCURACY_KEY = "sentinelx_gps_bg_accuracy"; // precisión actualmente aplicada
 const TOKEN_KEY = "sentinelx_token";        // token JWT
 const BASE_URL_KEY = "sentinelx_base_url";  // backend URL (se setea en login)
 
@@ -56,6 +57,32 @@ function haversine(a: { lat: number; lng: number }, b: { lat: number; lng: numbe
   return 2 * R * Math.asin(Math.sqrt(s));
 }
 
+// Precisión adaptativa por régimen (alineado con foreground):
+//   vehicle           → BestForNavigation (máxima, mayor batería)
+//   pedestrian        → High
+//   static / heartbeat→ Balanced (ahorro)
+function regimeToAccuracy(r: string): Location.LocationAccuracy {
+  if (r === "vehicle") return Location.Accuracy.BestForNavigation;
+  if (r === "pedestrian") return Location.Accuracy.High;
+  return Location.Accuracy.Balanced;
+}
+
+function bgConfig(accuracy: Location.LocationAccuracy) {
+  return {
+    accuracy,
+    timeInterval: 5_000,
+    distanceInterval: 5,
+    deferredUpdatesInterval: 5_000,
+    pausesUpdatesAutomatically: false,
+    showsBackgroundLocationIndicator: true,
+    foregroundService: Platform.OS === "android" ? {
+      notificationTitle: "SentinelX",
+      notificationBody: "Compartiendo ubicación en patrullaje",
+      notificationColor: "#00538C",
+    } : undefined,
+  };
+}
+
 TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   if (error) return;
   const locations: Location.LocationObject[] = data?.locations || [];
@@ -78,7 +105,7 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   const provider = Platform.OS === "ios" ? "ios-corelocation" : "android-fused";
   const now = Date.now();
 
-  let last: { lat: number; lng: number; t: number } | null = null;
+  let last: { lat: number; lng: number; t: number; acc: number } | null = null;
   try {
     const raw = await AsyncStorage.getItem(LAST_KEY);
     if (raw) last = JSON.parse(raw);
@@ -115,17 +142,25 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
     if (rawFs) firstStaticAt = JSON.parse(rawFs);
   } catch {}
 
+  // Filtro ANTI-DRIFT (solo si actualmente estamos en static).
+  // No considerar movimiento real si:
+  //   - accuracy > 25 m (señal demasiado ruidosa), o
+  //   - dist <= max(lastAcc, currAcc) (dentro del margen de error GPS)
+  const inStatic = firstStaticAt != null;
+  const lastAcc = last?.acc ?? Infinity;
+  const antiDrift = inStatic && (accuracy > 25 || dist <= Math.max(lastAcc, accuracy));
+
   let regime: "vehicle" | "pedestrian" | "static_heartbeat" | "static" = "static";
   let shouldSend = false;
   if (!last) {
     regime = speed >= VEHICLE_SPEED_MS ? "vehicle" : "pedestrian";
     shouldSend = true;
     firstStaticAt = null;
-  } else if (speed >= VEHICLE_SPEED_MS && dist >= VEHICLE_DIST_M) {
+  } else if (speed >= VEHICLE_SPEED_MS && dist >= VEHICLE_DIST_M && !antiDrift) {
     regime = "vehicle";
     shouldSend = true;
     firstStaticAt = null;
-  } else if (dist >= PEDESTRIAN_DIST_M) {
+  } else if (dist >= PEDESTRIAN_DIST_M && !antiDrift) {
     regime = "pedestrian";
     shouldSend = true;
     firstStaticAt = null;
@@ -142,11 +177,25 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
       regime = staticAge >= STATIC_ESCALATE_2_MS ? "static_heartbeat" : "static";
       shouldSend = true;
     } else {
-      // No upload aún — solo persistimos firstStaticAt y salimos.
+      // No upload aún — persistimos firstStaticAt y salimos.
       try { await AsyncStorage.setItem(FIRST_STATIC_KEY, JSON.stringify(firstStaticAt)); } catch {}
       return;
     }
   }
+
+  // Reconfigurar SDK con la precisión adaptativa si cambió el régimen.
+  // (vehicle→BestForNavigation, pedestrian→High, static/hb→Balanced)
+  try {
+    const desiredAcc = String(regimeToAccuracy(regime));
+    const storedAcc = await AsyncStorage.getItem(ACCURACY_KEY);
+    if (storedAcc !== desiredAcc) {
+      // No usar await en stop/start anidados para no bloquear; el siguiente
+      // fix vendrá con la nueva precisión.
+      await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
+      await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(regimeToAccuracy(regime)));
+      await AsyncStorage.setItem(ACCURACY_KEY, desiredAcc);
+    }
+  } catch {}
 
   // Persistir/limpiar firstStaticAt según corresponda.
   try {
@@ -188,10 +237,11 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
       await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
       await AsyncStorage.removeItem(LAST_KEY);
       await AsyncStorage.removeItem(FIRST_STATIC_KEY);
+      await AsyncStorage.removeItem(ACCURACY_KEY);
       return;
     }
     if (res.ok) {
-      await AsyncStorage.setItem(LAST_KEY, JSON.stringify({ lat, lng, t: now }));
+      await AsyncStorage.setItem(LAST_KEY, JSON.stringify({ lat, lng, t: now, acc: accuracy }));
     }
   } catch {
     /* network error → próximo ping retry */
@@ -204,25 +254,14 @@ export async function startBackgroundGps(opts: { baseUrl: string; token: string 
   await AsyncStorage.setItem(TOKEN_KEY, opts.token);
   await AsyncStorage.removeItem(LAST_KEY);
   await AsyncStorage.removeItem(FIRST_STATIC_KEY);
+  await AsyncStorage.removeItem(ACCURACY_KEY);
   const already = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
   if (already) return;
-  await Location.startLocationUpdatesAsync(GPS_BG_TASK, {
-    // BestForNavigation: en iOS habilita el modo navegación (fusión con
-    // sensores). En Android el SDK lo mapea internamente a HIGH_ACCURACY.
-    accuracy: Location.Accuracy.BestForNavigation,
-    // Cadencia más AGRESIVA (5 s / 5 m). El handler filtra por régimen
-    // (vehículo descarta movimientos <10 m, peatón mantiene 5 m).
-    timeInterval: 5_000,
-    distanceInterval: 5,
-    deferredUpdatesInterval: 5_000,
-    pausesUpdatesAutomatically: false,
-    showsBackgroundLocationIndicator: true,  // iOS: barra azul
-    foregroundService: Platform.OS === "android" ? {
-      notificationTitle: "SentinelX",
-      notificationBody: "Compartiendo ubicación en patrullaje",
-      notificationColor: "#00538C",
-    } : undefined,
-  });
+  // Arrancamos con BestForNavigation (precisión máxima) — el handler
+  // reconfigurará al régimen apropiado tras los primeros fixes.
+  const initialAcc = Location.Accuracy.BestForNavigation;
+  await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc));
+  await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
 }
 
 export async function stopBackgroundGps() {
@@ -230,6 +269,7 @@ export async function stopBackgroundGps() {
   if (running) await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
   await AsyncStorage.removeItem(LAST_KEY);
   await AsyncStorage.removeItem(FIRST_STATIC_KEY);
+  await AsyncStorage.removeItem(ACCURACY_KEY);
 }
 
 export async function isBackgroundGpsRunning(): Promise<boolean> {
