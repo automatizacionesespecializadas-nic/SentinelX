@@ -287,16 +287,114 @@ function HistorialMap({ items }: { items: Punto[] }) {
     acc: typeof p.precision === "number" && p.precision > 0 ? p.precision : 8,
   }));
   const [snappedPath, setSnappedPath] = React.useState<number[][] | null>(null);
+  const [stops, setStops] = React.useState<{ lat: number; lng: number; mins: number; t0: string; t1: string }[]>([]);
   React.useEffect(() => {
     let cancelled = false;
     (async () => {
       if (points.length < 2) return;
-      // Sin pre-filtro: preservar TODOS los puntos para no omitir tramos
-      // (un recorrido de 3+ h a baja velocidad genera puntos < 4 m entre sí
-      // que antes eran descartados y causaban "huecos" en el trazo).
-      const cleaned = points;
+      // ───────────────────────────────────────────────────────────────
+      // CAPA 2 (Pre-OSRM): Pulido de la traza antes del map-matching.
+      // Tres pasos:
+      //   (a) Anti-zigzag: descarta puntos cuyo rumbo cambia >150° en
+      //       tramos cortos (<80 m). Físicamente imposible para un auto;
+      //       siempre es jitter del GPS que, sin filtrar, hacía que OSRM
+      //       proyectara al carril contrario → "ida y vuelta" falsa.
+      //   (b) Stop collapse: cuando el guarda está parado (radio 20 m
+      //       y duración >2 min) conservamos solo el primer y último
+      //       punto. Elimina las nubes de jitter en paradas que
+      //       parecían "vueltas pequeñas" en el mapa.
+      //   (c) Segmentación: dividimos la traza en sub-rutas si hay un
+      //       gap >120 s o >500 m. Evita que OSRM/match invente un
+      //       puente entre dos tramos discontinuos.
+      // ───────────────────────────────────────────────────────────────
+      const R_EARTH = 6371000;
+      const toRad = (d: number) => (d * Math.PI) / 180;
+      const hav = (la1: number, lo1: number, la2: number, lo2: number) => {
+        const dLat = toRad(la2 - la1), dLon = toRad(lo2 - lo1);
+        const a = Math.sin(dLat / 2) ** 2 +
+          Math.cos(toRad(la1)) * Math.cos(toRad(la2)) * Math.sin(dLon / 2) ** 2;
+        return 2 * R_EARTH * Math.asin(Math.sqrt(a));
+      };
+      const brg = (la1: number, lo1: number, la2: number, lo2: number) => {
+        const φ1 = toRad(la1), φ2 = toRad(la2), Δλ = toRad(lo2 - lo1);
+        const y = Math.sin(Δλ) * Math.cos(φ2);
+        const x = Math.cos(φ1) * Math.sin(φ2) - Math.sin(φ1) * Math.cos(φ2) * Math.cos(Δλ);
+        return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+      };
+      // (a) Anti-zigzag: vehicle/pedestrian no giran 180° en <80 m.
+      let arr = points.slice();
+      if (arr.length >= 3) {
+        const out0: typeof arr = [arr[0]];
+        for (let i = 1; i < arr.length - 1; i++) {
+          const a = out0[out0.length - 1], b = arr[i], c = arr[i + 1];
+          const d1 = hav(a.lat, a.lng, b.lat, b.lng);
+          const d2 = hav(b.lat, b.lng, c.lat, c.lng);
+          if (d1 > 5 && d2 > 5 && (d1 < 80 || d2 < 80)) {
+            const h1 = brg(a.lat, a.lng, b.lat, b.lng);
+            const h2 = brg(b.lat, b.lng, c.lat, c.lng);
+            let dh = Math.abs(h1 - h2);
+            if (dh > 180) dh = 360 - dh;
+            if (dh > 150) continue; // descartar b — jitter
+          }
+          out0.push(b);
+        }
+        out0.push(arr[arr.length - 1]);
+        arr = out0;
+      }
+      // (b) Stop collapse: paradas reales se reducen a 2 anclas.
+      const stopList: { lat: number; lng: number; mins: number; t0: string; t1: string }[] = [];
+      if (arr.length >= 2) {
+        const collapsed: typeof arr = [];
+        let i = 0;
+        while (i < arr.length) {
+          let j = i;
+          while (
+            j + 1 < arr.length &&
+            hav(arr[i].lat, arr[i].lng, arr[j + 1].lat, arr[j + 1].lng) < 20
+          ) j++;
+          const dur = (new Date(arr[j].t).getTime() - new Date(arr[i].t).getTime()) / 1000;
+          if (j > i && dur > 120) {
+            collapsed.push(arr[i]);
+            collapsed.push(arr[j]);
+            // Centro aproximado del cluster para marcador "Parada".
+            let cLat = 0, cLng = 0;
+            for (let k = i; k <= j; k++) { cLat += arr[k].lat; cLng += arr[k].lng; }
+            const n = j - i + 1;
+            stopList.push({
+              lat: cLat / n,
+              lng: cLng / n,
+              mins: Math.round(dur / 60),
+              t0: arr[i].t,
+              t1: arr[j].t,
+            });
+          } else {
+            for (let k = i; k <= j; k++) collapsed.push(arr[k]);
+          }
+          i = j + 1;
+        }
+        arr = collapsed;
+      }
+      if (!cancelled) setStops(stopList);
+      const cleaned = arr;
+      // (c) Segmentación en discontinuidades temporales/espaciales.
+      const segments: (typeof cleaned)[] = [];
+      if (cleaned.length >= 2) {
+        let cur: typeof cleaned = [cleaned[0]];
+        for (let i = 1; i < cleaned.length; i++) {
+          const prev = cleaned[i - 1], p = cleaned[i];
+          const dt = (new Date(p.t).getTime() - new Date(prev.t).getTime()) / 1000;
+          const d = hav(prev.lat, prev.lng, p.lat, p.lng);
+          if (dt > 120 || d > 500) {
+            if (cur.length >= 2) segments.push(cur);
+            cur = [p];
+          } else {
+            cur.push(p);
+          }
+        }
+        if (cur.length >= 2) segments.push(cur);
+      }
       // Configuración que el usuario aprobó como "la más precisa":
-      // batches grandes para preservar contexto + radio 25 m + tidy=true
+      // batches grandes para preservar contexto + radio dinámico + tidy=true
       // + fallback a Route cuando Match falla.
       const BATCH = 80;
       const out: number[][] = [];
@@ -343,12 +441,14 @@ function HistorialMap({ items }: { items: Punto[] }) {
           return j.routes[0].geometry.coordinates.map((c: number[]) => [c[1], c[0]]);
         } catch { return null; }
       };
-      for (let i = 0; i < cleaned.length; i += BATCH) {
-        const slice = cleaned.slice(i, i + BATCH);
-        let seg = await fetchMatch(slice);
-        if (!seg || seg.length < 2) seg = await fetchRoute(slice);
-        if (seg && seg.length >= 2) out.push(...seg);
-        else out.push(...slice.map((p) => [p.lat, p.lng]));
+      for (const seg of segments) {
+        for (let i = 0; i < seg.length; i += BATCH) {
+          const slice = seg.slice(i, i + BATCH);
+          let segOut = await fetchMatch(slice);
+          if (!segOut || segOut.length < 2) segOut = await fetchRoute(slice);
+          if (segOut && segOut.length >= 2) out.push(...segOut);
+          else out.push(...slice.map((p) => [p.lat, p.lng]));
+        }
       }
       if (!cancelled && out.length >= 2) setSnappedPath(out);
     })();
@@ -426,12 +526,24 @@ street.addTo(m);
 L.control.layers({'Mapa':street,'Satélite':sat}, null, {position:'topright',collapsed:true}).addTo(m);
 
 const data = ${JSON.stringify(points)};
+const STOPS = ${JSON.stringify(stops || [])};
 const SNAPPED = ${JSON.stringify(snappedPath || [])};
 const latlngs = data.map(p => [p.lat, p.lng]);
 
 // Línea de ruta: SNAPPED si OSRM la calculó, si no el path crudo.
 const pathForLine = (SNAPPED && SNAPPED.length >= 2) ? SNAPPED : latlngs;
 let fullLine = L.polyline(pathForLine, {color:'#00E5FF', weight:4, opacity:0.85}).addTo(m);
+
+// Marcadores de paradas (clusters >2min en radio 20m).
+STOPS.forEach(s => {
+  const html = '<div style="background:#F1C40F;color:#050505;border-radius:50%;'
+    + 'width:30px;height:30px;display:flex;align-items:center;justify-content:center;'
+    + 'font-weight:800;font-size:10px;border:2px solid #050505;'
+    + 'box-shadow:0 0 8px rgba(241,196,15,0.8)">' + s.mins + 'm</div>';
+  const icon = L.divIcon({ className:'', html, iconSize:[30,30], iconAnchor:[15,15] });
+  L.marker([s.lat, s.lng], {icon}).addTo(m)
+    .bindPopup('<b>Parada · ' + s.mins + ' min</b><br>' + s.t0 + '<br>→ ' + s.t1);
+});
 
 // Marcadores Inicio + Fin
 L.circleMarker(latlngs[0], {radius:7, color:'#22C55E', fillColor:'#22C55E', fillOpacity:0.95, weight:2})
