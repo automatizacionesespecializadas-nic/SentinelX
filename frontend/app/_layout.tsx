@@ -1,6 +1,11 @@
 import React from "react";
 import { View, ActivityIndicator, Text, StyleSheet, Image } from "react-native";
 import { Stack } from "expo-router";
+// Registro global de la background task GPS. El import por side-effect
+// garantiza que TaskManager.defineTask se ejecute al arrancar la app
+// (requisito de Expo: la task DEBE estar definida antes de cualquier
+// llamada a startLocationUpdatesAsync).
+import "@/src/gps/backgroundTask";
 import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { ShieldCheck } from "lucide-react-native";

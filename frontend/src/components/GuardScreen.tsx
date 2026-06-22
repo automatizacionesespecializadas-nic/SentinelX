@@ -165,6 +165,15 @@ export default function GuardScreen() {
     if (gpsActive) {
       setGpsActive(false);
       lastSentRef.current = null;
+      // Native: además de cortar el loop foreground, detenemos la
+      // background task para que el GPS no siga enviando con la app
+      // cerrada/bloqueada.
+      if (Platform.OS !== "web") {
+        try {
+          const { stopBackgroundGps } = await import("@/src/gps/backgroundTask");
+          await stopBackgroundGps();
+        } catch {}
+      }
       // Tell the backend immediately so the admin's live map drops this
       // officer right away (without waiting for the 15-min stale window).
       try { await api.gpsOff(); } catch {}
