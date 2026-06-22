@@ -435,6 +435,25 @@ export default function GuardScreen() {
             setGpsActive(true);
             // Kick off the loop immediately (first ping ASAP).
             tick();
+            // Background GPS — sigue trackeando incluso con la app cerrada
+            // o la pantalla bloqueada. Pide permiso BACKGROUND y arranca
+            // la TaskManager-task. Si el permiso se niega, el foreground
+            // sigue funcionando (degrada elegantemente).
+            // NOTA: Esto requiere build nativo (NO funciona en Expo Go).
+            if (Platform.OS !== "web") {
+              (async () => {
+                try {
+                  const bgPerm = await Location.requestBackgroundPermissionsAsync();
+                  if (bgPerm.status !== "granted") return;
+                  const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
+                  const token = await AsyncStorage.getItem("sentinelx_token");
+                  const baseUrl = process.env.EXPO_PUBLIC_BACKEND_URL;
+                  if (!token || !baseUrl) return;
+                  const { startBackgroundGps } = await import("@/src/gps/backgroundTask");
+                  await startBackgroundGps({ baseUrl, token });
+                } catch {}
+              })();
+            }
           },
         },
       ],
