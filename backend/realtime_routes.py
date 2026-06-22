@@ -126,13 +126,22 @@ async def gps_ping(
                 "coordinates": [float(lng), float(lat)],  # GeoJSON order: [lng, lat]
             },
             "fecha_hora": doc["timestamp"],
-            # Lightweight context — keeps the document under ~200 bytes.
+            # Lightweight context — keeps the document under ~250 bytes.
             "empresa_id": user.empresa_id,
             "regime": payload.get("regime"),
-            # Precision (metros HDOP/accuracy del dispositivo) — habilita
-            # radios dinámicos en OSRM Match (snap más preciso).
+            # Fase 1 — telemetría GNSS completa por punto para
+            # reconstrucción precisa de ruta + auditoría forense.
+            # precision: accuracy horizontal (m) → radios dinámicos OSRM
+            # velocidad: speed (m/s) → filtros de ruido
+            # heading: rumbo 0-359° → bearings en OSRM Match (clave)
+            # altitude / altitude_accuracy: altimetría auditable
+            # mocked: spoofing detector (Android) → alerta de seguridad
             "precision": payload.get("precision"),
             "velocidad": payload.get("velocidad"),
+            "heading": payload.get("heading"),
+            "altitude": payload.get("altitude"),
+            "altitude_accuracy": payload.get("altitude_accuracy"),
+            "mocked": payload.get("mocked"),
         })
     except Exception:
         logging.exception("historial_gps insert failed")
@@ -279,7 +288,12 @@ async def historial_gps(
     items: List[Dict[str, Any]] = []
     cursor = db.historial_gps.find(
         q,
-        {"_id": 0, "usuario_id": 1, "ubicacion": 1, "fecha_hora": 1, "regime": 1, "precision": 1, "velocidad": 1},
+        {
+            "_id": 0, "usuario_id": 1, "ubicacion": 1, "fecha_hora": 1, "regime": 1,
+            "precision": 1, "velocidad": 1,
+            # Fase 1 — telemetría GNSS adicional persistida por ping.
+            "heading": 1, "altitude": 1, "altitude_accuracy": 1, "mocked": 1,
+        },
     ).sort("fecha_hora", 1).limit(limit)
     async for d in cursor:
         # Serialise datetime to ISO-8601 with Z for the wire.

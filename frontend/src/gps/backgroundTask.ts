@@ -54,6 +54,12 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   const lat = loc.coords.latitude;
   const lng = loc.coords.longitude;
   const speed = loc.coords.speed ?? 0;
+  // Fase 1 — telemetría GNSS adicional (heading, altitude, mocked)
+  // para reconstrucción precisa de ruta + auditoría forense.
+  const heading = loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null;
+  const altitude = loc.coords.altitude ?? null;
+  const altitudeAccuracy = loc.coords.altitudeAccuracy ?? null;
+  const mocked = (loc as any).mocked === true;
   const now = Date.now();
 
   let last: { lat: number; lng: number; t: number } | null = null;
@@ -93,7 +99,17 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
         "Content-Type": "application/json",
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ lat, lng, precision: accuracy, velocidad: speed, regime }),
+      body: JSON.stringify({
+        lat, lng,
+        precision: accuracy,
+        velocidad: speed,
+        // Fase 1 — telemetría GNSS adicional persistida en historial_gps.
+        heading,
+        altitude,
+        altitude_accuracy: altitudeAccuracy,
+        mocked,
+        regime,
+      }),
     });
     if (res.status === 403) {
       // GPS_LIMIT_REACHED u otro permiso denegado → apaga el tracking

@@ -44,6 +44,11 @@ type Punto = {
   /** Precisión GPS en metros (accuracy del dispositivo) — radios dinámicos OSRM. */
   precision?: number | null;
   velocidad?: number | null;
+  /** Fase 1 — telemetría GNSS adicional. */
+  heading?: number | null;
+  altitude?: number | null;
+  altitude_accuracy?: number | null;
+  mocked?: boolean | null;
 };
 
 /** Convert a JS Date → local-time string suitable for <input type="datetime-local"> */
@@ -285,6 +290,10 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
     // Precisión (accuracy del GPS). Si el dispositivo no la envía,
     // usamos 8 m como fallback razonable.
     acc: typeof p.precision === "number" && p.precision > 0 ? p.precision : 8,
+    // Fase 1 — rumbo (0–359°). Si el dispositivo no lo envía (`null`)
+    // o el guarda estaba parado, lo derivamos por puntos consecutivos
+    // dentro de fetchMatch.
+    hdg: typeof p.heading === "number" && p.heading >= 0 ? p.heading : null,
   }));
   const [snappedPath, setSnappedPath] = React.useState<number[][] | null>(null);
   const [stops, setStops] = React.useState<{ lat: number; lng: number; mins: number; t0: string; t1: string }[]>([]);
@@ -357,7 +366,32 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
           const a = typeof p.acc === "number" ? p.acc : 8;
           return String(Math.min(20, Math.max(4, Math.round(a))));
         }).join(";");
-        const url = `https://router.project-osrm.org/match/v1/driving/${coords}?geometries=geojson&overview=full&tidy=true&gaps=split&radiuses=${rad}&timestamps=${ts}`;
+        // BEARINGS (Fase 1): rumbo + tolerancia por punto. Si el chip GNSS
+        // reportó heading lo usamos; si no, lo derivamos del segmento
+        // anterior (proxy). Esto evita que OSRM proyecte al carril opuesto
+        // o tome una calle perpendicular ⇒ elimina la mayoría de
+        // "líneas rectas inventadas" y "ida-y-vueltas falsas".
+        // Tolerancia 60° → permite curvas reales sin ser excesivamente
+        // estricto. El primer punto va sin restricción (sin contexto).
+        const bearingFromPrev = (i: number): number | null => {
+          if (i === 0) return null;
+          const a = slice[i - 1], b = slice[i];
+          const dLat = b.lat - a.lat, dLng = b.lng - a.lng;
+          if (Math.abs(dLat) < 1e-6 && Math.abs(dLng) < 1e-6) return null;
+          const φ1 = (a.lat * Math.PI) / 180;
+          const φ2 = (b.lat * Math.PI) / 180;
+          const Δλ = ((b.lng - a.lng) * Math.PI) / 180;
+          const y = Math.sin(Δλ) * Math.cos(φ2);
+          const x = Math.cos(φ1) * Math.sin(φ2) - Math.sin(φ1) * Math.cos(φ2) * Math.cos(Δλ);
+          return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+        };
+        const bear = slice.map((p: any, i: number) => {
+          let h: number | null = typeof p.hdg === "number" ? p.hdg : null;
+          if (h == null) h = bearingFromPrev(i);
+          // Formato OSRM: "bearing,tolerance" o "" si no hay dato.
+          return h == null ? "" : `${Math.round(h)},60`;
+        }).join(";");
+        const url = `https://router.project-osrm.org/match/v1/driving/${coords}?geometries=geojson&overview=full&tidy=true&gaps=split&radiuses=${rad}&bearings=${bear}&timestamps=${ts}`;
         try {
           const r = await fetch(url);
           if (!r.ok) return null;

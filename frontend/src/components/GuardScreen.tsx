@@ -232,6 +232,13 @@ export default function GuardScreen() {
                 const lng = loc.coords.longitude;
                 const speed = loc.coords.speed ?? 0; // m/s
                 const accuracy = loc.coords.accuracy ?? 9999;
+                // Fase 1 — telemetría GNSS adicional para reconstrucción
+                // precisa de ruta y auditoría forense. expo-location
+                // devuelve `-1` cuando el dato no está disponible.
+                const heading = loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null;
+                const altitude = loc.coords.altitude ?? null;
+                const altitudeAccuracy = loc.coords.altitudeAccuracy ?? null;
+                const mocked = (loc as any).mocked === true; // Android-only
                 const now = Date.now();
                 const last = lastSentRef.current;
                 const dist = last ? haversineMeters({ lat: last.lat, lng: last.lng }, { lat, lng }) : Infinity;
@@ -296,6 +303,12 @@ export default function GuardScreen() {
                   const res = await api.gpsPing(lat, lng, {
                     precision: accuracy,
                     velocidad: speed,
+                    // Fase 1 — telemetría GNSS adicional persistida en
+                    // historial_gps para audit + bearings en OSRM.
+                    heading,
+                    altitude,
+                    altitude_accuracy: altitudeAccuracy,
+                    mocked,
                     regime,
                   });
                   if (!res.ok) {
