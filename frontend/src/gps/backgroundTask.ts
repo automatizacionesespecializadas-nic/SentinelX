@@ -26,7 +26,14 @@ const BASE_URL_KEY = "sentinelx_base_url";  // backend URL (se setea en login)
 
 const MAX_ACCURACY_M = 30;
 const MAX_KMH = 160;
-const PEDESTRIAN_DIST_M = 10;
+// Cadencia adaptativa por régimen (validada con el usuario, jun-2026):
+//   Vehículo: timeInterval 5 s, distanceInterval 10 m  ← se aplica como
+//             filtro post-fix en el handler (el SO entrega más, descartamos).
+//   Peatón:   timeInterval 10 s, distanceInterval 5 m ← idem.
+// Configuramos el SO con la cadencia MÁS AGRESIVA (5 s/5 m) para no
+// perder fixes; el filtro por régimen decide qué subir realmente.
+const PEDESTRIAN_DIST_M = 5;      // peatón: ≥5 m considerado movimiento
+const VEHICLE_DIST_M = 10;        // vehículo: ≥10 m considerado movimiento
 const VEHICLE_SPEED_MS = 1.67;
 const HEARTBEAT_MS = 5 * 60_000;
 
@@ -56,10 +63,13 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   const speed = loc.coords.speed ?? 0;
   // Fase 1 — telemetría GNSS adicional (heading, altitude, mocked)
   // para reconstrucción precisa de ruta + auditoría forense.
-  const heading = loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null;
+  const headingRaw = loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null;
+  const heading = headingRaw;
+  const headingSource = headingRaw != null ? "gnss" : null;
   const altitude = loc.coords.altitude ?? null;
   const altitudeAccuracy = loc.coords.altitudeAccuracy ?? null;
   const mocked = (loc as any).mocked === true;
+  const provider = Platform.OS === "ios" ? "ios-corelocation" : "android-fused";
   const now = Date.now();
 
   let last: { lat: number; lng: number; t: number } | null = null;
@@ -78,12 +88,14 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   }
 
   // Adaptive regime: vehicle / pedestrian / heartbeat
+  // Umbral de distancia adaptativo: 10 m vehículo, 5 m peatón.
   let regime: "vehicle" | "pedestrian" | "static_heartbeat" | "static" = "static";
   if (!last) regime = speed >= VEHICLE_SPEED_MS ? "vehicle" : "pedestrian";
-  else if (speed >= VEHICLE_SPEED_MS) regime = "vehicle";
+  else if (speed >= VEHICLE_SPEED_MS) regime = dist >= VEHICLE_DIST_M ? "vehicle" : "static";
   else if (dist >= PEDESTRIAN_DIST_M) regime = "pedestrian";
   else if (now - last.t >= HEARTBEAT_MS) regime = "static_heartbeat";
   else return; // estático sin movimiento ni heartbeat → no envía
+  if (regime === "static") return;
 
   // Resolve URL + token
   const [token, baseUrl] = await Promise.all([
@@ -108,6 +120,8 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
         altitude,
         altitude_accuracy: altitudeAccuracy,
         mocked,
+        provider,
+        heading_source: headingSource,
         regime,
       }),
     });
@@ -133,10 +147,14 @@ export async function startBackgroundGps(opts: { baseUrl: string; token: string 
   const already = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
   if (already) return;
   await Location.startLocationUpdatesAsync(GPS_BG_TASK, {
-    accuracy: Location.Accuracy.High,
-    timeInterval: 7_000,          // 7 s entre fixes
-    distanceInterval: 10,         // o cada 10 m
-    deferredUpdatesInterval: 7_000,
+    // BestForNavigation: en iOS habilita el modo navegación (fusión con
+    // sensores). En Android el SDK lo mapea internamente a HIGH_ACCURACY.
+    accuracy: Location.Accuracy.BestForNavigation,
+    // Cadencia más AGRESIVA (5 s / 5 m). El handler filtra por régimen
+    // (vehículo descarta movimientos <10 m, peatón mantiene 5 m).
+    timeInterval: 5_000,
+    distanceInterval: 5,
+    deferredUpdatesInterval: 5_000,
     pausesUpdatesAutomatically: false,
     showsBackgroundLocationIndicator: true,  // iOS: barra azul
     foregroundService: Platform.OS === "android" ? {

@@ -192,11 +192,14 @@ export default function GuardScreen() {
         {
           text: "Aceptar",
           onPress: async () => {
-            // Movement thresholds
+            // Movement thresholds — cadencias adaptativas por régimen
+            // (especificación validada con el usuario, jun-2026):
+            //   Vehículo:  timeInterval 5 s, distanceInterval 10 m
+            //   Peatón:    timeInterval 10 s, distanceInterval 5 m
             const VEHICLE_SPEED_MS = 1.67;        // 6 km/h
-            const PEDESTRIAN_DIST_M = 10;         // >=10 m considered movement
-            const VEHICLE_DELAY_MS = 7_000;       // mid of 5–10 s
-            const PEDESTRIAN_DELAY_MS = 22_000;   // mid of 15–30 s
+            const PEDESTRIAN_DIST_M = 5;          // peatón: >=5 m considerado movimiento
+            const VEHICLE_DELAY_MS = 5_000;       // vehículo: cadencia 5 s
+            const PEDESTRIAN_DELAY_MS = 10_000;   // peatón: cadencia 10 s
             const STATIC_SAMPLE_MS = 15_000;      // cheap local sampling
             const HEARTBEAT_MS = 5 * 60_000;      // 5 min while static
             const ERROR_BACKOFF_MS = 30_000;
@@ -223,10 +226,14 @@ export default function GuardScreen() {
               if (!gpsIntervalRef.current) return;
               let nextDelay = STATIC_SAMPLE_MS;
               try {
-                // CAPA 1: Alta precisión (antes: Balanced). ~10–15 % más
-                // consumo de batería pero precisión decisiva para filtrar
-                // ruido aguas abajo.
-                const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
+                // CAPA 1: BestForNavigation cuando esté disponible. En
+                // iOS habilita kCLLocationAccuracyBestForNavigation (fusión
+                // con sensores para navegación turn-by-turn). En Android se
+                // mapea internamente a PRIORITY_HIGH_ACCURACY → equivalente
+                // a High pero con la intención explícita declarada.
+                const loc = await Location.getCurrentPositionAsync({
+                  accuracy: Location.Accuracy.BestForNavigation,
+                });
                 if (!gpsIntervalRef.current) return; // race-check after await
                 const lat = loc.coords.latitude;
                 const lng = loc.coords.longitude;
@@ -235,10 +242,13 @@ export default function GuardScreen() {
                 // Fase 1 — telemetría GNSS adicional para reconstrucción
                 // precisa de ruta y auditoría forense. expo-location
                 // devuelve `-1` cuando el dato no está disponible.
-                const heading = loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null;
+                const headingRaw = loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null;
+                const heading = headingRaw;
+                const headingSource = headingRaw != null ? "gnss" : null;
                 const altitude = loc.coords.altitude ?? null;
                 const altitudeAccuracy = loc.coords.altitudeAccuracy ?? null;
                 const mocked = (loc as any).mocked === true; // Android-only
+                const provider = Platform.OS === "ios" ? "ios-corelocation" : "android-fused";
                 const now = Date.now();
                 const last = lastSentRef.current;
                 const dist = last ? haversineMeters({ lat: last.lat, lng: last.lng }, { lat, lng }) : Infinity;
@@ -309,6 +319,8 @@ export default function GuardScreen() {
                     altitude,
                     altitude_accuracy: altitudeAccuracy,
                     mocked,
+                    provider,
+                    heading_source: headingSource,
                     regime,
                   });
                   if (!res.ok) {

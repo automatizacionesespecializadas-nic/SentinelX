@@ -142,6 +142,10 @@ async def gps_ping(
             "altitude": payload.get("altitude"),
             "altitude_accuracy": payload.get("altitude_accuracy"),
             "mocked": payload.get("mocked"),
+            # Provider del SDK (ios-corelocation / android-fused) y origen
+            # del rumbo (gnss=chip, derived=interpolado). Auditoría forense.
+            "provider": payload.get("provider"),
+            "heading_source": payload.get("heading_source"),
         })
     except Exception:
         logging.exception("historial_gps insert failed")
@@ -293,6 +297,7 @@ async def historial_gps(
             "precision": 1, "velocidad": 1,
             # Fase 1 — telemetría GNSS adicional persistida por ping.
             "heading": 1, "altitude": 1, "altitude_accuracy": 1, "mocked": 1,
+            "provider": 1, "heading_source": 1,
         },
     ).sort("fecha_hora", 1).limit(limit)
     async for d in cursor:
