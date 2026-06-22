@@ -153,11 +153,17 @@ export function HistorialGpsPanel() {
 
   const exportCsv = useCallback(() => {
     if (!data || data.items.length === 0) return;
+    // CSV con campos completos (F4): permite auditar offline la calidad
+    // de cada punto. `precision` (accuracy en metros) y `velocidad`
+    // (m/s) son las dos señales clave para entender por qué OSRM
+    // pudo o no proyectar correctamente cada coordenada.
     const lines = [
-      "fecha_hora,latitud,longitud,regime",
+      "fecha_hora,latitud,longitud,regime,precision_m,velocidad_ms",
       ...data.items.map((p) => {
         const [lng, lat] = p.ubicacion.coordinates;
-        return `${p.fecha_hora},${lat},${lng},${p.regime || ""}`;
+        const prec = typeof p.precision === "number" ? p.precision.toFixed(1) : "";
+        const vel = typeof p.velocidad === "number" ? p.velocidad.toFixed(2) : "";
+        return `${p.fecha_hora},${lat},${lng},${p.regime || ""},${prec},${vel}`;
       }),
     ].join("\n");
     if (!isWeb) return;
@@ -375,6 +381,62 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
         arr = collapsed;
       }
       if (!cancelled) setStops(stopList);
+      // (b2) Kalman 1D ligero sobre lat/lon (suaviza ping-pong lateral
+      // entre carriles que OSRM proyectaría a calle opuesta). Aplicamos
+      // un filtro alpha-beta simple: el "estado" se mezcla con la
+      // observación según una ganancia derivada de accuracy. Puntos con
+      // mejor accuracy pesan más (ganancia alta); puntos imprecisos
+      // pesan menos (ganancia baja → conserva trayectoria previa).
+      if (arr.length >= 3) {
+        const k: typeof arr = [arr[0]];
+        let stLat = arr[0].lat, stLng = arr[0].lng;
+        for (let i = 1; i < arr.length; i++) {
+          const p = arr[i];
+          const a = typeof p.acc === "number" ? p.acc : 8;
+          // Ganancia: accuracy 4m → 0.85 (confiar), 30m → 0.30 (suavizar).
+          const gain = Math.min(0.85, Math.max(0.30, 1.05 - a / 35));
+          stLat = stLat + gain * (p.lat - stLat);
+          stLng = stLng + gain * (p.lng - stLng);
+          k.push({ ...p, lat: stLat, lng: stLng });
+        }
+        arr = k;
+      }
+      // (b3) Douglas-Peucker (tolerancia 3 m): elimina puntos casi
+      // colineales que no aportan información topológica pero sí
+      // generan oportunidades para que OSRM se equivoque lateralmente.
+      const dpTol = 3; // metros
+      const perpDist = (p: any, a: any, b: any) => {
+        // Distancia perpendicular punto-a-segmento en metros.
+        const dAB = hav(a.lat, a.lng, b.lat, b.lng);
+        if (dAB < 0.5) return hav(p.lat, p.lng, a.lat, a.lng);
+        const dAP = hav(a.lat, a.lng, p.lat, p.lng);
+        const dBP = hav(b.lat, b.lng, p.lat, p.lng);
+        // Heron's formula → altura del triángulo.
+        const s = (dAB + dAP + dBP) / 2;
+        const area2 = Math.max(0, s * (s - dAB) * (s - dAP) * (s - dBP));
+        return (2 * Math.sqrt(area2)) / dAB;
+      };
+      const dpSimplify = (pts: any[]): any[] => {
+        if (pts.length < 3) return pts;
+        const keep = new Array(pts.length).fill(false);
+        keep[0] = true;
+        keep[pts.length - 1] = true;
+        const stack: [number, number][] = [[0, pts.length - 1]];
+        while (stack.length) {
+          const [i0, i1] = stack.pop()!;
+          let maxD = 0, maxI = -1;
+          for (let i = i0 + 1; i < i1; i++) {
+            const d = perpDist(pts[i], pts[i0], pts[i1]);
+            if (d > maxD) { maxD = d; maxI = i; }
+          }
+          if (maxD > dpTol && maxI > -1) {
+            keep[maxI] = true;
+            stack.push([i0, maxI], [maxI, i1]);
+          }
+        }
+        return pts.filter((_, i) => keep[i]);
+      };
+      arr = dpSimplify(arr);
       const cleaned = arr;
       // (c) Segmentación en discontinuidades temporales/espaciales.
       const segments: (typeof cleaned)[] = [];
@@ -413,7 +475,6 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
         //   - pegarse a la calle del giro real cuando la señal es buena
         //     (radio ≤ 6 m → no puede saltar a una avenida paralela)
         //   - tolerar puntos imprecisos sin descartarlos cuando hay deriva.
-        // Antes: radio constante 25 m permitía "saltos" a calles principales.
         const rad = slice.map((p: any) => {
           const a = typeof p.acc === "number" ? p.acc : 8;
           return String(Math.min(20, Math.max(4, Math.round(a))));
@@ -424,10 +485,18 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
           if (!r.ok) return null;
           const j = await r.json();
           if (j.code !== "Ok" || !j.matchings?.length) return null;
+          // CAPA F1 (Confidence-aware): si un matching tiene confidence
+          // bajo (<0.5), OSRM está adivinando — sustituimos su geometría
+          // por la línea cruda entre los tracepoints reales para no
+          // dibujar invenciones. Confianza alta (≥0.5) se respeta.
           const acc: number[][] = [];
           for (const m of j.matchings) {
-            if (m.geometry?.coordinates) {
+            const confidence = typeof m.confidence === "number" ? m.confidence : 0;
+            if (confidence >= 0.5 && m.geometry?.coordinates?.length) {
               for (const c of m.geometry.coordinates) acc.push([c[1], c[0]]);
+            } else {
+              // Línea cruda de fallback en este sub-matching.
+              acc.push(...slice.map((p: any) => [p.lat, p.lng]));
             }
           }
           return acc;
@@ -497,13 +566,23 @@ html,body{margin:0;padding:0;height:100%;background:#050505;font-family:system-u
 .regimeBadge.vehicle{background:rgba(0,229,255,0.22);color:#00E5FF;}
 .regimeBadge.pedestrian{background:rgba(46,204,113,0.22);color:#2ECC71;}
 .regimeBadge.static_heartbeat{background:rgba(241,196,15,0.22);color:#F1C40F;}
+/* Toggle modo crudo (F3) */
+#modeToggle{position:absolute;top:10px;right:60px;z-index:1000;background:#0f1418;
+  border:1px solid #1f2933;color:#e6edf3;padding:6px 12px;border-radius:6px;
+  font:12px system-ui,-apple-system,sans-serif;cursor:pointer;font-weight:600;
+  box-shadow:0 2px 8px rgba(0,0,0,0.5);}
+#modeToggle:hover{background:#1f2933;border-color:#00E5FF;}
+#modeToggle.raw{background:#F1C40F;color:#050505;border-color:#F1C40F;}
 </style></head><body>
 <div id="map" style="position:absolute;top:0;left:0;right:0;bottom:88px;"></div>
 <div class="legend">
   <div><span class="dot" style="background:#22C55E"></span>Inicio</div>
   <div><span class="dot" style="background:#EF4444"></span>Fin</div>
   <div><span class="dot" style="background:#00E5FF"></span>Posición actual</div>
+  <div><span style="display:inline-block;width:14px;height:2px;background:#00E5FF;margin-right:6px;vertical-align:middle;"></span>Snap a calle</div>
+  <div><span style="display:inline-block;width:14px;height:2px;background:#9aa6b2;margin-right:6px;vertical-align:middle;border-top:1px dashed #9aa6b2;"></span>GPS crudo</div>
 </div>
+<button id="modeToggle">🔬 Modo crudo</button>
 <div id="playback">
   <div class="row">
     <button id="playBtn">▶ Reproducir</button>
@@ -556,7 +635,32 @@ function fmtTime(iso) {
 
 // Línea de ruta: SNAPPED si OSRM la calculó, si no el path crudo.
 const pathForLine = (SNAPPED && SNAPPED.length >= 2) ? SNAPPED : latlngs;
-let fullLine = L.polyline(pathForLine, {color:'#00E5FF', weight:4, opacity:0.85}).addTo(m);
+// CAPA F2 — Híbrida: SIEMPRE dibujamos la traza CRUDA (gris tenue,
+// punteada) por debajo. Sirve de "ground truth" auditable: el usuario
+// puede confirmar visualmente si OSRM proyectó correctamente.
+const rawLine = L.polyline(latlngs, {
+  color:'#9aa6b2', weight:2, opacity:0.65, dashArray:'4 4'
+}).addTo(m);
+let snapLine = L.polyline(pathForLine, {color:'#00E5FF', weight:4, opacity:0.85}).addTo(m);
+let fullLine = snapLine; // alias para playback marker logic
+
+// CAPA F3 — Toggle Modo Crudo: alterna visibilidad del snap.
+let rawMode = false;
+const modeBtn = document.getElementById('modeToggle');
+modeBtn.addEventListener('click', () => {
+  rawMode = !rawMode;
+  if (rawMode) {
+    m.removeLayer(snapLine);
+    rawLine.setStyle({color:'#00E5FF', weight:4, opacity:0.85, dashArray:null});
+    modeBtn.textContent = '🛣️ Modo snap';
+    modeBtn.classList.add('raw');
+  } else {
+    snapLine.addTo(m);
+    rawLine.setStyle({color:'#9aa6b2', weight:2, opacity:0.65, dashArray:'4 4'});
+    modeBtn.textContent = '🔬 Modo crudo';
+    modeBtn.classList.remove('raw');
+  }
+});
 
 // Marcadores de paradas (clusters >2min en radio 20m) — popup con tz tenant.
 STOPS.forEach(s => {
