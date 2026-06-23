@@ -3,6 +3,7 @@
  */
 import React, { createContext, useContext, useEffect, useState, ReactNode } from "react";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { Platform } from "react-native";
 import { storage } from "@/src/utils/storage";
 import { api, TOKEN_KEY, TENANT_KEY, EmpresaPublic, UsuarioPublic } from "@/src/api/client";
 import { offlineQueue } from "@/src/utils/offlineQueue";
@@ -135,12 +136,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const setSession = async (token: string, u: UsuarioPublic, e: EmpresaPublic, p?: PermisosMap) => {
     await storage.secureSet(TOKEN_KEY, token);
-    // Mirror del token a AsyncStorage. La tarea GPS background NO puede
-    // leer SecureStore (ese es solo accesible desde el contexto principal
-    // de la app); el handler nativo de TaskManager corre en su propio
-    // runtime y solo ve AsyncStorage. Mantener este mirror garantiza que
-    // los pings desde background siempre vayan firmados con el token vigente.
-    try { await AsyncStorage.setItem(TOKEN_KEY, token); } catch {}
+    // Mirror del token a AsyncStorage SOLO en native. La tarea GPS
+    // background corre en un runtime nativo distinto y no puede leer
+    // SecureStore (Keychain/Keystore). En web NO hacemos mirror porque
+    // `secureSet` ya usa AsyncStorage internamente y `JSON.stringify`a el
+    // valor — duplicar el setItem aquí (sin stringify) sobreescribe la
+    // misma key con un valor inválido para JSON.parse → token se pierde
+    // → todas las APIs devuelven 401 → dashboard sale vacío.
+    if (Platform.OS !== "web") {
+      try { await AsyncStorage.setItem(TOKEN_KEY, token); } catch {}
+    }
     await storage.setItem(TENANT_KEY, JSON.stringify(e));
     setUser(u);
     setEmpresa(e);
