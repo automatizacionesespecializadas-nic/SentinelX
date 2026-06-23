@@ -348,8 +348,28 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
       AsyncStorage.getItem(BASE_URL_KEY),
     ]);
     if (!token || !baseUrl) return;
-    // Pedimos ubicación fresca (no usamos el cache). Balanced para no
-    // drenar batería en el watchdog.
+
+    // ── SELF-HEAL del Canal 1 ────────────────────────────────────────
+    // Si el último ping exitoso del foreground-service fue hace más de
+    // 10 min, asumimos que `startLocationUpdatesAsync` se congeló.
+    // Lo reiniciamos: stop + start fuerza al SDK a recargar el scheduler
+    // de GPS de Google Play Services. Esto extiende la continuidad
+    // efectiva de ~10 min a 12+ horas en la mayoría de OEMs.
+    try {
+      const lastOk = parseInt((await AsyncStorage.getItem("sentinelx_gps_bg_lastOk")) || "0", 10);
+      const stale = Date.now() - lastOk > 10 * 60_000;
+      if (stale) {
+        const running = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
+        if (running) {
+          await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
+        }
+        const accStored = (await AsyncStorage.getItem(ACCURACY_KEY)) || String(Location.Accuracy.BestForNavigation);
+        await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(Number(accStored) as Location.LocationAccuracy));
+        try { await AsyncStorage.setItem("sentinelx_gps_bg_selfheal", String(Date.now())); } catch {}
+      }
+    } catch {}
+
+    // Ping del watchdog (ubicación fresca, Balanced para ahorrar batería).
     const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
     const now = Date.now();
     const res = await fetch(`${baseUrl}/api/v1/gps/ping`, {

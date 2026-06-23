@@ -198,6 +198,18 @@ export default function RondinSession({ enabled, puestoName }: Props) {
 
   const onScanned = async ({ data }: { data: string }) => {
     if (scanLocked.current || !sesion) return;
+    // Prevención LOCAL de duplicados — evita ida-vuelta al backend cuando
+    // el guarda escanea por error 2 veces el mismo punto en la misma sesión.
+    const yaLeido = (sesion.puntos_leidos || []).some((p: any) =>
+      p?.qr_codigo === data || p?.codigo === data,
+    );
+    if (yaLeido) {
+      scanLocked.current = true;
+      setScannerVisible(false);
+      Alert.alert("⚠️ QR ya leído", "Este punto de control ya fue escaneado en esta sesión. Diríjase al siguiente.");
+      setTimeout(() => { scanLocked.current = false; }, 1500);
+      return;
+    }
     scanLocked.current = true;
     setScannerVisible(false);
     setSubmitting(true);

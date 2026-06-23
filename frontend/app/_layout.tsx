@@ -29,7 +29,12 @@ function BootSplash() {
             resizeMode="contain"
           />
         ) : (
-          <ShieldCheck size={64} color={colors.tactical.telemetry} strokeWidth={1.5} />
+          // Sin tenant cargado → logo de SentinelX (primera apertura).
+          <Image
+            source={{ uri: media.logo }}
+            style={styles.tenantLogo}
+            resizeMode="contain"
+          />
         )}
         <Text style={styles.title}>
           {empresa?.nombre ? empresa.nombre.toUpperCase() : "SENTINEL X"}
