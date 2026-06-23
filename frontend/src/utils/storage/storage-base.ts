@@ -24,6 +24,12 @@ export abstract class StorageBase {
     try {
       return JSON.parse(raw) as Fallback;
     } catch (e) {
+      // SELF-HEAL: si un setItem antiguo o externo guardó el valor SIN
+      // JSON.stringify (p. ej. un mirror de token directo a AsyncStorage),
+      // JSON.parse fallaría y antes devolvíamos fallback → token "perdido"
+      // → 401 en cascada. Cuando el fallback es string, asumimos que el
+      // raw es ya el string original y lo retornamos tal cual.
+      if (typeof fallback === "string") return raw as unknown as Fallback;
       this.warn("retrieve", "parse error", e);
       return fallback;
     }

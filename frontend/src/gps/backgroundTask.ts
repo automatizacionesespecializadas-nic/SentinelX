@@ -210,12 +210,28 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   } catch {}
   if (!shouldSend) return;
 
-  // Resolve URL + token
-  const [token, baseUrl] = await Promise.all([
-    AsyncStorage.getItem(TOKEN_KEY),
-    AsyncStorage.getItem(BASE_URL_KEY),
-  ]);
-  if (!token || !baseUrl) return;
+  // Resolve URL + token. Estrategia robusta:
+  // 1) AsyncStorage (rápido, plano)
+  // 2) Self-heal: si está vacío/corrupto, leer de SecureStore como fallback
+  //    (Keychain/Keystore SÍ es accesible desde TaskManager nativo en Android)
+  //    y re-escribir AsyncStorage para próximos pings.
+  let token = await AsyncStorage.getItem(TOKEN_KEY);
+  if (!token || token.length < 20) {
+    try {
+      const { storage } = await import("@/src/utils/storage");
+      const fresh = await storage.secureGet<string>(TOKEN_KEY, "");
+      if (fresh && fresh.length >= 20) {
+        token = fresh;
+        await AsyncStorage.setItem(TOKEN_KEY, fresh);
+      }
+    } catch {}
+  }
+  const baseUrl = await AsyncStorage.getItem(BASE_URL_KEY);
+  if (!token || !baseUrl) {
+    // Heartbeat diagnóstico para inspección post-mortem desde otra pantalla.
+    try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${Date.now()}|no-creds`); } catch {}
+    return;
+  }
 
   try {
     const res = await fetch(`${baseUrl}/api/v1/gps/ping`, {
@@ -248,9 +264,15 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
     }
     if (res.ok) {
       await AsyncStorage.setItem(LAST_KEY, JSON.stringify({ lat, lng, t: now, acc: accuracy }));
+      // Heartbeat diagnóstico: timestamp del último ping exitoso.
+      // Útil para que la UI muestre "Último envío hace N segundos" y
+      // diagnostique Doze/freeze sin necesidad de logcat.
+      try { await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(now)); } catch {}
+    } else {
+      try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${now}|http-${res.status}`); } catch {}
     }
-  } catch {
-    /* network error → próximo ping retry */
+  } catch (e: any) {
+    try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${now}|net-${String(e?.message || e).slice(0, 60)}`); } catch {}
   }
 });
 
