@@ -53,7 +53,7 @@ import * as Device from "expo-device";
 import * as Notifications from "expo-notifications";
 import * as Location from "expo-location";
 import Constants from "expo-constants";
-import { api } from "@/src/api/client";
+import { api, TOKEN_KEY } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 import { formatDateTime, formatIsoDate } from "@/src/utils/datetime";
 import { useMobileAutoRefresh } from "@/src/utils/useMobileAutoRefresh";
@@ -61,6 +61,7 @@ import { offlineQueue } from "@/src/utils/offlineQueue";
 import { startBackgroundGps } from "@/src/gps/backgroundTask";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as IntentLauncher from "expo-intent-launcher";
+import { storage } from "@/src/utils/storage";
 import RondinSession from "@/src/components/RondinSession";
 import { DateTimePickerField } from "@/src/components/CrudPanel";
 import { colors, spacing, radius, typography } from "@/src/theme";
@@ -472,8 +473,12 @@ export default function GuardScreen() {
                     );
                     return;
                   }
-                  // 2) Recuperar token + baseUrl (deben existir tras login).
-                  const token = await AsyncStorage.getItem("sentinelx_token");
+                  // 2) Recuperar token (SecureStore) + baseUrl.
+                  // El token se persiste con `storage.secureSet(TOKEN_KEY)`
+                  // que apunta a Keychain (iOS) / Keystore (Android) cifrado,
+                  // NO a AsyncStorage. Por eso antes leía null y aparecía
+                  // "Configuración incompleta".
+                  const token = await storage.secureGet<string>(TOKEN_KEY, "");
                   const baseUrl = process.env.EXPO_PUBLIC_BACKEND_URL;
                   if (!token || !baseUrl) {
                     Alert.alert("Configuración incompleta", "No se encontró token o URL del backend. Vuelve a iniciar sesión.");
