@@ -83,6 +83,32 @@ async function resizeRawBase64(raw: string): Promise<string> {
 
 
 export default function GuardScreen() {
+  const { logout } = useAuth();
+  const onLogout = useCallback(() => {
+    Alert.alert(
+      "Cerrar sesión",
+      "Tu turno seguirá registrado. Al cerrar sesión se detendrá el GPS. ¿Continuar?",
+      [
+        { text: "Cancelar", style: "cancel" },
+        {
+          text: "Cerrar sesión",
+          style: "destructive",
+          onPress: async () => {
+            try {
+              // Detener GPS background ANTES de borrar token, para que el
+              // ultimo ping no quede flotando sin auth.
+              const bg = await import("@/src/gps/backgroundTask");
+              await bg.stopBackgroundGps().catch(() => {});
+              await bg.stopGpsWatchdog().catch(() => {});
+            } catch {}
+            // logout() conserva TENANT_KEY → al reabrir o navegar va a /login
+            // con la empresa ya cargada (no vuelve a pedir el código de tenant).
+            await logout();
+          },
+        },
+      ],
+    );
+  }, [logout]);
   const [tab, setTab] = useState<"home" | "bitacora" | "incidencias" | "rondines" | "produccion" | "mortandad">("home");
   const [turno, setTurno] = useState<Turno | null>(null);
   const [loading, setLoading] = useState(true);
@@ -567,6 +593,28 @@ export default function GuardScreen() {
   return (
     <View style={styles.container} testID="guard-screen">
       <NetStatusBar pending={pending} online={online} />
+      <TouchableOpacity
+        onPress={onLogout}
+        testID="guard-logout-btn"
+        style={{
+          position: "absolute",
+          top: Platform.OS === "ios" ? 50 : 14,
+          right: 12,
+          zIndex: 50,
+          backgroundColor: colors.bg.elevated,
+          paddingHorizontal: 10,
+          paddingVertical: 6,
+          borderRadius: 18,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          borderWidth: 1,
+          borderColor: colors.tactical.warning,
+        }}
+      >
+        <LogOut size={14} color={colors.tactical.warning} />
+        <Text style={{ color: colors.tactical.warning, fontSize: 11, fontWeight: "700" }}>Salir</Text>
+      </TouchableOpacity>
       {gpsActive && (
         <View style={styles.gpsBar} testID="gps-active-banner">
           <MapPin size={14} color={colors.tactical.safe} />
