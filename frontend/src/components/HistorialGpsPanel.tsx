@@ -49,6 +49,8 @@ type Punto = {
   altitude?: number | null;
   altitude_accuracy?: number | null;
   mocked?: boolean | null;
+  provider?: string | null;
+  heading_source?: "gnss" | "derived" | null;
 };
 
 /** Convert a JS Date → local-time string suitable for <input type="datetime-local"> */
@@ -158,11 +160,38 @@ export function HistorialGpsPanel() {
 
   const exportCsv = useCallback(() => {
     if (!data || data.items.length === 0) return;
+    // CSV completo con TODA la telemetría GNSS persistida en historial_gps.
+    // Permite auditoría forense y reprocesamiento offline (snap-to-road,
+    // detección de spoofing, análisis de continuidad de ruta).
+    const fmt = (v: any) => {
+      if (v === null || v === undefined) return "";
+      if (typeof v === "number") return Number.isFinite(v) ? String(v) : "";
+      if (typeof v === "boolean") return v ? "true" : "false";
+      return String(v).replace(/[\r\n,]/g, " ");
+    };
+    const header = [
+      "fecha_hora", "latitud", "longitud", "regime",
+      "precision_m", "velocidad_ms", "heading", "heading_source",
+      "altitude_m", "altitude_accuracy_m", "mocked", "provider",
+    ].join(",");
     const lines = [
-      "fecha_hora,latitud,longitud,regime",
+      header,
       ...data.items.map((p) => {
         const [lng, lat] = p.ubicacion.coordinates;
-        return `${p.fecha_hora},${lat},${lng},${p.regime || ""}`;
+        return [
+          fmt(p.fecha_hora),
+          fmt(lat),
+          fmt(lng),
+          fmt(p.regime),
+          fmt(p.precision),
+          fmt(p.velocidad),
+          fmt(p.heading),
+          fmt(p.heading_source),
+          fmt(p.altitude),
+          fmt(p.altitude_accuracy),
+          fmt(p.mocked),
+          fmt(p.provider),
+        ].join(",");
       }),
     ].join("\n");
     if (!isWeb) return;

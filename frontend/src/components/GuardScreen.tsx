@@ -451,6 +451,50 @@ export default function GuardScreen() {
                   if (!token || !baseUrl) return;
                   const { startBackgroundGps } = await import("@/src/gps/backgroundTask");
                   await startBackgroundGps({ baseUrl, token });
+
+                  // ============================================================
+                  // CRÍTICO: Pedimos al guarda que excluya a SentinelX de la
+                  // optimización de batería. SIN ESTO, Android entra en modo
+                  // Doze tras ~10 min con pantalla bloqueada y mata el
+                  // foreground service. Este es el motivo exacto por el que
+                  // los puntos desaparecían a los 10 min en el primer build.
+                  // Solo lo pedimos UNA vez por instalación (flag local).
+                  // ============================================================
+                  if (Platform.OS === "android") {
+                    const BATT_ASKED_KEY = "sentinelx_batt_opt_asked";
+                    const asked = await AsyncStorage.getItem(BATT_ASKED_KEY);
+                    if (!asked) {
+                      await AsyncStorage.setItem(BATT_ASKED_KEY, "1");
+                      setTimeout(() => {
+                        Alert.alert(
+                          "Optimización de batería",
+                          "Para que SentinelX rastree tu ubicación con la pantalla bloqueada, debes desactivar la optimización de batería para esta app. Sin este paso, Android detiene el rastreo a los 5–10 minutos.",
+                          [
+                            { text: "Más tarde", style: "cancel" },
+                            {
+                              text: "Abrir ajustes",
+                              onPress: async () => {
+                                try {
+                                  const IntentLauncher = await import("expo-intent-launcher");
+                                  // Acción nativa de Android: REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+                                  await IntentLauncher.startActivityAsync(
+                                    "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+                                    { data: "package:com.sentinelx.app" },
+                                  );
+                                } catch {
+                                  // Fallback: abre ajustes generales de la app.
+                                  try {
+                                    const { Linking } = await import("react-native");
+                                    Linking.openSettings();
+                                  } catch {}
+                                }
+                              },
+                            },
+                          ],
+                        );
+                      }, 1500);
+                    }
+                  }
                 } catch {}
               })();
             }

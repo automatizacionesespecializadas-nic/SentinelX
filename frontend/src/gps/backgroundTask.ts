@@ -75,10 +75,16 @@ function bgConfig(accuracy: Location.LocationAccuracy) {
     deferredUpdatesInterval: 5_000,
     pausesUpdatesAutomatically: false,
     showsBackgroundLocationIndicator: true,
+    activityType: Location.ActivityType.OtherNavigation as any,
     foregroundService: Platform.OS === "android" ? {
-      notificationTitle: "SentinelX",
-      notificationBody: "Compartiendo ubicación en patrullaje",
+      notificationTitle: "SentinelX en patrullaje",
+      notificationBody: "Compartiendo ubicación. Mantén esta notificación visible.",
       notificationColor: "#00538C",
+      // Canal de notificación dedicado (Android 8+): obliga al SO a
+      // mantener la notificación visible y a no agruparla con otras.
+      // Sin esto, OEMs como Xiaomi/Samsung pueden ocultar el aviso y
+      // entonces matan el servicio en Doze tras 5–10 min.
+      killServiceOnDestroy: false,
     } : undefined,
   };
 }
