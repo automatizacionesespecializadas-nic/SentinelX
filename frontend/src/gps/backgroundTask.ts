@@ -72,7 +72,7 @@ function bgConfig(accuracy: Location.LocationAccuracy) {
     accuracy,
     timeInterval: 5_000,
     distanceInterval: 5,
-    deferredUpdatesInterval: 5_000,
+    deferredUpdatesInterval: 0,
     pausesUpdatesAutomatically: false,
     showsBackgroundLocationIndicator: true,
     activityType: Location.ActivityType.OtherNavigation as any,
@@ -330,4 +330,62 @@ export async function isBackgroundGpsRunning(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// CANAL REDUNDANTE — Background Task (watchdog).
+// Sondea ubicación cada ~15 min INDEPENDIENTEMENTE de startLocationUpdates.
+// Si el SDK de Location se "duerme" tras varios minutos de pantalla
+// bloqueada (problema conocido en Android), este canal sigue enviando
+// pings via AlarmManager / WorkManager nativo. Mínimo del SO: 15 min.
+// ═══════════════════════════════════════════════════════════════════════
+const GPS_WATCHDOG_TASK = "sentinelx-gps-watchdog";
+
+TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
+  try {
+    const [token, baseUrl] = await Promise.all([
+      AsyncStorage.getItem(TOKEN_KEY),
+      AsyncStorage.getItem(BASE_URL_KEY),
+    ]);
+    if (!token || !baseUrl) return;
+    // Pedimos ubicación fresca (no usamos el cache). Balanced para no
+    // drenar batería en el watchdog.
+    const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+    const now = Date.now();
+    const res = await fetch(`${baseUrl}/api/v1/gps/ping`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        lat: loc.coords.latitude,
+        lng: loc.coords.longitude,
+        precision: loc.coords.accuracy ?? 30,
+        velocidad: loc.coords.speed ?? 0,
+        heading: loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null,
+        altitude: loc.coords.altitude,
+        altitude_accuracy: loc.coords.altitudeAccuracy,
+        mocked: (loc as any).mocked === true,
+        provider: Platform.OS === "ios" ? "ios-corelocation" : "android-fused",
+        heading_source: "gnss",
+        regime: "watchdog",
+      }),
+    });
+    if (res.ok) {
+      try { await AsyncStorage.setItem("sentinelx_gps_bg_watchdogOk", String(now)); } catch {}
+    }
+  } catch {}
+});
+
+/** Registra el watchdog. Llamar JUNTO a startBackgroundGps. */
+export async function startGpsWatchdog() {
+  try {
+    const BG = await import("expo-background-task");
+    await BG.registerTaskAsync(GPS_WATCHDOG_TASK, { minimumInterval: 15 * 60 });
+  } catch {}
+}
+
+export async function stopGpsWatchdog() {
+  try {
+    const BG = await import("expo-background-task");
+    await BG.unregisterTaskAsync(GPS_WATCHDOG_TASK);
+  } catch {}
 }

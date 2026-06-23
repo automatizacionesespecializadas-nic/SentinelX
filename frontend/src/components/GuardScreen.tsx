@@ -58,7 +58,7 @@ import { useAuth } from "@/src/context/AuthContext";
 import { formatDateTime, formatIsoDate } from "@/src/utils/datetime";
 import { useMobileAutoRefresh } from "@/src/utils/useMobileAutoRefresh";
 import { offlineQueue } from "@/src/utils/offlineQueue";
-import { startBackgroundGps } from "@/src/gps/backgroundTask";
+import { startBackgroundGps, startGpsWatchdog, stopGpsWatchdog } from "@/src/gps/backgroundTask";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as IntentLauncher from "expo-intent-launcher";
 import * as Application from "expo-application";
@@ -188,6 +188,7 @@ export default function GuardScreen() {
         try {
           const { stopBackgroundGps } = await import("@/src/gps/backgroundTask");
           await stopBackgroundGps();
+          await stopGpsWatchdog();
         } catch {}
       }
       // Tell the backend immediately so the admin's live map drops this
@@ -479,6 +480,10 @@ export default function GuardScreen() {
                   //    verdad, sin riesgo de leer del storage equivocado.
                   try {
                     await startBackgroundGps();
+                    // Canal redundante (watchdog cada ~15 min via
+                    // BackgroundTask/WorkManager). Si startLocationUpdates
+                    // se congela, este sigue mandando pings.
+                    await startGpsWatchdog();
                   } catch (e: any) {
                     Alert.alert("GPS background falló", String(e?.message || e));
                     return;
