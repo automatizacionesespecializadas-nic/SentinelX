@@ -29,23 +29,20 @@ import { createThemedStyles } from "@/src/utils/themedStyles";
 
 export default function TenantAccess() {
   const router = useRouter();
-  const { setTenant, logout } = useAuth();
+  const { setTenant, clearTenant } = useAuth();
   const [domain, setDomain] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [scanning, setScanning] = useState(false);
   const [perm, requestPerm] = useCameraPermissions();
 
-  // CRITICAL multi-tenant safety: reaching this screen means the user wants to
-  // start fresh. Wipe any cached token + tenant so the next login is clean and
-  // there is zero chance of showing stale branding from a previous tenant.
+  // El tenant se conserva en TENANT_KEY entre sesiones. Si el usuario
+  // llega aquí (botón "Cambiar empresa"), significa que QUIERE elegir otra
+  // empresa — limpiamos el cache para evitar branding stale, pero NO
+  // tocamos token (logout previo ya lo limpió o el usuario no tenía sesión).
   useEffect(() => {
     (async () => {
-      try {
-        await logout();
-      } catch {
-        /* no-op */
-      }
+      try { await clearTenant(); } catch { /* no-op */ }
     })();
     // We intentionally run once on mount.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -220,7 +217,7 @@ export default function TenantAccess() {
           </TouchableOpacity>
         </View>
 
-        <Text style={styles.footer}>v1.0 · Operaciones de seguridad privada</Text>
+        <Text style={styles.footer}>v1.0 · Operaciones de seguridad inteligente</Text>
       </KeyboardAvoidingView>
 
       {/* QR scanner modal */}

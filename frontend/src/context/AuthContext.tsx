@@ -17,6 +17,7 @@ type AuthState = {
   loading: boolean;
   setSession: (token: string, user: UsuarioPublic, empresa: EmpresaPublic, permisos?: PermisosMap) => Promise<void>;
   setTenant: (empresa: EmpresaPublic) => Promise<void>;
+  clearTenant: () => Promise<void>;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
 };
@@ -134,6 +135,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const setSession = async (token: string, u: UsuarioPublic, e: EmpresaPublic, p?: PermisosMap) => {
     await storage.secureSet(TOKEN_KEY, token);
+    // Mirror del token a AsyncStorage. La tarea GPS background NO puede
+    // leer SecureStore (ese es solo accesible desde el contexto principal
+    // de la app); el handler nativo de TaskManager corre en su propio
+    // runtime y solo ve AsyncStorage. Mantener este mirror garantiza que
+    // los pings desde background siempre vayan firmados con el token vigente.
+    try { await AsyncStorage.setItem(TOKEN_KEY, token); } catch {}
     await storage.setItem(TENANT_KEY, JSON.stringify(e));
     setUser(u);
     setEmpresa(e);
@@ -146,15 +153,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const logout = async () => {
-    // CRITICAL multi-tenant safety: clear BOTH token and tenant cache.
-    // Keeping the empresa cached after logout would expose one tenant's
-    // branding to a user about to log into a different tenant on the same
-    // device/browser. Force them back to the domain entry screen.
+    // Multi-tenant: limpiamos el TOKEN, pero PRESERVAMOS el cache de tenant
+    // (TENANT_KEY) para que cuando el usuario reabra la app no tenga que
+    // volver a teclear el dominio de su empresa. La pantalla de tenant-access
+    // detecta el cache y va directo a login. Si quiere cambiar de empresa,
+    // hay un botón explícito "Cambiar empresa" que llama a clearTenant().
     await storage.secureRemove(TOKEN_KEY);
-    await storage.removeItem(TENANT_KEY);
+    try { await AsyncStorage.removeItem(TOKEN_KEY); } catch {}
     setUser(null);
-    setEmpresa(null);
     setPermisos({});
+    // Conservamos `empresa` y `TENANT_KEY` intactos.
+  };
+
+  /** Olvida el tenant cacheado (usado desde la pantalla de domain entry). */
+  const clearTenant = async () => {
+    await storage.removeItem(TENANT_KEY);
+    setEmpresa(null);
   };
 
   const refreshUser = async () => {
@@ -169,7 +183,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   return (
-    <AuthCtx.Provider value={{ user, empresa, permisos, loading, setSession, setTenant, logout, refreshUser }}>
+    <AuthCtx.Provider value={{ user, empresa, permisos, loading, setSession, setTenant, clearTenant, logout, refreshUser }}>
       {children}
     </AuthCtx.Provider>
   );

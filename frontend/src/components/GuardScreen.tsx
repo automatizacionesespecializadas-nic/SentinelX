@@ -61,6 +61,7 @@ import { offlineQueue } from "@/src/utils/offlineQueue";
 import { startBackgroundGps } from "@/src/gps/backgroundTask";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as IntentLauncher from "expo-intent-launcher";
+import * as Application from "expo-application";
 import RondinSession from "@/src/components/RondinSession";
 import { DateTimePickerField } from "@/src/components/CrudPanel";
 import { colors, spacing, radius, typography } from "@/src/theme";
@@ -499,12 +500,35 @@ export default function GuardScreen() {
                             {
                               text: "Abrir ajustes",
                               onPress: async () => {
+                                // Estrategia robusta de 3 niveles:
+                                // 1) Intent directo a "ignorar batería" para
+                                //    NUESTRO package (Application.applicationId
+                                //    es el package real del build, no hardcoded).
+                                // 2) Si el SO bloquea (Google Play restringe
+                                //    REQUEST_IGNORE_BATTERY_OPTIMIZATIONS):
+                                //    abrir la lista general donde el usuario
+                                //    elige la app.
+                                // 3) Fallback final: ajustes de la app.
+                                const pkg = Application.applicationId;
+                                let opened = false;
                                 try {
-                                  await IntentLauncher.startActivityAsync(
-                                    "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
-                                    { data: "package:com.sentinelx.app" },
-                                  );
-                                } catch {
+                                  if (pkg) {
+                                    await IntentLauncher.startActivityAsync(
+                                      "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+                                      { data: "package:" + pkg },
+                                    );
+                                    opened = true;
+                                  }
+                                } catch {}
+                                if (!opened) {
+                                  try {
+                                    await IntentLauncher.startActivityAsync(
+                                      "android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS",
+                                    );
+                                    opened = true;
+                                  } catch {}
+                                }
+                                if (!opened) {
                                   try { Linking.openSettings(); } catch {}
                                 }
                               },
