@@ -254,10 +254,34 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   }
 });
 
-/** Inicia el tracking en background. Llamar tras conceder permiso BACKGROUND. */
-export async function startBackgroundGps(opts: { baseUrl: string; token: string }) {
-  await AsyncStorage.setItem(BASE_URL_KEY, opts.baseUrl);
-  await AsyncStorage.setItem(TOKEN_KEY, opts.token);
+/**
+ * Inicia el tracking en background. Resuelve automáticamente el token
+ * desde SecureStore (donde el auth context lo persiste) y el baseUrl
+ * desde `api/client`. Si pasas `opts.token`/`opts.baseUrl` los usa como
+ * override (útil para tests). Si NO encuentra credenciales lanza error
+ * descriptivo para que el caller lo muestre al usuario.
+ */
+export async function startBackgroundGps(opts?: { baseUrl?: string; token?: string }) {
+  // Resolución defensiva: probamos token desde SecureStore primero
+  // (origen oficial — auth context). Si fallara, usamos override.
+  let token = opts?.token;
+  if (!token) {
+    try {
+      const { storage } = await import("@/src/utils/storage");
+      token = await storage.secureGet<string>(TOKEN_KEY, "");
+    } catch {}
+  }
+  let baseUrl = opts?.baseUrl;
+  if (!baseUrl) {
+    try {
+      const { getBaseUrl } = await import("@/src/api/client");
+      baseUrl = getBaseUrl();
+    } catch {}
+  }
+  if (!token) throw new Error("Token no disponible (SecureStore vacío — vuelve a iniciar sesión).");
+  if (!baseUrl) throw new Error("EXPO_PUBLIC_BACKEND_URL no configurada en el build.");
+  await AsyncStorage.setItem(BASE_URL_KEY, baseUrl);
+  await AsyncStorage.setItem(TOKEN_KEY, token);
   await AsyncStorage.removeItem(LAST_KEY);
   await AsyncStorage.removeItem(FIRST_STATIC_KEY);
   await AsyncStorage.removeItem(ACCURACY_KEY);

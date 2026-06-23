@@ -5,6 +5,11 @@
 import { storage } from "@/src/utils/storage";
 
 const BASE_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
+// Exposed for modules that run outside the standard fetch flow (e.g.
+// the background TaskManager handler, which captures the URL at the
+// time `startBackgroundGps()` is invoked and stores it in AsyncStorage
+// so subsequent native wakeups can read it without bundling env vars).
+export function getBaseUrl(): string | undefined { return BASE_URL; }
 const API_PREFIX = "/api/v1";
 
 export const TOKEN_KEY = "sentinelx_token";
