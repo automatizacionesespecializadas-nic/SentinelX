@@ -732,7 +732,14 @@ function HomeTab({
         <View style={styles.divider2} />
         <Text style={styles.heroLabel}>OBJETIVO</Text>
         <Text style={styles.heroValue}>{turno.objetivo?.nombre || "—"}</Text>
-        <Text style={styles.heroSmall}>{turno.cliente?.nombre || "—"} · {turno.objetivo?.tipo || ""}</Text>
+        <Text style={styles.heroSmall}>{(() => {
+          // Anti-UUID: si `objetivo.tipo` quedó cargado con un id (legacy),
+          // mostramos solo el cliente. Un UUID v4 nunca debe leakear a la UI.
+          const tipo = turno.objetivo?.tipo || "";
+          const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(tipo);
+          const cliente = turno.cliente?.nombre || "—";
+          return isUuid || !tipo ? cliente : cliente + " · " + tipo;
+        })()}</Text>
       </View>
 
       {/* Mi Turno — schedule + puesto + relevo */}
