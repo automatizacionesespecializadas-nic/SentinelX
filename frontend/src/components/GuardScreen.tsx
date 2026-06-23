@@ -17,6 +17,7 @@ import {
   Alert,
   Platform,
   Image,
+  Linking,
 } from "react-native";
 import {
   ClipboardList,
@@ -57,6 +58,9 @@ import { useAuth } from "@/src/context/AuthContext";
 import { formatDateTime, formatIsoDate } from "@/src/utils/datetime";
 import { useMobileAutoRefresh } from "@/src/utils/useMobileAutoRefresh";
 import { offlineQueue } from "@/src/utils/offlineQueue";
+import { startBackgroundGps } from "@/src/gps/backgroundTask";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import * as IntentLauncher from "expo-intent-launcher";
 import RondinSession from "@/src/components/RondinSession";
 import { DateTimePickerField } from "@/src/components/CrudPanel";
 import { colors, spacing, radius, typography } from "@/src/theme";
@@ -439,27 +443,49 @@ export default function GuardScreen() {
             // o la pantalla bloqueada. Pide permiso BACKGROUND y arranca
             // la TaskManager-task. Si el permiso se niega, el foreground
             // sigue funcionando (degrada elegantemente).
-            // NOTA: Esto requiere build nativo (NO funciona en Expo Go).
+            // ============================================================
+            // BACKGROUND GPS — funciona con app cerrada y pantalla bloqueada.
+            // Requiere build nativo (NO Expo Go). Diagnóstico verboso para
+            // que si el guarda no ve la notificación de "patrullaje" sepa
+            // exactamente qué paso fue el problema.
+            // ============================================================
             if (Platform.OS !== "web") {
               (async () => {
                 try {
+                  // 1) Pedir BACKGROUND_LOCATION. Android 11+ ya NO permite
+                  //    el diálogo directo: requestBackgroundPermissionsAsync
+                  //    devuelve un estado y abre el "panel" del SO para que
+                  //    el usuario elija "Permitir todo el tiempo". Si está
+                  //    bloqueado, redirigimos a Ajustes de la app.
                   const bgPerm = await Location.requestBackgroundPermissionsAsync();
-                  if (bgPerm.status !== "granted") return;
-                  const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
+                  if (bgPerm.status !== "granted") {
+                    Alert.alert(
+                      "Ubicación en segundo plano",
+                      "Para que la app rastree con la pantalla bloqueada debes elegir \"Permitir todo el tiempo\". Te llevamos a los ajustes.",
+                      [
+                        { text: "Más tarde", style: "cancel" },
+                        {
+                          text: "Abrir ajustes",
+                          onPress: () => { try { Linking.openSettings(); } catch {} },
+                        },
+                      ],
+                    );
+                    return;
+                  }
+                  // 2) Recuperar token + baseUrl (deben existir tras login).
                   const token = await AsyncStorage.getItem("sentinelx_token");
                   const baseUrl = process.env.EXPO_PUBLIC_BACKEND_URL;
-                  if (!token || !baseUrl) return;
-                  const { startBackgroundGps } = await import("@/src/gps/backgroundTask");
+                  if (!token || !baseUrl) {
+                    Alert.alert("Configuración incompleta", "No se encontró token o URL del backend. Vuelve a iniciar sesión.");
+                    return;
+                  }
+                  // 3) Encender la TaskManager-task con foreground-service.
+                  //    Esto debe mostrar una notificación persistente
+                  //    "SentinelX en patrullaje" en la barra de Android.
                   await startBackgroundGps({ baseUrl, token });
 
-                  // ============================================================
-                  // CRÍTICO: Pedimos al guarda que excluya a SentinelX de la
-                  // optimización de batería. SIN ESTO, Android entra en modo
-                  // Doze tras ~10 min con pantalla bloqueada y mata el
-                  // foreground service. Este es el motivo exacto por el que
-                  // los puntos desaparecían a los 10 min en el primer build.
-                  // Solo lo pedimos UNA vez por instalación (flag local).
-                  // ============================================================
+                  // 4) Android: pedir excluir de optimización de batería
+                  //    (causa raíz del corte a los 5–10 min en Doze).
                   if (Platform.OS === "android") {
                     const BATT_ASKED_KEY = "sentinelx_batt_opt_asked";
                     const asked = await AsyncStorage.getItem(BATT_ASKED_KEY);
@@ -468,25 +494,19 @@ export default function GuardScreen() {
                       setTimeout(() => {
                         Alert.alert(
                           "Optimización de batería",
-                          "Para que SentinelX rastree tu ubicación con la pantalla bloqueada, debes desactivar la optimización de batería para esta app. Sin este paso, Android detiene el rastreo a los 5–10 minutos.",
+                          "Para que SentinelX rastree con la pantalla bloqueada, debes excluir esta app de la optimización de batería. Sin esto, Android detiene el rastreo a los 5–10 minutos.",
                           [
                             { text: "Más tarde", style: "cancel" },
                             {
                               text: "Abrir ajustes",
                               onPress: async () => {
                                 try {
-                                  const IntentLauncher = await import("expo-intent-launcher");
-                                  // Acción nativa de Android: REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
                                   await IntentLauncher.startActivityAsync(
                                     "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
                                     { data: "package:com.sentinelx.app" },
                                   );
                                 } catch {
-                                  // Fallback: abre ajustes generales de la app.
-                                  try {
-                                    const { Linking } = await import("react-native");
-                                    Linking.openSettings();
-                                  } catch {}
+                                  try { Linking.openSettings(); } catch {}
                                 }
                               },
                             },
@@ -495,7 +515,9 @@ export default function GuardScreen() {
                       }, 1500);
                     }
                   }
-                } catch {}
+                } catch (e: any) {
+                  Alert.alert("GPS en segundo plano falló", String(e?.message || e));
+                }
               })();
             }
           },

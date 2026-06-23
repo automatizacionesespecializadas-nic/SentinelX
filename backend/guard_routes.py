@@ -729,10 +729,33 @@ async def turno_actual(
     puesto = None
     relevo = None
     if asign:
-        objetivo = await db.objetivos.find_one({"id": asign["objetivo_id"]}, {"_id": 0})
-        cliente = await db.clientes.find_one({"id": asign["cliente_id"]}, {"_id": 0})
         if asign.get("turno_id"):
             turno = await db.turnos.find_one({"id": asign["turno_id"], "deleted_at": None}, {"_id": 0})
+        # GUARDA HORARIA — si el turno NO es extensible (no nocturno, no 24h) y
+        # la hora local actual ya pasó su `hora_fin`, el turno está CERRADO,
+        # aunque la fecha siga vigente. Esto cierra el bug donde un turno
+        # diurno 06:00–18:00 seguía apareciendo activo a las 20:00.
+        # Los turnos nocturnos/24h se manejan en `fecha_operativa_efectiva`.
+        try:
+            from asignacion_efectiva import _is_turno_extensible
+            if turno and not _is_turno_extensible(turno):
+                from tz_utils import now_in_tenant, get_tenant_tz
+                tz = await get_tenant_tz(db, user.empresa_id)
+                now_local = now_in_tenant(tz)
+                hora_fin_str = (turno.get("hora_fin") or "23:59")[:5]
+                hora_ini_str = (turno.get("hora_inicio") or "00:00")[:5]
+                hf_parts = (hora_fin_str.split(":") + ["0"])[:2]
+                hi_parts = (hora_ini_str.split(":") + ["0"])[:2]
+                cierre = now_local.replace(hour=int(hf_parts[0]), minute=int(hf_parts[1]), second=0, microsecond=0)
+                apertura = now_local.replace(hour=int(hi_parts[0]), minute=int(hi_parts[1]), second=0, microsecond=0)
+                if now_local > cierre or now_local < apertura:
+                    asign = None
+                    turno = None
+        except Exception:
+            pass
+    if asign:
+        objetivo = await db.objetivos.find_one({"id": asign["objetivo_id"]}, {"_id": 0})
+        cliente = await db.clientes.find_one({"id": asign["cliente_id"]}, {"_id": 0})
         if asign.get("puesto_id"):
             puesto = await db.puestos.find_one({"id": asign["puesto_id"], "deleted_at": None}, {"_id": 0})
             # Normalize operational flags so legacy puestos (where these
