@@ -310,6 +310,13 @@ export function HistorialGpsPanel() {
 }
 
 // ---------------- Leaflet renderer ----------------
+// ───── Modo Auditoría: segmento OSRM con su confidence ─────────────────
+// Cada matching de OSRM trae su `confidence` (0–1). Conservamos cada
+// segmento por separado para poder colorearlo según confianza y permitir
+// análisis offline (Verde≥0.9, Amarillo≥0.7, Rojo<0.7). conf=-1 indica
+// fallback de /route (sin confidence calculable).
+type SnapSeg = { coords: [number, number][]; conf: number };
+
 function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | null }) {
   const points = items.map((p) => ({
     lat: p.ubicacion.coordinates[1],
@@ -324,7 +331,7 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
     // dentro de fetchMatch.
     hdg: typeof p.heading === "number" && p.heading >= 0 ? p.heading : null,
   }));
-  const [snappedPath, setSnappedPath] = React.useState<number[][] | null>(null);
+  const [snappedSegs, setSnappedSegs] = React.useState<SnapSeg[] | null>(null);
   const [stops, setStops] = React.useState<{ lat: number; lng: number; mins: number; t0: string; t1: string }[]>([]);
   React.useEffect(() => {
     let cancelled = false;
@@ -382,7 +389,6 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
       // batches de 80 puntos + radio dinámico + tidy=true + fallback a
       // /route cuando /match falla.
       const BATCH = 80;
-      const out: number[][] = [];
       const fetchMatch = async (slice: any[]) => {
         const coords = slice.map((p) => p.lng + "," + p.lat).join(";");
         const ts = slice.map((p) => Math.floor(new Date(p.t).getTime() / 1000)).join(";");
@@ -426,13 +432,17 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
           if (!r.ok) return null;
           const j = await r.json();
           if (j.code !== "Ok" || !j.matchings?.length) return null;
-          const acc: number[][] = [];
+          const segs: SnapSeg[] = [];
           for (const m of j.matchings) {
-            if (m.geometry?.coordinates) {
-              for (const c of m.geometry.coordinates) acc.push([c[1], c[0]]);
+            const conf = typeof m.confidence === "number" ? m.confidence : 0;
+            if (m.geometry?.coordinates?.length) {
+              segs.push({
+                coords: m.geometry.coordinates.map((c: number[]) => [c[1], c[0]] as [number, number]),
+                conf,
+              });
             }
           }
-          return acc;
+          return segs.length ? segs : null;
         } catch { return null; }
       };
       const fetchRoute = async (slice: any[]) => {
@@ -447,17 +457,20 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
           if (!r.ok) return null;
           const j = await r.json();
           if (j.code !== "Ok" || !j.routes?.length) return null;
-          return j.routes[0].geometry.coordinates.map((c: number[]) => [c[1], c[0]]);
+          const coords = j.routes[0].geometry.coordinates.map((c: number[]) => [c[1], c[0]] as [number, number]);
+          // conf=-1 marca fallback (Route no expone confidence).
+          return [{ coords, conf: -1 }] as SnapSeg[];
         } catch { return null; }
       };
+      const out: SnapSeg[] = [];
       for (let i = 0; i < cleaned.length; i += BATCH) {
         const slice = cleaned.slice(i, i + BATCH);
-        let seg = await fetchMatch(slice);
-        if (!seg || seg.length < 2) seg = await fetchRoute(slice);
-        if (seg && seg.length >= 2) out.push(...seg);
-        else out.push(...slice.map((p) => [p.lat, p.lng]));
+        let segs = await fetchMatch(slice);
+        if (!segs || segs.length === 0) segs = await fetchRoute(slice);
+        if (segs && segs.length) out.push(...segs);
+        else out.push({ coords: slice.map((p) => [p.lat, p.lng] as [number, number]), conf: -1 });
       }
-      if (!cancelled && out.length >= 2) setSnappedPath(out);
+      if (!cancelled && out.length) setSnappedSegs(out);
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -497,12 +510,29 @@ html,body{margin:0;padding:0;height:100%;background:#050505;font-family:system-u
 .regimeBadge.vehicle{background:rgba(0,229,255,0.22);color:#00E5FF;}
 .regimeBadge.pedestrian{background:rgba(46,204,113,0.22);color:#2ECC71;}
 .regimeBadge.static_heartbeat{background:rgba(241,196,15,0.22);color:#F1C40F;}
+/* Modo Auditoría — barra de botones */
+.audit-bar{position:absolute;top:10px;right:10px;z-index:1000;display:flex;gap:6px;}
+.audit-btn{background:#0f1418;border:1px solid #1f2933;color:#e6edf3;padding:6px 10px;
+  border-radius:6px;font:12px system-ui,-apple-system,sans-serif;cursor:pointer;font-weight:600;
+  box-shadow:0 2px 8px rgba(0,0,0,0.5);}
+.audit-btn:hover{border-color:#00E5FF;}
+.audit-btn.active{background:#00E5FF;color:#050505;border-color:#00E5FF;}
 </style></head><body>
 <div id="map" style="position:absolute;top:0;left:0;right:0;bottom:88px;"></div>
 <div class="legend">
   <div><span class="dot" style="background:#22C55E"></span>Inicio</div>
   <div><span class="dot" style="background:#EF4444"></span>Fin</div>
   <div><span class="dot" style="background:#00E5FF"></span>Posición actual</div>
+  <div style="margin-top:4px;border-top:1px solid #1f2933;padding-top:4px;font-weight:600;">Modo Auditoría</div>
+  <div><span style="display:inline-block;width:14px;height:2px;background:#9aa6b2;margin-right:6px;vertical-align:middle;border-top:1px dashed #9aa6b2;"></span>GPS crudo</div>
+  <div><span style="display:inline-block;width:14px;height:3px;background:#22C55E;margin-right:6px;vertical-align:middle;"></span>Confidence ≥ 90%</div>
+  <div><span style="display:inline-block;width:14px;height:3px;background:#F1C40F;margin-right:6px;vertical-align:middle;"></span>Confidence ≥ 70%</div>
+  <div><span style="display:inline-block;width:14px;height:3px;background:#EF4444;margin-right:6px;vertical-align:middle;"></span>Confidence &lt; 70%</div>
+</div>
+<div class="audit-bar">
+  <button class="audit-btn" id="btnRaw">Solo GPS crudo</button>
+  <button class="audit-btn" id="btnSnap">Solo OSRM</button>
+  <button class="audit-btn active" id="btnCompare">Comparación</button>
 </div>
 <div id="playback">
   <div class="row">
@@ -534,7 +564,7 @@ L.control.layers({'Mapa':street,'Satélite':sat}, null, {position:'topright',col
 
 const data = ${JSON.stringify(points)};
 const STOPS = ${JSON.stringify(stops || [])};
-const SNAPPED = ${JSON.stringify(snappedPath || [])};
+const SNAP_SEGS = ${JSON.stringify(snappedSegs || [])};
 const TENANT_TZ = ${JSON.stringify(tenantTz || null)};
 const latlngs = data.map(p => [p.lat, p.lng]);
 
@@ -554,9 +584,71 @@ function fmtTime(iso) {
   } catch (_) { return iso; }
 }
 
-// Línea de ruta: SNAPPED si OSRM la calculó, si no el path crudo.
-const pathForLine = (SNAPPED && SNAPPED.length >= 2) ? SNAPPED : latlngs;
-let fullLine = L.polyline(pathForLine, {color:'#00E5FF', weight:4, opacity:0.85}).addTo(m);
+// ═══ MODO AUDITORÍA ═══════════════════════════════════════════════════
+// Color por confidence del matching OSRM:
+//   conf >= 0.9  → Verde   (alta confianza)
+//   conf >= 0.7  → Amarillo
+//   conf <  0.7  → Rojo    (OSRM dudó: posible invento)
+//   conf == -1   → Gris    (fallback /route, sin confidence)
+function colorForConf(c) {
+  if (c === -1) return '#9aa6b2';
+  if (c >= 0.9) return '#22C55E';
+  if (c >= 0.7) return '#F1C40F';
+  return '#EF4444';
+}
+
+// Capa cruda (siempre creada; visible por defecto).
+const rawLine = L.polyline(latlngs, {
+  color:'#9aa6b2', weight:2, opacity:0.85, dashArray:'4 4'
+}).addTo(m);
+
+// Capa snap OSRM coloreada por confidence (cada segmento es una polyline).
+const snapLayer = L.layerGroup();
+let confSummary = { high:0, mid:0, low:0, fallback:0 };
+SNAP_SEGS.forEach(seg => {
+  if (!seg.coords || seg.coords.length < 2) return;
+  const color = colorForConf(seg.conf);
+  if (seg.conf === -1) confSummary.fallback++;
+  else if (seg.conf >= 0.9) confSummary.high++;
+  else if (seg.conf >= 0.7) confSummary.mid++;
+  else confSummary.low++;
+  const pl = L.polyline(seg.coords, { color, weight:4, opacity:0.9 });
+  const tip = seg.conf === -1
+    ? 'OSRM fallback /route (sin confidence)'
+    : 'Confidence OSRM: ' + (seg.conf*100).toFixed(0) + '%';
+  pl.bindTooltip(tip, { sticky:true, direction:'top' });
+  pl.addTo(snapLayer);
+});
+snapLayer.addTo(m);
+
+// Resumen en consola para análisis offline.
+console.log('[Modo Auditoría] Confidence por segmento:', confSummary, 'segs:', SNAP_SEGS.length);
+
+// Alias para playback marker (usa la capa snap si existe, si no la cruda).
+let fullLine = rawLine;
+
+// ═══ MODO AUDITORÍA — controles de visibilidad de capas ═══════════════
+function setMode(mode){
+  ['btnRaw','btnSnap','btnCompare'].forEach(id => document.getElementById(id).classList.remove('active'));
+  if(mode==='raw'){
+    document.getElementById('btnRaw').classList.add('active');
+    if(!m.hasLayer(rawLine)) rawLine.addTo(m);
+    if(m.hasLayer(snapLayer)) m.removeLayer(snapLayer);
+    rawLine.setStyle({color:'#00E5FF', weight:4, opacity:0.95, dashArray:null});
+  } else if(mode==='snap'){
+    document.getElementById('btnSnap').classList.add('active');
+    if(m.hasLayer(rawLine)) m.removeLayer(rawLine);
+    if(!m.hasLayer(snapLayer)) snapLayer.addTo(m);
+  } else {
+    document.getElementById('btnCompare').classList.add('active');
+    if(!m.hasLayer(rawLine)) rawLine.addTo(m);
+    if(!m.hasLayer(snapLayer)) snapLayer.addTo(m);
+    rawLine.setStyle({color:'#9aa6b2', weight:2, opacity:0.85, dashArray:'4 4'});
+  }
+}
+document.getElementById('btnRaw').addEventListener('click', () => setMode('raw'));
+document.getElementById('btnSnap').addEventListener('click', () => setMode('snap'));
+document.getElementById('btnCompare').addEventListener('click', () => setMode('compare'));
 
 // Marcadores de paradas (clusters >2min en radio 20m) — popup con tz tenant.
 STOPS.forEach(s => {
