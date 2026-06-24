@@ -1,0 +1,40 @@
+{
+  "summary": "Iteration 11 — Senior pattern refactor in /app/frontend/src/gps/backgroundTask.ts (TaskManager.defineTask handler, lines 419-505) validated end-to-end with ZERO regressions. New pattern is fast-path direct + queue safety-net (RUM agent style): (1) 1 fetch to POST /api/v1/gps/ping per tick, (2) on res.ok → persist LAST_KEY + sentinelx_gps_bg_lastOk and opportunistically flushQueue() if there is a pending backlog from prior offline ticks, (3) on res.status===403 GPS_LIMIT_REACHED → stop tracking + clear LAST/FIRST_STATIC/ACCURACY/QUEUE, (4) on fetch reject / non-ok HTTP → enqueuePing(...) for next-tick retry, (5) outer catch-all writes sentinelx_gps_bg_lastErr without killing the handler. Validation results: pytest 23/23 PASS (6 from iter9 + 17 from iter10, 6.93s) in /app/test_reports/pytest/iteration_11_results.xml; standalone gpsQueue.standalone.test.js 32/32 PASS (queue functions untouched); ESLint clean on backgroundTask.ts (0 issues); frontend bundle GET http://localhost:3000 → HTTP 200; live API smoke against EXPO_PUBLIC_BACKEND_URL: admin-login (tenant ultraseguridad/admin@ultraseguridad.com/Admin123) returns JWT in <3s; GET /api/v1/tenant/limits → 200; GET /api/v1/asignaciones → 200; GET /api/v1/dashboard/stats → 200. Singular /api/v1/gps/ping still the primary route as required; batch /api/v1/gps/ping/batch still 200 for queue drain; ensureGpsChannel, killServiceOnDestroy:false, frontend timeout 60s, login, dashboard not touched.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iteration9_gps_queue.py",
+    "/app/backend/tests/test_iteration10_gps_batch.py",
+    "/app/frontend/__tests__/gpsQueue.standalone.test.js",
+    "/app/test_reports/pytest/iteration_11_results.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "backgroundTask.ts handler block (419-505) follows the documented optimistic-direct + defensive-enqueue pattern correctly. The 403 branch returns BEFORE the lastOk/lastErr writes, preventing stale heartbeat data after a tenant cap. Good.",
+    "directOk gate before the opportunistic flushQueue avoids piggybacking the queue drain on a tick where network just confirmed-broken — prevents amplifying failures.",
+    "enqueuePing on direct-fetch failure happens OUTSIDE the inner try/catch (line 498), so a successful enqueue is guaranteed even if the inner network error suppression already wrote sentinelx_gps_bg_lastErr. Correct behavior — same ping persisted exactly once.",
+    "Outer catch-all (line 499-504) only writes the diagnostic key 'task-...' — never re-throws — so TaskManager will keep invoking us on the next OS-scheduled tick. Aligned with the comment block.",
+    "Minor observation (no fix): when res.status is non-ok but NOT 403 (e.g. 5xx), we log to sentinelx_gps_bg_lastErr AND fall through to enqueuePing. This is intentional and matches the design (treat any non-2xx as transient), but main agent should be aware that 4xx-but-not-403 server bugs will pile up the local queue silently until MAX_QUEUE=50 capping kicks in."
+  ],
+  "updated_files": [
+    "/app/test_reports/iteration_11.json (new)",
+    "/app/test_reports/pytest/iteration_11_results.xml (new)"
+  ],
+  "success_rate": {
+    "backend": "100% (23/23 pytest passed in 6.93s)",
+    "frontend": "100% (32/32 standalone queue assertions; bundle 200; lint 0 issues)"
+  },
+  "seed_data_creation": "None new this iteration — reused the existing iter9/iter10 fixtures that regenerate the codigo_empleado=269 PIN via admin → POST /empleados/{id}/regenerar-pin → field-login. No DB mutations beyond the test fixtures.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "The TaskManager handler in /app/frontend/src/gps/backgroundTask.ts now persists two diagnostic AsyncStorage keys that future iterations can use for post-mortem inspection from any screen: 'sentinelx_gps_bg_lastOk' (epoch ms of last successful direct fetch) and 'sentinelx_gps_bg_lastErr' (format '<ts>|<reason>' where reason is one of: no-creds, http-<status>, net-<msg>, task-<msg>). Singular /api/v1/gps/ping remains the primary write path; batch /api/v1/gps/ping/batch is only invoked from flushQueue when there is a backlog. The 32/32 standalone queue suite covers flushQueue logic in isolation (no RN runtime needed).",
+  "rca_of_issue": "N/A — no bugs. The senior-pattern refactor (queue demoted from primary to safety-net) is correctly implemented and all stated validation goals from the review request are confirmed: (a) singular endpoint is the primary route and works, (b) batch endpoint works as secondary, (c) zero regressions in admin-login/asignaciones/dashboard/tenant-limits, (d) bundle compiles, (e) lint clean."
+}

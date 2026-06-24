@@ -417,10 +417,26 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   }
 
   try {
-    // Encolamos SIEMPRE el ping recién calificado. Esto garantiza que
-    // nunca se pierda aunque el módem esté apagado por Doze. La cola
-    // persiste en AsyncStorage entre invocaciones de TaskManager.
-    await enqueuePing({
+    // ═══════════════════════════════════════════════════════════════
+    // PATRÓN SENIOR: fast-path directo + queue como red de seguridad.
+    // ═══════════════════════════════════════════════════════════════
+    // 1) Intento DIRECTO primero (lo que históricamente funcionaba):
+    //    - 1 fetch al endpoint singular existente.
+    //    - Cero overhead de AsyncStorage en el camino feliz.
+    //    - Mismo throughput de batería que la versión original.
+    //
+    // 2) SOLO si el fetch falla (red caída, HTTP error, timeout, Doze):
+    //    - Encolamos el ping en AsyncStorage para reenvío posterior.
+    //    - El watchdog (15 min) o el siguiente tick exitoso lo flushea.
+    //
+    // 3) En cada ping exitoso, oportunísticamente flusheamos cualquier
+    //    cola pendiente — gratis, ya hay una conexión TCP abierta y
+    //    los datos del SO indican que tenemos red ahora mismo.
+    //
+    // Esto es lo que hacen RUM agents (Datadog, Sentry, NewRelic):
+    // optimistic direct, defensive enqueue. Queue es la red, no la ruta.
+
+    const pingBody = {
       lat, lng,
       precision: accuracy,
       velocidad: speed,
@@ -431,23 +447,59 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
       provider,
       heading_source: headingSource,
       regime,
-      ts: now,
-    });
+    };
 
-    // Pre-check: si el SO reporta sin internet (Doze profundo apaga
-    // radios), NO quemamos batería con un fetch que va a colgar/fallar.
-    // El ping ya está encolado, se enviará en cuanto vuelva la red.
-    if (!(await hasInternet())) {
-      try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${now}|no-internet-queued`); } catch {}
+    let directOk = false;
+    try {
+      const res = await fetch(`${baseUrl}/api/v1/gps/ping`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(pingBody),
+      });
+      if (res.status === 403) {
+        // GPS_LIMIT_REACHED → la tenant agotó cuota. Apaga tracking y
+        // vacía cola para no spamear backend.
+        await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
+        await AsyncStorage.removeItem(LAST_KEY);
+        await AsyncStorage.removeItem(FIRST_STATIC_KEY);
+        await AsyncStorage.removeItem(ACCURACY_KEY);
+        await AsyncStorage.removeItem(QUEUE_KEY);
+        return;
+      }
+      if (res.ok) {
+        directOk = true;
+        await AsyncStorage.setItem(LAST_KEY, JSON.stringify({ lat, lng, t: now, acc: accuracy }));
+        try { await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(now)); } catch {}
+      } else {
+        try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${now}|http-${res.status}`); } catch {}
+      }
+    } catch (e: any) {
+      try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${now}|net-${String(e?.message || e).slice(0, 50)}`); } catch {}
+    }
+
+    if (directOk) {
+      // Oportunismo: ya tenemos red comprobada. Si hay cola pendiente de
+      // ticks previos donde la red estaba caída, flusheamos AHORA en el
+      // mismo proceso. Si falla, queda para el próximo tick.
+      try {
+        const q = await readQueue();
+        if (q.length > 0) {
+          await flushQueue(baseUrl, token);
+        }
+      } catch { /* ignore — el ping principal ya llegó */ }
       return;
     }
 
-    // Flush en lote (preferido) con fallback a singular existente.
-    const ok = await flushQueue(baseUrl, token);
-    if (ok) {
-      await AsyncStorage.setItem(LAST_KEY, JSON.stringify({ lat, lng, t: now, acc: accuracy }));
-    }
+    // Direct path falló (red, HTTP error, timeout). Encolamos para que
+    // el siguiente tick exitoso o el watchdog lo recupere.
+    await enqueuePing({ ...pingBody, ts: now });
   } catch (e: any) {
+    // Catch-all defensivo: NUNCA dejamos que un error desconocido mate
+    // el handler. TaskManager debe poder llamarnos de nuevo en el
+    // próximo tick.
     try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${now}|task-${String(e?.message || e).slice(0, 60)}`); } catch {}
   }
 });
