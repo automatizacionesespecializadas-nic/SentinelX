@@ -1007,9 +1007,19 @@ function CrudForm({
   const [submitting, setSubmitting] = useState(false);
 
   const submit = async () => {
+    if (submitting) return; // Guard against double-submission (re-entrancy).
     setSubmitting(true);
-    await onSubmit(data);
-    setSubmitting(false);
+    try {
+      await onSubmit(data);
+    } catch (e) {
+      // Defensive: si onSubmit lanza una excepción inesperada (red, parser,
+      // etc.) NUNCA dejamos el botón en estado "cargando" eterno. El
+      // try/finally garantiza que el spinner siempre se apague, incluso si
+      // el modal padre decide no cerrarse.
+      console.error("[CrudForm] submit failed:", e);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   // Cascade-clear: when a parent field with dependent ref children changes,
