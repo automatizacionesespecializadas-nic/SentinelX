@@ -25,7 +25,6 @@ const FIRST_STATIC_KEY = "sentinelx_gps_bg_first_static"; // timestamp inicio es
 const ACCURACY_KEY = "sentinelx_gps_bg_accuracy"; // precisión actualmente aplicada
 const TOKEN_KEY = "sentinelx_token";        // token JWT
 const BASE_URL_KEY = "sentinelx_base_url";  // backend URL (se setea en login)
-const GPS_NOTIF_CHANNEL_ID = "sentinelx-gps-foreground"; // canal Android persistente
 
 const MAX_ACCURACY_M = 30;
 const MAX_KMH = 160;
@@ -81,28 +80,32 @@ function bgConfig(accuracy: Location.LocationAccuracy) {
       notificationTitle: "SentinelX en patrullaje",
       notificationBody: "Compartiendo ubicación. Mantén esta notificación visible.",
       notificationColor: "#00538C",
-      // Canal HIGH IMPORTANCE pre-creado: sin esto Expo crea un canal LOW
-      // por defecto que Doze (Samsung/Xiaomi) suprime tras ~5 min de
-      // pantalla apagada y mata el foreground service → el GPS deja de
-      // enviar pings. Con canal HIGH la notificación queda persistente
-      // y el SO respeta el servicio en background.
-      channelId: GPS_NOTIF_CHANNEL_ID,
       killServiceOnDestroy: false,
     } : undefined,
   };
 }
 
 /**
- * Pre-crea (idempotente) el canal de notificaciones de PRIORIDAD ALTA que
- * usa el foreground service del GPS. Indispensable para que Android no
- * agrupe ni suprima la notificación tras 5–10 min en background.
- * Llamado por `startBackgroundGps()` antes de `startLocationUpdatesAsync`.
+ * Pre-crea (idempotente) el canal Android donde Expo-location va a colgar
+ * la notificación del foreground service. Indispensable porque Expo crea
+ * por defecto un canal IMPORTANCE_LOW (ver LocationTaskService.kt:103)
+ * que Doze suprime en ~5 min → mata el service → cero pings background.
+ *
+ * Truco: leyendo el source nativo de expo-location v19, el channel ID es
+ * EXACTAMENTE `<appId>:<taskName>` (LocationTaskService.kt:37). Si pre-
+ * creamos ese canal con IMPORTANCE_HIGH ANTES del primer start, cuando el
+ * SDK haga `notificationManager.getNotificationChannel(id)` lo encontrará
+ * y lo reusará (LocationTaskService.kt:101-106) — el SO ya nunca crea su
+ * canal LOW. Resultado: notif persistente + service inmune a Doze.
  */
 async function ensureGpsChannel(): Promise<void> {
   if (Platform.OS !== "android") return;
   try {
+    const Application = await import("expo-application");
     const Notifications = await import("expo-notifications");
-    await Notifications.setNotificationChannelAsync(GPS_NOTIF_CHANNEL_ID, {
+    const appId = (Application as any).applicationId || "com.sentinelx.app";
+    const channelId = `${appId}:${GPS_BG_TASK}`;
+    await Notifications.setNotificationChannelAsync(channelId, {
       name: "GPS de patrullaje",
       description: "Mantiene activa la transmisión de ubicación en segundo plano.",
       importance: Notifications.AndroidImportance.HIGH,
@@ -114,7 +117,7 @@ async function ensureGpsChannel(): Promise<void> {
     });
   } catch {
     // Best-effort: si falla la creación, el foreground service caerá al
-    // canal default; la operación principal NO se interrumpe.
+    // canal default LOW; el GPS funcionará pero puede ser killed por Doze.
   }
 }
 

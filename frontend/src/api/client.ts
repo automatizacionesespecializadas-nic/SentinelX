@@ -28,18 +28,11 @@ async function request<T>(
     const token = await storage.secureGet<string>(TOKEN_KEY, "");
     if (token) headers.Authorization = `Bearer ${token}`;
   }
-  // Defensive timeout: nunca dejamos un fetch colgado para siempre. 30 s es
-  // más que suficiente para cualquier request CRUD; si excede, devolvemos un
-  // error claro al usuario y el botón "Guardar" puede salir del estado
-  // "cargando" en vez de quedar bloqueado indefinidamente.
-  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-  const timeoutId = controller ? setTimeout(() => controller.abort(), 30_000) : null;
   try {
     const res = await fetch(`${BASE_URL}${API_PREFIX}${path}`, {
       method,
       headers,
       body: body ? JSON.stringify(body) : undefined,
-      signal: controller?.signal,
     });
     const text = await res.text();
     let data: any = null;
@@ -73,12 +66,7 @@ async function request<T>(
     }
     return { ok: true, data: data as T };
   } catch (e: any) {
-    if (e?.name === "AbortError") {
-      return { ok: false, error: "La solicitud demoró demasiado (>30s). Intenta de nuevo.", status: 0 };
-    }
     return { ok: false, error: e?.message || "Error de red", status: 0 };
-  } finally {
-    if (timeoutId) clearTimeout(timeoutId);
   }
 }
 
