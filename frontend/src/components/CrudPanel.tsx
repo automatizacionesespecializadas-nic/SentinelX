@@ -1279,13 +1279,13 @@ export function DateTimePickerField({
     : "";
 
   if (Platform.OS === "web") {
-    // === modo "date" (YYYY-MM-DD) ===
-    // Forzamos visualización DD/MM/AAAA con un input de texto enmascarado
-    // (el navegador ignora `lang="es"` en <input type="date"> y usa el
-    // locale del SO, lo que provocaba que en algunos PCs apareciera
-    // MM/DD/AAAA mientras el grid mostraba DD/MM/AAAA — inconsistencia
-    // reportada por el usuario). Un <input type="date"> oculto se sigue
-    // usando para abrir el picker nativo del navegador via showPicker().
+    // === Fecha pura (YYYY-MM-DD) ===
+    // El navegador IGNORA `lang="en-GB"` para `<input type="date">` y usa el
+    // locale del SO (Chrome muestra MM/DD/AAAA en PCs con locale US, lo que
+    // rompe consistencia con el grid en DD/MM/AAAA). Solución: input de texto
+    // enmascarado + calendario nativo oculto que se abre via showPicker().
+    // Para `datetime-local` SÍ mantenemos input nativo con `lang="en-GB"`
+    // (mismo patrón ya usado en `type="time"`).
     if (mode === "date") {
       return <WebDateOnlyInput value={value} onChange={onChange} tz={tz} />;
     }
@@ -1294,7 +1294,7 @@ export function DateTimePickerField({
         {/* @ts-ignore — datetime-local nativo (mode === "datetime"). */}
         <input
           type="datetime-local"
-          lang="es"
+          lang="en-GB"
           value={value ? toTenantInputValue(value, false, tz) : ""}
           onChange={(e: any) => {
             const v = e.target.value;
@@ -1311,6 +1311,7 @@ export function DateTimePickerField({
             fontSize: 14,
             fontFamily: "inherit",
             outline: "none",
+            colorScheme: "dark",
           } as any}
         />
       </View>
@@ -1342,8 +1343,11 @@ export function DateTimePickerField({
 }
 
 // ============== WebDateOnlyInput (web-only, date-only) ==============
-// Muestra DD/MM/AAAA de forma consistente independiente del locale del SO,
-// con un input de calendario nativo oculto que se abre con showPicker().
+// Garantiza visualización DD/MM/AAAA INDEPENDIENTE del locale del SO y del
+// idioma del navegador. Mantenemos el calendario nativo del navegador
+// (`<input type="date">` oculto + showPicker()) para conservar la UX del
+// picker estándar; pero el campo visible es texto enmascarado, así que
+// jamás aparece MM/DD/AAAA aunque el SO esté en inglés US.
 function WebDateOnlyInput({
   value,
   onChange,
@@ -1361,8 +1365,7 @@ function WebDateOnlyInput({
   const pickerRef = React.useRef<any>(null);
   const [text, setText] = React.useState<string>(display);
   // Si el `value` cambia desde afuera (p.ej. selección por calendario),
-  // refleja el valor formateado en el campo visible. `display` se deriva
-  // de `ymd`, así que sólo necesitamos observar `ymd`.
+  // refleja el valor formateado en el campo visible.
   React.useEffect(() => {
     setText(display);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1446,6 +1449,7 @@ function WebDateOnlyInput({
       <input
         ref={pickerRef}
         type="date"
+        lang="en-GB"
         value={ymd}
         onChange={(e: any) => onChange(e.target.value || null)}
         style={{
