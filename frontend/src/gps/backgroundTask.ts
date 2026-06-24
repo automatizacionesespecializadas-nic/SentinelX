@@ -25,6 +25,22 @@ const FIRST_STATIC_KEY = "sentinelx_gps_bg_first_static"; // timestamp inicio es
 const ACCURACY_KEY = "sentinelx_gps_bg_accuracy"; // precisión actualmente aplicada
 const TOKEN_KEY = "sentinelx_token";        // token JWT
 const BASE_URL_KEY = "sentinelx_base_url";  // backend URL (se setea en login)
+// === Cola persistente para resiliencia ante Doze / pérdida de red ===
+// Cuando el SO apaga el módem en Doze profundo, fetch() falla aunque la
+// task de TaskManager siga ejecutándose. Persistimos cada ping fallido en
+// AsyncStorage y reintentamos en el próximo tick exitoso. Cap a MAX_QUEUE
+// para no crecer sin límite tras horas sin red.
+const QUEUE_KEY = "sentinelx_gps_queue";
+const MAX_QUEUE = 50;
+type QueuedPing = {
+  lat: number; lng: number;
+  precision?: number; velocidad?: number;
+  heading?: number | null; altitude?: number | null;
+  altitude_accuracy?: number | null;
+  mocked?: boolean | null; provider?: string | null;
+  heading_source?: string | null; regime: string;
+  ts: number; // capturado en ms epoch
+};
 
 const MAX_ACCURACY_M = 30;
 const MAX_KMH = 160;
@@ -121,6 +137,130 @@ async function ensureGpsChannel(): Promise<boolean> {
   } catch {
     return false; // ← ahora el caller sabe si falló
   }
+}
+
+// ============================================================================
+// COLA PERSISTENTE + ENVÍO EN LOTE  (resiliencia ante Doze / modem off)
+// ============================================================================
+
+/** Lee la cola desde AsyncStorage. Tolerante a corrupción → array vacío. */
+async function readQueue(): Promise<QueuedPing[]> {
+  try {
+    const raw = await AsyncStorage.getItem(QUEUE_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr : [];
+  } catch { return []; }
+}
+
+/** Escribe la cola en AsyncStorage (silencioso en caso de error). */
+async function writeQueue(q: QueuedPing[]): Promise<void> {
+  try { await AsyncStorage.setItem(QUEUE_KEY, JSON.stringify(q)); } catch {}
+}
+
+/**
+ * Agrega un ping al final de la cola y trunca a MAX_QUEUE.
+ * Si excede el cap, eliminamos los MÁS ANTIGUOS — la posición actual del
+ * guarda importa más que un fix de hace 20 minutos.
+ */
+async function enqueuePing(p: QueuedPing): Promise<void> {
+  const q = await readQueue();
+  q.push(p);
+  if (q.length > MAX_QUEUE) q.splice(0, q.length - MAX_QUEUE);
+  await writeQueue(q);
+}
+
+/**
+ * Pre-check de red usando expo-network. Si NO hay internet reachable,
+ * encolamos sin gastar batería ni handshake TCP fallido. En errores del
+ * módulo asumimos optimistamente que hay red (mejor intentar que perder
+ * el ping silenciosamente).
+ */
+async function hasInternet(): Promise<boolean> {
+  try {
+    const Network = await import("expo-network");
+    const st: any = await Network.getNetworkStateAsync();
+    if (st?.isInternetReachable === false) return false;
+    if (st?.isConnected === false) return false;
+    return true;
+  } catch { return true; }
+}
+
+/**
+ * Intenta enviar TODA la cola al backend. Primer intento: endpoint batch
+ * (`/api/v1/gps/ping/batch`) que envía N pings en 1 solo POST (gana 95%
+ * del payload + 1 sola ventana de red, crítico en Doze). Si el backend
+ * responde 404/405 (endpoint aún no desplegado), cae a envío singular
+ * 1-by-1 al endpoint existente `/api/v1/gps/ping` para no bloquear la
+ * compilación del APK mientras se actualiza el servidor.
+ *
+ * Devuelve true si TODOS los pings se enviaron OK (cola queda vacía).
+ */
+async function flushQueue(baseUrl: string, token: string): Promise<boolean> {
+  const q = await readQueue();
+  if (q.length === 0) return true;
+
+  // ── 1) BATCH endpoint ────────────────────────────────────────────────
+  try {
+    const res = await fetch(`${baseUrl}/api/v1/gps/ping/batch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ pings: q }),
+    });
+    if (res.ok) {
+      await writeQueue([]);
+      try { await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now())); } catch {}
+      return true;
+    }
+    if (res.status !== 404 && res.status !== 405) {
+      // 401/403/422 — error del backend distinto a "no existe el endpoint":
+      // no intentamos singular porque mismo backend rechazaría igual.
+      try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${Date.now()}|batch-http-${res.status}`); } catch {}
+      return false;
+    }
+    // 404/405 cae al fallback singular abajo
+  } catch {
+    try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${Date.now()}|batch-net-down`); } catch {}
+    return false;
+  }
+
+  // ── 2) FALLBACK SINGULAR (el endpoint batch aún no está desplegado) ──
+  const remaining: QueuedPing[] = [];
+  let networkDied = false;
+  for (let i = 0; i < q.length; i++) {
+    if (networkDied) { remaining.push(q[i]); continue; }
+    const p = q[i];
+    try {
+      const r = await fetch(`${baseUrl}/api/v1/gps/ping`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          lat: p.lat, lng: p.lng,
+          precision: p.precision, velocidad: p.velocidad,
+          heading: p.heading, altitude: p.altitude,
+          altitude_accuracy: p.altitude_accuracy,
+          mocked: p.mocked, provider: p.provider,
+          heading_source: p.heading_source, regime: p.regime,
+        }),
+      });
+      if (r.status === 403) {
+        // GPS_LIMIT_REACHED → descarta cola completa para no spamear.
+        await writeQueue([]);
+        return false;
+      }
+      if (!r.ok) remaining.push(p);
+    } catch {
+      // Red cayó en medio del flush → guarda este y todos los siguientes.
+      remaining.push(p);
+      networkDied = true;
+    }
+  }
+  await writeQueue(remaining);
+  const allOk = remaining.length === 0;
+  if (allOk) {
+    try { await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now())); } catch {}
+  }
+  return allOk;
 }
 
 TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
@@ -268,45 +408,38 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   }
 
   try {
-    const res = await fetch(`${baseUrl}/api/v1/gps/ping`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        lat, lng,
-        precision: accuracy,
-        velocidad: speed,
-        // Fase 1 — telemetría GNSS adicional persistida en historial_gps.
-        heading,
-        altitude,
-        altitude_accuracy: altitudeAccuracy,
-        mocked,
-        provider,
-        heading_source: headingSource,
-        regime,
-      }),
+    // Encolamos SIEMPRE el ping recién calificado. Esto garantiza que
+    // nunca se pierda aunque el módem esté apagado por Doze. La cola
+    // persiste en AsyncStorage entre invocaciones de TaskManager.
+    await enqueuePing({
+      lat, lng,
+      precision: accuracy,
+      velocidad: speed,
+      heading,
+      altitude,
+      altitude_accuracy: altitudeAccuracy,
+      mocked,
+      provider,
+      heading_source: headingSource,
+      regime,
+      ts: now,
     });
-    if (res.status === 403) {
-      // GPS_LIMIT_REACHED u otro permiso denegado → apaga el tracking
-      await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
-      await AsyncStorage.removeItem(LAST_KEY);
-      await AsyncStorage.removeItem(FIRST_STATIC_KEY);
-      await AsyncStorage.removeItem(ACCURACY_KEY);
+
+    // Pre-check: si el SO reporta sin internet (Doze profundo apaga
+    // radios), NO quemamos batería con un fetch que va a colgar/fallar.
+    // El ping ya está encolado, se enviará en cuanto vuelva la red.
+    if (!(await hasInternet())) {
+      try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${now}|no-internet-queued`); } catch {}
       return;
     }
-    if (res.ok) {
+
+    // Flush en lote (preferido) con fallback a singular existente.
+    const ok = await flushQueue(baseUrl, token);
+    if (ok) {
       await AsyncStorage.setItem(LAST_KEY, JSON.stringify({ lat, lng, t: now, acc: accuracy }));
-      // Heartbeat diagnóstico: timestamp del último ping exitoso.
-      // Útil para que la UI muestre "Último envío hace N segundos" y
-      // diagnostique Doze/freeze sin necesidad de logcat.
-      try { await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(now)); } catch {}
-    } else {
-      try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${now}|http-${res.status}`); } catch {}
     }
   } catch (e: any) {
-    try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${now}|net-${String(e?.message || e).slice(0, 60)}`); } catch {}
+    try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${now}|task-${String(e?.message || e).slice(0, 60)}`); } catch {}
   }
 });
 
@@ -365,6 +498,7 @@ export async function stopBackgroundGps() {
   await AsyncStorage.removeItem(LAST_KEY);
   await AsyncStorage.removeItem(FIRST_STATIC_KEY);
   await AsyncStorage.removeItem(ACCURACY_KEY);
+  await AsyncStorage.removeItem(QUEUE_KEY);
 }
 
 export async function isBackgroundGpsRunning(): Promise<boolean> {
@@ -419,27 +553,29 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
       }
     } catch {}
 
-    // Ping del watchdog (ubicación fresca, Balanced para ahorrar batería).
+    // Ping del watchdog: encolamos posición actual + flush de la cola
+    // acumulada. Si el foreground service murió y no envió nada en los
+    // últimos 10–15 min, esta es la única oportunidad de recuperar los
+    // pings encolados sin abrir la app.
     const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
     const now = Date.now();
-    const res = await fetch(`${baseUrl}/api/v1/gps/ping`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify({
-        lat: loc.coords.latitude,
-        lng: loc.coords.longitude,
-        precision: loc.coords.accuracy ?? 30,
-        velocidad: loc.coords.speed ?? 0,
-        heading: loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null,
-        altitude: loc.coords.altitude,
-        altitude_accuracy: loc.coords.altitudeAccuracy,
-        mocked: (loc as any).mocked === true,
-        provider: Platform.OS === "ios" ? "ios-corelocation" : "android-fused",
-        heading_source: "gnss",
-        regime: "watchdog",
-      }),
+    await enqueuePing({
+      lat: loc.coords.latitude,
+      lng: loc.coords.longitude,
+      precision: loc.coords.accuracy ?? 30,
+      velocidad: loc.coords.speed ?? 0,
+      heading: loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null,
+      altitude: loc.coords.altitude,
+      altitude_accuracy: loc.coords.altitudeAccuracy,
+      mocked: (loc as any).mocked === true,
+      provider: Platform.OS === "ios" ? "ios-corelocation" : "android-fused",
+      heading_source: "gnss",
+      regime: "watchdog",
+      ts: now,
     });
-    if (res.ok) {
+    if (!(await hasInternet())) return;
+    const ok = await flushQueue(baseUrl, token);
+    if (ok) {
       try { await AsyncStorage.setItem("sentinelx_gps_bg_watchdogOk", String(now)); } catch {}
     }
   } catch {}
