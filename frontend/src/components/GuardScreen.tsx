@@ -155,11 +155,29 @@ export default function GuardScreen() {
             await bg.stopBackgroundGps().catch(() => {});
             await bg.startBackgroundGps().catch(() => {});
           }
-          // Refrescar el foreground tick también, por si quedó congelado.
-          if (gpsIntervalRef.current && gpsActive) {
-            clearTimeout(gpsIntervalRef.current);
-            gpsIntervalRef.current = setTimeout(() => {}, 0);
-            // El loop se reanudará en el próximo tick natural.
+          // Refrescar foreground: en vez de un no-op setTimeout (que NO
+          // dispara el loop porque `tick` está cerrado en otro scope),
+          // emitimos UN ping inmediato con la posición actual. El loop
+          // background ya fue reiniciado arriba si estaba stale. La
+          // combinación garantiza que al desbloquear el mapa muestre
+          // posición fresca al instante, sin esperar al próximo tick.
+          if (gpsActive) {
+            try {
+              const loc = await Location.getCurrentPositionAsync({
+                accuracy: Location.Accuracy.High,
+              });
+              await api.gpsPing(loc.coords.latitude, loc.coords.longitude, {
+                precision: loc.coords.accuracy ?? 30,
+                velocidad: loc.coords.speed ?? 0,
+                heading: loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null,
+                altitude: loc.coords.altitude,
+                altitude_accuracy: loc.coords.altitudeAccuracy,
+                mocked: (loc as any).mocked === true,
+                provider: Platform.OS === "ios" ? "ios-corelocation" : "android-fused",
+                heading_source: loc.coords.heading != null && loc.coords.heading >= 0 ? "gnss" : null,
+                regime: "wake",
+              });
+            } catch {}
           }
         } catch {}
       });
@@ -527,10 +545,17 @@ export default function GuardScreen() {
                   // 4) Android: pedir excluir de optimización de batería
                   //    (causa raíz del corte a los 5–10 min en Doze).
                   if (Platform.OS === "android") {
-                    const BATT_ASKED_KEY = "sentinelx_batt_opt_asked";
-                    const asked = await AsyncStorage.getItem(BATT_ASKED_KEY);
-                    if (!asked) {
-                      await AsyncStorage.setItem(BATT_ASKED_KEY, "1");
+                    // Reprompt si el último intento fue hace >12h. Esto
+                    // garantiza que si el usuario eligió "Más tarde"
+                    // antes O si Android revirtió la exclusión (algunos
+                    // OEMs lo hacen tras updates), volvamos a recordarle.
+                    // BATT_ASKED_KEY guarda el timestamp del último prompt;
+                    // antes solo era un flag boolean que silenciaba todo.
+                    const BATT_ASKED_KEY = "sentinelx_batt_opt_asked_at";
+                    const last = parseInt((await AsyncStorage.getItem(BATT_ASKED_KEY)) || "0", 10);
+                    const shouldPrompt = Date.now() - last > 12 * 60 * 60 * 1000;
+                    if (shouldPrompt) {
+                      await AsyncStorage.setItem(BATT_ASKED_KEY, String(Date.now()));
                       setTimeout(() => {
                         Alert.alert(
                           "Optimización de batería",
