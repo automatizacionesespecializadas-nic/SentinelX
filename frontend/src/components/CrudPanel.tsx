@@ -16,7 +16,7 @@ import {
   Platform,
   Alert,
 } from "react-native";
-import { Plus, Edit3, Trash2, X, Power, AlertTriangle, Search, QrCode, Download, Upload, FileSpreadsheet } from "lucide-react-native";
+import { Plus, Edit3, Trash2, X, Power, AlertTriangle, Search, QrCode, Download, Upload, FileSpreadsheet, Calendar as CalendarIcon } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 
@@ -1417,7 +1417,7 @@ function WebDateOnlyInput({
           boxSizing: "border-box",
         } as any}
       />
-      {/* @ts-ignore — botón de calendario */}
+      {/* @ts-ignore — botón de calendario (tema oscuro consistente) */}
       <button
         type="button"
         aria-label="Abrir calendario"
@@ -1431,19 +1431,20 @@ function WebDateOnlyInput({
         }}
         style={{
           position: "absolute",
-          right: 4,
+          right: 6,
           top: "50%",
           transform: "translateY(-50%)",
           background: "transparent",
           border: "none",
           cursor: "pointer",
           padding: 4,
-          color: colors.text.muted,
-          fontSize: 16,
-          lineHeight: 1,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          lineHeight: 0,
         } as any}
       >
-        📅
+        <CalendarIcon size={16} color={colors.tactical.telemetry} />
       </button>
       {/* @ts-ignore — input nativo oculto, sólo se usa para abrir el picker */}
       <input
