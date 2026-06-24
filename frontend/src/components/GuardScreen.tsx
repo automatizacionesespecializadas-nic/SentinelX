@@ -63,7 +63,6 @@ import { startBackgroundGps, startGpsWatchdog, stopGpsWatchdog } from "@/src/gps
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as IntentLauncher from "expo-intent-launcher";
 import * as Application from "expo-application";
-import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake";
 import RondinSession from "@/src/components/RondinSession";
 import { DateTimePickerField } from "@/src/components/CrudPanel";
 import { colors, spacing, radius, typography } from "@/src/theme";
@@ -217,25 +216,14 @@ export default function GuardScreen() {
   // Inicio (home) tab AND the panic confirmation modal is not open.
   useMobileAutoRefresh(loadTurno, 10_000, tab === "home" && !confirmPanic);
 
-  // ─── KEEP-AWAKE condicional ──────────────────────────────────────────
-  // Cuando gpsActive=ON, prevenimos que la pantalla entre en sleep para
-  // que el módem no se apague por Doze (estrategia tipo Waze). Cuando
-  // gpsActive=OFF, liberamos el lock para que el SO maneje la batería
-  // normalmente. Tag dedicado para no colisionar con otros keep-awake.
-  // Sin efectos visibles en web/PWA (el módulo es no-op en web).
-  useEffect(() => {
-    const tag = "sentinelx-gps-tracking";
-    if (gpsActive) {
-      activateKeepAwakeAsync(tag).catch(() => {});
-    } else {
-      try { deactivateKeepAwake(tag); } catch {}
-    }
-    return () => {
-      // Limpieza al desmontar la pantalla (logout/cambio de pantalla):
-      // garantiza que jamás quede un lock huérfano que drene batería.
-      try { deactivateKeepAwake(tag); } catch {}
-    };
-  }, [gpsActive]);
+  // NOTA: el hook `useKeepAwake` se eliminó intencionalmente. Drenaba
+  // batería al forzar la pantalla encendida y los usuarios se quejaron.
+  // El stack actual (foreground service con canal LOW persistente +
+  // killServiceOnDestroy:false + watchdog cada 15 min + cola persistente
+  // de pings) sostiene el tracking con la pantalla bloqueada sin necesidad
+  // de mantener el display encendido. Si en el futuro un cliente exige
+  // 100% confiabilidad en OEMs agresivos, expondremos un toggle opcional
+  // "Modo Waze (pantalla encendida)" en lugar de imponerlo a todos.
 
   // GPS tracking toggle — ADAPTIVE rate based on movement regime:
   //   • Vehicle (≥6 km/h): ping every 7 s          (range 5–10 s)

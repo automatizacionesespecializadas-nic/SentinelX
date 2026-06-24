@@ -115,12 +115,16 @@ function bgConfig(accuracy: Location.LocationAccuracy) {
  *
  * Truco: leyendo el source nativo de expo-location v19, el channel ID es
  * EXACTAMENTE `<appId>:<taskName>` (LocationTaskService.kt:37). Si pre-
- * creamos ese canal con IMPORTANCE_HIGH ANTES del primer start, cuando el
- * SDK haga `notificationManager.getNotificationChannel(id)` lo encontrará
- * y lo reusará (LocationTaskService.kt:101-106) — el SO ya nunca crea su
- * canal LOW. Resultado: notif persistente + service inmune a Doze.
+ * creamos ese canal ANTES del primer start, cuando el SDK haga
+ * `notificationManager.getNotificationChannel(id)` lo encontrará y lo
+ * reusará (LocationTaskService.kt:101-106).
+ *
+ * IMPORTANCE_LOW (no HIGH): protege al service de Doze IGUAL que HIGH,
+ * pero SIN banner heads-up molesto, SIN sonido, SIN vibración. Es la
+ * configuración que usan Waze, Google Maps y Strava para sus notifs de
+ * tracking. Resultado: notif persistente en barra de estado + service
+ * inmune a Doze + experiencia silenciosa para el usuario.
  */
-// ✅ FIX: ensureGpsChannel con flag de éxito
 async function ensureGpsChannel(): Promise<boolean> {
   if (Platform.OS !== "android") return true;
   try {
@@ -131,7 +135,7 @@ async function ensureGpsChannel(): Promise<boolean> {
     await Notifications.setNotificationChannelAsync(channelId, {
       name: "GPS de patrullaje",
       description: "Mantiene activa la transmisión de ubicación en segundo plano.",
-      importance: Notifications.AndroidImportance.HIGH,
+      importance: Notifications.AndroidImportance.LOW,
       enableVibrate: false,
       enableLights: false,
       showBadge: false,
@@ -140,7 +144,7 @@ async function ensureGpsChannel(): Promise<boolean> {
     });
     return true;
   } catch {
-    return false; // ← ahora el caller sabe si falló
+    return false; // ← el caller sabe si falló y puede esperar al watchdog
   }
 }
 
