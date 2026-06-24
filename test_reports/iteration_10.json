@@ -1,0 +1,41 @@
+{
+  "summary": "Iteration 10 — POST /api/v1/gps/ping/batch fully validated. Pytest 17/17 PASS in /app/backend/tests/test_iteration10_gps_batch.py (4.44s). Coverage: 5-valid-pings happy path (inserted=5/skipped=0), single-ping (inserted=1), mixed valid+invalid (inserted=3/skipped=3 incl. lat=null, missing lat, bad-type lat), all-invalid → 400 with 'ningún ping válido', empty {pings:[]} → 400, missing pings key → 400, non-array pings → 400, no JWT → 401, ts in ms epoch (1748736000000 = 2025-06-01T00:00:00Z) preserved in historial_gps.fecha_hora and response.latest_timestamp (verified via /historial-gps lookup), missing ts → _now() fallback OK, invalid ts type → _now() fallback OK, 75 pings → trimmed to last 50, persistence verified via /gps/active showing queued=true with matching coords. NO-REGRESIÓN: singular /gps/ping still 200, admin-login OK, /asignaciones GET OK, /dashboard/stats OK. Frontend bundle GET localhost:3000 → 200. Zero issues found.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iteration10_gps_batch.py",
+    "/app/test_reports/pytest/iteration_10_results.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "gps_ping_batch correctly preserves ts via datetime.fromtimestamp(ts_ms/1000, tz=UTC) and falls back to _now() on invalid/missing — verified end-to-end via /historial-gps lookup of a ping with ts=2025-06-01T00:00:00Z.",
+    "enforce_gps_limit is called ONCE per batch (line 187 of realtime_routes.py), as required.",
+    "insert_many(ordered=False) is used for both gps_pings and historial_gps → one bad doc won't block the rest.",
+    "Cap MAX_BATCH=50 with pings[-50:] (trailing slice) preserves the most recent pings when >50 — correct behavior aligned with FIFO splice in client backgroundTask.ts.",
+    "queued:true marker is set in both gps_pings and historial_gps docs — verified via /gps/active showing queued=true on latest batch ping.",
+    "Type-safe lat/lng casting via try/except (float()) — strings like 'not-a-number' are silently skipped, not crashing the batch.",
+    "Minor observation (no fix needed): response.skipped is computed as len(pings)-inserted AFTER the >50 trim, so callers cannot tell how many were dropped due to cap. Documented in code that this is intentional (cap is defensive vs client-bug only)."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iteration10_gps_batch.py (new)",
+    "/app/test_reports/pytest/iteration_10_results.xml (new)",
+    "/app/test_reports/iteration_10.json (new)"
+  ],
+  "success_rate": {
+    "backend": "100% (17/17 pytest passed)",
+    "frontend": "N/A (backend-only iteration; bundle GET / → 200 verified)"
+  },
+  "seed_data_creation": "Regenerated PIN for codigo_empleado=269 (Miguel Espinoza H., tenant ultraseguridad) via POST /api/v1/empleados/{id}/regenerar-pin to obtain a fresh field-login JWT. Inserted ~85 test ping docs into gps_pings/historial_gps under the guard's user_id (lat/lng around 13.x,-86.x and 14.x,-87.x). One marker ping at 2025-06-01T00:00:00Z (lat=13.12345, lng=-86.54321) was inserted to validate ts preservation — left in place as audit evidence; safe to purge if desired.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Batch endpoint /api/v1/gps/ping/batch is now LIVE (previously 404 in iter 9). Future GPS tests can target either /gps/ping (singular) or /gps/ping/batch (bulk). Notice: the batch trims to LAST 50 pings (pings[-50:]) when >50 are sent — main agent's client cap MAX_QUEUE=50 should keep this branch dormant in normal operation. Guard PIN for codigo_empleado=269 is random per regen; use the admin→regenerar-pin→field-login pattern in test_iteration10_gps_batch.py.",
+  "rca_of_issue": "N/A — no bugs found. All 11 validation goals from the review request are confirmed working."
+}

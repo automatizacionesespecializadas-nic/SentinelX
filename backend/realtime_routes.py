@@ -153,6 +153,124 @@ async def gps_ping(
     return {"ok": True, "id": doc["id"], "timestamp": doc["timestamp"].isoformat()}
 
 
+# ============== BATCH PING (Offline-queue flush) ==============
+#
+# La app móvil acumula pings en una cola persistente cuando no hay red
+# (Doze profundo, modo avión, zona muerta) y los reenvía aquí en bloque
+# cuando vuelve la conexión. Beneficios vs N requests `/gps/ping`:
+#   • 1 sola handshake TCP/TLS → 95% menos overhead en red lenta/Doze
+#   • 1 sola validación de cuota → atómico
+#   • `insert_many` en MongoDB → escritura optimizada
+#   • Preserva el `ts` de captura original → línea temporal histórica
+#     correcta (no se "aplastan" todos al timestamp del flush).
+#
+# Cap defensivo de MAX_BATCH=50 alineado con MAX_QUEUE del cliente
+# (`backgroundTask.ts`). Pings sin lat/lng se descartan silenciosamente.
+_MAX_GPS_BATCH = 50
+
+@rt_router.post("/gps/ping/batch")
+async def gps_ping_batch(
+    payload: Dict[str, Any],
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Batch insertion de pings acumulados en cola offline del cliente."""
+    pings = payload.get("pings")
+    if not isinstance(pings, list) or len(pings) == 0:
+        raise HTTPException(status_code=400, detail="pings (array) requerido")
+    if len(pings) > _MAX_GPS_BATCH:
+        # No fallamos hard — recortamos al cap. Cliente respeta el mismo
+        # cap (MAX_QUEUE=50) así que este branch solo se gatilla en bugs.
+        pings = pings[-_MAX_GPS_BATCH:]
+    db = request.app.state.db
+    # Cuota GPS UNA sola vez para todo el batch (no por ping).
+    await enforce_gps_limit(db, user.empresa_id, user.user_id)
+
+    live_docs: List[Dict[str, Any]] = []
+    hist_docs: List[Dict[str, Any]] = []
+    inserted = 0
+    latest_ts: Optional[datetime] = None
+
+    for p in pings:
+        if not isinstance(p, dict):
+            continue
+        lat = p.get("lat")
+        lng = p.get("lng")
+        if lat is None or lng is None:
+            continue
+        try:
+            lat_f = float(lat)
+            lng_f = float(lng)
+        except (TypeError, ValueError):
+            continue
+        # Preservar timestamp de CAPTURA original cuando viene en el ping.
+        # El cliente envía `ts` en ms epoch. Si falta, usamos _now().
+        ts_raw = p.get("ts")
+        ts_dt: datetime
+        if isinstance(ts_raw, (int, float)) and ts_raw > 0:
+            try:
+                ts_dt = datetime.fromtimestamp(ts_raw / 1000.0, tz=timezone.utc)
+            except (OSError, OverflowError, ValueError):
+                ts_dt = _now()
+        else:
+            ts_dt = _now()
+        if latest_ts is None or ts_dt > latest_ts:
+            latest_ts = ts_dt
+
+        live_docs.append({
+            "id": _uuid(),
+            "empresa_id": user.empresa_id,
+            "user_id": user.user_id,
+            "role": user.role,
+            "lat": lat_f,
+            "lng": lng_f,
+            "precision": p.get("precision"),
+            "velocidad": p.get("velocidad"),
+            "bateria": p.get("bateria"),
+            "regime": p.get("regime"),
+            "timestamp": ts_dt,
+            # Marcador útil para auditoría: indica que este ping vino de
+            # cola offline (no es tiempo real). El mapa live puede
+            # decidir mostrarlos diferenciados si así lo quiere.
+            "queued": True,
+        })
+        hist_docs.append({
+            "usuario_id": user.user_id,
+            "ubicacion": {"type": "Point", "coordinates": [lng_f, lat_f]},
+            "fecha_hora": ts_dt,
+            "empresa_id": user.empresa_id,
+            "regime": p.get("regime"),
+            "precision": p.get("precision"),
+            "velocidad": p.get("velocidad"),
+            "heading": p.get("heading"),
+            "altitude": p.get("altitude"),
+            "altitude_accuracy": p.get("altitude_accuracy"),
+            "mocked": p.get("mocked"),
+            "provider": p.get("provider"),
+            "heading_source": p.get("heading_source"),
+            "queued": True,
+        })
+        inserted += 1
+
+    if inserted == 0:
+        raise HTTPException(status_code=400, detail="ningún ping válido (lat/lng requeridos)")
+
+    # Inserciones bulk: 2 round-trips a Mongo en vez de 2*N. `ordered=False`
+    # permite que un ping inválido no bloquee el resto (resiliencia).
+    await db.gps_pings.insert_many(live_docs, ordered=False)
+    try:
+        await db.historial_gps.insert_many(hist_docs, ordered=False)
+    except Exception:
+        logging.exception("historial_gps batch insert failed")
+
+    return {
+        "ok": True,
+        "inserted": inserted,
+        "skipped": len(pings) - inserted,
+        "latest_timestamp": (latest_ts.isoformat() if latest_ts else None),
+    }
+
+
 @rt_router.post("/gps/off")
 async def gps_off(
     request: Request,
