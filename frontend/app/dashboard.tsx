@@ -146,9 +146,17 @@ export default function Dashboard() {
             // before discarding the token. Silent best-effort.
             if (user?.role === "agente_seguridad") {
               try { await api.fieldLogout(); } catch {}
+              // Apagar GPS background de forma limpia.
+              try {
+                const bg = await import("@/src/gps/backgroundTask");
+                await bg.stopBackgroundGps().catch(() => {});
+                await bg.stopGpsWatchdog().catch(() => {});
+              } catch {}
             }
             await logout();
-            router.replace("/tenant-access");
+            // MOBILE: ir a /login para que el tenant se conserve (UX
+            // continuo). WEB: ir a /tenant-access (cross-tenant safety).
+            router.replace(Platform.OS === "web" ? "/tenant-access" : "/login");
           },
         },
       ],
