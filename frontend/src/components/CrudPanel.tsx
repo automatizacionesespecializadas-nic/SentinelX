@@ -1279,23 +1279,27 @@ export function DateTimePickerField({
     : "";
 
   if (Platform.OS === "web") {
+    // === modo "date" (YYYY-MM-DD) ===
+    // Forzamos visualización DD/MM/AAAA con un input de texto enmascarado
+    // (el navegador ignora `lang="es"` en <input type="date"> y usa el
+    // locale del SO, lo que provocaba que en algunos PCs apareciera
+    // MM/DD/AAAA mientras el grid mostraba DD/MM/AAAA — inconsistencia
+    // reportada por el usuario). Un <input type="date"> oculto se sigue
+    // usando para abrir el picker nativo del navegador via showPicker().
+    if (mode === "date") {
+      return <WebDateOnlyInput value={value} onChange={onChange} tz={tz} />;
+    }
     return (
       <View>
-        {/* @ts-ignore — native HTML input on web.
-            `lang="es"` fuerza formato dd/mm/yyyy (estándar Latam/Europa)
-            independiente de la configuración regional del SO del usuario.
-            Igual que el input type="time" usa `lang="en-GB"` para 24h. */}
+        {/* @ts-ignore — datetime-local nativo (mode === "datetime"). */}
         <input
-          type={mode === "date" ? "date" : "datetime-local"}
+          type="datetime-local"
           lang="es"
-          value={value ? toTenantInputValue(value, mode === "date", tz) : ""}
+          value={value ? toTenantInputValue(value, false, tz) : ""}
           onChange={(e: any) => {
             const v = e.target.value;
             if (!v) return onChange(null);
-            // For pure date, pass as-is.
-            // For datetime: treat input value as TENANT-local wall clock and
-            // convert to UTC ISO using the tenant timezone.
-            const iso = mode === "date" ? v : tenantWallClockToUtcIso(v, tz);
+            const iso = tenantWallClockToUtcIso(v, tz);
             onChange(iso);
           }}
           style={{
@@ -1333,6 +1337,128 @@ export function DateTimePickerField({
           }}
         />
       )}
+    </View>
+  );
+}
+
+// ============== WebDateOnlyInput (web-only, date-only) ==============
+// Muestra DD/MM/AAAA de forma consistente independiente del locale del SO,
+// con un input de calendario nativo oculto que se abre con showPicker().
+function WebDateOnlyInput({
+  value,
+  onChange,
+  tz,
+}: {
+  value: string | null;
+  onChange: (v: string | null) => void;
+  tz: string | null;
+}) {
+  const ymd = value ? toTenantInputValue(value, true, tz) : "";
+  const display = (() => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd);
+    return m ? `${m[3]}/${m[2]}/${m[1]}` : "";
+  })();
+  const pickerRef = React.useRef<any>(null);
+  const [text, setText] = React.useState<string>(display);
+  // Si el `value` cambia desde afuera (p.ej. selección por calendario),
+  // refleja el valor formateado en el campo visible. `display` se deriva
+  // de `ymd`, así que sólo necesitamos observar `ymd`.
+  React.useEffect(() => {
+    setText(display);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ymd]);
+
+  const commit = (raw: string) => {
+    const digits = raw.replace(/[^\d]/g, "");
+    if (digits.length === 0) { onChange(null); return; }
+    if (digits.length !== 8) return; // incompleto: deja que el usuario siga tipeando
+    const dd = digits.slice(0, 2);
+    const mm = digits.slice(2, 4);
+    const yyyy = digits.slice(4, 8);
+    const d = Number(dd), m = Number(mm), y = Number(yyyy);
+    if (m < 1 || m > 12 || d < 1 || d > 31 || y < 1900 || y > 2999) return;
+    const dt = new Date(y, m - 1, d);
+    if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) return;
+    onChange(`${yyyy}-${mm}-${dd}`);
+  };
+
+  return (
+    <View style={{ position: "relative" }}>
+      {/* @ts-ignore — input de texto enmascarado dd/mm/aaaa */}
+      <input
+        type="text"
+        inputMode="numeric"
+        placeholder="dd/mm/aaaa"
+        value={text}
+        onChange={(e: any) => {
+          const v = String(e.target.value || "");
+          const digits = v.replace(/[^\d]/g, "").slice(0, 8);
+          let formatted = digits;
+          if (digits.length > 4) formatted = `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(4)}`;
+          else if (digits.length > 2) formatted = `${digits.slice(0, 2)}/${digits.slice(2)}`;
+          setText(formatted);
+          commit(formatted);
+        }}
+        onBlur={() => commit(text)}
+        style={{
+          backgroundColor: colors.surface.card,
+          color: colors.text.primary,
+          border: `1px solid ${colors.surface.border}`,
+          borderRadius: radius.sm,
+          padding: 8,
+          paddingRight: 36,
+          fontSize: 14,
+          fontFamily: "inherit",
+          outline: "none",
+          width: "100%",
+          boxSizing: "border-box",
+        } as any}
+      />
+      {/* @ts-ignore — botón de calendario */}
+      <button
+        type="button"
+        aria-label="Abrir calendario"
+        onClick={() => {
+          const el = pickerRef.current as any;
+          if (!el) return;
+          try {
+            if (typeof el.showPicker === "function") el.showPicker();
+            else el.click();
+          } catch { try { el.click(); } catch { /* ignore */ } }
+        }}
+        style={{
+          position: "absolute",
+          right: 4,
+          top: "50%",
+          transform: "translateY(-50%)",
+          background: "transparent",
+          border: "none",
+          cursor: "pointer",
+          padding: 4,
+          color: colors.text.muted,
+          fontSize: 16,
+          lineHeight: 1,
+        } as any}
+      >
+        📅
+      </button>
+      {/* @ts-ignore — input nativo oculto, sólo se usa para abrir el picker */}
+      <input
+        ref={pickerRef}
+        type="date"
+        value={ymd}
+        onChange={(e: any) => onChange(e.target.value || null)}
+        style={{
+          position: "absolute",
+          right: 0,
+          top: 0,
+          width: 1,
+          height: 1,
+          opacity: 0,
+          pointerEvents: "none",
+        } as any}
+        tabIndex={-1}
+      />
     </View>
   );
 }
