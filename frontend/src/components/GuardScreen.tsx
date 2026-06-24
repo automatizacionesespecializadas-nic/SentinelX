@@ -18,6 +18,7 @@ import {
   Platform,
   Image,
   Linking,
+  KeyboardAvoidingView,
 } from "react-native";
 import {
   ClipboardList,
@@ -1081,13 +1082,20 @@ function NumericForm({
   };
 
   return (
-    <View style={styles.modalRoot}>
+    <KeyboardAvoidingView
+      style={styles.modalRoot}
+      behavior={Platform.OS === "ios" ? "padding" : "height"}
+    >
       <View style={styles.modalSheet}>
         <View style={styles.modalHeader}>
           <Text style={styles.modalTitle}>Nuevo · {title}</Text>
           <TouchableOpacity onPress={onClose}><X size={22} color={colors.text.secondary} /></TouchableOpacity>
         </View>
-        <ScrollView contentContainerStyle={{ padding: spacing.md, gap: spacing.md }}>
+        <ScrollView
+          contentContainerStyle={{ padding: spacing.md, gap: spacing.md }}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+        >
           {fields.map((f) => (
             <View key={f.key}>
               <Text style={styles.fieldLabel}>{f.label}</Text>
@@ -1115,7 +1123,7 @@ function NumericForm({
           </TouchableOpacity>
         </ScrollView>
       </View>
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 

@@ -13,7 +13,7 @@
 import React, { useEffect, useState } from "react";
 import {
   View, Text, TextInput, TouchableOpacity, StyleSheet, Modal,
-  ActivityIndicator, Alert, ScrollView, Image,
+  ActivityIndicator, Alert, ScrollView, Image, KeyboardAvoidingView, Platform,
 } from "react-native";
 import { X, Camera as CameraIcon } from "lucide-react-native";
 import { api } from "@/src/api/client";
@@ -86,7 +86,10 @@ export default function EditTextModal({ visible, resource, item, onClose }: Prop
 
   return (
     <Modal visible={visible} animationType="slide" transparent onRequestClose={() => onClose(false)}>
-      <View style={editModalStyles.backdrop}>
+      <KeyboardAvoidingView
+        style={editModalStyles.backdrop}
+        behavior={Platform.OS === "ios" ? "padding" : "height"}
+      >
         <View style={editModalStyles.sheet}>
           <View style={editModalStyles.header}>
             <Text style={editModalStyles.title}>Editar {resource === "incidencias" ? "incidencia" : "bitácora"}</Text>
@@ -94,7 +97,11 @@ export default function EditTextModal({ visible, resource, item, onClose }: Prop
               <X size={22} color={colors.text.secondary} />
             </TouchableOpacity>
           </View>
-          <ScrollView contentContainerStyle={{ gap: spacing.md }}>
+          <ScrollView
+            contentContainerStyle={{ gap: spacing.md }}
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="on-drag"
+          >
             <TextInput
               style={editModalStyles.input}
               value={text} onChangeText={setText}
@@ -160,7 +167,7 @@ export default function EditTextModal({ visible, resource, item, onClose }: Prop
             </TouchableOpacity>
           </View>
         </View>
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }

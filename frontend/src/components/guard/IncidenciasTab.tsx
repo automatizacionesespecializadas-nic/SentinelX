@@ -7,7 +7,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
   View, Text, TextInput, TouchableOpacity, ScrollView, Modal,
-  ActivityIndicator, Alert, Image,
+  ActivityIndicator, Alert, Image, KeyboardAvoidingView, Platform,
 } from "react-native";
 import {
   Mic, MicOff, Camera as CameraIcon, X, AlertTriangle, MapPin,
@@ -216,7 +216,10 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
   );
 
   return (
-    <View style={styles.modalRoot}>
+    <KeyboardAvoidingView
+      style={styles.modalRoot}
+      behavior={Platform.OS === "ios" ? "padding" : "height"}
+    >
       <View style={styles.modalSheet}>
         <View style={styles.modalHeader}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.xs }}>
@@ -225,7 +228,11 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
           </View>
           <TouchableOpacity onPress={onClose}><X size={22} color={colors.text.secondary} /></TouchableOpacity>
         </View>
-        <ScrollView contentContainerStyle={{ padding: spacing.md, gap: spacing.md }}>
+        <ScrollView
+          contentContainerStyle={{ padding: spacing.md, gap: spacing.md }}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+        >
           <View style={{
             backgroundColor: colors.bg.charcoal,
             borderWidth: 1, borderColor: colors.surface.border,
@@ -357,6 +364,6 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
           </TouchableOpacity>
         </ScrollView>
       </View>
-    </View>
+    </KeyboardAvoidingView>
   );
 }

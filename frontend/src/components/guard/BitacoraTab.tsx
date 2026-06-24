@@ -7,7 +7,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
   View, Text, TextInput, TouchableOpacity, ScrollView, Modal,
-  ActivityIndicator, Alert, Image,
+  ActivityIndicator, Alert, Image, KeyboardAvoidingView, Platform,
 } from "react-native";
 import { ClipboardList, Mic, MicOff, Camera as CameraIcon, X, Pencil } from "lucide-react-native";
 import { Audio } from "expo-av";
@@ -168,13 +168,20 @@ function BitacoraForm({ turno, onClose }: { turno: Turno | null; onClose: () => 
   };
 
   return (
-    <View style={styles.modalRoot}>
+    <KeyboardAvoidingView
+      style={styles.modalRoot}
+      behavior={Platform.OS === "ios" ? "padding" : "height"}
+    >
       <View style={styles.modalSheet}>
         <View style={styles.modalHeader}>
           <Text style={styles.modalTitle}>Nueva entrada · Bitácora</Text>
           <TouchableOpacity onPress={onClose}><X size={22} color={colors.text.secondary} /></TouchableOpacity>
         </View>
-        <ScrollView contentContainerStyle={{ padding: spacing.md, gap: spacing.md }}>
+        <ScrollView
+          contentContainerStyle={{ padding: spacing.md, gap: spacing.md }}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+        >
           {allowModificarHora && (
             <View style={{ gap: 4 }}>
               <Text style={{ color: colors.text.secondary, fontSize: 12, fontWeight: "600" }}>Hora de la entrada</Text>
@@ -242,6 +249,6 @@ function BitacoraForm({ turno, onClose }: { turno: Turno | null; onClose: () => 
           </TouchableOpacity>
         </ScrollView>
       </View>
-    </View>
+    </KeyboardAvoidingView>
   );
 }
