@@ -481,7 +481,7 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   await AsyncStorage.setItem(BASE_URL_KEY, baseUrl);
   await AsyncStorage.setItem(TOKEN_KEY, token);
 
-  // Pre-creamos el canal de notificación HIGH-IMPORTANCE — IMPRESCINDIBLE
+  // Pre-creamos el canal de notificación (IMPORTANCE_LOW) — IMPRESCINDIBLE
   // para que Doze (Samsung/Xiaomi) no suprima la notif y mate el service.
   // ← CANAL SIEMPRE, ANTES DE CUALQUIER RETURN
   await ensureGpsChannel();
