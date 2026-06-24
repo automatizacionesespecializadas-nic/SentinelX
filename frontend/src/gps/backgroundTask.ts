@@ -25,6 +25,7 @@ const FIRST_STATIC_KEY = "sentinelx_gps_bg_first_static"; // timestamp inicio es
 const ACCURACY_KEY = "sentinelx_gps_bg_accuracy"; // precisión actualmente aplicada
 const TOKEN_KEY = "sentinelx_token";        // token JWT
 const BASE_URL_KEY = "sentinelx_base_url";  // backend URL (se setea en login)
+const GPS_NOTIF_CHANNEL_ID = "sentinelx-gps-foreground"; // canal Android persistente
 
 const MAX_ACCURACY_M = 30;
 const MAX_KMH = 160;
@@ -80,13 +81,41 @@ function bgConfig(accuracy: Location.LocationAccuracy) {
       notificationTitle: "SentinelX en patrullaje",
       notificationBody: "Compartiendo ubicación. Mantén esta notificación visible.",
       notificationColor: "#00538C",
-      // Canal de notificación dedicado (Android 8+): obliga al SO a
-      // mantener la notificación visible y a no agruparla con otras.
-      // Sin esto, OEMs como Xiaomi/Samsung pueden ocultar el aviso y
-      // entonces matan el servicio en Doze tras 5–10 min.
+      // Canal HIGH IMPORTANCE pre-creado: sin esto Expo crea un canal LOW
+      // por defecto que Doze (Samsung/Xiaomi) suprime tras ~5 min de
+      // pantalla apagada y mata el foreground service → el GPS deja de
+      // enviar pings. Con canal HIGH la notificación queda persistente
+      // y el SO respeta el servicio en background.
+      channelId: GPS_NOTIF_CHANNEL_ID,
       killServiceOnDestroy: false,
     } : undefined,
   };
+}
+
+/**
+ * Pre-crea (idempotente) el canal de notificaciones de PRIORIDAD ALTA que
+ * usa el foreground service del GPS. Indispensable para que Android no
+ * agrupe ni suprima la notificación tras 5–10 min en background.
+ * Llamado por `startBackgroundGps()` antes de `startLocationUpdatesAsync`.
+ */
+async function ensureGpsChannel(): Promise<void> {
+  if (Platform.OS !== "android") return;
+  try {
+    const Notifications = await import("expo-notifications");
+    await Notifications.setNotificationChannelAsync(GPS_NOTIF_CHANNEL_ID, {
+      name: "GPS de patrullaje",
+      description: "Mantiene activa la transmisión de ubicación en segundo plano.",
+      importance: Notifications.AndroidImportance.HIGH,
+      enableVibrate: false,
+      enableLights: false,
+      showBadge: false,
+      lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
+      sound: null,
+    });
+  } catch {
+    // Best-effort: si falla la creación, el foreground service caerá al
+    // canal default; la operación principal NO se interrumpe.
+  }
 }
 
 TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
@@ -307,6 +336,9 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   await AsyncStorage.removeItem(LAST_KEY);
   await AsyncStorage.removeItem(FIRST_STATIC_KEY);
   await AsyncStorage.removeItem(ACCURACY_KEY);
+  // Pre-creamos el canal de notificación HIGH-IMPORTANCE — IMPRESCINDIBLE
+  // para que Doze (Samsung/Xiaomi) no suprima la notif y mate el service.
+  await ensureGpsChannel();
   const already = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
   if (already) return;
   // Arrancamos con BestForNavigation (precisión máxima) — el handler
@@ -363,6 +395,9 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
         if (running) {
           await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
         }
+        // Re-asegura canal HIGH antes de re-arrancar (Android puede haber
+        // deshabilitado el canal previo si el usuario lo modificó).
+        await ensureGpsChannel();
         const accStored = (await AsyncStorage.getItem(ACCURACY_KEY)) || String(Location.Accuracy.BestForNavigation);
         await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(Number(accStored) as Location.LocationAccuracy));
         try { await AsyncStorage.setItem("sentinelx_gps_bg_selfheal", String(Date.now())); } catch {}
