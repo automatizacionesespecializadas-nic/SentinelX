@@ -28,11 +28,19 @@ async function request<T>(
     const token = await storage.secureGet<string>(TOKEN_KEY, "");
     if (token) headers.Authorization = `Bearer ${token}`;
   }
+  // Timeout defensivo de 60s: evita que un fetch quede colgado para
+  // siempre (causa de spinners infinitos en home tras red inestable).
+  // 60s es generoso — login + carga de turno + assets se completa
+  // típicamente en <5s incluso en redes 3G. Si se excede, el caller
+  // recibe un error claro y puede reintentar.
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timeoutId = controller ? setTimeout(() => controller.abort(), 60_000) : null;
   try {
     const res = await fetch(`${BASE_URL}${API_PREFIX}${path}`, {
       method,
       headers,
       body: body ? JSON.stringify(body) : undefined,
+      signal: controller?.signal,
     });
     const text = await res.text();
     let data: any = null;
@@ -42,8 +50,6 @@ async function request<T>(
       data = { detail: text };
     }
     if (!res.ok) {
-      // FastAPI returns validation errors as detail = [{type, loc, msg, input, ctx}, ...]
-      // Normalize to a string so screens can safely render it inside <Text>.
       let errMsg: string = "Error desconocido";
       const detail = data?.detail;
       if (typeof detail === "string") {
@@ -57,16 +63,18 @@ async function request<T>(
           })
           .join(" · ");
       } else if (detail && typeof detail === "object") {
-        // Errores estructurados (ej: cuotas de tenant) llegan como
-        // { code, message, tenant_nombre, limit, current }. Preferimos
-        // `message` (humano) sobre `msg` (legacy validación FastAPI).
         errMsg = detail.message || detail.msg || JSON.stringify(detail);
       }
       return { ok: false, error: errMsg, status: res.status, code: data?.detail?.code };
     }
     return { ok: true, data: data as T };
   } catch (e: any) {
+    if (e?.name === "AbortError") {
+      return { ok: false, error: "Sin respuesta del servidor (60s). Verifica tu conexión.", status: 0 };
+    }
     return { ok: false, error: e?.message || "Error de red", status: 0 };
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
   }
 }
 

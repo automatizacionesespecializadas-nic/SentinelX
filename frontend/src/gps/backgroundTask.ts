@@ -92,13 +92,18 @@ function bgConfig(accuracy: Location.LocationAccuracy) {
     pausesUpdatesAutomatically: false,
     showsBackgroundLocationIndicator: true,
     activityType: Location.ActivityType.OtherNavigation as any,
-    // ✅ FIX: Limpiar el objeto
-foregroundService: Platform.OS === "android" ? {
-  notificationTitle: "SentinelX en patrullaje",
-  notificationBody: "Compartiendo ubicación. Mantén esta notificación visible.",
-  notificationColor: "#00538C",
-  // ← eliminado killServiceOnDestroy
-} : undefined,
+    foregroundService: Platform.OS === "android" ? {
+      notificationTitle: "SentinelX en patrullaje",
+      notificationBody: "Compartiendo ubicación. Mantén esta notificación visible.",
+      notificationColor: "#00538C",
+      // VERIFICADO en LocationTaskService.kt:onTaskRemoved() — esta flag
+      // SÍ se respeta a nivel nativo. Sin ella, cuando el usuario hace
+      // swipe-up de la app del recents, el SO destruye el service y la
+      // notificación desaparece (bug reportado: "deslicé la app hacia
+      // arriba y tengo que volver a compartir"). Con `false`, el service
+      // sobrevive aunque el proceso de la app sea matado.
+      killServiceOnDestroy: false,
+    } : undefined,
   };
 }
 

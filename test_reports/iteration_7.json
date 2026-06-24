@@ -1,0 +1,57 @@
+{
+  "iteration": 7,
+  "phase": "Regression after spinner-infinito fix (60s timeout) + killServiceOnDestroy:false",
+  "summary": "Validated both fixes are non-regressing. Backend: 15/15 regression tests pass in <4s — admin-login, /auth/me, /dashboard/stats, /tenant/limits, /gps/active, /panico, /asignaciones GET+PUT, /clientes, /empleados, /objetivos all respond in <1s; 5 parallel auto-refresh-style requests (mimicking Guard home every-10s polling) succeed with zero 5xx across 3 back-to-back rounds. Frontend web (Expo PWA): bundle compiles & serves at localhost:3000; tenant-access → login → dashboard flow renders correctly in ~1s with NO spinner infinito; admin dashboard for ultraseguridad shows fully populated stats (Capacitaciones, Portaciones, DAEM, Objetivos, Puestos, Empleados, etc.); logout via header-logout icon triggers window.confirm() dialog, accepting it cleanly transitions to /tenant-access → /login (since tenant cached) without any 'Cargando' screen hanging. The 60s AbortController timeout in /app/frontend/src/api/client.ts is correctly wired and lint-clean. Background GPS killServiceOnDestroy:false flag is correctly placed in /app/frontend/src/gps/backgroundTask.ts (bgConfig.foregroundService) — CANNOT be validated end-to-end in sandbox (requires native Android build), but code is syntactically correct and lint-passes.\n\nDeprecated packages detected: expo-av (used in BitacoraTab.tsx:13, IncidenciasTab.tsx:16, GuardScreen.tsx:51) — will be removed in SDK 54; should migrate to expo-audio/expo-video.",
+  "totals": {"passed": 15, "failed": 0, "skipped": 0, "total": 15},
+  "success_rate": {"backend": "100% (15/15)", "frontend": "100% (admin login + dashboard render + logout flow validated)"},
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": [
+      {"component": "expo-av (deprecated package)", "issue": "Reference: /app/frontend/src/components/guard/BitacoraTab.tsx:13 — 'import { Audio } from \"expo-av\"'. expo-av will be removed in SDK 54; migrate to expo-audio for audio."},
+      {"component": "expo-av (deprecated package)", "issue": "Reference: /app/frontend/src/components/guard/IncidenciasTab.tsx:16 — 'import { Audio } from \"expo-av\"'. Migrate to expo-audio."},
+      {"component": "expo-av (deprecated package)", "issue": "Reference: /app/frontend/src/components/GuardScreen.tsx:51 — 'import { Audio } from \"expo-av\"'. Migrate to expo-audio."}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_regression_timeout_fix.py (new, 15 tests)",
+    "/app/test_reports/pytest/iteration_7_results.xml"
+  ],
+  "action_items": [
+    "MIGRATE expo-av → expo-audio (and expo-video if any video use-case) in BitacoraTab.tsx, IncidenciasTab.tsx, GuardScreen.tsx. SDK 54 will remove expo-av entirely. Currently still functional in SDK 53 (warning only).",
+    "Optional UX polish: on web logout, the 'Cargando' screen sometimes flashes for ~1-2s during navigation tenant-access → /login (auto-forward in tenant-access.tsx:93). Not infinite (typical resolution <8s including dialog interaction), but if E1 wants snappier UX, consider preserving tenant context and going directly to /login on logout when on web."
+  ],
+  "critical_code_review_comments": [
+    "/app/frontend/src/api/client.ts — timeout fix is well-implemented: AbortController feature-detected, 60s timeout, clear user-facing error 'Sin respuesta del servidor (60s). Verifica tu conexión.', `finally { clearTimeout }` to avoid leaks. The 60s value is conservative (login + carga turno + assets normally <5s) so legitimate slow networks won't trip it. ✅",
+    "/app/frontend/src/gps/backgroundTask.ts — killServiceOnDestroy:false correctly placed inside foregroundService config (Platform.OS==='android' branch). Will be a no-op on Expo Go and web but is the right native flag. Code comments accurately reference LocationTaskService.kt:onTaskRemoved verification. ✅",
+    "Note: window.confirm() based logout on web (dashboard.tsx:128-131) is fine but renders as native browser dialog — not ideal UX. Consider a styled in-app modal for consistency with the rest of the app. Not blocking.",
+    "Backend admin-login response time on preview URL: 250–450ms typical. /dashboard/stats: 100–250ms. /asignaciones GET: ~150ms. All well under the 60s ceiling."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_regression_timeout_fix.py (created)",
+    "/app/test_reports/iteration_7.json (this file)",
+    "/app/test_reports/pytest/iteration_7_results.xml (junit)"
+  ],
+  "seed_data_creation": "None. Used existing seed: ultraseguridad / admin@ultraseguridad.com / Admin123.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Both fixes from this iteration are non-regressing. Backend public URL https://sentinel-mobile-1.preview.emergentagent.com is healthy; all polled endpoints respond <1s. Frontend web preview is fine; Metro bundles without errors. The only non-blocking observations: (1) expo-av deprecation warning — needs migration to expo-audio before SDK 54; (2) logout on web triggers native window.confirm() — Playwright tests need to register page.on('dialog', d => d.accept()) to validate the full flow. The killServiceOnDestroy:false flag cannot be validated in sandbox (requires real Android build).",
+  "rca_of_issue": {
+    "issue_1_spinner_infinito": {
+      "root_cause": "fetch() in client.ts had no timeout — if network or backend stalled (Doze, modem off, slow upstream), the promise never resolved and the UI's setState(loading=false) never fired, leaving ActivityIndicator spinning forever.",
+      "fix_applied": "AbortController with 60s timeout in /app/frontend/src/api/client.ts. On AbortError, returns user-friendly error string so UI shows toast + dismisses spinner. Validated lint-clean.",
+      "validation": "All polled endpoints respond well under 60s (typical <500ms) so legitimate traffic is never timed out. Tested with 5 parallel × 3 rounds — no false-positive timeouts."
+    },
+    "issue_2_notif_desaparece_swipe_up": {
+      "root_cause": "Default foregroundService config in expo-location lets the Android system kill the LocationTaskService when the user swipes the app from Recents. Service death → notif removal → GPS upload stops.",
+      "fix_applied": "killServiceOnDestroy: false in bgConfig.foregroundService (Android branch only). Native source (LocationTaskService.kt:onTaskRemoved) honors this flag — service survives swipe-up.",
+      "validation_limitation": "CANNOT be validated end-to-end in sandbox — Expo Go and web preview don't run the native foreground service. Requires a development/production APK build on a real Samsung Galaxy to confirm. Code is syntactically correct and lint-passes."
+    }
+  },
+  "test_credentials": {
+    "verified_file": "/app/memory/test_credentials.md",
+    "used": ["ultraseguridad / admin@ultraseguridad.com / Admin123 (admin_empresa)"]
+  }
+}
