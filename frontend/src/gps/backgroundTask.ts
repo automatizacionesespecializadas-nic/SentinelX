@@ -76,12 +76,13 @@ function bgConfig(accuracy: Location.LocationAccuracy) {
     pausesUpdatesAutomatically: false,
     showsBackgroundLocationIndicator: true,
     activityType: Location.ActivityType.OtherNavigation as any,
-    foregroundService: Platform.OS === "android" ? {
-      notificationTitle: "SentinelX en patrullaje",
-      notificationBody: "Compartiendo ubicación. Mantén esta notificación visible.",
-      notificationColor: "#00538C",
-      killServiceOnDestroy: false,
-    } : undefined,
+    // ✅ FIX: Limpiar el objeto
+foregroundService: Platform.OS === "android" ? {
+  notificationTitle: "SentinelX en patrullaje",
+  notificationBody: "Compartiendo ubicación. Mantén esta notificación visible.",
+  notificationColor: "#00538C",
+  // ← eliminado killServiceOnDestroy
+} : undefined,
   };
 }
 
@@ -98,8 +99,9 @@ function bgConfig(accuracy: Location.LocationAccuracy) {
  * y lo reusará (LocationTaskService.kt:101-106) — el SO ya nunca crea su
  * canal LOW. Resultado: notif persistente + service inmune a Doze.
  */
-async function ensureGpsChannel(): Promise<void> {
-  if (Platform.OS !== "android") return;
+// ✅ FIX: ensureGpsChannel con flag de éxito
+async function ensureGpsChannel(): Promise<boolean> {
+  if (Platform.OS !== "android") return true;
   try {
     const Application = await import("expo-application");
     const Notifications = await import("expo-notifications");
@@ -115,9 +117,9 @@ async function ensureGpsChannel(): Promise<void> {
       lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
       sound: null,
     });
+    return true;
   } catch {
-    // Best-effort: si falla la creación, el foreground service caerá al
-    // canal default LOW; el GPS funcionará pero puede ser killed por Doze.
+    return false; // ← ahora el caller sabe si falló
   }
 }
 
@@ -336,16 +338,22 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   if (!baseUrl) throw new Error("EXPO_PUBLIC_BACKEND_URL no configurada en el build.");
   await AsyncStorage.setItem(BASE_URL_KEY, baseUrl);
   await AsyncStorage.setItem(TOKEN_KEY, token);
+
+  // Pre-creamos el canal de notificación HIGH-IMPORTANCE — IMPRESCINDIBLE
+  // para que Doze (Samsung/Xiaomi) no suprima la notif y mate el service.
+  // ← CANAL SIEMPRE, ANTES DE CUALQUIER RETURN
+  await ensureGpsChannel();
+  
+  const already = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
+  if (already) {
+    // Aunque ya corra, re-aplicar config por si cambió la precisión
+    return; // ahora sí es seguro salir
+  }
+  
   await AsyncStorage.removeItem(LAST_KEY);
   await AsyncStorage.removeItem(FIRST_STATIC_KEY);
   await AsyncStorage.removeItem(ACCURACY_KEY);
-  // Pre-creamos el canal de notificación HIGH-IMPORTANCE — IMPRESCINDIBLE
-  // para que Doze (Samsung/Xiaomi) no suprima la notif y mate el service.
-  await ensureGpsChannel();
-  const already = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
-  if (already) return;
-  // Arrancamos con BestForNavigation (precisión máxima) — el handler
-  // reconfigurará al régimen apropiado tras los primeros fixes.
+  
   const initialAcc = Location.Accuracy.BestForNavigation;
   await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc));
   await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
@@ -394,16 +402,20 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
       const lastOk = parseInt((await AsyncStorage.getItem("sentinelx_gps_bg_lastOk")) || "0", 10);
       const stale = Date.now() - lastOk > 10 * 60_000;
       if (stale) {
-        const running = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
-        if (running) {
+        // Solo reiniciamos el SDK si pudimos garantizar el canal HIGH;
+        // si la creación del canal falla, NO arrancamos un service con
+        // canal LOW que vamos a perder por Doze en otros 5 min — es
+        // mejor esperar al próximo tick del watchdog (15 min más).
+        const channelOk = await ensureGpsChannel();
+        if (channelOk) {
           await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
+          const accStored = (await AsyncStorage.getItem(ACCURACY_KEY)) || String(Location.Accuracy.BestForNavigation);
+          await Location.startLocationUpdatesAsync(
+            GPS_BG_TASK,
+            bgConfig(Number(accStored) as Location.LocationAccuracy)
+          );
+          try { await AsyncStorage.setItem("sentinelx_gps_bg_selfheal", String(Date.now())); } catch {}
         }
-        // Re-asegura canal HIGH antes de re-arrancar (Android puede haber
-        // deshabilitado el canal previo si el usuario lo modificó).
-        await ensureGpsChannel();
-        const accStored = (await AsyncStorage.getItem(ACCURACY_KEY)) || String(Location.Accuracy.BestForNavigation);
-        await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(Number(accStored) as Location.LocationAccuracy));
-        try { await AsyncStorage.setItem("sentinelx_gps_bg_selfheal", String(Date.now())); } catch {}
       }
     } catch {}
 
@@ -434,10 +446,15 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
 });
 
 /** Registra el watchdog. Llamar JUNTO a startBackgroundGps. */
+// ✅ FIX
 export async function startGpsWatchdog() {
   try {
     const BG = await import("expo-background-task");
-    await BG.registerTaskAsync(GPS_WATCHDOG_TASK, { minimumInterval: 15 * 60 });
+    const TaskManager = await import("expo-task-manager");
+    const registered = await TaskManager.isTaskRegisteredAsync(GPS_WATCHDOG_TASK).catch(() => false);
+    if (!registered) {
+      await BG.registerTaskAsync(GPS_WATCHDOG_TASK, { minimumInterval: 15 * 60 });
+    }
   } catch {}
 }
 

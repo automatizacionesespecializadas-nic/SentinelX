@@ -46,7 +46,8 @@
         "READ_EXTERNAL_STORAGE",
         "RECORD_AUDIO",
         "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
-        "WAKE_LOCK"
+        "WAKE_LOCK",
+        "RECEIVE_BOOT_COMPLETED"
       ]
     },
     "web": {
