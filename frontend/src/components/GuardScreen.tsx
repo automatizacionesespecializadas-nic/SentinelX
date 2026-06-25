@@ -90,12 +90,6 @@ export default function GuardScreen() {
   const [pending, setPending] = useState(0);
   const [online, setOnline] = useState(true);
   const [gpsActive, setGpsActive] = useState(false);
-  // Salud del tracking GPS: derivada de `sentinelx_gps_bg_lastOk` en
-  // AsyncStorage. Se refresca cada 30s mientras la app está activa.
-  //   "ok"     = último ping background hace <2 min
-  //   "stale"  = 2-5 min sin ping (Doze probable, intentamos recuperar)
-  //   "dead"   = >5 min sin ping (OEM mató service, mostrar banner CTA)
-  const [gpsHealth, setGpsHealth] = useState<"ok" | "stale" | "dead">("ok");
   const [confirmPanic, setConfirmPanic] = useState(false);
   // Holds the active setTimeout handle for the adaptive GPS loop.
   // Setting this to `null` is the signal for the loop to terminate.
@@ -222,51 +216,13 @@ export default function GuardScreen() {
   // Inicio (home) tab AND the panic confirmation modal is not open.
   useMobileAutoRefresh(loadTurno, 10_000, tab === "home" && !confirmPanic);
 
-  // ─── GPS Health Heartbeat ──────────────────────────────────────────
-  // Cada 30s mientras gpsActive=true y la app está activa, leemos el
-  // timestamp del último ping exitoso (escrito por el background task
-  // tras un POST /gps/ping 2xx). Calculamos health y, si > 5 min, también
-  // intentamos un self-heal inline (stop + start del SDK) sin esperar al
-  // watchdog de 15 min. Esto cubre el escenario clásico:
-  //   "GPS ON → WhatsApp 6 min → vuelvo a SentinelX → ya se recuperó".
-  //
-  // CANDADO REENTRANCIA `isHealingRef`: Samsung One UI 6.1 sufre deadlock
-  // si el self-heal (stop+start) se dispara en paralelo. Sin este flag,
-  // el tick cada 30s podía iniciar un segundo healing antes que el primero
-  // terminara → freeze de antenas + UI loader infinito. La useRef sobrevive
-  // re-renders y es sincrónica (no asíncrona como useState).
-  const isHealingRef = useRef(false);
-  useEffect(() => {
-    if (!gpsActive || Platform.OS === "web") {
-      setGpsHealth("ok");
-      return;
-    }
-    let cancelled = false;
-    const tick = async () => {
-      try {
-        const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
-        const lastOk = parseInt((await AsyncStorage.getItem("sentinelx_gps_bg_lastOk")) || "0", 10);
-        const ageMs = lastOk > 0 ? Date.now() - lastOk : Number.POSITIVE_INFINITY;
-        const next: "ok" | "stale" | "dead" =
-          ageMs < 2 * 60_000 ? "ok" : ageMs < 5 * 60_000 ? "stale" : "dead";
-        if (!cancelled) setGpsHealth(next);
-        if (next === "dead") {
-          if (isHealingRef.current) return; // healing en curso → no reentrar
-          isHealingRef.current = true;
-          try {
-            const bg = await import("@/src/gps/backgroundTask");
-            await bg.stopBackgroundGps().catch(() => {});
-            await bg.startBackgroundGps().catch(() => {});
-          } finally {
-            isHealingRef.current = false; // liberación garantizada
-          }
-        }
-      } catch { /* defensive */ }
-    };
-    tick(); // tick inmediato al activarse
-    const id = setInterval(tick, 30_000);
-    return () => { cancelled = true; clearInterval(id); };
-  }, [gpsActive]);
+  // ─── GPS Health Heartbeat: REMOVIDO (jun-2026) ─────────────────────
+  // El monitor de salud (setInterval 30s + estados stale/dead + bucle
+  // stop+start) era una fuente de Deadlocks en Samsung One UI 6.1.
+  // El blindaje del service (Config Plugin: stopWithTask=false +
+  // foregroundServiceType=location + REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+  // + canal LOW silencioso) hace innecesario el self-heal a nivel JS.
+  // La validación del tracking se hace en producción con el APK nativo.
 
   // GPS tracking toggle — ADAPTIVE rate based on movement regime:
   //   • Vehicle (≥6 km/h): ping every 7 s          (range 5–10 s)
@@ -697,7 +653,6 @@ export default function GuardScreen() {
           <HomeTab
             turno={turno}
             gpsActive={gpsActive}
-            gpsHealth={gpsHealth}
             onToggleGps={toggleGps}
             confirmPanic={confirmPanic}
             setConfirmPanic={setConfirmPanic}
@@ -810,14 +765,12 @@ function NetStatusBar({ pending, online }: { pending: number; online: boolean })
 function HomeTab({
   turno,
   gpsActive,
-  gpsHealth,
   onToggleGps,
   confirmPanic,
   setConfirmPanic,
 }: {
   turno: Turno | null;
   gpsActive: boolean;
-  gpsHealth: "ok" | "stale" | "dead";
   onToggleGps: () => void;
   confirmPanic: boolean;
   setConfirmPanic: (v: boolean) => void;
@@ -927,34 +880,6 @@ function HomeTab({
           <Text style={styles.gpsToggleSub}>{gpsActive ? "Enviando cada 30s · Toque para detener" : "Solo durante turno activo · Consentimiento requerido"}</Text>
         </View>
       </TouchableOpacity>
-
-      {/* GPS Health Banner — solo cuando hay degradación detectada.
-          Educa al usuario sobre OEM aggressive battery (Samsung, Xiaomi).
-          El self-heal silencioso ya corre en paralelo (useEffect health). */}
-      {gpsActive && gpsHealth !== "ok" && Platform.OS !== "web" ? (
-        <TouchableOpacity
-          style={{
-            backgroundColor: (gpsHealth === "dead" ? colors.tactical.warning : colors.tactical.telemetry) + "20",
-            borderColor: gpsHealth === "dead" ? colors.tactical.warning : colors.tactical.telemetry,
-            borderWidth: 1, borderRadius: 8, padding: 10, marginTop: 8,
-            flexDirection: "row", alignItems: "center", gap: 8,
-          }}
-          onPress={() => { try { Linking.openSettings(); } catch {} }}
-          testID="gps-health-banner"
-        >
-          <AlertTriangle size={18} color={gpsHealth === "dead" ? colors.tactical.warning : colors.tactical.telemetry} />
-          <View style={{ flex: 1 }}>
-            <Text style={{ color: colors.text.primary, fontWeight: "700", fontSize: 13 }}>
-              {gpsHealth === "dead" ? "GPS pausado por Android" : "GPS reanudando…"}
-            </Text>
-            <Text style={{ color: colors.text.secondary, fontSize: 11, marginTop: 2 }}>
-              {gpsHealth === "dead"
-                ? "Toca para abrir Ajustes y excluir SentinelX de optimización de batería."
-                : "Recuperando tracking tras inactividad."}
-            </Text>
-          </View>
-        </TouchableOpacity>
-      ) : null}
 
       {/* Panic button — single tap → confirmation modal */}
       <TouchableOpacity

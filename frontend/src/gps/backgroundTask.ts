@@ -135,20 +135,18 @@ async function ensureGpsChannel(): Promise<boolean> {
     await Notifications.setNotificationChannelAsync(channelId, {
       name: "GPS de patrullaje",
       description: "Mantiene activa la transmisión de ubicación en segundo plano.",
-      // IMPORTANCE_HIGH (no LOW): Samsung One UI 6.1 evalúa la prioridad
-      // del canal para decidir si el kernel suspende el módem del proceso
-      // en Doze. Sin HIGH, el kernel mata el módem a los 5 min de pantalla
-      // bloqueada (síntoma reportado: "deja de transmitir exactamente a
-      // los 5 minutos"). Para evitar el banner heads-up molesto, lo
-      // configuramos como visualmente discreto:
-      //   • sound: null            → sin audio
-      //   • enableVibrate: false   → sin vibración
-      //   • enableLights: false    → sin LED de notif
-      //   • showBadge: false       → sin contador en icono de la app
-      // El heads-up sigue apareciendo brevemente (es comportamiento
-      // intrínseco de HIGH), pero la barra de estado luce idéntica a una
-      // notif persistente normal — sin ruido ni molestia continua.
-      importance: Notifications.AndroidImportance.HIGH,
+      // IMPORTANCE_LOW (silencioso, sin heads-up): el blindaje del kernel
+      // ahora lo aporta el Config Plugin (LocationTaskService con
+      // stopWithTask=false + foregroundServiceType=location +
+      // REQUEST_IGNORE_BATTERY_OPTIMIZATIONS + WAKE_LOCK). Por eso aquí
+      // dejamos el canal en LOW para que la notificación sea discreta,
+      // sin ventanas flotantes ni sonido:
+      //   • importance: LOW         → sin heads-up banner
+      //   • sound: null             → sin audio
+      //   • enableVibrate: false    → sin vibración
+      //   • enableLights: false     → sin LED
+      //   • showBadge: false        → sin contador en icono
+      importance: Notifications.AndroidImportance.LOW,
       enableVibrate: false,
       enableLights: false,
       showBadge: false,
