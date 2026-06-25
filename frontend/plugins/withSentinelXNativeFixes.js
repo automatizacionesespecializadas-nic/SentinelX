@@ -16,43 +16,6 @@ const {
   AndroidConfig,
 } = require("@expo/config-plugins");
 
-// ─── 0) Permisos GPS background blindados ───────────────────────────────────
-// Inyección defensiva en el manifest (idempotente). Aunque app.json ya los
-// declara en `android.permissions`, este plugin actúa como red de seguridad
-// en caso de que un plugin posterior los pise. Los permisos críticos son:
-//   • WAKE_LOCK                — el service necesita poder mantener el CPU
-//                                despierto para escribir pings durante Doze.
-//   • RECEIVE_BOOT_COMPLETED   — si el OEM mata el proceso tras reboot, este
-//                                broadcast permite que el service vuelva.
-const REQUIRED_PERMISSIONS = [
-  "android.permission.WAKE_LOCK",
-  "android.permission.RECEIVE_BOOT_COMPLETED",
-];
-
-function withGpsPermissions(config) {
-  return withAndroidManifest(config, (cfg) => {
-    const manifest = cfg.modResults;
-    if (!manifest.manifest) manifest.manifest = {};
-    if (!manifest.manifest["uses-permission"]) {
-      manifest.manifest["uses-permission"] = [];
-    }
-    if (!Array.isArray(manifest.manifest["uses-permission"])) {
-      manifest.manifest["uses-permission"] = [manifest.manifest["uses-permission"]];
-    }
-    const existing = new Set(
-      manifest.manifest["uses-permission"]
-        .map((p) => p && p.$ && p.$["android:name"])
-        .filter(Boolean)
-    );
-    for (const perm of REQUIRED_PERMISSIONS) {
-      if (!existing.has(perm)) {
-        manifest.manifest["uses-permission"].push({ $: { "android:name": perm } });
-      }
-    }
-    return cfg;
-  });
-}
-
 // ─── 1) AndroidManifest <service> hardening ─────────────────────────────────
 const LOCATION_SERVICE_NAME = "expo.modules.location.LocationTaskService";
 
@@ -138,7 +101,6 @@ function withBatteryOptDialog(config) {
 }
 
 module.exports = function withSentinelXNativeFixes(config) {
-  config = withGpsPermissions(config);
   config = withGpsServiceHardening(config);
   config = withBatteryOptDialog(config);
   return config;

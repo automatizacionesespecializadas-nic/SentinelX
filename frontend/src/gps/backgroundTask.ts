@@ -5,7 +5,7 @@
  * pantalla bloqueada, la app en background o swipeada del recent apps.
  *
  * Filtros de drift mitigation se aplican IDÉNTICOS al ciclo foreground:
- *   - accuracy <= 100 m (permite cell-tower fallback en interiores)
+ *   - accuracy <= 30 m
  *   - velocidad implícita <= 160 km/h
  *   - distancia mínima 10 m para no inundar la API en estático
  *
@@ -74,11 +74,11 @@ function haversine(a: { lat: number; lng: number }, b: { lat: number; lng: numbe
 }
 
 // Precisión adaptativa por régimen (alineado con foreground):
-//   vehicle           → High (módem usa celdas SIM cuando no hay GNSS)
+//   vehicle           → BestForNavigation (máxima, mayor batería)
 //   pedestrian        → High
 //   static / heartbeat→ Balanced (ahorro)
 function regimeToAccuracy(r: string): Location.LocationAccuracy {
-  if (r === "vehicle") return Location.Accuracy.High;
+  if (r === "vehicle") return Location.Accuracy.BestForNavigation;
   if (r === "pedestrian") return Location.Accuracy.High;
   return Location.Accuracy.Balanced;
 }
@@ -135,17 +135,6 @@ async function ensureGpsChannel(): Promise<boolean> {
     await Notifications.setNotificationChannelAsync(channelId, {
       name: "GPS de patrullaje",
       description: "Mantiene activa la transmisión de ubicación en segundo plano.",
-      // IMPORTANCE_LOW (silencioso, sin heads-up): el blindaje del kernel
-      // ahora lo aporta el Config Plugin (LocationTaskService con
-      // stopWithTask=false + foregroundServiceType=location +
-      // REQUEST_IGNORE_BATTERY_OPTIMIZATIONS + WAKE_LOCK). Por eso aquí
-      // dejamos el canal en LOW para que la notificación sea discreta,
-      // sin ventanas flotantes ni sonido:
-      //   • importance: LOW         → sin heads-up banner
-      //   • sound: null             → sin audio
-      //   • enableVibrate: false    → sin vibración
-      //   • enableLights: false     → sin LED
-      //   • showBadge: false        → sin contador en icono
       importance: Notifications.AndroidImportance.LOW,
       enableVibrate: false,
       enableLights: false,
@@ -384,7 +373,7 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   }
 
   // Reconfigurar SDK con la precisión adaptativa si cambió el régimen.
-  // (vehicle→High, pedestrian→High, static/hb→Balanced)
+  // (vehicle→BestForNavigation, pedestrian→High, static/hb→Balanced)
   try {
     const desiredAcc = String(regimeToAccuracy(regime));
     const storedAcc = await AsyncStorage.getItem(ACCURACY_KEY);
@@ -522,19 +511,7 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
  * override (útil para tests). Si NO encuentra credenciales lanza error
  * descriptivo para que el caller lo muestre al usuario.
  */
-// ═══════════════════════════════════════════════════════════════════════
-// CANDADO REENTRANCIA: Samsung One UI 6.1 sufre deadlock del hilo nativo
-// si `startLocationUpdatesAsync` se llama de forma concurrente. Cuando el
-// self-heal del heartbeat (cada 30s) ejecuta paralelo con otro arranque
-// pendiente, las antenas se congelan. Este flag bloquea ejecuciones
-// solapadas; el try/finally garantiza liberación incluso ante excepción.
-// ═══════════════════════════════════════════════════════════════════════
-let isStartingGps = false;
-
 export async function startBackgroundGps(opts?: { baseUrl?: string; token?: string }) {
-  if (isStartingGps) return; // arranque en curso → abortar inmediatamente
-  isStartingGps = true;
-  try {
   // Resolución defensiva: probamos token desde SecureStore primero
   // (origen oficial — auth context). Si fallara, usamos override.
   let token = opts?.token;
@@ -556,27 +533,24 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   await AsyncStorage.setItem(BASE_URL_KEY, baseUrl);
   await AsyncStorage.setItem(TOKEN_KEY, token);
 
-  // Pre-creamos el canal de notificación (IMPORTANCE_HIGH silencioso) —
-  // IMPRESCINDIBLE para que Doze (Samsung/Xiaomi) no congele el módem.
+  // Pre-creamos el canal de notificación (IMPORTANCE_LOW) — IMPRESCINDIBLE
+  // para que Doze (Samsung/Xiaomi) no suprima la notif y mate el service.
+  // ← CANAL SIEMPRE, ANTES DE CUALQUIER RETURN
   await ensureGpsChannel();
-
+  
   const already = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
   if (already) {
-    // Aunque ya corra, no re-arrancamos (evita deadlock concurrente).
-    return;
+    // Aunque ya corra, re-aplicar config por si cambió la precisión
+    return; // ahora sí es seguro salir
   }
-
+  
   await AsyncStorage.removeItem(LAST_KEY);
   await AsyncStorage.removeItem(FIRST_STATIC_KEY);
   await AsyncStorage.removeItem(ACCURACY_KEY);
-
-  const initialAcc = Location.Accuracy.High;
+  
+  const initialAcc = Location.Accuracy.BestForNavigation;
   await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc));
   await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
-  } finally {
-    // Liberación garantizada del candado, incluso si algo lanza.
-    isStartingGps = false;
-  }
 }
 
 export async function stopBackgroundGps() {
@@ -630,7 +604,7 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
         const channelOk = await ensureGpsChannel();
         if (channelOk) {
           await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
-          const accStored = (await AsyncStorage.getItem(ACCURACY_KEY)) || String(Location.Accuracy.High);
+          const accStored = (await AsyncStorage.getItem(ACCURACY_KEY)) || String(Location.Accuracy.BestForNavigation);
           await Location.startLocationUpdatesAsync(
             GPS_BG_TASK,
             bgConfig(Number(accStored) as Location.LocationAccuracy)
