@@ -42,7 +42,7 @@ type QueuedPing = {
   ts: number; // capturado en ms epoch
 };
 
-const MAX_ACCURACY_M = 30;
+const MAX_ACCURACY_M = 100;
 const MAX_KMH = 160;
 // Cadencia adaptativa por régimen (validada con el usuario, jun-2026):
 //   Vehículo: 5 s / 10 m
@@ -74,11 +74,11 @@ function haversine(a: { lat: number; lng: number }, b: { lat: number; lng: numbe
 }
 
 // Precisión adaptativa por régimen (alineado con foreground):
-//   vehicle           → BestForNavigation (máxima, mayor batería)
+//   vehicle           → High (módem usa celdas SIM cuando no hay GNSS)
 //   pedestrian        → High
 //   static / heartbeat→ Balanced (ahorro)
 function regimeToAccuracy(r: string): Location.LocationAccuracy {
-  if (r === "vehicle") return Location.Accuracy.BestForNavigation;
+  if (r === "vehicle") return Location.Accuracy.High;
   if (r === "pedestrian") return Location.Accuracy.High;
   return Location.Accuracy.Balanced;
 }
@@ -135,7 +135,20 @@ async function ensureGpsChannel(): Promise<boolean> {
     await Notifications.setNotificationChannelAsync(channelId, {
       name: "GPS de patrullaje",
       description: "Mantiene activa la transmisión de ubicación en segundo plano.",
-      importance: Notifications.AndroidImportance.LOW,
+      // IMPORTANCE_HIGH (no LOW): Samsung One UI 6.1 evalúa la prioridad
+      // del canal para decidir si el kernel suspende el módem del proceso
+      // en Doze. Sin HIGH, el kernel mata el módem a los 5 min de pantalla
+      // bloqueada (síntoma reportado: "deja de transmitir exactamente a
+      // los 5 minutos"). Para evitar el banner heads-up molesto, lo
+      // configuramos como visualmente discreto:
+      //   • sound: null            → sin audio
+      //   • enableVibrate: false   → sin vibración
+      //   • enableLights: false    → sin LED de notif
+      //   • showBadge: false       → sin contador en icono de la app
+      // El heads-up sigue apareciendo brevemente (es comportamiento
+      // intrínseco de HIGH), pero la barra de estado luce idéntica a una
+      // notif persistente normal — sin ruido ni molestia continua.
+      importance: Notifications.AndroidImportance.HIGH,
       enableVibrate: false,
       enableLights: false,
       showBadge: false,
@@ -373,7 +386,7 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   }
 
   // Reconfigurar SDK con la precisión adaptativa si cambió el régimen.
-  // (vehicle→BestForNavigation, pedestrian→High, static/hb→Balanced)
+  // (vehicle→High, pedestrian→High, static/hb→Balanced)
   try {
     const desiredAcc = String(regimeToAccuracy(regime));
     const storedAcc = await AsyncStorage.getItem(ACCURACY_KEY);
@@ -548,7 +561,7 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   await AsyncStorage.removeItem(FIRST_STATIC_KEY);
   await AsyncStorage.removeItem(ACCURACY_KEY);
   
-  const initialAcc = Location.Accuracy.BestForNavigation;
+  const initialAcc = Location.Accuracy.High;
   await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc));
   await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
 }
@@ -604,7 +617,7 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
         const channelOk = await ensureGpsChannel();
         if (channelOk) {
           await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
-          const accStored = (await AsyncStorage.getItem(ACCURACY_KEY)) || String(Location.Accuracy.BestForNavigation);
+          const accStored = (await AsyncStorage.getItem(ACCURACY_KEY)) || String(Location.Accuracy.High);
           await Location.startLocationUpdatesAsync(
             GPS_BG_TASK,
             bgConfig(Number(accStored) as Location.LocationAccuracy)
