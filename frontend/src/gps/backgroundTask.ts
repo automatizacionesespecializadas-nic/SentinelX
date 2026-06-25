@@ -524,7 +524,19 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
  * override (útil para tests). Si NO encuentra credenciales lanza error
  * descriptivo para que el caller lo muestre al usuario.
  */
+// ═══════════════════════════════════════════════════════════════════════
+// CANDADO REENTRANCIA: Samsung One UI 6.1 sufre deadlock del hilo nativo
+// si `startLocationUpdatesAsync` se llama de forma concurrente. Cuando el
+// self-heal del heartbeat (cada 30s) ejecuta paralelo con otro arranque
+// pendiente, las antenas se congelan. Este flag bloquea ejecuciones
+// solapadas; el try/finally garantiza liberación incluso ante excepción.
+// ═══════════════════════════════════════════════════════════════════════
+let isStartingGps = false;
+
 export async function startBackgroundGps(opts?: { baseUrl?: string; token?: string }) {
+  if (isStartingGps) return; // arranque en curso → abortar inmediatamente
+  isStartingGps = true;
+  try {
   // Resolución defensiva: probamos token desde SecureStore primero
   // (origen oficial — auth context). Si fallara, usamos override.
   let token = opts?.token;
@@ -546,24 +558,27 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   await AsyncStorage.setItem(BASE_URL_KEY, baseUrl);
   await AsyncStorage.setItem(TOKEN_KEY, token);
 
-  // Pre-creamos el canal de notificación (IMPORTANCE_LOW) — IMPRESCINDIBLE
-  // para que Doze (Samsung/Xiaomi) no suprima la notif y mate el service.
-  // ← CANAL SIEMPRE, ANTES DE CUALQUIER RETURN
+  // Pre-creamos el canal de notificación (IMPORTANCE_HIGH silencioso) —
+  // IMPRESCINDIBLE para que Doze (Samsung/Xiaomi) no congele el módem.
   await ensureGpsChannel();
-  
+
   const already = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
   if (already) {
-    // Aunque ya corra, re-aplicar config por si cambió la precisión
-    return; // ahora sí es seguro salir
+    // Aunque ya corra, no re-arrancamos (evita deadlock concurrente).
+    return;
   }
-  
+
   await AsyncStorage.removeItem(LAST_KEY);
   await AsyncStorage.removeItem(FIRST_STATIC_KEY);
   await AsyncStorage.removeItem(ACCURACY_KEY);
-  
+
   const initialAcc = Location.Accuracy.High;
   await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc));
   await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
+  } finally {
+    // Liberación garantizada del candado, incluso si algo lanza.
+    isStartingGps = false;
+  }
 }
 
 export async function stopBackgroundGps() {

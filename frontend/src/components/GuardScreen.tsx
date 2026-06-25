@@ -229,6 +229,13 @@ export default function GuardScreen() {
   // intentamos un self-heal inline (stop + start del SDK) sin esperar al
   // watchdog de 15 min. Esto cubre el escenario clásico:
   //   "GPS ON → WhatsApp 6 min → vuelvo a SentinelX → ya se recuperó".
+  //
+  // CANDADO REENTRANCIA `isHealingRef`: Samsung One UI 6.1 sufre deadlock
+  // si el self-heal (stop+start) se dispara en paralelo. Sin este flag,
+  // el tick cada 30s podía iniciar un segundo healing antes que el primero
+  // terminara → freeze de antenas + UI loader infinito. La useRef sobrevive
+  // re-renders y es sincrónica (no asíncrona como useState).
+  const isHealingRef = useRef(false);
   useEffect(() => {
     if (!gpsActive || Platform.OS === "web") {
       setGpsHealth("ok");
@@ -244,10 +251,15 @@ export default function GuardScreen() {
           ageMs < 2 * 60_000 ? "ok" : ageMs < 5 * 60_000 ? "stale" : "dead";
         if (!cancelled) setGpsHealth(next);
         if (next === "dead") {
-          // Self-heal silencioso: el service casi seguro está muerto.
-          const bg = await import("@/src/gps/backgroundTask");
-          await bg.stopBackgroundGps().catch(() => {});
-          await bg.startBackgroundGps().catch(() => {});
+          if (isHealingRef.current) return; // healing en curso → no reentrar
+          isHealingRef.current = true;
+          try {
+            const bg = await import("@/src/gps/backgroundTask");
+            await bg.stopBackgroundGps().catch(() => {});
+            await bg.startBackgroundGps().catch(() => {});
+          } finally {
+            isHealingRef.current = false; // liberación garantizada
+          }
         }
       } catch { /* defensive */ }
     };

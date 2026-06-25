@@ -762,10 +762,61 @@ metadata:
   run_ui: false
 
 test_plan:
-  current_focus: []
+  current_focus:
+    - "GPS background — deadlock locks isStartingGps + isHealingRef"
   stuck_tasks: []
   test_all: false
   test_priority: "high_first"
+
+current_review_task:
+  - task: "GPS background — deadlock locks isStartingGps + isHealingRef"
+    implemented: true
+    working: "NA"
+    files:
+      - "/app/frontend/src/gps/backgroundTask.ts (lines 520-595)"
+      - "/app/frontend/src/components/GuardScreen.tsx (lines 225-269)"
+    priority: "high"
+    needs_retesting: true
+    context: |
+      Samsung One UI 6.1 (S24) reportó que el modem GPS se congela cuando
+      el self-heal del heartbeat (cada 30s) dispara un segundo
+      startLocationUpdatesAsync concurrente al primero. Esto producía:
+        - Círculo de carga infinito en el botón GPS
+        - Pings detenidos a los ~5 min con pantalla bloqueada
+        - Antenas freezadas (modem no transmite hasta reboot)
+
+      Fix aplicado (sesión anterior):
+        1) backgroundTask.ts:534 — flag módulo `let isStartingGps`.
+           startBackgroundGps() retorna inmediatamente si está en curso,
+           y libera el flag dentro de try/finally al salir.
+        2) GuardScreen.tsx:238 — useRef `isHealingRef` sincrónico que
+           bloquea ejecuciones solapadas del bloque stop+start dentro
+           del tick del heartbeat de 30s.
+
+    what_to_test:
+      backend:
+        - POST /api/v1/gps/ping (sigue 200, no regresiones)
+        - POST /api/v1/gps/ping/batch (sigue aceptando arrays correctamente)
+        - Sin warnings/errores en logs cuando se manda el mismo ping repetido
+      frontend:
+        - Login admin Ultraseguridad → dashboard carga sin errores
+        - Login field guard codigo_empleado=269 (Miguel Espinoza) → GuardScreen
+          renderiza el botón "Activar GPS" sin crashes
+        - No hay errores en console al cargar GuardScreen
+        - El bundle de expo compila correctamente con los cambios
+          (chequear /var/log/supervisor/expo.* / metro logs)
+      static_review:
+        - Verificar try/finally correcto alrededor de isStartingGps
+        - Verificar que isHealingRef libera el flag aún si stop/start lanza
+        - Verificar que el flag de useRef no provoca render loops
+        - Confirmar que `Location.hasStartedLocationUpdatesAsync` aborta
+          el doble-arranque dentro del candado
+
+    not_testable_in_this_env:
+      - Deadlock real en Samsung S24 (requiere device físico con OneUI 6.1)
+      - Bloqueo del modem por Doze mode (requiere APK nativo, no Expo Go)
+      - Permanencia de pings con pantalla bloqueada (requiere build nativo)
+      → Estos puntos se validarán físicamente por el usuario tras el build.
 
 frontend_findings_iter6:
   - task: "Dashboard Ejecutivo with Unified Filters"
