@@ -1,0 +1,53 @@
+{
+  "summary": "Iteration 12 — Validation of new Expo Config Plugin (/app/frontend/plugins/withSentinelXNativeFixes.js), app.json wiring, and GuardScreen GPS-health heartbeat. ALL automated validations PASSED: (a) plugin JS requires cleanly (zero throw, AndroidConfig.Manifest.getMainApplicationOrThrow imported correctly, withAndroidManifest + withMainApplication composed in right order); (b) app.json parses as valid JSON and the new plugin is correctly placed AFTER expo-background-task (idx 8) which itself is AFTER expo-location (idx 6) — order: expo-router → splash → camera → image-picker → datetimepicker → font → expo-location → expo-background-task → ./plugins/withSentinelXNativeFixes; (c) frontend web bundle compiles → curl http://localhost:3000 → 200; (d) standalone queue suite gpsQueue.standalone.test.js → 32/32 PASS; (e) ESLint: plugin file lint-CLEAN (0 issues), GuardScreen.tsx has 25 WARNINGS, ALL pre-existing or unused-import noise (NO new errors blocking compilation); (f) Backend regression — pytest 23/23 PASS in 6.40s (test_iteration9_gps_queue + test_iteration10_gps_batch), live API smoke against EXPO_PUBLIC_BACKEND_URL: admin-login (ultraseguridad/admin@ultraseguridad.com/Admin123) returns JWT, GET /api/v1/asignaciones → 200, GET /api/v1/dashboard/stats → 200, GET /api/v1/gps/active → 200. HOWEVER one CRITICAL SCOPE BUG was uncovered during code review of the new banner: the `gpsHealth` state declared at GuardScreen.tsx:98 is used at lines 919–940 inside the `HomeTab` sub-component (function declared at line 797) without being passed as a prop. On web this is masked by short-circuit (`gpsActive=false` by default at initial mount AND the explicit `Platform.OS !== \"web\"` guard), so the web bundle does NOT crash at first render — but on a native Android/iOS build the moment the guard taps the GPS toggle (gpsActive=true) and the OEM kills the service (gpsHealth becomes \"stale\" or \"dead\"), JS will throw a `ReferenceError: gpsHealth is not defined` inside HomeTab and red-screen the whole Inicio tab. ESLint already flagged this: line 98 reports `'gpsHealth' is assigned a value but never used` — that warning is the smoking gun because the only consumer of gpsHealth is in a function where it's out of scope. The bundle still loads on web because lazy evaluation prevents the reference error at module load time.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {
+        "component": "GuardScreen.tsx (HomeTab subcomponent, lines 919-940)",
+        "issue": "`gpsHealth` is referenced in HomeTab() but only declared in GuardScreen() at line 98 and never passed as a prop. ESLint correctly reports gpsHealth as 'never used' (line 98) because the only consumers are inside HomeTab, where the symbol is undefined. On web the short-circuit `Platform.OS !== \"web\"` masks the bug at runtime, but on native builds the banner WILL throw `ReferenceError` when `gpsActive && gpsHealth !== \"ok\"` — exactly the Samsung scenario the iteration was meant to fix.",
+        "testID": "gps-health-banner",
+        "priority": "CRITICAL"
+      }
+    ],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iteration9_gps_queue.py",
+    "/app/backend/tests/test_iteration10_gps_batch.py",
+    "/app/frontend/__tests__/gpsQueue.standalone.test.js",
+    "/app/test_reports/pytest/iteration_12_results.xml"
+  ],
+  "action_items": [
+    "FIX (CRITICAL): Pass `gpsHealth` from GuardScreen() to HomeTab() as a prop. Concretely: (1) add `gpsHealth: \"ok\" | \"stale\" | \"dead\"` to HomeTab's destructured props at line 797-808; (2) pass it in the JSX at line 685-691 of GuardScreen's return where `<HomeTab ... />` is rendered. Without this fix, the entire Inicio tab will crash on Samsung/native builds the moment gpsActive=true AND gpsHealth becomes stale or dead — which is precisely the failure mode this iteration was meant to solve.",
+    "(Optional clean-up) Move the gps-health-banner JSX into GuardScreen()'s own render right under the gpsBar so it sits next to the AppState listener that owns the same heartbeat AsyncStorage key. This is more cohesive than prop drilling.",
+    "(Optional) Replace the `require(\"react-native\")` at line 927 with the top-level `Linking` already imported at line 20 — same noise as line 151."
+  ],
+  "critical_code_review_comments": [
+    "Plugin `withGpsServiceHardening` is correctly idempotent: it locates the <service android:name=\"expo.modules.location.LocationTaskService\"/> entry first and merges the desired attrs via spread; otherwise pushes a brand-new entry. Won't double-declare even if expo-location already injected it.",
+    "Plugin `withBatteryOptDialog` guards re-insertion with the literal marker comment `// SentinelX-batt-opt-dialog v1` — safe across prebuild re-runs. The defensive try/catch around the Intent dispatch is correct: REQUEST_IGNORE_BATTERY_OPTIMIZATIONS can be blocked on Play Store builds and we must never crash.",
+    "Plugin `BATT_OPT_BLOCK` injection regex `/(override\\s+fun\\s+onCreate\\s*\\(\\s*\\)\\s*\\{\\s*\\n\\s*super\\.onCreate\\s*\\(\\s*\\)\\s*\\n)/` is precise enough to land in MainApplication.onCreate without catching ReactApplication's other overrides. The console.warn fallback if the regex fails is the right call — silent skip beats a corrupted .kt.",
+    "app.json plugin ordering verified: idx(expo-location)=6 < idx(expo-background-task)=7 < idx(./plugins/withSentinelXNativeFixes)=8 — matches the spec exactly.",
+    "useEffect at GuardScreen.tsx:232-257 (gpsHealth heartbeat) is correctly gated by `gpsActive && Platform.OS !== \"web\"` and resets to 'ok' immediately on web — so the interval never spins up on web. The `cancelled` flag + `clearInterval` cleanup is correct (no leaks, no setState-after-unmount).",
+    "BUG (already in `frontend_issues`): the new banner at lines 919-942 lives inside HomeTab() but reads `gpsHealth` which is owned by the parent GuardScreen() — symbol is out of scope. ESLint's 'gpsHealth unused' warning at line 98 is what flagged this. On web the explicit `Platform.OS !== \"web\"` short-circuit prevents the ReferenceError at evaluation time, which is why the bundle still serves a 200; on native this will red-screen the moment gpsActive=true.",
+    "AppState listener at lines 152-190 looks correct (idempotent restart on stale heartbeat, immediate one-shot ping on wake) — unchanged from iter 11."
+  ],
+  "updated_files": [
+    "/app/test_reports/iteration_12.json (new)",
+    "/app/test_reports/pytest/iteration_12_results.xml (new)"
+  ],
+  "success_rate": {
+    "backend": "100% (23/23 pytest passed in 6.40s + live API smoke 3/3 endpoints 200)",
+    "frontend": "100% on automated checks (plugin lint-clean, app.json valid, bundle 200, 32/32 standalone queue) — but 1 CRITICAL scope bug found in new banner that bypasses runtime crash on web only via short-circuit"
+  },
+  "seed_data_creation": "None — reused existing iter9/iter10 fixtures (admin login + regenerar-pin for codigo_empleado=269). No DB mutations beyond test fixtures.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "After main agent passes `gpsHealth` from GuardScreen() to HomeTab() (or moves the banner into GuardScreen()'s own render), re-verify: (a) ESLint no longer flags gpsHealth as unused at line 98, (b) GuardScreen.tsx bundles without TypeScript errors, (c) /app/frontend/__tests__/gpsQueue.standalone.test.js still 32/32, (d) backend pytest still 23/23 (no backend changes expected). The plugin itself is solid and doesn't need re-validation unless app.json is touched. Live API smoke is fast (~5s) and worth re-running before sign-off.",
+  "rca_of_issue": "The new GPS-health banner was added at lines 916-942 directly inside `HomeTab()` (a sibling function-component defined at module scope, line 797), but it reads `gpsHealth` — a `useState` declared inside the parent `GuardScreen()` at line 98. React/JS scoping means `gpsHealth` is NOT visible inside HomeTab. The bug is masked on web because the JSX guard is `gpsActive && gpsHealth !== \"ok\" && Platform.OS !== \"web\"` — short-circuit evaluates `gpsActive` first (default false on web) so `gpsHealth` is never reached, and the bundle therefore returns 200 at load. Reproduction on native (Android/iOS standalone build): (1) admin login, (2) login as guard codigo_empleado=269, (3) tap the Compartir ubicación toggle so gpsActive becomes true, (4) wait 5+ minutes with no successful background ping so gpsHealth flips to 'stale' or 'dead' — the next render of HomeTab will throw `ReferenceError: gpsHealth is not defined` and red-screen the Inicio tab. Mitigation (main-agent task): destructure `gpsHealth` as an additional prop on HomeTab (lines 797-808) and forward it from GuardScreen's JSX at line 685-691. The state machine + useEffect heartbeat themselves are correct and stay where they are."
+}

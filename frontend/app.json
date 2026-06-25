@@ -94,7 +94,8 @@
           "isAndroidForegroundServiceEnabled": true
         }
       ],
-      "expo-background-task"
+      "expo-background-task",
+      "./plugins/withSentinelXNativeFixes"
     ],
     "experiments": {
       "typedRoutes": true
