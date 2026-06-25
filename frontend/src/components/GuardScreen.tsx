@@ -685,6 +685,7 @@ export default function GuardScreen() {
           <HomeTab
             turno={turno}
             gpsActive={gpsActive}
+            gpsHealth={gpsHealth}
             onToggleGps={toggleGps}
             confirmPanic={confirmPanic}
             setConfirmPanic={setConfirmPanic}
@@ -797,12 +798,14 @@ function NetStatusBar({ pending, online }: { pending: number; online: boolean })
 function HomeTab({
   turno,
   gpsActive,
+  gpsHealth,
   onToggleGps,
   confirmPanic,
   setConfirmPanic,
 }: {
   turno: Turno | null;
   gpsActive: boolean;
+  gpsHealth: "ok" | "stale" | "dead";
   onToggleGps: () => void;
   confirmPanic: boolean;
   setConfirmPanic: (v: boolean) => void;
@@ -924,7 +927,7 @@ function HomeTab({
             borderWidth: 1, borderRadius: 8, padding: 10, marginTop: 8,
             flexDirection: "row", alignItems: "center", gap: 8,
           }}
-          onPress={() => { try { (require("react-native") as any).Linking.openSettings(); } catch {} }}
+          onPress={() => { try { Linking.openSettings(); } catch {} }}
           testID="gps-health-banner"
         >
           <AlertTriangle size={18} color={gpsHealth === "dead" ? colors.tactical.warning : colors.tactical.telemetry} />
