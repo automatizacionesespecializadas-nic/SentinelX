@@ -5,7 +5,7 @@
  * pantalla bloqueada, la app en background o swipeada del recent apps.
  *
  * Filtros de drift mitigation se aplican IDÉNTICOS al ciclo foreground:
- *   - accuracy <= 30 m
+ *   - accuracy <= 100 m (permite cell-tower fallback en interiores)
  *   - velocidad implícita <= 160 km/h
  *   - distancia mínima 10 m para no inundar la API en estático
  *
