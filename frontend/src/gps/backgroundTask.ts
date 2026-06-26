@@ -1078,6 +1078,30 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
 
   await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
 
+  // ── REQUEST_IGNORE_BATTERY_OPTIMIZATIONS ─────────────────────────────────
+  // Solicita excluir la app de la optimización de batería de Samsung One UI.
+  // Sin esta aprobación el foreground service muere a los 3-5 min aunque el
+  // permiso esté en AndroidManifest. El diálogo se muestra UNA sola vez.
+  // Usa expo-intent-launcher que ya está incluido en Expo SDK — sin deps extra.
+  if (Platform.OS === "android") {
+    try {
+      const already = await AsyncStorage.getItem("sentinelx_battery_opt_ok");
+      if (!already) {
+        const IntentLauncher = await import("expo-intent-launcher");
+        const Application   = await import("expo-application");
+        const appId = (Application as any).applicationId ?? "com.sentinelx.app";
+        await IntentLauncher.startActivityAsync(
+          "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+          { data: `package:${appId}` }
+        );
+        // Guardamos flag para no volver a preguntar en próximas sesiones
+        await AsyncStorage.setItem("sentinelx_battery_opt_ok", "1");
+      }
+    } catch {
+      // Si IntentLauncher no está disponible o falla, continuar sin bloquear
+    }
+  }
+
 }
 
 export async function stopBackgroundGps() {
