@@ -82,7 +82,7 @@ type QueuedPing = {
 
 };
 
-const MAX_ACCURACY_M = 500;  // cell-tower en Doze profundo da 100-500 m
+const MAX_ACCURACY_M = 100;  // cell-tower en Doze profundo da 100-500 m
 
 const MAX_KMH = 160;
 
@@ -150,11 +150,11 @@ function haversine(a: { lat: number; lng: number }, b: { lat: number; lng: numbe
 
 function regimeToAccuracy(r: string): Location.LocationAccuracy {
 
-  if (r === "vehicle") return Location.Accuracy.BestForNavigation;
+  if (r === "vehicle") return Location.Accuracy.High;
 
   if (r === "pedestrian") return Location.Accuracy.High;
 
-  return Location.Accuracy.Balanced;
+  return Location.Accuracy.High;
 
 }
 
@@ -1072,7 +1072,7 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
 
   await AsyncStorage.removeItem(ACCURACY_KEY);
 
-  const initialAcc = Location.Accuracy.BestForNavigation;
+  const initialAcc = Location.Accuracy.High
 
   await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc));
 
