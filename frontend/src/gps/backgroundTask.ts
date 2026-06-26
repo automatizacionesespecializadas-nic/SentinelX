@@ -180,7 +180,7 @@ function bgConfig(accuracy: Location.LocationAccuracy) {
 
       notificationTitle: "SentinelX en patrullaje",
 
-      notificationBody: "Compartiendo ubicación. Mantén esta notificación visible.",
+      notificationBody: "GPS activo.",
 
       notificationColor: "#00538C",
 
@@ -747,28 +747,36 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   // Reconfigurar SDK con la precisión adaptativa si cambió el régimen.
 
   // (vehicle→High, pedestrian→High, static/hb→Balanced)
+// ── RECONFIGURACIÓN DINÁMICA ELIMINADA ──────────────────────────────────
+  // El stop/start por cambio de régimen mata el GPS tras llamadas WhatsApp:
+  // Android pausa el foreground service para el audio → stop() funciona pero
+  // start() falla silenciosamente → GPS nunca se recupera.
+  // Precisión fija Location.Accuracy.High desde startBackgroundGps() cubre todos
+  // los regímenes sin necesidad de reconfigurar en runtime.
+ 
+  // Persistir/limpiar firstStaticAt según corresponda.
 
-  try {
+ // try {
 
-    const desiredAcc = String(regimeToAccuracy(regime));
+   // const desiredAcc = String(regimeToAccuracy(regime));
 
-    const storedAcc = await AsyncStorage.getItem(ACCURACY_KEY);
+    //const storedAcc = await AsyncStorage.getItem(ACCURACY_KEY);
 
-    if (storedAcc !== desiredAcc) {
+    //if (storedAcc !== desiredAcc) {
 
       // No usar await en stop/start anidados para no bloquear; el siguiente
 
       // fix vendrá con la nueva precisión.
 
-      await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
+      //await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
 
-      await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(regimeToAccuracy(regime)));
+      //await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(regimeToAccuracy(regime)));
 
-      await AsyncStorage.setItem(ACCURACY_KEY, desiredAcc);
+      //await AsyncStorage.setItem(ACCURACY_KEY, desiredAcc);
 
-    }
+    //}
 
-  } catch {}
+  //} catch {}
 
   // Persistir/limpiar firstStaticAt según corresponda.
 

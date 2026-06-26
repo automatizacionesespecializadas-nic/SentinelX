@@ -174,18 +174,6 @@ export default function GuardScreen() {
 
   const [gpsActive, setGpsActive] = useState(false);
 
-  // Salud del tracking GPS: derivada de `sentinelx_gps_bg_lastOk` en
-
-  // AsyncStorage. Se refresca cada 30s mientras la app está activa.
-
-  //   "ok"     = último ping background hace <2 min
-
-  //   "stale"  = 2-5 min sin ping (Doze probable, intentamos recuperar)
-
-  //   "dead"   = >5 min sin ping (OEM mató service, mostrar banner CTA)
-
-  const [gpsHealth, setGpsHealth] = useState<"ok" | "stale" | "dead">("ok");
-
   const [confirmPanic, setConfirmPanic] = useState(false);
 
   // Holds the active setTimeout handle for the adaptive GPS loop.
@@ -437,72 +425,6 @@ export default function GuardScreen() {
   // Inicio (home) tab AND the panic confirmation modal is not open.
 
   useMobileAutoRefresh(loadTurno, 10_000, tab === "home" && !confirmPanic);
-
-  // ─── GPS Health Heartbeat ──────────────────────────────────────────
-
-  // Cada 30s mientras gpsActive=true y la app está activa, leemos el
-
-  // timestamp del último ping exitoso (escrito por el background task
-
-  // tras un POST /gps/ping 2xx). Calculamos health y, si > 5 min, también
-
-  // intentamos un self-heal inline (stop + start del SDK) sin esperar al
-
-  // watchdog de 15 min. Esto cubre el escenario clásico:
-
-  //   "GPS ON → WhatsApp 6 min → vuelvo a SentinelX → ya se recuperó".
-
-  useEffect(() => {
-
-    if (!gpsActive || Platform.OS === "web") {
-
-      setGpsHealth("ok");
-
-      return;
-
-    }
-
-    let cancelled = false;
-
-    const tick = async () => {
-
-      try {
-
-        const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
-
-        const lastOk = parseInt((await AsyncStorage.getItem("sentinelx_gps_bg_lastOk")) || "0", 10);
-
-        const ageMs = lastOk > 0 ? Date.now() - lastOk : Number.POSITIVE_INFINITY;
-
-        const next: "ok" | "stale" | "dead" =
-
-          ageMs < 2 * 60_000 ? "ok" : ageMs < 5 * 60_000 ? "stale" : "dead";
-
-        if (!cancelled) setGpsHealth(next);
-
-        if (next === "dead") {
-
-          // Self-heal silencioso: el service casi seguro está muerto.
-
-          const bg = await import("@/src/gps/backgroundTask");
-
-          await bg.stopBackgroundGps().catch(() => {});
-
-          await bg.startBackgroundGps().catch(() => {});
-
-        }
-
-      } catch { /* defensive */ }
-
-    };
-
-    tick(); // tick inmediato al activarse
-
-    const id = setInterval(tick, 30_000);
-
-    return () => { cancelled = true; clearInterval(id); };
-
-  }, [gpsActive]);
 
   // GPS tracking toggle — ADAPTIVE rate based on movement regime:
 
@@ -1334,8 +1256,6 @@ export default function GuardScreen() {
 
             gpsActive={gpsActive}
 
-            gpsHealth={gpsHealth}
-
             onToggleGps={toggleGps}
 
             confirmPanic={confirmPanic}
@@ -1550,8 +1470,6 @@ function HomeTab({
 
   gpsActive,
 
-  gpsHealth,
-
   onToggleGps,
 
   confirmPanic,
@@ -1563,8 +1481,6 @@ function HomeTab({
   turno: Turno | null;
 
   gpsActive: boolean;
-
-  gpsHealth: "ok" | "stale" | "dead";
 
   onToggleGps: () => void;
 
@@ -1702,17 +1618,19 @@ function HomeTab({
 
         <View style={styles.shiftCard}>
 
-          <View style={styles.shiftRow}>
+          {/* Fila TURNO */}
+
+          <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 8, gap: 10 }}>
 
             <Clock size={16} color={colors.tactical.telemetry} />
 
-            <Text style={styles.shiftLabel}>Turno</Text>
+            <Text style={[styles.shiftLabel, { width: 64 }]}>TURNO</Text>
 
-            <Text style={styles.shiftValue} numberOfLines={1}>
+            <Text style={[styles.shiftValue, { flex: 1 }]} numberOfLines={1}>
 
               {turno.turno
 
-                ? `${turno.turno.nombre} · ${turno.turno.hora_inicio}–${turno.turno.hora_fin} (${turno.turno.duracion_horas}h)`
+                ? `${turno.turno.nombre} · ${turno.turno.hora_inicio}–${turno.turno.hora_fin}`
 
                 : "—"}
 
@@ -1720,23 +1638,39 @@ function HomeTab({
 
           </View>
 
-          <View style={styles.shiftRow}>
+          {/* Separador */}
+
+          <View style={{ height: 1, backgroundColor: colors.border?.subtle ?? "#ffffff18", marginLeft: 26 }} />
+
+          {/* Fila PUESTO */}
+
+          <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 8, gap: 10 }}>
 
             <MapPin size={16} color={colors.tactical.telemetry} />
 
-            <Text style={styles.shiftLabel}>Puesto</Text>
+            <Text style={[styles.shiftLabel, { width: 64 }]}>PUESTO</Text>
 
-            <Text style={styles.shiftValue} numberOfLines={1}>{turno.puesto?.nombre || "—"}</Text>
+            <Text style={[styles.shiftValue, { flex: 1, fontWeight: "700" }]} numberOfLines={1}>
+
+              {turno.puesto?.nombre || "—"}
+
+            </Text>
 
           </View>
 
-          <View style={styles.shiftRow}>
+          {/* Separador */}
+
+          <View style={{ height: 1, backgroundColor: colors.border?.subtle ?? "#ffffff18", marginLeft: 26 }} />
+
+          {/* Fila RELEVO */}
+
+          <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 8, gap: 10 }}>
 
             <UserIcon size={16} color={colors.tactical.telemetry} />
 
-            <Text style={styles.shiftLabel}>Relevo</Text>
+            <Text style={[styles.shiftLabel, { width: 64 }]}>RELEVO</Text>
 
-            <Text style={styles.shiftValue} numberOfLines={1}>
+            <Text style={[styles.shiftValue, { flex: 1 }]} numberOfLines={1}>
 
               {turno.relevo
 
@@ -1775,60 +1709,6 @@ function HomeTab({
         </View>
 
       </TouchableOpacity>
-
-      {/* GPS Health Banner — solo cuando hay degradación detectada.
-
-          Educa al usuario sobre OEM aggressive battery (Samsung, Xiaomi).
-
-          El self-heal silencioso ya corre en paralelo (useEffect health). */}
-
-      {gpsActive && gpsHealth !== "ok" && Platform.OS !== "web" ? (
-
-        <TouchableOpacity
-
-          style={{
-
-            backgroundColor: (gpsHealth === "dead" ? colors.tactical.warning : colors.tactical.telemetry) + "20",
-
-            borderColor: gpsHealth === "dead" ? colors.tactical.warning : colors.tactical.telemetry,
-
-            borderWidth: 1, borderRadius: 8, padding: 10, marginTop: 8,
-
-            flexDirection: "row", alignItems: "center", gap: 8,
-
-          }}
-
-          onPress={() => { try { Linking.openSettings(); } catch {} }}
-
-          testID="gps-health-banner"
-
-        >
-
-          <AlertTriangle size={18} color={gpsHealth === "dead" ? colors.tactical.warning : colors.tactical.telemetry} />
-
-          <View style={{ flex: 1 }}>
-
-            <Text style={{ color: colors.text.primary, fontWeight: "700", fontSize: 13 }}>
-
-              {gpsHealth === "dead" ? "GPS pausado por Android" : "GPS reanudando…"}
-
-            </Text>
-
-            <Text style={{ color: colors.text.secondary, fontSize: 11, marginTop: 2 }}>
-
-              {gpsHealth === "dead"
-
-                ? "Toca para abrir Ajustes y excluir SentinelX de optimización de batería."
-
-                : "Recuperando tracking tras inactividad."}
-
-            </Text>
-
-          </View>
-
-        </TouchableOpacity>
-
-      ) : null}
 
       {/* Panic button — single tap → confirmation modal */}
 
