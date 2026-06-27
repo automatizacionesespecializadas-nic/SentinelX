@@ -33,10 +33,13 @@ export function GpsMapPanel() {
   const [autoRefresh, setAutoRefresh] = useState(true);
 
   const load = useCallback(async () => {
-    // 5-minute window — short enough for stale markers to drop quickly when
-    // the device dies/crashes/loses signal, long enough to absorb a brief
-    // network blip between pings (officers ping every 30s).
-    const r = await api.gpsActive(5);
+    // Ventana extendida a 60 minutos: queremos seguir mostrando al guarda
+    // en GRIS aunque pase más de 5 min sin transmitir (modo reposo). El
+    // mapa decide el color cliente-side según la antigüedad del último
+    // ping. El backend YA excluye logouts explícitos (`off:true` ó
+    // `regime:"offline"`), así que el marcador SOLO se borra cuando el
+    // guarda apaga el GPS desde su celular.
+    const r = await api.gpsActive(60);
     if (r.ok) setItems(r.data);
     setLoading(false);
   }, []);
@@ -115,6 +118,15 @@ function LeafletMap({ center, markers }: { center: { lat: number; lng: number; z
     lng: m.lng,
     name: (m.nombre || "Oficial").replace(/'/g, "\\'"),
     code: m.codigo_empleado || "",
+    // Edad del último ping en ms (UTC). Si el campo viene como string ISO
+    // del backend, Date.parse devuelve epoch ms; el iframe luego decide
+    // VERDE (<5 min) o GRIS (≥5 min, modo reposo) sin re-llamar al server.
+    ts: m.timestamp ? Date.parse(m.timestamp) : null,
+    // Accuracy (m). El supervisor lo ve en el popup para distinguir
+    // tiempo real (<30 m, GNSS) vs fallback antena celular (>30 m,
+    // típico en interiores/bodegas). Ambos se pintan VERDE: lo importante
+    // del color es activo-vs-reposo, no la fuente de la señal.
+    acc: typeof m.precision === "number" ? Math.round(m.precision) : null,
   }));
   const zoom = center.zoom ?? 8;
   const html = `<!DOCTYPE html><html><head>
@@ -165,8 +177,34 @@ m.on('baselayerchange', function(e){
 });
 
 const data = ${JSON.stringify(points)};
-const icon = L.divIcon({className:'',html:'<div style="width:14px;height:14px;border-radius:50%;background:#00E5FF;border:2px solid #050505;box-shadow:0 0 8px #00E5FF"></div>'});
-data.forEach(p=>{L.marker([p.lat,p.lng],{icon}).addTo(m).bindPopup('<b>'+p.name+'</b><br>#'+p.code);});
+// ───── Semáforo visual de estado de marcador ─────
+//   🟢 VERDE  (#22C55E) → ping ACTIVO (<5 min). Incluye:
+//      • Tiempo real GNSS exterior (acc <30 m, lag <15 s)
+//      • Antena celular indoor   (acc >30 m, hardware usa torres SIM)
+//      Para el supervisor lo importante es activo-vs-reposo; la fuente
+//      (GPS/Wi-Fi/celular) la deduce del valor de accuracy en el popup.
+//   🔘 GRIS  (#9aa6b2) → modo REPOSO: ≥5 min sin ping nuevo. El marcador
+//      QUEDA FIJO en su última posición conocida — no se borra. Solo se
+//      elimina si el guarda apaga el GPS desde su celular (backend ya
+//      filtra off:true / regime:"offline").
+const STALE_MS = 5 * 60 * 1000;
+const NOW_MS = Date.now();
+function paintMarker(p){
+  const ageMs = (p.ts != null) ? (NOW_MS - p.ts) : Infinity;
+  const stale = ageMs >= STALE_MS;
+  const color = stale ? '#9aa6b2' : '#22C55E';
+  const glow  = stale ? 'rgba(154,166,178,0.45)' : 'rgba(34,197,94,0.85)';
+  const html  = '<div style="width:14px;height:14px;border-radius:50%;background:'
+              + color + ';border:2px solid #050505;box-shadow:0 0 8px ' + glow + '"></div>';
+  const icon  = L.divIcon({ className:'', html });
+  const accTxt = (p.acc != null) ? '<br>± ' + p.acc + ' m' : '';
+  const ageMin = isFinite(ageMs) ? Math.round(ageMs / 60000) : null;
+  const stateTxt = stale
+    ? '<br><span style="color:#9aa6b2;font-weight:700">Reposo · ' + (ageMin != null ? ageMin + ' min sin ping' : 'sin datos recientes') + '</span>'
+    : '<br><span style="color:#22C55E;font-weight:700">Activo</span>';
+  return L.marker([p.lat, p.lng], { icon }).bindPopup('<b>' + p.name + '</b><br>#' + p.code + accTxt + stateTxt);
+}
+data.forEach(p => { paintMarker(p).addTo(m); });
 if(data.length>1){m.fitBounds(data.map(p=>[p.lat,p.lng]),{padding:[40,40]})}
 </script></body></html>`;
   return (
@@ -178,7 +216,15 @@ if(data.length>1){m.fitBounds(data.map(p=>[p.lat,p.lng]),{padding:[40,40]})}
     // refreshed the page.
     // @ts-ignore — react-native-web allows raw HTML in View with dangerouslySetInnerHTML via web
     <iframe
-      key={points.map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)},${p.code}`).join("|") || "empty"}
+      key={
+        // Incluimos timestamp por marker → cuando llega ping nuevo, el
+        // iframe se remonta para reflejar la posición fresca. Y aunque
+        // el guarda no transmita, el bucket de 60s fuerza un remount/min
+        // para que el semáforo verde→gris se actualice solo al cumplir
+        // los 5 min de inactividad.
+        (points.map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)},${p.code},${p.ts || 0}`).join("|") || "empty")
+        + "@" + Math.floor(Date.now() / 60000)
+      }
       // @ts-ignore
       srcDoc={html}
       style={{ width: "100%", height: 360, border: "1px solid " + colors.surface.border, borderRadius: 8 }}

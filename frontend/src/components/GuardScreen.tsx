@@ -488,7 +488,29 @@ export default function GuardScreen() {
 
       // officer right away (without waiting for the 15-min stale window).
 
-      try { await api.gpsOff(); } catch {}
+      // Notificar al backend inmediatamente para que el mapa admin elimine
+      // el ícono del guarda sin esperar el timeout de inactividad (3-5 min).
+      // Estrategia doble para máxima confiabilidad:
+      //   1) api.gpsOff() — endpoint dedicado si existe en el backend.
+      //   2) Fallback: ping con regime="offline" al endpoint que SÍ existe
+      //      (/api/v1/gps/ping). El backend debe interpretar este regime
+      //      como señal de desconexión y ocultar el marcador inmediatamente.
+      try {
+        await api.gpsOff();
+      } catch {
+        // gpsOff falló (endpoint no existe o red caída) — fallback al ping
+        try {
+          const token = await AsyncStorage.getItem("sentinelx_token");
+          const baseUrl = await AsyncStorage.getItem("sentinelx_base_url");
+          if (token && baseUrl) {
+            await fetch(`${baseUrl}/api/v1/gps/ping`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+              body: JSON.stringify({ regime: "offline", lat: 0, lng: 0, precision: 0, velocidad: 0 }),
+            });
+          }
+        } catch {}
+      }
 
       return;
 

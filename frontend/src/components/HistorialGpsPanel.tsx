@@ -51,6 +51,8 @@ type Punto = {
   mocked?: boolean | null;
   provider?: string | null;
   heading_source?: "gnss" | "derived" | null;
+  /** Punto llegado vía cola offline (Doze Mode / sin red). Lo pintamos gris. */
+  queued?: boolean | null;
 };
 
 /** Convert a JS Date → local-time string suitable for <input type="datetime-local"> */
@@ -330,6 +332,10 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
     // o el guarda estaba parado, lo derivamos por puntos consecutivos
     // dentro de fetchMatch.
     hdg: typeof p.heading === "number" && p.heading >= 0 ? p.heading : null,
+    // Punto llegado desde cola offline del cliente (Doze Mode / sin red).
+    // El mapa pinta un dot GRIS encima del trazo para que el cliente vea
+    // de un vistazo qué tramos se registraron sin señal.
+    queued: (p as any).queued === true,
   }));
   const [snappedSegs, setSnappedSegs] = React.useState<SnapSeg[] | null>(null);
   const [stops, setStops] = React.useState<{ lat: number; lng: number; mins: number; t0: string; t1: string }[]>([]);
@@ -667,6 +673,26 @@ L.circleMarker(latlngs[0], {radius:7, color:'#22C55E', fillColor:'#22C55E', fill
 if (data.length > 1) {
   L.circleMarker(latlngs[data.length-1], {radius:7, color:'#EF4444', fillColor:'#EF4444', fillOpacity:0.95, weight:2})
     .addTo(m).bindPopup('<b>Fin</b><br>' + fmtTime(data[data.length-1].t));
+}
+
+// ═══ Puntos OFFLINE (queued=true) ══════════════════════════════════════
+// Los pings buffereados en el cliente (Doze Mode / sin red) llegaron en
+// batch retrasado. Los pintamos como dots GRIS encima del trazo para que
+// el cliente vea de un vistazo qué tramos NO eran tiempo real. No los
+// añadimos al inicio/fin porque allí ya hay marcadores propios.
+let offlineCount = 0;
+data.forEach((p, idx) => {
+  if (!p.queued) return;
+  if (idx === 0 || idx === data.length - 1) return; // ya hay marker Inicio/Fin
+  offlineCount++;
+  L.circleMarker([p.lat, p.lng], {
+    radius: 4, color: '#9aa6b2', fillColor: '#9aa6b2',
+    fillOpacity: 0.95, weight: 1.5,
+  }).addTo(m).bindTooltip('Punto offline (cola del dispositivo)<br>' + fmtTime(p.t),
+    { sticky: true, direction: 'top' });
+});
+if (offlineCount > 0) {
+  console.log('[Historial GPS] Puntos offline (queued):', offlineCount, '/', data.length);
 }
 
 // Marcador "Posición actual" — se mueve con el playback.

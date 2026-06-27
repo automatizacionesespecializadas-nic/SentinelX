@@ -320,8 +320,12 @@ async def gps_active(
     async for row in db.gps_pings.aggregate(pipeline):
         last = row["last"]
         last.pop("_id", None)
-        # Drop officers whose latest record is an "off" marker.
-        if last.get("off") is True:
+        # Drop officers whose latest record is an "off" marker, or whose
+        # latest ping declared `regime: "offline"` (fallback path used by
+        # the mobile app when /gps/off is unreachable — see GuardScreen
+        # toggle flow). Both must hide the marker immediately, without
+        # waiting for the inactivity window.
+        if last.get("off") is True or last.get("regime") == "offline":
             continue
         # enrich with officer name
         u = await db.usuarios.find_one({"id": last["user_id"]}, {"_id": 0, "nombre": 1, "codigo_empleado": 1})
@@ -416,6 +420,10 @@ async def historial_gps(
             # Fase 1 — telemetría GNSS adicional persistida por ping.
             "heading": 1, "altitude": 1, "altitude_accuracy": 1, "mocked": 1,
             "provider": 1, "heading_source": 1,
+            # Marca puntos llegados vía batch/cola offline → la UI los
+            # pinta en gris para que el cliente vea qué tramos se
+            # registraron sin red (Doze Mode / sin señal celular).
+            "queued": 1,
         },
     ).sort("fecha_hora", 1).limit(limit)
     async for d in cursor:
