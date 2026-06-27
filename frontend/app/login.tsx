@@ -519,7 +519,7 @@ function MobilePinForm({
                 Hola, {guardName.trim()}
               </Text>
             ) : null}
-            <Text style={styles.pinSubtitle}>Últimos 5 dígitos de su cédula</Text>
+            <Text style={styles.pinSubtitle}>Ingrese su Pin</Text>
             <View style={styles.pinDots}>
               {[0, 1, 2, 3, 4].map((i) => (
                 <View
