@@ -648,7 +648,7 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   // viene de antenas celulares (100-500 m de error). No clasificamos movimiento
   // (dist no es fiable) — enviamos heartbeat si pasaron ≥3 min desde el último
   // ping exitoso. Si no hay red, encolamos para flush cuando vuelva internet.
-  const isCellTower = accuracy > 30;
+  const isCellTower = accuracy > 150;
   if (isCellTower) {
     if (!last || (now - last.t) >= STATIC_HB_MS) {
       const token2 = await AsyncStorage.getItem(TOKEN_KEY);
