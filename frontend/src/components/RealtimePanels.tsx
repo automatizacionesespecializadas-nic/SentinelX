@@ -206,8 +206,8 @@ const data = ${JSON.stringify(points)};
 const markerLayers = {};
 
 function buildIcon(stale) {
-  const color = stale ? '#9aa6b2' : '#22C55E';
-  const glow  = stale ? 'rgba(154,166,178,0.45)' : 'rgba(34,197,94,0.85)';
+  const color = stale ? '#9aa6b2' : '#07ccef';
+  const glow  = stale ? 'rgba(154,166,178,0.45)' : 'rgba(7, 204, 239, 1)';
   const html  = '<div style="width:14px;height:14px;border-radius:50%;background:'
               + color + ';border:2px solid #050505;box-shadow:0 0 8px ' + glow + '"></div>';
   return L.divIcon({ className:'', html });
