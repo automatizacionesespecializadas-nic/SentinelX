@@ -425,133 +425,87 @@ async function fetchWithTimeout(url: string, options: RequestInit, timeoutMs = 5
 
  */
 
-async function flushQueue(baseUrl: string, token: string): Promise<boolean> {
+// =======================================================================
+// FIX PROTEGIDO: VACIADO DE COLA (FLUSH) CON TIMEOUT INTEGRADO
+// =======================================================================
+export async function flushQueue(baseUrl: string, token: string): Promise<boolean> {
+  const q = await readQueue();
+  if (q.length === 0) return true;
 
-  const q = await readQueue();
+  // ── 1) ENDPOINT BATCH PROTEGIDO (Envío masivo en un solo viaje) ──
+  try {
+    const res = await fetchWithTimeout(`${baseUrl}/api/v1/gps/ping/batch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ pings: q }),
+    }, 5000); // Límite estricto de 5 segundos
 
-  if (q.length === 0) return true;
+    if (res.ok) {
+      await writeQueue([]);
+      try { await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now())); } catch {}
+      return true;
+    }
 
-  // ── 1) BATCH endpoint ────────────────────────────────────────────────
+    if (res.status !== 404 && res.status !== 405) {
+      try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${Date.now()}|batch-http-${res.status}`); } catch {}
+      return false;
+    }
+    // Si da 404/405, el servidor no tiene habilitado Batch, cae al fallback singular abajo
+  } catch {
+    // Si la red cae o da Timeout en el Batch, abortamos de inmediato sin bloquear la base de datos
+    try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${Date.now()}|batch-net-timeout`); } catch {}
+    return false;
+  }
 
-  try {
+  // ── 2) FALLBACK SINGULAR PROTEGIDO (Envío uno por uno si Batch no existe) ──
+  const remaining: QueuedPing[] = [];
+  let networkDied = false;
 
-    const res = await fetch(`${baseUrl}/api/v1/gps/ping/batch`, {
+  for (let i = 0; i < q.length; i++) {
+    if (networkDied) { 
+      remaining.push(q[i]); 
+      continue; 
+    }
+    
+    const p = q[i];
+    try {
+      const r = await fetchWithTimeout(`${baseUrl}/api/v1/gps/ping`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          lat: p.lat, lng: p.lng,
+          precision: p.precision, velocidad: p.velocidad,
+          heading: p.heading, altitude: p.altitude,
+          altitude_accuracy: p.altitude_accuracy,
+          mocked: p.mocked, provider: p.provider,
+          heading_source: p.heading_source, regime: p.regime,
+        }),
+      }, 5000); // Límite estricto de 5 segundos por ping
 
-      method: "POST",
+      if (r.status === 403) {
+        // Cuota excedida -> descarta para no saturar
+        await writeQueue([]);
+        return false;
+      }
+      if (!r.ok) remaining.push(p);
+    } catch {
+      // ⚠️ EL COHETE DEFENSIVO AQUÍ ⚠️
+      // Si un ping da Timeout o falla la red, guardamos este punto y activamos networkDied.
+      // El bucle dejará de hacer peticiones HTTP en milisegundos y saldrá limpiamente
+      // sin abrir AsyncStorage de forma concurrente, destruyendo el círculo de carga infinito.
+      remaining.push(p);
+      networkDied = true;
+    }
+  }
 
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-
-      body: JSON.stringify({ pings: q }),
-
-    });
-
-    if (res.ok) {
-
-      await writeQueue([]);
-
-      try { await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now())); } catch {}
-
-      return true;
-
-    }
-
-    if (res.status !== 404 && res.status !== 405) {
-
-      // 401/403/422 — error del backend distinto a "no existe el endpoint":
-
-      // no intentamos singular porque mismo backend rechazaría igual.
-
-      try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${Date.now()}|batch-http-${res.status}`); } catch {}
-
-      return false;
-
-    }
-
-    // 404/405 cae al fallback singular abajo
-
-  } catch {
-
-    try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${Date.now()}|batch-net-down`); } catch {}
-
-    return false;
-
-  }
-
-  // ── 2) FALLBACK SINGULAR (el endpoint batch aún no está desplegado) ──
-
-  const remaining: QueuedPing[] = [];
-
-  let networkDied = false;
-
-  for (let i = 0; i < q.length; i++) {
-
-    if (networkDied) { remaining.push(q[i]); continue; }
-
-    const p = q[i];
-
-    try {
-
-      const r = await fetch(`${baseUrl}/api/v1/gps/ping`, {
-
-        method: "POST",
-
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-
-        body: JSON.stringify({
-
-          lat: p.lat, lng: p.lng,
-
-          precision: p.precision, velocidad: p.velocidad,
-
-          heading: p.heading, altitude: p.altitude,
-
-          altitude_accuracy: p.altitude_accuracy,
-
-          mocked: p.mocked, provider: p.provider,
-
-          heading_source: p.heading_source, regime: p.regime,
-
-        }),
-
-      });
-
-      if (r.status === 403) {
-
-        // GPS_LIMIT_REACHED → descarta cola completa para no spamear.
-
-        await writeQueue([]);
-
-        return false;
-
-      }
-
-      if (!r.ok) remaining.push(p);
-
-    } catch {
-
-      // Red cayó en medio del flush → guarda este y todos los siguientes.
-
-      remaining.push(p);
-
-      networkDied = true;
-
-    }
-
-  }
-
-  await writeQueue(remaining);
-
-  const allOk = remaining.length === 0;
-
-  if (allOk) {
-
-    try { await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now())); } catch {}
-
-  }
-
-  return allOk;
-
+  await writeQueue(remaining);
+  const allOk = remaining.length === 0;
+  if (allOk) {
+    try { await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now())); } catch {}
+  }
+  return allOk;
 }
+//hasta aqui funcion
 
 TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
 
