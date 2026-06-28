@@ -1218,128 +1218,85 @@ export async function isBackgroundGpsRunning(): Promise<boolean> {
 const GPS_WATCHDOG_TASK = "sentinelx-gps-watchdog";
 
 TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
-
   try {
-
     const [token, baseUrl] = await Promise.all([
-
       AsyncStorage.getItem(TOKEN_KEY),
-
       AsyncStorage.getItem(BASE_URL_KEY),
-
     ]);
-
     if (!token || !baseUrl) return;
-
-    // ── SELF-HEAL del Canal 1 ────────────────────────────────────────
-
-    // Si el último ping exitoso del foreground-service fue hace más de
-
-    // 10 min, asumimos que `startLocationUpdatesAsync` se congeló.
-
-    // Lo reiniciamos: stop + start fuerza al SDK a recargar el scheduler
-
-    // de GPS de Google Play Services. Esto extiende la continuidad
-
-    // efectiva de ~10 min a 12+ horas en la mayoría de OEMs.
-
-    try {
-
-      const lastOk = parseInt((await AsyncStorage.getItem("sentinelx_gps_bg_lastOk")) || "0", 10);
-
-      const stale = Date.now() - lastOk > 10 * 60_000;
-
-      if (stale) {
-
-        // Solo reiniciamos el SDK si pudimos garantizar el canal HIGH;
-
-        // si la creación del canal falla, NO arrancamos un service con
-
-        // canal LOW que vamos a perder por Doze en otros 5 min — es
-
-        // mejor esperar al próximo tick del watchdog (15 min más).
-
-        const channelOk = await ensureGpsChannel();
-
-        if (channelOk) {
-
-          await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
-
-          const accStored = (await AsyncStorage.getItem(ACCURACY_KEY)) || String(Location.Accuracy.High);
-
-          await Location.startLocationUpdatesAsync(
-
-            GPS_BG_TASK,
-
-            bgConfig(Number(accStored) as Location.LocationAccuracy)
-
-          );
-
-          try { await AsyncStorage.setItem("sentinelx_gps_bg_selfheal", String(Date.now())); } catch {}
-
-        }
-
-      }
-
-    } catch {}
-
-    // Ping del watchdog: encolamos posición actual + flush de la cola
-
-    // acumulada. Si el foreground service murió y no envió nada en los
-
-    // últimos 10–15 min, esta es la única oportunidad de recuperar los
-
-    // pings encolados sin abrir la app.
-
-    const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
-
     const now = Date.now();
 
-    await enqueuePing({
+    // ── ESTÍMULO ANTI-SUSPENSIÓN (Xiaomi MIUI / HyperOS / Samsung One UI) ─
+    // Refrescar el canal de notificación demuestra actividad legítima al OS
+    // y resetea el timer de muerte de MIUI sin hacer stop/start del service.
+    // Esto cubre el caso Xiaomi donde el service muere al bloquear pantalla.
+    await ensureGpsChannel().catch(() => {});
 
-      lat: loc.coords.latitude,
+    // ── SELF-HEAL CONDICIONAL ────────────────────────────────────────────────
+    // Solo ejecutamos stop/start si el foreground service está genuinamente
+    // muerto (sin ping en 10 min). Si cell_heartbeat o el path normal están
+    // funcionando, lastOk se actualiza cada 3 min y stale nunca es true.
+    // NO actualizamos lastOk aquí incondicionalmente — eso ocultaría fallas
+    // reales del GPS y desactivaría el self-heal permanentemente.
+    try {
+      const lastOk = parseInt(
+        (await AsyncStorage.getItem("sentinelx_gps_bg_lastOk")) || "0", 10
+      );
+      const stale = Date.now() - lastOk > 10 * 60_000;
+      if (stale) {
+        // Service genuinamente muerto — verificar canal y reiniciar
+        const channelOk = await ensureGpsChannel();
+        if (channelOk) {
+          const running = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
+          if (running) {
+            await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
+          }
+          const accStored = (await AsyncStorage.getItem(ACCURACY_KEY)) || String(Location.Accuracy.High);
+          await Location.startLocationUpdatesAsync(
+            GPS_BG_TASK,
+            bgConfig(Number(accStored) as Location.LocationAccuracy)
+          );
+          try { await AsyncStorage.setItem("sentinelx_gps_bg_selfheal", String(now)); } catch {}
+        }
+      }
+    } catch {}
 
-      lng: loc.coords.longitude,
+    // ── PING DEL WATCHDOG ────────────────────────────────────────────────────
+    // Captura posición actual y encola. Si hay red, flush inmediato.
+    const loc = await Location.getCurrentPositionAsync({
+      accuracy: Location.Accuracy.High,
+    }).catch(() => null);
 
-      precision: loc.coords.accuracy ?? 30,
-
-      velocidad: loc.coords.speed ?? 0,
-
-      heading: loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null,
-
-      altitude: loc.coords.altitude,
-
-      altitude_accuracy: loc.coords.altitudeAccuracy,
-
-      mocked: (loc as any).mocked === true,
-
-      provider: Platform.OS === "ios" ? "ios-corelocation" : "android-fused",
-
-      heading_source: "gnss",
-
-      regime: "watchdog",
-
-      ts: now,
-
-    });
-
-    if (!(await hasInternet())) return;
-
-    const ok = await flushQueue(baseUrl, token);
-
-    if (ok) {
-
-      try { await AsyncStorage.setItem("sentinelx_gps_bg_watchdogOk", String(now)); } catch {}
-
+    if (loc) {
+      const accuracy = loc.coords.accuracy ?? 9999;
+      if (accuracy <= MAX_ACCURACY_M) {
+        await enqueuePing({
+          lat: loc.coords.latitude,
+          lng: loc.coords.longitude,
+          precision: accuracy,
+          velocidad: loc.coords.speed ?? 0,
+          heading: loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null,
+          altitude: loc.coords.altitude,
+          altitude_accuracy: loc.coords.altitudeAccuracy,
+          mocked: (loc as any).mocked === true,
+          provider: Platform.OS === "ios" ? "ios-corelocation" : "android-fused",
+          heading_source: "gnss",
+          regime: "watchdog",
+          ts: now,
+        });
+      }
     }
 
-  } catch {}
-
+    if (!(await hasInternet())) return;
+    const ok = await flushQueue(baseUrl, token);
+    if (ok) {
+      try { await AsyncStorage.setItem("sentinelx_gps_bg_watchdogOk", String(now)); } catch {}
+    }
+  } catch (e: any) {
+    try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${Date.now()}|wd-crash-${String(e?.message).slice(0,30)}`); } catch {}
+  }
 });
 
-/** Registra el watchdog. Llamar JUNTO a startBackgroundGps. */
-
-// ✅ FIX
 
 export async function startGpsWatchdog() {
 
