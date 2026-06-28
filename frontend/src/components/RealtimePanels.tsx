@@ -32,6 +32,7 @@ import {
   Platform,
   ActivityIndicator,
   Alert,
+  useWindowDimensions,
 } from "react-native";
 import { Siren, MapPin, RefreshCw, CheckCircle2, XCircle, Volume2, VolumeX } from "lucide-react-native";
 import { api } from "@/src/api/client";
@@ -47,8 +48,7 @@ const isWeb = Platform.OS === "web";
 export function GpsMapPanel() {
   const { empresa } = useAuth();
   const tz = empresa?.timezone || null;
-  const [items, setItems] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [items, setItems] = useState<any[]>([]);  const [loading, setLoading] = useState(true);
   const [autoRefresh, setAutoRefresh] = useState(true);
 
   const load = useCallback(async () => {
@@ -78,6 +78,20 @@ export function GpsMapPanel() {
     return Date.now() - Date.parse(it.timestamp) < 5 * 60 * 1000;
   }).length;
 
+  // ═══ Grid responsive de tarjetas (equivalente a Tailwind
+  //   grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 p-4)
+  // Breakpoints alineados con Tailwind: <640=1 col, 640-768=2, 768-1024=3, ≥1024=4.
+  const { width: winW } = useWindowDimensions();
+  const cols = winW >= 1024 ? 4 : winW >= 768 ? 3 : winW >= 640 ? 2 : 1;
+  const GRID_GAP = 16;
+  const GRID_PAD = 16;
+  // Ancho útil para repartir entre las columnas, restando padding lateral
+  // del contenedor y los gaps internos entre celdas.
+  const cardWidth = Math.max(
+    140,
+    (Math.min(winW, 1600) - GRID_PAD * 2 - GRID_GAP * (cols - 1)) / cols
+  );
+
   return (
     <View style={styles.container} testID="gps-map-panel">
       <View style={styles.toolbar}>
@@ -101,40 +115,69 @@ export function GpsMapPanel() {
         </View>
       )}
 
-      <ScrollView style={{ flex: 1 }}>
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.gridScroll}>
         {loading ? (
           <ActivityIndicator color={colors.tactical.telemetry} style={{ marginTop: 30 }} />
         ) : items.length === 0 ? (
           <Text style={styles.empty}>Sin oficiales conectados en los últimos 10 minutos.</Text>
         ) : (
-          items.map((it) => {
-            const ageMs = it.timestamp ? Date.now() - Date.parse(it.timestamp) : Infinity;
-            const stale = ageMs >= 5 * 60 * 1000;
-            return (
-              <View key={it.id} style={styles.gpsRow}>
-                <View style={[styles.dot, {
-                  backgroundColor: stale ? "#9aa6b2" : colors.tactical.safe
-                }]} />
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.gpsName}>
-                    {it.nombre} {it.codigo_empleado ? `· #${it.codigo_empleado}` : ""}
-                  </Text>
-                  <Text style={styles.gpsMeta}>
-                    {Number(it.lat).toFixed(5)}, {Number(it.lng).toFixed(5)} · {formatTime(it.timestamp, tz)}
-                    {stale ? "  ·  🔘 Reposo" : "  ·  🟢 Activo"}
-                  </Text>
+          <View style={[styles.grid, { gap: GRID_GAP, padding: GRID_PAD }]}>
+            {items.map((it) => {
+              const ageMs = it.timestamp ? Date.now() - Date.parse(it.timestamp) : Infinity;
+              const stale = ageMs >= 5 * 60 * 1000;
+              // Cyan = activo; gris = reposo. Cyan se alinea con el color
+              // del marcador en el mapa (#00E5FF = colors.tactical.telemetry).
+              const accent = stale ? "#9aa6b2" : colors.tactical.telemetry;
+              return (
+                <View
+                  key={it.id}
+                  style={[styles.guardCard, { width: cardWidth }]}
+                  testID={`guard-card-${it.codigo_empleado || it.id}`}
+                >
+                  {/* Fila TOP: dot de vida + nombre · #código */}
+                  <View style={styles.cardRowTop}>
+                    <View style={[styles.dot, { backgroundColor: accent }]} />
+                    <Text style={styles.cardName} numberOfLines={1}>
+                      {it.nombre}
+                      {it.codigo_empleado ? ` · #${it.codigo_empleado}` : ""}
+                    </Text>
+                  </View>
+
+                  {/* Fila MIDDLE: ubicación + hora */}
+                  <View style={styles.cardRowMid}>
+                    <Text style={styles.cardMeta} numberOfLines={1}>
+                      {Number(it.lat).toFixed(5)}, {Number(it.lng).toFixed(5)}
+                    </Text>
+                    <Text style={styles.cardMetaMuted}>
+                      {formatTime(it.timestamp, tz)}
+                    </Text>
+                  </View>
+
+                  {/* Fila BOTTOM: estado (izq) + precisión (der) */}
+                  <View style={styles.cardRowBottom}>
+                    <Text style={[styles.cardState, { color: accent }]}>
+                      {stale ? "● Reposo" : "● Activo"}
+                    </Text>
+                    <Text style={styles.cardAcc}>
+                      {it.precision != null ? `±${Math.round(it.precision)}m` : "—"}
+                    </Text>
+                  </View>
+
+                  {/* Batería opcional: pequeño badge superpuesto sin romper el layout */}
+                  {it.bateria != null && (
+                    <Text
+                      style={[
+                        styles.cardBattery,
+                        Number(it.bateria) < 25 && { color: colors.tactical.panic },
+                      ]}
+                    >
+                      🔋 {Math.round(it.bateria)}%
+                    </Text>
+                  )}
                 </View>
-                {it.bateria != null && (
-                  <Text style={[styles.battery, Number(it.bateria) < 25 && { color: colors.tactical.panic }]}>
-                    🔋 {Math.round(it.bateria)}%
-                  </Text>
-                )}
-                {it.precision != null && (
-                  <Text style={styles.gpsMeta}>±{Math.round(it.precision)}m</Text>
-                )}
-              </View>
-            );
-          })
+              );
+            })}
+          </View>
         )}
       </ScrollView>
     </View>
@@ -206,8 +249,8 @@ const data = ${JSON.stringify(points)};
 const markerLayers = {};
 
 function buildIcon(stale) {
-  const color = stale ? '#9aa6b2' : '#07ccef';
-  const glow  = stale ? 'rgba(154,166,178,0.45)' : 'rgba(7, 204, 239, 1)';
+  const color = stale ? '#9aa6b2' : '#00E5FF';
+  const glow  = stale ? 'rgba(154,166,178,0.45)' : 'rgba(0, 229, 255, 0.85)';
   const html  = '<div style="width:14px;height:14px;border-radius:50%;background:'
               + color + ';border:2px solid #050505;box-shadow:0 0 8px ' + glow + '"></div>';
   return L.divIcon({ className:'', html });
@@ -219,7 +262,7 @@ function buildPopup(p, stale, nowMs) {
   const ageMin = isFinite(ageMs) ? Math.round(ageMs / 60000) : null;
   const stateTxt = stale
     ? '<br><span style="color:#9aa6b2;font-weight:700">🔘 Reposo · ' + (ageMin != null ? ageMin + ' min sin ping' : 'sin datos') + '</span>'
-    : '<br><span style="color:#22C55E;font-weight:700">🟢 Activo</span>';
+    : '<br><span style="color:#00E5FF;font-weight:700">● Activo</span>';
   return '<b>' + p.name + '</b><br>#' + p.code + accTxt + stateTxt;
 }
 
@@ -511,6 +554,73 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
   gpsName: { color: colors.text.primary, fontSize: 14, fontWeight: "600" },
   gpsMeta: { color: colors.text.muted, fontSize: 11 },
   battery: { color: colors.text.secondary, fontSize: 12, marginHorizontal: spacing.sm },
+  // ───── Grid responsive de tarjetas de agentes (semáforo cian) ─────
+  // Equivalente Tailwind: grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3
+  //                       lg:grid-cols-4 gap-4 p-4
+  // gap + padding se inyectan inline en el render para mantenerlos
+  // sincronizados con GRID_GAP / GRID_PAD del componente.
+  gridScroll: { paddingBottom: spacing.lg },
+  grid: { flexDirection: "row", flexWrap: "wrap", alignItems: "flex-start" },
+  guardCard: {
+    backgroundColor: colors.surface.card,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    minHeight: 110,
+    justifyContent: "space-between",
+  },
+  cardRowTop: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+  },
+  cardName: {
+    color: colors.text.primary,
+    fontSize: 14,
+    fontWeight: "700",
+    flex: 1,
+  },
+  cardRowMid: {
+    marginTop: spacing.xs,
+  },
+  cardMeta: {
+    color: colors.text.secondary,
+    fontSize: 12,
+    fontVariant: ["tabular-nums"],
+  },
+  cardMetaMuted: {
+    color: colors.text.muted,
+    fontSize: 11,
+    marginTop: 2,
+  },
+  cardRowBottom: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginTop: spacing.sm,
+    paddingTop: spacing.xs,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.surface.border,
+  },
+  cardState: {
+    fontSize: 12,
+    fontWeight: "700",
+    letterSpacing: 0.3,
+  },
+  cardAcc: {
+    color: colors.text.muted,
+    fontSize: 12,
+    fontVariant: ["tabular-nums"],
+  },
+  cardBattery: {
+    position: "absolute",
+    top: spacing.xs,
+    right: spacing.sm,
+    color: colors.text.secondary,
+    fontSize: 10,
+    fontWeight: "600",
+  },
   filterChip: {
     paddingHorizontal: spacing.sm,
     paddingVertical: 4,
