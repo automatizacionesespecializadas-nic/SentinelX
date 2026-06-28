@@ -376,6 +376,35 @@ async function hasInternet(): Promise<boolean> {
 
 }
 
+// =======================================================================
+// FIX DEFINITIVO: FUNCIÓN DE ENVÍO CON TIMEOUT ANTI-CONGELAMIENTO (S24)
+// =======================================================================
+/**
+ * Ejecuta un fetch protegido con un tiempo de espera límite de 5 segundos.
+ * Si Samsung One UI corta la red momentáneamente (como al colgar en WhatsApp),
+ * la petición aborta limpiamente en lugar de dejar el hilo de JS colgado eternamente.
+ */
+async function fetchWithTimeout(url: string, options: RequestInit, timeoutMs = 5000): Promise<Response> {
+  const controller = new AbortController();
+  const id = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const response = await fetch(url, {
+      ...options,
+      signal: controller.signal,
+    });
+    clearTimeout(id);
+    return response;
+  } catch (error: any) {
+    clearTimeout(id);
+    if (error.name === 'AbortError') {
+      console.warn(`[SentinelX Network] Petición abortada por Timeout de ${timeoutMs}ms. Protegiendo hilos.`);
+      throw new Error("NETWORK_TIMEOUT_PROTECTION");
+    }
+    throw error;
+  }
+}
+
 /**
 
  * Intenta enviar TODA la cola al backend. Primer intento: endpoint batch
