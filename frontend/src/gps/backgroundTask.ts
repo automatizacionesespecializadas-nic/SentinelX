@@ -82,7 +82,7 @@ type QueuedPing = {
 
 };
 
-const MAX_ACCURACY_M = 100;  // cell-tower en Doze profundo da 100-500 m
+const MAX_ACCURACY_M = 300;  // acepta GPS degradado al cambiar de app (100-300m) + cell-tower
 
 const MAX_KMH = 160;
 
@@ -114,7 +114,7 @@ const STATIC_INIT_MS = 30_000;
 
 const STATIC_MID_MS = 60_000;
 
-const STATIC_HB_MS = 3 * 60_000;  // 3 min confirmado por usuario en Doze profundo
+const STATIC_HB_MS = 3 * 60_000;  // 3 min confirmado por usuario en Doze profundo
 
 const STATIC_ESCALATE_1_MS = 5 * 60_000;
 
@@ -184,8 +184,9 @@ function bgConfig(accuracy: Location.LocationAccuracy) {
 
       notificationColor: "#00538C",
 
-      // killServiceOnDestroy eliminado — no existe en expo-location API.
-      // El service sobrevive al swipe gracias a stopWithTask="false" en AndroidManifest.xml
+      // killServiceOnDestroy eliminado — no existe en expo-location API.
+
+      // El service sobrevive al swipe gracias a stopWithTask="false" en AndroidManifest.xml
 
     } : undefined,
 
@@ -217,11 +218,7 @@ function bgConfig(accuracy: Location.LocationAccuracy) {
 
  *
 
- * IMPORTANCE_HIGH: único nivel que Samsung One UI 6+ / MIUI no puede suprimir.
-
-
-
-
+ * IMPORTANCE_HIGH: único nivel que Samsung One UI 6+ / MIUI no puede suprimir.
 
  */
 
@@ -644,40 +641,75 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   const antiDrift = inStatic && (accuracy > 200 || dist <= Math.max(lastAcc, accuracy));
 
   // ── CELL-TOWER / DOZE HEARTBEAT ────────────────────────────────────────────
+
   // Si accuracy > 30 m → GPS satelital apagado (Doze profundo), la posición
+
   // viene de antenas celulares (100-500 m de error). No clasificamos movimiento
+
   // (dist no es fiable) — enviamos heartbeat si pasaron ≥3 min desde el último
+
   // ping exitoso. Si no hay red, encolamos para flush cuando vuelva internet.
+
   const isCellTower = accuracy > 150;
+
   if (isCellTower) {
+
     if (!last || (now - last.t) >= STATIC_HB_MS) {
+
       const token2 = await AsyncStorage.getItem(TOKEN_KEY);
+
       const baseUrl2 = await AsyncStorage.getItem(BASE_URL_KEY);
+
       if (token2 && baseUrl2) {
+
         const cellPing = {
+
           lat, lng, precision: accuracy, velocidad: speed,
+
           heading: null as null, altitude, altitude_accuracy: altitudeAccuracy,
+
           mocked, provider, heading_source: null as null, regime: "cell_heartbeat",
+
         };
+
         try {
+
           const r = await fetch(`${baseUrl2}/api/v1/gps/ping`, {
+
             method: "POST",
+
             headers: { "Content-Type": "application/json", Authorization: `Bearer ${token2}` },
+
             body: JSON.stringify(cellPing),
+
           });
+
           if (r.ok) {
+
             await AsyncStorage.setItem(LAST_KEY, JSON.stringify({ lat, lng, t: now, acc: accuracy }));
+
             try { await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(now)); } catch {}
+
           } else if (r.status === 403) {
+
             await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
+
           }
+
         } catch {
+
           // Sin red → encolar para flush cuando vuelva internet
+
           await enqueuePing({ ...cellPing, ts: now });
+
         }
+
       }
+
     }
+
     return; // No procesar como ping GPS normal — salir limpio
+
   }
 
   let regime: "vehicle" | "pedestrian" | "static_heartbeat" | "static" = "static";
@@ -747,36 +779,41 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   // Reconfigurar SDK con la precisión adaptativa si cambió el régimen.
 
   // (vehicle→High, pedestrian→High, static/hb→Balanced)
+
 // ── RECONFIGURACIÓN DINÁMICA ELIMINADA ──────────────────────────────────
-  // El stop/start por cambio de régimen mata el GPS tras llamadas WhatsApp:
-  // Android pausa el foreground service para el audio → stop() funciona pero
-  // start() falla silenciosamente → GPS nunca se recupera.
-  // Precisión fija Location.Accuracy.High desde startBackgroundGps() cubre todos
-  // los regímenes sin necesidad de reconfigurar en runtime.
- 
-  // Persistir/limpiar firstStaticAt según corresponda.
 
- // try {
+  // El stop/start por cambio de régimen mata el GPS tras llamadas WhatsApp:
 
-   // const desiredAcc = String(regimeToAccuracy(regime));
+  // Android pausa el foreground service para el audio → stop() funciona pero
 
-    //const storedAcc = await AsyncStorage.getItem(ACCURACY_KEY);
+  // start() falla silenciosamente → GPS nunca se recupera.
 
-    //if (storedAcc !== desiredAcc) {
+  // Precisión fija Location.Accuracy.High desde startBackgroundGps() cubre todos
 
-      // No usar await en stop/start anidados para no bloquear; el siguiente
+  // los regímenes sin necesidad de reconfigurar en runtime.
 
-      // fix vendrá con la nueva precisión.
+  // Persistir/limpiar firstStaticAt según corresponda.
 
-      //await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
-
-      //await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(regimeToAccuracy(regime)));
-
-      //await AsyncStorage.setItem(ACCURACY_KEY, desiredAcc);
-
-    //}
-
-  //} catch {}
+ // Reconfiguración de precisión con guard 90s — seguro para MIUI y Samsung.
+  // MIUI necesita ver actividad del service (stop+start) para no matarlo al
+  // bloquear pantalla. El guard de 90s evita el race condition de Samsung
+  // durante llamadas WhatsApp (el audio toma prioridad en los primeros segundos
+  // del cambio — a los 90s el service ya está estable y start() no falla).
+  try {
+    const desiredAcc = String(regimeToAccuracy(regime));
+    const storedAcc  = await AsyncStorage.getItem(ACCURACY_KEY);
+    if (storedAcc !== null && storedAcc !== desiredAcc) {
+      const lastReconfig = parseInt(
+        (await AsyncStorage.getItem("sentinelx_gps_last_reconfig")) ?? "0", 10
+      );
+      if (now - lastReconfig >= 90_000) {
+        await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
+        await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(regimeToAccuracy(regime)));
+        await AsyncStorage.setItem(ACCURACY_KEY, desiredAcc);
+        try { await AsyncStorage.setItem("sentinelx_gps_last_reconfig", String(now)); } catch {}
+      }
+    }
+  } catch {}
 
   // Persistir/limpiar firstStaticAt según corresponda.
 
@@ -1087,27 +1124,49 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
 
   // ── REQUEST_IGNORE_BATTERY_OPTIMIZATIONS ─────────────────────────────────
+
   // Solicita excluir la app de la optimización de batería de Samsung One UI.
+
   // Sin esta aprobación el foreground service muere a los 3-5 min aunque el
+
   // permiso esté en AndroidManifest. El diálogo se muestra UNA sola vez.
+
   // Usa expo-intent-launcher que ya está incluido en Expo SDK — sin deps extra.
+
   if (Platform.OS === "android") {
+
     try {
+
       const already = await AsyncStorage.getItem("sentinelx_battery_opt_ok");
+
       if (!already) {
+
         const IntentLauncher = await import("expo-intent-launcher");
-        const Application   = await import("expo-application");
+
+        const Application   = await import("expo-application");
+
         const appId = (Application as any).applicationId ?? "com.sentinelx.app";
+
         await IntentLauncher.startActivityAsync(
+
           "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+
           { data: `package:${appId}` }
+
         );
+
         // Guardamos flag para no volver a preguntar en próximas sesiones
+
         await AsyncStorage.setItem("sentinelx_battery_opt_ok", "1");
+
       }
+
     } catch {
+
       // Si IntentLauncher no está disponible o falla, continuar sin bloquear
+
     }
+
   }
 
 }
