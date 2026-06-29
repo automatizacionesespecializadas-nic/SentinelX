@@ -390,77 +390,51 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
 
   // 2) FALLBACK SINGULAR PROTEGIDO ANTI-CONGELAMIENTO (Uno por uno)
 
-  const remaining: QueuedPing[] = [];
+   // ── 2) FALLBACK SINGULAR PROTEGIDO ANTI-CONGELAMIENTO ──
+  const remaining: QueuedPing[] = [];
 
-  let networkDied = false;
+  for (let i = 0; i < q.length; i++) {
+    const p = q[i];
+    try {
+      const r = await fetchWithTimeout(`${baseUrl}/api/v1/gps/ping`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          lat: p.lat, lng: p.lng,
+          precision: p.precision, velocidad: p.velocidad,
+          heading: p.heading, altitude: p.altitude,
+          altitude_accuracy: p.altitude_accuracy,
+          mocked: p.mocked, provider: p.provider,
+          heading_source: p.heading_source, regime: p.regime,
+        }),
+      }, 5000); // Límite estricto de 5 segundos
 
-  for (let i = 0; i < q.length; i++) {
+      if (r.status === 403) {
+        await writeQueue([]);
+        return true;
+      }
+      if (!r.ok) {
+        remaining.push(p);
+      }
+    } catch (error) {
+      // CORTAFUEGOS INDESTRUCTIBLE: Si la red parpadea o da Timeout al colgar,
+      // metemos de golpe el punto actual y todos los elementos restantes de la cola
+      // en el arreglo en un solo milisegundo sin hacer más peticiones HTTP.
+      remaining.push(p);
+      for (let j = i + 1; j < q.length; j++) {
+        remaining.push(q[j]);
+      }
+      
+      console.warn('[SentinelX Protection] Red inestable post-llamada. Rompiendo flujo de red de forma segura.');
+      
+      // Detiene el bucle de inmediato liberando la CPU del teléfono
+      break; 
+    }
+  }
 
-    if (networkDied) {
-
-      remaining.push(q[i]);
-
-      continue;
-
-    }
-
-    const p = q[i];
-
-    try {
-
-      const r = await fetchWithTimeout(`${baseUrl}/api/v1/gps/ping`, {
-
-        method: "POST",
-
-        headers: {
-
-          "Content-Type": "application/json",
-
-          Authorization: `Bearer ${token}`,
-
-        },
-
-        body: JSON.stringify({
-
-          lat: p.lat, lng: p.lng,
-
-          precision: p.precision, velocidad: p.velocidad,
-
-          heading: p.heading, altitude: p.altitude,
-
-          altitude_accuracy: p.altitude_accuracy,
-
-          mocked: p.mocked, provider: p.provider,
-
-          heading_source: p.heading_source, regime: p.regime,
-
-        }),
-
-      }, 5000);
-
-      if (r.status === 403) {
-
-        await writeQueue([]);
-
-        return true;
-
-      }
-
-      if (!r.ok) remaining.push(p);
-
-    } catch (error) {
-
-      // EL CAMBIO METRÓLOGICO CRÍTICO: Rompemos el bucle HTTP al instante.
-
-      // Mantiene la app viva, preserva los pings en el disco y evita que el mapa se congele.
-
-      remaining.push(p);
-
-      networkDied = true;
-
-    }
-
-  }
 
   await writeQueue(remaining);
 
