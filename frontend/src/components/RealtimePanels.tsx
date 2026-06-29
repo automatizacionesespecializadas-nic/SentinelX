@@ -131,7 +131,7 @@ export function GpsMapPanel() {
               return (
                 <View
                   key={it.id}
-                  style={[styles.guardCard, { width: cardWidth }]}
+                  style={[styles.guardCard, { minWidth: Math.max(220, cardWidth), maxWidth: cardWidth }]}
                   testID={`guard-card-${it.codigo_empleado || it.id}`}
                 >
                   {/* Fila TOP: dot de vida + nombre · #código */}
@@ -143,23 +143,26 @@ export function GpsMapPanel() {
                     </Text>
                   </View>
 
-                  {/* Fila MIDDLE: ubicación + hora */}
+                  {/* Fila MIDDLE: geo · hora · ±precisión con separadores */}
                   <View style={styles.cardRowMid}>
                     <Text style={styles.cardMeta} numberOfLines={1}>
                       {Number(it.lat).toFixed(5)}, {Number(it.lng).toFixed(5)}
                     </Text>
-                    <Text style={styles.cardMetaMuted}>
-                      {formatTime(it.timestamp, tz)}
-                    </Text>
+                    <View style={styles.cardMetaRow}>
+                      <Text style={styles.cardMetaMuted}>
+                        {formatTime(it.timestamp, tz)}
+                      </Text>
+                      <Text style={styles.cardSep}>|</Text>
+                      <Text style={styles.cardMetaMuted}>
+                        {it.precision != null ? `±${Math.round(it.precision)}m` : "—"}
+                      </Text>
+                    </View>
                   </View>
 
-                  {/* Fila BOTTOM: estado (izq) + precisión (der) */}
+                  {/* Fila BOTTOM: solo estado */}
                   <View style={styles.cardRowBottom}>
                     <Text style={[styles.cardState, { color: accent }]}>
                       {stale ? "● Reposo" : "● Activo"}
-                    </Text>
-                    <Text style={styles.cardAcc}>
-                      {it.precision != null ? `±${Math.round(it.precision)}m` : "—"}
                     </Text>
                   </View>
 
@@ -560,7 +563,7 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
   // gap + padding se inyectan inline en el render para mantenerlos
   // sincronizados con GRID_GAP / GRID_PAD del componente.
   gridScroll: { paddingBottom: spacing.lg },
-  grid: { flexDirection: "row", flexWrap: "wrap", alignItems: "flex-start" },
+  grid: { flexDirection: "row", flexWrap: "wrap", alignItems: "flex-start", alignContent: "flex-start" },
   guardCard: {
     backgroundColor: colors.surface.card,
     borderWidth: 1,
@@ -569,6 +572,8 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
     padding: spacing.md,
     minHeight: 110,
     justifyContent: "space-between",
+    flexGrow: 1,   // se estira para ocupar todo el ancho disponible en la fila
+    flexShrink: 1, // se encoge si hay muchos cards
   },
   cardRowTop: {
     flexDirection: "row",
@@ -592,7 +597,17 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
   cardMetaMuted: {
     color: colors.text.muted,
     fontSize: 11,
-    marginTop: 2,
+  },
+  cardMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    marginTop: 3,
+  },
+  cardSep: {
+    color: colors.surface.border,
+    fontSize: 11,
+    opacity: 0.6,
   },
   cardRowBottom: {
     flexDirection: "row",

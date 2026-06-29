@@ -292,17 +292,33 @@ export default function GuardScreen() {
 
           const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
 
-          const lastOk = parseInt((await AsyncStorage.getItem("sentinelx_gps_bg_lastOk")) || "0", 10);
-
-          const stale = Date.now() - lastOk > 2 * 60_000;
-
           const bg = await import("@/src/gps/backgroundTask");
 
           const running = await bg.isBackgroundGpsRunning();
 
-          // Si está activo el toggle pero el SDK quedó stale → reiniciar.
+          // ── POST-LLAMADA: recuperación inmediata del GPS ──────────────────
 
-          if (running && stale) {
+          // Al volver de una llamada WhatsApp/teléfono, One UI congela el
+
+          // scheduler de GPS. No esperamos el threshold de 2 min ni el
+
+          // watchdog de 15 min — si lastOk lleva >45s sin actualizarse
+
+          // mientras el toggle GPS está ON, reiniciamos inmediatamente.
+
+          const lastOk = parseInt(
+
+            (await AsyncStorage.getItem("sentinelx_gps_bg_lastOk")) || "0", 10
+
+          );
+
+          const gapMs = Date.now() - lastOk;
+
+          const pausedByCall = gpsActive && running && gapMs > 45_000;
+
+          const stale = gapMs > 2 * 60_000;
+
+          if (pausedByCall || (running && stale)) {
 
             await bg.stopBackgroundGps().catch(() => {});
 
@@ -436,44 +452,85 @@ export default function GuardScreen() {
 
   // We sample location every ~5 s (cheap, foreground) and decide per tick.
 
- 
-// ✅ ESTO ES LO QUE VAS A PEGAR EN SU LUGAR (Cierre Limpio y Despedida) ✅
-const toggleGps = async () => {
-  if (gpsIntervalRef.current) {
-    clearTimeout(gpsIntervalRef.current);
-    gpsIntervalRef.current = null;
-  }
-  if (gpsActive) {
-    setGpsActive(false);
-    lastSentRef.current = null;
-    firstStaticAtRef.current = null;
-    currentRegimeRef.current = "vehicle";
+  const toggleGps = async () => {
 
-    if (Platform.OS !== "web") {
-      try {
-        const bg = await import("@/src/gps/backgroundTask");
-        const token = await AsyncStorage.getItem("sentinelx_token");
-        const baseUrl = await AsyncStorage.getItem("sentinelx_base_url");
+    // ALWAYS clear any pending timeout first, regardless of state.
 
-        if (token && baseUrl) {
-          // 1) Vaciamos de forma segura la cola acumulada antes de apagar
-          await bg.flushQueue(baseUrl, token).catch(() => {});
-          
-          // 2) Despachamos el ping de despedida offline directo a la red
-          await fetch(`${baseUrl}/api/v1/gps/ping`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-            body: JSON.stringify({ regime: "offline", lat: 0, lng: 0, precision: 0, velocidad: 0 }),
-          }).catch(() => {});
-        }
+    // This protects against orphan handles that can accumulate
 
-        // 3) Una vez enviado el cierre por internet, apagamos los motores de hardware
-        await bg.stopBackgroundGps().catch(() => {});
-        await bg.stopGpsWatchdog().catch(() => {});
-      } catch {}
-    }
-    return;
-  }
+    // if the toggle fires twice in quick succession or after a hot reload —
+
+    // exactly the bug that kept pings flowing after the user had tapped OFF.
+
+    if (gpsIntervalRef.current) {
+
+      clearTimeout(gpsIntervalRef.current);
+
+      gpsIntervalRef.current = null;
+
+    }
+
+    if (gpsActive) {
+
+      setGpsActive(false);
+
+      lastSentRef.current = null;
+
+      firstStaticAtRef.current = null;
+
+      currentRegimeRef.current = "vehicle";
+
+      // Native: además de cortar el loop foreground, detenemos la
+
+      // background task para que el GPS no siga enviando con la app
+
+      // cerrada/bloqueada.
+
+      if (Platform.OS !== "web") {
+
+        try {
+
+          const { stopBackgroundGps } = await import("@/src/gps/backgroundTask");
+
+          await stopBackgroundGps();
+
+          await stopGpsWatchdog();
+
+        } catch {}
+
+      }
+
+      // Tell the backend immediately so the admin's live map drops this
+
+      // officer right away (without waiting for the 15-min stale window).
+
+      // Notificar al backend inmediatamente para que el mapa admin elimine
+      // el ícono del guarda sin esperar el timeout de inactividad (3-5 min).
+      // Estrategia doble para máxima confiabilidad:
+      //   1) api.gpsOff() — endpoint dedicado si existe en el backend.
+      //   2) Fallback: ping con regime="offline" al endpoint que SÍ existe
+      //      (/api/v1/gps/ping). El backend debe interpretar este regime
+      //      como señal de desconexión y ocultar el marcador inmediatamente.
+      try {
+        await api.gpsOff();
+      } catch {
+        // gpsOff falló (endpoint no existe o red caída) — fallback al ping
+        try {
+          const token = await AsyncStorage.getItem("sentinelx_token");
+          const baseUrl = await AsyncStorage.getItem("sentinelx_base_url");
+          if (token && baseUrl) {
+            await fetch(`${baseUrl}/api/v1/gps/ping`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+              body: JSON.stringify({ regime: "offline", lat: 0, lng: 0, precision: 0, velocidad: 0 }),
+            });
+          }
+        } catch {}
+      }
+
+      return;
+
+    }
 
     const perm = await Location.requestForegroundPermissionsAsync();
 
@@ -1601,11 +1658,11 @@ function HomeTab({
 
           {/* Fila TURNO */}
 
-          <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 4, gap: 10 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 10 }}>
 
             <Clock size={16} color={colors.tactical.telemetry} />
 
-            <Text style={[styles.shiftLabel, { width: 4 }]}>TURNO</Text>
+            <Text style={[styles.shiftLabel, { width: 72, marginLeft: 10 }]}>TURNO</Text>
 
             <Text style={[styles.shiftValue, { flex: 1 }]} numberOfLines={1}>
 
@@ -1619,17 +1676,15 @@ function HomeTab({
 
           </View>
 
-          {/* Separador */}
-
-          <View style={{ height: 1, backgroundColor: colors.border?.subtle ?? "#ffffff18", marginLeft: 26 }} />
+          <View style={{ height: 1, backgroundColor: "#ffffff12", marginLeft: 26 }} />
 
           {/* Fila PUESTO */}
 
-          <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 4, gap: 10 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 10 }}>
 
             <MapPin size={16} color={colors.tactical.telemetry} />
 
-            <Text style={[styles.shiftLabel, { width: 4 }]}>PUESTO</Text>
+            <Text style={[styles.shiftLabel, { width: 72, marginLeft: 10 }]}>PUESTO</Text>
 
             <Text style={[styles.shiftValue, { flex: 1, fontWeight: "700" }]} numberOfLines={1}>
 
@@ -1639,17 +1694,15 @@ function HomeTab({
 
           </View>
 
-          {/* Separador */}
-
-          <View style={{ height: 1, backgroundColor: colors.border?.subtle ?? "#ffffff18", marginLeft: 26 }} />
+          <View style={{ height: 1, backgroundColor: "#ffffff12", marginLeft: 26 }} />
 
           {/* Fila RELEVO */}
 
-          <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 4, gap: 10 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 10 }}>
 
             <UserIcon size={16} color={colors.tactical.telemetry} />
 
-            <Text style={[styles.shiftLabel, { width: 4 }]}>RELEVO</Text>
+            <Text style={[styles.shiftLabel, { width: 72, marginLeft: 10 }]}>RELEVO</Text>
 
             <Text style={[styles.shiftValue, { flex: 1 }]} numberOfLines={1}>
 
