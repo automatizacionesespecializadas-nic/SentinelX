@@ -82,15 +82,14 @@ export function GpsMapPanel() {
   //   grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 p-4)
   // Breakpoints alineados con Tailwind: <640=1 col, 640-768=2, 768-1024=3, ≥1024=4.
   const { width: winW } = useWindowDimensions();
-  const cols = winW >= 1024 ? 4 : winW >= 768 ? 3 : winW >= 640 ? 2 : 1;
-  const GRID_GAP = 16;
+  const cols = 3; // siempre 3 columnas, N filas hacia abajo
+  const GRID_GAP = 12;
   const GRID_PAD = 16;
-  // Ancho útil para repartir entre las columnas, restando padding lateral
-  // del contenedor y los gaps internos entre celdas.
-  const cardWidth = Math.max(
-    140,
-    (Math.min(winW, 1600) - GRID_PAD * 2 - GRID_GAP * (cols - 1)) / cols
-  );
+  // Porcentaje exacto por columna. Con gap entre cards descontamos
+  // el espacio de gaps del total antes de dividir.
+  const totalGap = GRID_GAP * (cols - 1);
+  const usableW = Math.min(winW, 1600) - GRID_PAD * 2 - totalGap;
+  const cardWidth = Math.max(180, usableW / cols);
 
   return (
     <View style={styles.container} testID="gps-map-panel">
@@ -131,7 +130,7 @@ export function GpsMapPanel() {
               return (
                 <View
                   key={it.id}
-                  style={[styles.guardCard, { minWidth: Math.max(220, cardWidth), maxWidth: cardWidth }]}
+                  style={[styles.guardCard, { width: cardWidth }]}
                   testID={`guard-card-${it.codigo_empleado || it.id}`}
                 >
                   {/* Fila TOP: dot de vida + nombre · #código */}
@@ -572,8 +571,6 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
     padding: spacing.md,
     minHeight: 110,
     justifyContent: "space-between",
-    flexGrow: 1,   // se estira para ocupar todo el ancho disponible en la fila
-    flexShrink: 1, // se encoge si hay muchos cards
   },
   cardRowTop: {
     flexDirection: "row",
