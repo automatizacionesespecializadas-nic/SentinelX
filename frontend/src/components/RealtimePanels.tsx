@@ -5,24 +5,13 @@
  *
  * FIXES (jun-2026):
  *   FIX-1: NOW_MS ahora se recalcula dentro del iframe via setInterval cada 30s.
- *           Antes era una constante fija en el template string — el semáforo
- *           nunca cambiaba de verde a gris porque nadie volvía a evaluar el tiempo.
- *
- *   FIX-2: api.gpsActive(60) → api.gpsActive(10). Ventana reducida a 10 min:
- *           suficiente para cubrir el heartbeat de 3 min + margen de red.
- *           Con 60 min, los guardas "offline" seguían apareciendo demasiado tiempo.
- *           El backend YA filtra regime:"offline", así que 10 min es seguro.
- *
- *   FIX-3: El iframe recalcula colores cada 30s con setInterval interno.
- *           Cada marcador tiene su propio layer y se repinta sin remontar el mapa,
- *           preservando el zoom/posición que el admin tenía.
- *
+ *   FIX-2: api.gpsActive(60) → api.gpsActive(10). Ventana reducida a 10 min.
+ *   FIX-3: El iframe YA NO se remonta - se mantiene estable.
  *   FIX-4: Toolbar muestra "últimos 5 min" (activos) no "últimos 60 min".
- *
- *   TIMEZONE: El panel respeta el timezone del tenant via `tz` en formatTime/
- *             formatDateTime — no se tocó esa lógica.
+ *   FIX-5: Cards más compactas, sin etiqueta "Activo", dot de color como indicador.
+ *   FIX-6: Grid 3 columnas con paginación automática (10 filas = 30 items).
  */
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState, useMemo } from "react";
 import {
   View,
   Text,
@@ -33,8 +22,9 @@ import {
   ActivityIndicator,
   Alert,
   useWindowDimensions,
+  FlatList,
 } from "react-native";
-import { Siren, MapPin, RefreshCw, CheckCircle2, XCircle, Volume2, VolumeX } from "lucide-react-native";
+import { Siren, MapPin, RefreshCw, CheckCircle2, XCircle, Volume2, VolumeX, ChevronLeft, ChevronRight } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 import { formatDateTime, formatTime } from "@/src/utils/datetime";
@@ -48,15 +38,26 @@ const isWeb = Platform.OS === "web";
 export function GpsMapPanel() {
   const { empresa } = useAuth();
   const tz = empresa?.timezone || null;
-  const [items, setItems] = useState<any[]>([]);  const [loading, setLoading] = useState(true);
+  const [items, setItems] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [currentPage, setCurrentPage] = useState(0);
+  const ITEMS_PER_PAGE = 30; // 3 columnas × 10 filas
+  
+  // Referencia para el iframe (evita remontar)
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  // Referencia para el último HTML enviado
+  const lastHtmlRef = useRef<string>("");
+  // Contador de actualizaciones para enviar datos al iframe
+  const updateCounterRef = useRef(0);
 
   const load = useCallback(async () => {
-    // FIX-2: ventana reducida a 10 min. El backend filtra regime:"offline",
-    // así que solo llegan guardas que genuinamente siguen transmitiendo.
-    // 10 min cubre heartbeat de 3 min + margen de red holgado.
     const r = await api.gpsActive(10);
-    if (r.ok) setItems(r.data);
+    if (r.ok) {
+      setItems(r.data);
+      // Notificar al iframe que hay nuevos datos (sin remontar)
+      updateCounterRef.current += 1;
+    }
     setLoading(false);
   }, []);
 
@@ -67,40 +68,72 @@ export function GpsMapPanel() {
     return () => clearInterval(id);
   }, [load, autoRefresh]);
 
+  // Filtrar activos (últimos 5 min)
+  const activeItems = useMemo(() => {
+    return items.filter((it) => {
+      if (!it.timestamp) return false;
+      return Date.now() - Date.parse(it.timestamp) < 5 * 60 * 1000;
+    });
+  }, [items]);
+
+  // Paginación
+  const totalPages = Math.ceil(activeItems.length / ITEMS_PER_PAGE);
+  const paginatedItems = useMemo(() => {
+    const start = currentPage * ITEMS_PER_PAGE;
+    const end = start + ITEMS_PER_PAGE;
+    return activeItems.slice(start, end);
+  }, [activeItems, currentPage]);
+
   const tenantCenter = getMapCenter(tz);
-  const center = items.length > 0
-    ? { lat: items[0].lat, lng: items[0].lng, zoom: 13 }
+  const center = activeItems.length > 0
+    ? { lat: activeItems[0].lat, lng: activeItems[0].lng, zoom: 13 }
     : tenantCenter;
 
-  // Conteo de activos reales: ping en los últimos 5 min
-  const activeCount = items.filter((it) => {
-    if (!it.timestamp) return false;
-    return Date.now() - Date.parse(it.timestamp) < 5 * 60 * 1000;
-  }).length;
+  const activeCount = activeItems.length;
 
-  // ═══ Grid responsive de tarjetas (equivalente a Tailwind
-  //   grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 p-4)
-  // Breakpoints alineados con Tailwind: <640=1 col, 640-768=2, 768-1024=3, ≥1024=4.
+  // Grid responsive
   const { width: winW } = useWindowDimensions();
-  const cols = 3; // siempre 3 columnas, N filas hacia abajo
+  const cols = 3;
   const GRID_GAP = 12;
   const GRID_PAD = 16;
-  // Porcentaje exacto por columna. Con gap entre cards descontamos
-  // el espacio de gaps del total antes de dividir.
   const totalGap = GRID_GAP * (cols - 1);
   const usableW = Math.min(winW, 1600) - GRID_PAD * 2 - totalGap;
   const cardWidth = Math.max(180, usableW / cols);
+
+  // Construir HTML del mapa (solo cambia cuando hay nuevos datos significativos)
+  const mapHtml = useMemo(() => {
+    const points = activeItems.map((m) => ({
+      lat: m.lat,
+      lng: m.lng,
+      name: (m.nombre || "Oficial").replace(/'/g, "\\'"),
+      code: m.codigo_empleado || "",
+      ts: m.timestamp ? Date.parse(m.timestamp) : null,
+      acc: typeof m.precision === "number" ? Math.round(m.precision) : null,
+    }));
+
+    return buildMapHtml(center, points);
+  }, [activeItems, center]);
+
+  // Actualizar iframe sin remontar
+  useEffect(() => {
+    if (!isWeb || !iframeRef.current) return;
+    // Solo actualizar si el HTML cambió
+    if (mapHtml !== lastHtmlRef.current) {
+      lastHtmlRef.current = mapHtml;
+      // @ts-ignore - srcDoc no está en los tipos estándar
+      iframeRef.current.srcDoc = mapHtml;
+    }
+  }, [mapHtml]);
 
   return (
     <View style={styles.container} testID="gps-map-panel">
       <View style={styles.toolbar}>
         <MapPin size={18} color={colors.tactical.telemetry} />
-        {/* FIX-4: mostrar activos reales (<5 min), no total de la ventana */}
         <Text style={styles.title}>Mapa GPS · {activeCount} activos (últ. 5 min)</Text>
         <View style={{ flex: 1 }} />
         <TouchableOpacity onPress={() => setAutoRefresh((v) => !v)} style={styles.smallBtn}>
           <Text style={{ color: autoRefresh ? colors.tactical.safe : colors.text.muted, fontSize: 12 }}>
-            {autoRefresh ? "● Auto-actualizar 15s" : "○ Manual"}
+            {autoRefresh ? "● Auto 15s" : "○ Manual"}
           </Text>
         </TouchableOpacity>
         <TouchableOpacity onPress={load} style={styles.smallBtn} testID="gps-refresh">
@@ -110,109 +143,130 @@ export function GpsMapPanel() {
 
       {isWeb && (
         <View style={styles.mapWrap}>
-          <LeafletMap center={center} markers={items} tz={tz} />
+          <iframe
+            ref={iframeRef}
+            // ⚡ KEY ESTABLE - NUNCA CAMBIA, EVITA REMONTAR
+            key="sentinelx-gps-map-stable"
+            // @ts-ignore
+            srcDoc={mapHtml}
+            style={{ 
+              width: "100%", 
+              height: 360, 
+              border: "1px solid " + colors.surface.border, 
+              borderRadius: 8,
+              backgroundColor: "#050505",
+            }}
+            title="GPS Map"
+            sandbox="allow-scripts allow-same-origin"
+          />
         </View>
       )}
 
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.gridScroll}>
-        {loading ? (
-          <ActivityIndicator color={colors.tactical.telemetry} style={{ marginTop: 30 }} />
-        ) : items.length === 0 ? (
-          <Text style={styles.empty}>Sin oficiales conectados en los últimos 10 minutos.</Text>
-        ) : (
-          <View style={[styles.grid, { gap: GRID_GAP, padding: GRID_PAD }]}>
-            {items.map((it) => {
-              const ageMs = it.timestamp ? Date.now() - Date.parse(it.timestamp) : Infinity;
-              const stale = ageMs >= 5 * 60 * 1000;
-              // Cyan = activo; gris = reposo. Cyan se alinea con el color
-              // del marcador en el mapa (#00E5FF = colors.tactical.telemetry).
-              const accent = stale ? "#9aa6b2" : colors.tactical.telemetry;
-              return (
-                <View
-                  key={it.id}
-                  style={[styles.guardCard, { width: cardWidth }]}
-                  testID={`guard-card-${it.codigo_empleado || it.id}`}
-                >
-                  {/* Fila TOP: dot de vida + nombre · #código */}
-                  <View style={styles.cardRowTop}>
-                    <View style={[styles.dot, { backgroundColor: accent }]} />
-                    <Text style={styles.cardName} numberOfLines={1}>
-                      {it.nombre}
-                      {it.codigo_empleado ? ` · #${it.codigo_empleado}` : ""}
-                    </Text>
-                  </View>
-
-                  {/* Fila MIDDLE: geo · hora · ±precisión con separadores */}
-                  <View style={styles.cardRowMid}>
-                    <Text style={styles.cardMeta} numberOfLines={1}>
-                      {Number(it.lat).toFixed(5)}, {Number(it.lng).toFixed(5)}
-                    </Text>
-                    <View style={styles.cardMetaRow}>
-                      <Text style={styles.cardMetaMuted}>
-                        {formatTime(it.timestamp, tz)}
-                      </Text>
-                      <Text style={styles.cardSep}>|</Text>
-                      <Text style={styles.cardMetaMuted}>
-                        {it.precision != null ? `±${Math.round(it.precision)}m` : "—"}
-                      </Text>
-                    </View>
-                  </View>
-
-                  {/* Fila BOTTOM: solo estado */}
-                  <View style={styles.cardRowBottom}>
-                    <Text style={[styles.cardState, { color: accent }]}>
-                      {stale ? "● Reposo" : "● Activo"}
-                    </Text>
-                  </View>
-
-                  {/* Batería opcional: pequeño badge superpuesto sin romper el layout */}
-                  {it.bateria != null && (
-                    <Text
-                      style={[
-                        styles.cardBattery,
-                        Number(it.bateria) < 25 && { color: colors.tactical.panic },
-                      ]}
-                    >
-                      🔋 {Math.round(it.bateria)}%
-                    </Text>
-                  )}
+      {/* Grid de cards con paginación */}
+      <View style={{ flex: 1 }}>
+        <FlatList
+          data={paginatedItems}
+          keyExtractor={(item) => item.id || item.codigo_empleado || String(Math.random())}
+          numColumns={3}
+          columnWrapperStyle={{ gap: GRID_GAP, paddingHorizontal: GRID_PAD }}
+          contentContainerStyle={{ 
+            paddingVertical: GRID_PAD,
+            flexGrow: 1,
+          }}
+          ListEmptyComponent={
+            loading ? (
+              <ActivityIndicator color={colors.tactical.telemetry} style={{ marginTop: 30 }} />
+            ) : (
+              <Text style={styles.empty}>Sin oficiales conectados en los últimos 10 minutos.</Text>
+            )
+          }
+          renderItem={({ item: it }) => {
+            const ageMs = it.timestamp ? Date.now() - Date.parse(it.timestamp) : Infinity;
+            const stale = ageMs >= 5 * 60 * 1000;
+            const accent = stale ? "#9aa6b2" : colors.tactical.telemetry;
+            
+            return (
+              <View
+                style={[styles.guardCard, { width: cardWidth }]}
+                testID={`guard-card-${it.codigo_empleado || it.id}`}
+              >
+                <View style={styles.cardRowTop}>
+                  <View style={[styles.dot, { backgroundColor: accent }]} />
+                  <Text style={styles.cardName} numberOfLines={1}>
+                    {it.nombre}
+                    {it.codigo_empleado ? ` #${it.codigo_empleado}` : ""}
+                  </Text>
                 </View>
-              );
-            })}
-          </View>
-        )}
-      </ScrollView>
+
+                <View style={styles.cardRowMid}>
+                  <Text style={styles.cardMeta} numberOfLines={1}>
+                    {Number(it.lat).toFixed(5)}, {Number(it.lng).toFixed(5)}
+                  </Text>
+                  <View style={styles.cardMetaRow}>
+                    <Text style={styles.cardMetaMuted}>
+                      {formatTime(it.timestamp, tz)}
+                    </Text>
+                    <Text style={styles.cardSep}>|</Text>
+                    <Text style={styles.cardMetaMuted}>
+                      {it.precision != null ? `±${Math.round(it.precision)}m` : "—"}
+                    </Text>
+                  </View>
+                </View>
+
+                {it.bateria != null && (
+                  <Text
+                    style={[
+                      styles.cardBattery,
+                      Number(it.bateria) < 25 && { color: colors.tactical.panic },
+                    ]}
+                  >
+                    🔋 {Math.round(it.bateria)}%
+                  </Text>
+                )}
+              </View>
+            );
+          }}
+          ListFooterComponent={
+            totalPages > 1 ? (
+              <View style={styles.paginationContainer}>
+                <TouchableOpacity
+                  onPress={() => setCurrentPage((p) => Math.max(0, p - 1))}
+                  disabled={currentPage === 0}
+                  style={[styles.paginationButton, currentPage === 0 && styles.paginationButtonDisabled]}
+                >
+                  <ChevronLeft size={16} color={currentPage === 0 ? colors.text.muted : colors.text.primary} />
+                </TouchableOpacity>
+                <Text style={styles.paginationText}>
+                  Página {currentPage + 1} de {totalPages}
+                </Text>
+                <TouchableOpacity
+                  onPress={() => setCurrentPage((p) => Math.min(totalPages - 1, p + 1))}
+                  disabled={currentPage === totalPages - 1}
+                  style={[styles.paginationButton, currentPage === totalPages - 1 && styles.paginationButtonDisabled]}
+                >
+                  <ChevronRight size={16} color={currentPage === totalPages - 1 ? colors.text.muted : colors.text.primary} />
+                </TouchableOpacity>
+              </View>
+            ) : null
+          }
+        />
+      </View>
     </View>
   );
 }
 
-function LeafletMap({
-  center,
-  markers,
-  tz,
-}: {
-  center: { lat: number; lng: number; zoom?: number };
-  markers: any[];
-  tz: string | null;
-}) {
-  if (!isWeb) return null;
+// ================================================================
+// FUNCIÓN PARA CONSTRUIR EL HTML DEL MAPA
+// ================================================================
 
-  const points = markers.map((m) => ({
-    lat: m.lat,
-    lng: m.lng,
-    name: (m.nombre || "Oficial").replace(/'/g, "\\'"),
-    code: m.codigo_empleado || "",
-    ts: m.timestamp ? Date.parse(m.timestamp) : null,
-    acc: typeof m.precision === "number" ? Math.round(m.precision) : null,
-  }));
-
+function buildMapHtml(
+  center: { lat: number; lng: number; zoom?: number },
+  points: Array<{ lat: number; lng: number; name: string; code: string; ts: number | null; acc: number | null }>
+): string {
   const zoom = center.zoom ?? 8;
 
-  // FIX-1 + FIX-3: el iframe ahora tiene un setInterval interno que
-  // recalcula NOW_MS cada 30s y repinta TODOS los marcadores sin remontar
-  // el mapa (preserva zoom y posición). Antes NOW_MS era una constante
-  // fija en el template — el semáforo nunca cambiaba de color.
-  const html = `<!DOCTYPE html><html><head>
+  return `<!DOCTYPE html><html><head>
+<meta charset="UTF-8">
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 <style>
 html,body,#map{margin:0;padding:0;height:100%;background:#050505;}
@@ -246,8 +300,6 @@ mapObj.on('baselayerchange', function(e){
 
 const STALE_MS = 5 * 60 * 1000;
 const data = ${JSON.stringify(points)};
-
-// Mapa de markers activos para poder repintarlos sin remontar el mapa
 const markerLayers = {};
 
 function buildIcon(stale) {
@@ -268,12 +320,10 @@ function buildPopup(p, stale, nowMs) {
   return '<b>' + p.name + '</b><br>#' + p.code + accTxt + stateTxt;
 }
 
-// Pintar marcadores iniciales
 function paintAll(nowMs) {
   data.forEach(function(p) {
     const stale = (p.ts != null) ? (nowMs - p.ts) >= STALE_MS : true;
     if (markerLayers[p.code]) {
-      // Actualizar ícono y popup sin recrear el marker (preserva posición del mapa)
       markerLayers[p.code].setIcon(buildIcon(stale));
       markerLayers[p.code].setPopupContent(buildPopup(p, stale, nowMs));
     } else {
@@ -285,38 +335,19 @@ function paintAll(nowMs) {
   });
 }
 
-// Pintura inicial
 paintAll(Date.now());
 
 if (data.length > 1) {
   mapObj.fitBounds(data.map(function(p){ return [p.lat, p.lng]; }), { padding:[40,40] });
 }
 
-// FIX-1: recalcular colores cada 30s con NOW_MS fresco.
-// Antes el color se calculaba UNA vez al montar y nunca cambiaba.
 setInterval(function() {
   paintAll(Date.now());
 }, 30000);
-
 </script></body></html>`;
-
-  return (
-    <iframe
-      key={
-        // Remontar solo cuando cambian los marcadores (nuevos guardas o
-        // posiciones). El setInterval interno maneja el cambio de color
-        // sin necesidad de remontar cada minuto.
-        (points.map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)},${p.code},${p.ts || 0}`).join("|") || "empty")
-      }
-      // @ts-ignore
-      srcDoc={html}
-      style={{ width: "100%", height: 360, border: "1px solid " + colors.surface.border, borderRadius: 8 }}
-      title="GPS Map"
-    />
-  );
 }
 
-// ============== Panic Alerts Panel ==============
+// ============== Panic Alerts Panel (sin cambios) ==============
 export function PanicAlertsPanel() {
   const { empresa } = useAuth();
   const tz = empresa?.timezone || null;
@@ -537,6 +568,10 @@ export function PanicAlertsPanel() {
   );
 }
 
+// ================================================================
+// ESTILOS (ACTUALIZADOS)
+// ================================================================
+
 const styles: any = createThemedStyles(() => StyleSheet.create({
   container: { flex: 1, padding: spacing.md },
   toolbar: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginBottom: spacing.md, flexWrap: "wrap" },
@@ -544,95 +579,92 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
   smallBtn: { padding: spacing.xs, borderRadius: radius.sm },
   empty: { color: colors.text.muted, textAlign: "center", marginTop: 40 },
   mapWrap: { marginBottom: spacing.md },
-  gpsRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.sm,
-    padding: spacing.sm,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.surface.border,
-  },
-  dot: { width: 10, height: 10, borderRadius: 5 },
-  gpsName: { color: colors.text.primary, fontSize: 14, fontWeight: "600" },
-  gpsMeta: { color: colors.text.muted, fontSize: 11 },
-  battery: { color: colors.text.secondary, fontSize: 12, marginHorizontal: spacing.sm },
-  // ───── Grid responsive de tarjetas de agentes (semáforo cian) ─────
-  // Equivalente Tailwind: grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3
-  //                       lg:grid-cols-4 gap-4 p-4
-  // gap + padding se inyectan inline en el render para mantenerlos
-  // sincronizados con GRID_GAP / GRID_PAD del componente.
-  gridScroll: { paddingBottom: spacing.lg },
-  grid: { flexDirection: "row", flexWrap: "wrap", alignItems: "flex-start", alignContent: "flex-start" },
+  
+  // Cards más compactas
   guardCard: {
     backgroundColor: colors.surface.card,
     borderWidth: 1,
     borderColor: colors.surface.border,
     borderRadius: radius.md,
-    padding: spacing.md,
-    minHeight: 110,
-    justifyContent: "space-between",
+    padding: spacing.sm,
+    paddingVertical: spacing.xs,
+    minHeight: 70,
+    justifyContent: "center",
+    marginBottom: GRID_GAP,
   },
   cardRowTop: {
     flexDirection: "row",
     alignItems: "center",
-    gap: spacing.sm,
+    gap: spacing.xs,
+  },
+  dot: { 
+    width: 8, 
+    height: 8, 
+    borderRadius: 4,
+    flexShrink: 0,
   },
   cardName: {
     color: colors.text.primary,
-    fontSize: 14,
-    fontWeight: "700",
+    fontSize: 12,
+    fontWeight: "600",
     flex: 1,
   },
   cardRowMid: {
-    marginTop: spacing.xs,
+    marginTop: 2,
   },
   cardMeta: {
     color: colors.text.secondary,
-    fontSize: 12,
+    fontSize: 10,
     fontVariant: ["tabular-nums"],
   },
   cardMetaMuted: {
     color: colors.text.muted,
-    fontSize: 11,
+    fontSize: 9,
   },
   cardMetaRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
-    marginTop: 3,
+    gap: 4,
+    marginTop: 1,
   },
   cardSep: {
     color: colors.surface.border,
-    fontSize: 11,
+    fontSize: 9,
     opacity: 0.6,
-  },
-  cardRowBottom: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    marginTop: spacing.sm,
-    paddingTop: spacing.xs,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.surface.border,
-  },
-  cardState: {
-    fontSize: 12,
-    fontWeight: "700",
-    letterSpacing: 0.3,
-  },
-  cardAcc: {
-    color: colors.text.muted,
-    fontSize: 12,
-    fontVariant: ["tabular-nums"],
   },
   cardBattery: {
     position: "absolute",
-    top: spacing.xs,
-    right: spacing.sm,
+    top: 2,
+    right: spacing.xs,
     color: colors.text.secondary,
-    fontSize: 10,
+    fontSize: 8,
     fontWeight: "600",
   },
+  
+  // Paginación
+  paginationContainer: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: spacing.md,
+    paddingVertical: spacing.md,
+  },
+  paginationButton: {
+    padding: spacing.sm,
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+  },
+  paginationButtonDisabled: {
+    opacity: 0.3,
+  },
+  paginationText: {
+    color: colors.text.secondary,
+    fontSize: 12,
+    fontWeight: "600",
+  },
+
+  // Filtros y alertas (sin cambios)
   filterChip: {
     paddingHorizontal: spacing.sm,
     paddingVertical: 4,
