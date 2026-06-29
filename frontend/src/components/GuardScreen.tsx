@@ -469,68 +469,42 @@ export default function GuardScreen() {
       gpsIntervalRef.current = null;
 
     }
+  // ✅ NUEVO BLOQUE BLINDADO DE ALTA DISPONIBILIDAD (PÁGINAS 10-11)
+  if (gpsActive) {
+    setGpsActive(false);
+    lastSentRef.current = null;
+    firstStaticAtRef.current = null;
+    currentRegimeRef.current = "vehicle";
 
-    if (gpsActive) {
+    if (Platform.OS !== "web") {
+      try {
+        const bg = await import("@/src/gps/backgroundTask");
+        const token = await AsyncStorage.getItem("sentinelx_token");
+        const baseUrl = await AsyncStorage.getItem("sentinelx_base_url");
 
-      setGpsActive(false);
+        if (token && baseUrl) {
+          // 1) Despachamos de forma segura los pings que se guardaron en la llamada
+          await bg.flushQueue(baseUrl, token).catch(() => {});
+          
+          // 2) Enviamos el aviso de desconexión instantánea a la red
+          await fetch(`${baseUrl}/api/v1/gps/ping`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ regime: "offline", lat: 0, lng: 0, precision: 0, velocidad: 0 }),
+          }).catch(() => {});
+        }
 
-      lastSentRef.current = null;
+        // 3) Apagamos los motores nativos del procesador de forma limpia
+        await bg.stopBackgroundGps().catch(() => {});
+        await bg.stopGpsWatchdog().catch(() => {});
+      } catch {}
+    }
 
-      firstStaticAtRef.current = null;
+    // CORTAFUEGOS VISUAL: Retornamos de inmediato. Sin api.gpsOff() ni llamadas síncronas bloqueantes.
+    // Si la red parpadea post-llamada, la pantalla no se congela con círculos azules.
+    return;
+  }
 
-      currentRegimeRef.current = "vehicle";
-
-      // Native: además de cortar el loop foreground, detenemos la
-
-      // background task para que el GPS no siga enviando con la app
-
-      // cerrada/bloqueada.
-
-      if (Platform.OS !== "web") {
-
-        try {
-
-          const { stopBackgroundGps } = await import("@/src/gps/backgroundTask");
-
-          await stopBackgroundGps();
-
-          await stopGpsWatchdog();
-
-        } catch {}
-
-      }
-
-      // Tell the backend immediately so the admin's live map drops this
-
-      // officer right away (without waiting for the 15-min stale window).
-
-      // Notificar al backend inmediatamente para que el mapa admin elimine
-      // el ícono del guarda sin esperar el timeout de inactividad (3-5 min).
-      // Estrategia doble para máxima confiabilidad:
-      //   1) api.gpsOff() — endpoint dedicado si existe en el backend.
-      //   2) Fallback: ping con regime="offline" al endpoint que SÍ existe
-      //      (/api/v1/gps/ping). El backend debe interpretar este regime
-      //      como señal de desconexión y ocultar el marcador inmediatamente.
-      try {
-        await api.gpsOff();
-      } catch {
-        // gpsOff falló (endpoint no existe o red caída) — fallback al ping
-        try {
-          const token = await AsyncStorage.getItem("sentinelx_token");
-          const baseUrl = await AsyncStorage.getItem("sentinelx_base_url");
-          if (token && baseUrl) {
-            await fetch(`${baseUrl}/api/v1/gps/ping`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-              body: JSON.stringify({ regime: "offline", lat: 0, lng: 0, precision: 0, velocidad: 0 }),
-            });
-          }
-        } catch {}
-      }
-
-      return;
-
-    }
 
     const perm = await Location.requestForegroundPermissionsAsync();
 
