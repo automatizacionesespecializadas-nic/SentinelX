@@ -192,10 +192,12 @@ import android.content.Context
 import android.content.Intent
 import android.telephony.TelephonyManager
 import android.util.Log
-import androidx.core.content.ContextCompat
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkManager
 
 /**
- * SentinelX — PhoneStateReceiver
+ * SentinelX — PhoneStateReceiver (Opción A.2)
  *
  * Inyectado automáticamente por withSentinelXNativeFixes Config Plugin.
  * Escucha el broadcast del sistema android.intent.action.PHONE_STATE.
@@ -204,14 +206,16 @@ import androidx.core.content.ContextCompat
  * inmediatamente después de que termina una llamada VoIP de WhatsApp/
  * Telegram/Meet, dejando los pings GPS muertos hasta el watchdog (15 min).
  *
- * Fix: cuando detectamos transición a CALL_STATE_IDLE (llamada terminó),
- * relanzamos el LocationTaskService de expo-location con
- * startForegroundService(). expo-location persiste la config de la task
- * registrada en SharedPreferences, por lo que el Service al re-arrancar
- * busca esa config y reanuda el tracking automáticamente.
+ * Fix Android 12+ compliant: cuando detectamos transición a CALL_STATE_IDLE
+ * (llamada terminó), ENCOLAMOS un OneTimeWorkRequest Expedited mediante
+ * WorkManager. WorkManager tiene permisos especiales del SO para ejecutar
+ * en background y puede lanzar foreground services SIN sufrir las
+ * restricciones BAL (Background Activity Launch) que bloquean a un
+ * BroadcastReceiver normal desde Android 12 (API 31).
  *
- * Si falla por cualquier motivo, NO crasheamos — el watchdog JS sigue
- * actuando como red de seguridad final.
+ * El Worker (GpsReviverWorker) hace el trabajo real de relanzar el
+ * LocationTaskService. Si falla, WorkManager reintenta con backoff
+ * exponencial automáticamente.
  */
 class PhoneStateReceiver : BroadcastReceiver() {
     private val TAG = "SentinelXPhoneState"
@@ -244,17 +248,20 @@ class PhoneStateReceiver : BroadcastReceiver() {
                     }
                     // Transición LLAMADA -> IDLE confirmada.
                     prefs.edit().putBoolean("phone_was_active", false).apply()
-                    Log.d(TAG, "Llamada FINALIZADA. Relanzando LocationTaskService...")
+                    Log.d(TAG, "Llamada FINALIZADA. Encolando GpsReviverWorker...")
                     try {
-                        val svcIntent = Intent()
-                        svcIntent.setClassName(
-                            context.packageName,
-                            "expo.modules.location.LocationTaskService"
-                        )
-                        ContextCompat.startForegroundService(context, svcIntent)
-                        Log.d(TAG, "LocationTaskService relanzado OK")
+                        // KEY FIX Android 12+: NO llamar startForegroundService
+                        // directo desde aquí — está bloqueado por restricción
+                        // BAL (Background Activity Launch). En su lugar
+                        // encolamos un Worker Expedited, que sí tiene
+                        // permisos del SO para lanzar foreground services.
+                        val workRequest = OneTimeWorkRequestBuilder<GpsReviverWorker>()
+                            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                            .build()
+                        WorkManager.getInstance(context).enqueue(workRequest)
+                        Log.d(TAG, "GpsReviverWorker encolado OK")
                     } catch (e: Throwable) {
-                        Log.e(TAG, "Falló relanzamiento del service: \${e.message}")
+                        Log.e(TAG, "Falló enqueue del Worker: \${e.message}")
                     }
                 }
             }
@@ -268,6 +275,66 @@ class PhoneStateReceiver : BroadcastReceiver() {
 
     const targetFile = path.join(targetDir, "PhoneStateReceiver.kt");
     fs.writeFileSync(targetFile, kotlinSrc, "utf8");
+
+    // ─── ESCRIBIR EL WORKER KOTLIN (GpsReviverWorker.kt) ────────────────
+    // Este es el componente clave para superar BAL en Android 12+.
+    // El Worker corre con permisos elevados del SO vía WorkManager y
+    // PUEDE llamar startForegroundService aunque venga de background.
+    const workerSrc = `package ${packageName}
+
+import android.content.Context
+import android.content.Intent
+import android.util.Log
+import androidx.core.content.ContextCompat
+import androidx.work.CoroutineWorker
+import androidx.work.WorkerParameters
+
+/**
+ * SentinelX — GpsReviverWorker (Opción A.2)
+ *
+ * Worker Expedited de WorkManager. Disparado por PhoneStateReceiver al
+ * detectar fin de llamada VoIP. Su único trabajo es relanzar el
+ * LocationTaskService de expo-location vía ContextCompat.startForegroundService.
+ *
+ * Por qué funciona donde el receiver directo falla:
+ *   Android 12+ (API 31) bloquea startForegroundService desde un
+ *   BroadcastReceiver en background (restricción BAL). PERO un Worker
+ *   Expedited tiene permisos especiales del SO para ejecutarse en
+ *   background y, dentro de su contexto, PUEDE lanzar foreground services.
+ *   Esto es lo que apps como Strava, Telegram y Glympse usan.
+ *
+ * Si startForegroundService falla por cualquier motivo (e.g. el proceso
+ * principal de la app ya está muerto), retornamos Result.retry() y
+ * WorkManager reintenta con backoff exponencial automáticamente.
+ */
+class GpsReviverWorker(
+    appContext: Context,
+    workerParams: WorkerParameters,
+) : CoroutineWorker(appContext, workerParams) {
+
+    private val TAG = "SentinelXGpsReviver"
+
+    override suspend fun doWork(): Result {
+        return try {
+            Log.d(TAG, "Worker corriendo. Relanzando LocationTaskService...")
+            val ctx = applicationContext
+            val svcIntent = Intent()
+            svcIntent.setClassName(
+                ctx.packageName,
+                "expo.modules.location.LocationTaskService"
+            )
+            ContextCompat.startForegroundService(ctx, svcIntent)
+            Log.d(TAG, "LocationTaskService relanzado OK desde Worker (BAL bypassed)")
+            Result.success()
+        } catch (e: Throwable) {
+            Log.e(TAG, "Worker fail: \${e.message} — WorkManager reintentará")
+            Result.retry()
+        }
+    }
+}
+`;
+    const workerFile = path.join(targetDir, "GpsReviverWorker.kt");
+    fs.writeFileSync(workerFile, workerSrc, "utf8");
     return cfg;
   }]);
 }
