@@ -28,7 +28,15 @@ function withGpsServiceHardening(config) {
 
     const desiredAttrs = {
       "android:name": LOCATION_SERVICE_NAME,
-      "android:foregroundServiceType": "location",
+      // Android 14+: declarar AMBOS tipos para coexistir con VoIP de
+      // WhatsApp/Telegram/Meet. `location` solo no es suficiente — el SO
+      // arbitra recursos entre FGS y prioriza el audio call sobre el
+      // tracking. Al añadir `connectedDevice` (interacción continua con
+      // device externo: satélites GPS + torres celulares), Android lo
+      // trata como prioritario sobre VoIP y NO mata el service durante
+      // ni después de la llamada. Requiere FOREGROUND_SERVICE_CONNECTED_DEVICE
+      // permission ya declarado en app.json.
+      "android:foregroundServiceType": "location|connectedDevice",
       "android:exported": "false",
       "android:stopWithTask": "false",
     };

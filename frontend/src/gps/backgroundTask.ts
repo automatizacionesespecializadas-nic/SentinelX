@@ -1147,7 +1147,35 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
 
   if (already) {
 
-    return;
+    // ─── ZOMBIE STATE DETECTION (Android 14 + One UI 6.1) ────────────────
+    // La task está REGISTRADA según el TaskManager (devuelve true), pero el
+    // proceso nativo LocationTaskService pudo haber sido TERMINADO por Android
+    // durante una llamada VoIP (WhatsApp/Telegram/Meet) por arbitración de
+    // recursos entre foreground services. El registro queda "huérfano" y los
+    // callbacks ya no se ejecutan → pings se detienen hasta que el watchdog
+    // (15 min) reaccione. Aquí lo detectamos en < 60s vía el timestamp del
+    // último ping ok y forzamos un re-registro limpio (unregister + register).
+    const lastOkStr = await AsyncStorage.getItem("sentinelx_gps_bg_lastOk").catch(() => null);
+
+    const lastOk = parseInt(lastOkStr || "0", 10);
+
+    const ageMs = lastOk > 0 ? Date.now() - lastOk : Infinity;
+
+    if (ageMs < 60_000) {
+
+      // Estado sano: ping reciente, no tocar (idempotente).
+      return;
+
+    }
+
+    // ZOMBIE confirmado: forzar reset del registro nativo.
+    console.log(`[GPS] Zombie state detectado (${Math.round(ageMs/1000)}s sin ping). Re-registrando task.`);
+
+    await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
+
+    await new Promise((r) => setTimeout(r, 500));
+
+    // NO return — continuamos con el flujo normal de start.
 
   }
 
