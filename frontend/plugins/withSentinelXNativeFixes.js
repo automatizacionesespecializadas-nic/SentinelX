@@ -192,7 +192,7 @@ import android.content.Context
 import android.content.Intent
 import android.telephony.TelephonyManager
 import android.util.Log
-import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OneTimeWorkRequest
 import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 
@@ -255,7 +255,10 @@ class PhoneStateReceiver : BroadcastReceiver() {
                         // BAL (Background Activity Launch). En su lugar
                         // encolamos un Worker Expedited, que sí tiene
                         // permisos del SO para lanzar foreground services.
-                        val workRequest = OneTimeWorkRequestBuilder<GpsReviverWorker>()
+                        // Usamos OneTimeWorkRequest.Builder (Java-style API,
+                        // 100% compatible con work-runtime SIN -ktx) en vez
+                        // del DSL Kotlin OneTimeWorkRequestBuilder<T>().
+                        val workRequest = OneTimeWorkRequest.Builder(GpsReviverWorker::class.java)
                             .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                             .build()
                         WorkManager.getInstance(context).enqueue(workRequest)
@@ -286,7 +289,7 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import androidx.core.content.ContextCompat
-import androidx.work.CoroutineWorker
+import androidx.work.Worker
 import androidx.work.WorkerParameters
 
 /**
@@ -303,18 +306,21 @@ import androidx.work.WorkerParameters
  *   background y, dentro de su contexto, PUEDE lanzar foreground services.
  *   Esto es lo que apps como Strava, Telegram y Glympse usan.
  *
- * Si startForegroundService falla por cualquier motivo (e.g. el proceso
- * principal de la app ya está muerto), retornamos Result.retry() y
- * WorkManager reintenta con backoff exponencial automáticamente.
+ * Implementación con Worker síncrono (no CoroutineWorker) para máxima
+ * compatibilidad con cualquier versión de work-runtime sin necesidad de
+ * dependencia adicional de kotlinx-coroutines.
+ *
+ * Si startForegroundService falla por cualquier motivo, retornamos
+ * Result.retry() y WorkManager reintenta con backoff exponencial.
  */
 class GpsReviverWorker(
     appContext: Context,
     workerParams: WorkerParameters,
-) : CoroutineWorker(appContext, workerParams) {
+) : Worker(appContext, workerParams) {
 
     private val TAG = "SentinelXGpsReviver"
 
-    override suspend fun doWork(): Result {
+    override fun doWork(): Result {
         return try {
             Log.d(TAG, "Worker corriendo. Relanzando LocationTaskService...")
             val ctx = applicationContext
