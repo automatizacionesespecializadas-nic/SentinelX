@@ -1751,15 +1751,15 @@ function HomeTab({
 
       {(turno.turno || turno.puesto || turno.relevo) ? (
 
-        <View style={styles.shiftCard}>
+        <View style={[styles.shiftCard, { padding: 10, gap: 0 }]}>
 
           {/* Fila TURNO */}
 
-          <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 10 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 3 }}>
 
-            <Clock size={16} color={colors.tactical.telemetry} />
+            <Clock size={14} color={colors.tactical.telemetry} />
 
-            <Text style={[styles.shiftLabel, { width: 72, marginLeft: 10 }]}>TURNO</Text>
+            <Text style={[styles.shiftLabel, { width: 60, marginLeft: 8 }]}>TURNO</Text>
 
             <Text style={[styles.shiftValue, { flex: 1 }]} numberOfLines={1}>
 
@@ -1773,15 +1773,13 @@ function HomeTab({
 
           </View>
 
-          <View style={{ height: 1, backgroundColor: "#ffffff12", marginLeft: 26 }} />
-
           {/* Fila PUESTO */}
 
-          <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 10 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 3 }}>
 
-            <MapPin size={16} color={colors.tactical.telemetry} />
+            <MapPin size={14} color={colors.tactical.telemetry} />
 
-            <Text style={[styles.shiftLabel, { width: 72, marginLeft: 10 }]}>PUESTO</Text>
+            <Text style={[styles.shiftLabel, { width: 60, marginLeft: 8 }]}>PUESTO</Text>
 
             <Text style={[styles.shiftValue, { flex: 1, fontWeight: "700" }]} numberOfLines={1}>
 
@@ -1791,15 +1789,13 @@ function HomeTab({
 
           </View>
 
-          <View style={{ height: 1, backgroundColor: "#ffffff12", marginLeft: 26 }} />
-
           {/* Fila RELEVO */}
 
-          <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 10 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 3 }}>
 
-            <UserIcon size={16} color={colors.tactical.telemetry} />
+            <UserIcon size={14} color={colors.tactical.telemetry} />
 
-            <Text style={[styles.shiftLabel, { width: 72, marginLeft: 10 }]}>RELEVO</Text>
+            <Text style={[styles.shiftLabel, { width: 60, marginLeft: 8 }]}>RELEVO</Text>
 
             <Text style={[styles.shiftValue, { flex: 1 }]} numberOfLines={1}>
 
