@@ -160,6 +160,23 @@ async function resizeRawBase64(raw: string): Promise<string> {
 
 }
 
+/**
+ * Promesa con timeout duro. Previene Hermes Freeze en Samsung S24 cuando
+ * el módem GNSS/celular queda inestable 2-3 s al colgar WhatsApp y los
+ * `await` nativos (getCurrentPositionAsync, fetch, SDK Location) quedan
+ * pendientes sin resolve/reject. Si supera `ms`, rechaza con
+ * `TIMEOUT:<label>` que el try/catch caller absorbe limpiamente, dejando
+ * el watchdog encargarse del rescate. Defensa profunda anti-deadlock.
+ */
+function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  return Promise.race<T>([
+    p,
+    new Promise<T>((_, reject) =>
+      setTimeout(() => reject(new Error(`TIMEOUT:${label}`)), ms)
+    ),
+  ]);
+}
+
 export default function GuardScreen() {
 
   const [tab, setTab] = useState<"home" | "bitacora" | "incidencias" | "rondines" | "produccion" | "mortandad">("home");
@@ -329,9 +346,12 @@ export default function GuardScreen() {
 
           if (pausedByCall || (running && stale)) {
 
-            await bg.stopBackgroundGps().catch(() => {});
+            // Timeout 3s — si el SDK nativo de Google Play Services se cuelga
+            // post-llamada en One UI 6.1, abortamos y dejamos al watchdog (15 min)
+            // hacer el self-heal sin congelar el hilo JS (Hermes Freeze).
+            await withTimeout(bg.stopBackgroundGps(), 3000, "wake-stop").catch(() => {});
 
-            await bg.startBackgroundGps().catch(() => {});
+            await withTimeout(bg.startBackgroundGps(), 3000, "wake-start").catch(() => {});
 
           }
 
@@ -351,13 +371,17 @@ export default function GuardScreen() {
 
             try {
 
-              const loc = await Location.getCurrentPositionAsync({
+              // Timeout 5s sobre GNSS — en Samsung S24 al colgar WhatsApp el
+              // receptor GPS recién se re-activa y puede no responder. Sin esto,
+              // la promesa queda colgada > 30s y bloquea el handler entero
+              // (Hermes Freeze documentado por el usuario).
+              const loc = await withTimeout(
+                Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }),
+                5000,
+                "wake-fix"
+              );
 
-                accuracy: Location.Accuracy.High,
-
-              });
-
-              await api.gpsPing(loc.coords.latitude, loc.coords.longitude, {
+              await withTimeout(api.gpsPing(loc.coords.latitude, loc.coords.longitude, {
 
                 precision: loc.coords.accuracy ?? 30,
 
@@ -377,7 +401,7 @@ export default function GuardScreen() {
 
                 regime: "wake",
 
-              });
+              }), 5000, "wake-ping");
 
             } catch {}
 
@@ -492,20 +516,34 @@ export default function GuardScreen() {
         const baseUrl = await AsyncStorage.getItem("sentinelx_base_url");
 
         if (token && baseUrl) {
-          // 1) Despachamos de forma segura los pings que se guardaron en la llamada
-          await bg.flushQueue(baseUrl, token).catch(() => {});
-          
-          // 2) Enviamos el aviso de desconexión instantánea a la red
-          await fetch(`${baseUrl}/api/v1/gps/ping`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-            body: JSON.stringify({ regime: "offline", lat: 0, lng: 0, precision: 0, velocidad: 0 }),
-          }).catch(() => {});
+          // 1) Vaciar cola pendiente con timeout 5s. Si la red parpadea
+          //    al colgar (S24 reinicia módem 2-3s), abortamos sin colgar Hermes.
+          await withTimeout(bg.flushQueue(baseUrl, token), 5000, "off-flush").catch(() => {});
+
+          // 2) Aviso de desconexión con AbortController nativo + Promise.race
+          //    de 3s. Doble red de seguridad: si el módem aún está reiniciando,
+          //    AbortController dispara; si el AbortController no responde,
+          //    Promise.race nos saca del limbo. La PWA usa el watchdog del
+          //    backend como respaldo si nunca llegamos a notificar.
+          const offCtl = new AbortController();
+          const offTimer = setTimeout(() => offCtl.abort(), 3000);
+          await withTimeout(
+            fetch(`${baseUrl}/api/v1/gps/ping`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+              body: JSON.stringify({ regime: "offline", lat: 0, lng: 0, precision: 0, velocidad: 0 }),
+              signal: offCtl.signal,
+            }),
+            3000,
+            "off-ping"
+          ).catch(() => {});
+          clearTimeout(offTimer);
         }
 
-        // 3) Apagamos los motores nativos del procesador de forma limpia
-        await bg.stopBackgroundGps().catch(() => {});
-        await bg.stopGpsWatchdog().catch(() => {});
+        // 3) Apagar motores nativos con timeout 3s. Si el SDK queda en
+        //    deadlock por One UI, abortamos y dejamos el cierre al SO.
+        await withTimeout(bg.stopBackgroundGps(), 3000, "off-stop").catch(() => {});
+        await withTimeout(bg.stopGpsWatchdog(), 3000, "off-stop-wd").catch(() => {});
       } catch {}
     }
 
