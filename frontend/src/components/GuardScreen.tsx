@@ -174,6 +174,15 @@ export default function GuardScreen() {
 
   const [gpsActive, setGpsActive] = useState(false);
 
+  // Espejo sincronizado de `gpsActive` para lecturas dentro de
+  // callbacks de larga vida (AppState listener) que se montan UNA
+  // sola vez y por tanto cierran sobre el valor inicial del state
+  // (closure stale). El useEffect de abajo mantiene `.current`
+  // siempre actualizado, así el listener post-llamada SÍ ve el
+  // toggle real al colgar WhatsApp y dispara el restart del GPS.
+  const gpsActiveRef = useRef(gpsActive);
+  useEffect(() => { gpsActiveRef.current = gpsActive; }, [gpsActive]);
+
   const [confirmPanic, setConfirmPanic] = useState(false);
 
   // Holds the active setTimeout handle for the adaptive GPS loop.
@@ -314,7 +323,7 @@ export default function GuardScreen() {
 
           const gapMs = Date.now() - lastOk;
 
-          const pausedByCall = gpsActive && running && gapMs > 45_000;
+          const pausedByCall = gpsActiveRef.current && running && gapMs > 45_000;
 
           const stale = gapMs > 2 * 60_000;
 
@@ -338,7 +347,7 @@ export default function GuardScreen() {
 
           // posición fresca al instante, sin esperar al próximo tick.
 
-          if (gpsActive) {
+          if (gpsActiveRef.current) {
 
             try {
 
