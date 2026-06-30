@@ -320,6 +320,60 @@ export default function GuardScreen() {
 
           const bg = await import("@/src/gps/backgroundTask");
 
+          // ── RETRY OFF-SIGNAL pendiente (tablets chinas / sin red al apagar) ──
+          // Si en un toggleGps previo el doble aviso /gps/off + /gps/ping
+          // (regime offline) FALLÓ por timeout o red caída (módem MTK lento,
+          // sin WiFi), persistimos el flag `sentinelx_pending_off`. Aquí lo
+          // reintentamos cada vez que la app vuelve a foreground con red.
+          // Idempotente: si el flag no existe, no hacemos nada.
+          try {
+
+            const pendingOff = await AsyncStorage.getItem("sentinelx_pending_off");
+
+            if (pendingOff === "1") {
+
+              const offToken = await AsyncStorage.getItem("sentinelx_token");
+
+              const offBaseUrl = await AsyncStorage.getItem("sentinelx_base_url");
+
+              if (offToken && offBaseUrl) {
+
+                const offHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${offToken}` };
+
+                const offRes = await Promise.allSettled([
+
+                  withTimeout(fetch(`${offBaseUrl}/api/v1/gps/off`, { method: "POST", headers: offHeaders }), 8000, "off-retry-marker"),
+
+                  withTimeout(
+
+                    fetch(`${offBaseUrl}/api/v1/gps/ping`, {
+
+                      method: "POST", headers: offHeaders,
+
+                      body: JSON.stringify({ regime: "offline", lat: 0, lng: 0, precision: 0, velocidad: 0 }),
+
+                    }),
+
+                    8000, "off-retry-ping"
+
+                  ),
+
+                ]);
+
+                const offAnyOk = offRes.some((r) => r.status === "fulfilled" && (r.value as Response).ok);
+
+                if (offAnyOk) {
+
+                  await AsyncStorage.removeItem("sentinelx_pending_off").catch(() => {});
+
+                }
+
+              }
+
+            }
+
+          } catch { /* defensive */ }
+
           const running = await bg.isBackgroundGpsRunning();
 
           // ── POST-LLAMADA: recuperación inmediata del GPS ──────────────────
@@ -520,24 +574,46 @@ export default function GuardScreen() {
           //    al colgar (S24 reinicia módem 2-3s), abortamos sin colgar Hermes.
           await withTimeout(bg.flushQueue(baseUrl, token), 5000, "off-flush").catch(() => {});
 
-          // 2) Aviso de desconexión con AbortController nativo + Promise.race
-          //    de 3s. Doble red de seguridad: si el módem aún está reiniciando,
-          //    AbortController dispara; si el AbortController no responde,
-          //    Promise.race nos saca del limbo. La PWA usa el watchdog del
-          //    backend como respaldo si nunca llegamos a notificar.
-          const offCtl = new AbortController();
-          const offTimer = setTimeout(() => offCtl.abort(), 3000);
-          await withTimeout(
-            fetch(`${baseUrl}/api/v1/gps/ping`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-              body: JSON.stringify({ regime: "offline", lat: 0, lng: 0, precision: 0, velocidad: 0 }),
-              signal: offCtl.signal,
-            }),
-            3000,
-            "off-ping"
-          ).catch(() => {});
-          clearTimeout(offTimer);
+          // 2) DOBLE AVISO en paralelo — defensa profunda para tablets
+          //    chinas (Mediatek/Spreadtrum). Disparamos SIMULTÁNEAMENTE el
+          //    endpoint dedicado /gps/off y el ping con regime:"offline".
+          //    Si CUALQUIERA de los dos llega al backend, /gps/active filtra
+          //    al guarda y el marker desaparece instantáneamente del mapa.
+          //    Timeout 8s c/u (los módems MTK necesitan más margen que
+          //    Snapdragon; el S24 completa en <500ms, la tablet china tarda
+          //    3-7s para el handshake TLS + auth Bearer).
+          const headers = {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          };
+          const results = await Promise.allSettled([
+            withTimeout(
+              fetch(`${baseUrl}/api/v1/gps/off`, { method: "POST", headers }),
+              8000,
+              "off-marker"
+            ),
+            withTimeout(
+              fetch(`${baseUrl}/api/v1/gps/ping`, {
+                method: "POST",
+                headers,
+                body: JSON.stringify({ regime: "offline", lat: 0, lng: 0, precision: 0, velocidad: 0 }),
+              }),
+              8000,
+              "off-ping"
+            ),
+          ]);
+
+          // Capa B — persistencia: si AMBOS fallaron (sin red / timeout),
+          //   marcamos un flag para reintentar al próximo AppState=active.
+          //   Una respuesta HTTP 2xx en cualquiera limpia el flag.
+          const anyOk = results.some(
+            (r) => r.status === "fulfilled" && (r.value as Response).ok
+          );
+          if (!anyOk) {
+            await AsyncStorage.setItem("sentinelx_pending_off", "1").catch(() => {});
+          } else {
+            await AsyncStorage.removeItem("sentinelx_pending_off").catch(() => {});
+          }
         }
 
         // 3) Apagar motores nativos con timeout 3s. Si el SDK queda en
