@@ -174,6 +174,23 @@ export default function GuardScreen() {
 
   const [gpsActive, setGpsActive] = useState(false);
 
+  // Ref espejo de gpsActive — evita closure stale en el AppState listener,
+  // que se registra una sola vez al montar y nunca ve actualizaciones
+  // de gpsActive vía estado de React directamente.
+  const gpsActiveRef = useRef(false);
+
+  // Salud del tracking GPS: derivada de `sentinelx_gps_bg_lastOk` en
+
+  // AsyncStorage. Se refresca cada 30s mientras la app está activa.
+
+  //   "ok"     = último ping background hace <2 min
+
+  //   "stale"  = 2-5 min sin ping (Doze probable, intentamos recuperar)
+
+  //   "dead"   = >5 min sin ping (OEM mató service, mostrar banner CTA)
+
+  const [gpsHealth, setGpsHealth] = useState<"ok" | "stale" | "dead">("ok");
+
   const [confirmPanic, setConfirmPanic] = useState(false);
 
   // Holds the active setTimeout handle for the adaptive GPS loop.
@@ -296,16 +313,6 @@ export default function GuardScreen() {
 
           const running = await bg.isBackgroundGpsRunning();
 
-          // ── POST-LLAMADA: recuperación inmediata del GPS ──────────────────
-
-          // Al volver de una llamada WhatsApp/teléfono, One UI congela el
-
-          // scheduler de GPS. No esperamos el threshold de 2 min ni el
-
-          // watchdog de 15 min — si lastOk lleva >45s sin actualizarse
-
-          // mientras el toggle GPS está ON, reiniciamos inmediatamente.
-
           const lastOk = parseInt(
 
             (await AsyncStorage.getItem("sentinelx_gps_bg_lastOk")) || "0", 10
@@ -314,7 +321,13 @@ export default function GuardScreen() {
 
           const gapMs = Date.now() - lastOk;
 
-          const pausedByCall = gpsActive && running && gapMs > 45_000;
+          // FIX: usar gpsActiveRef en vez de gpsActive — el listener se
+
+          // registra UNA vez al montar y captura gpsActive=false en closure
+
+          // para siempre. El ref siempre refleja el valor actual del toggle.
+
+          const pausedByCall = gpsActiveRef.current && running && gapMs > 45_000;
 
           const stale = gapMs > 2 * 60_000;
 
@@ -338,7 +351,7 @@ export default function GuardScreen() {
 
           // posición fresca al instante, sin esperar al próximo tick.
 
-          if (gpsActive) {
+          if (gpsActiveRef.current) {
 
             try {
 
@@ -442,6 +455,72 @@ export default function GuardScreen() {
 
   useMobileAutoRefresh(loadTurno, 10_000, tab === "home" && !confirmPanic);
 
+  // ─── GPS Health Heartbeat ──────────────────────────────────────────
+
+  // Cada 30s mientras gpsActive=true y la app está activa, leemos el
+
+  // timestamp del último ping exitoso (escrito por el background task
+
+  // tras un POST /gps/ping 2xx). Calculamos health y, si > 5 min, también
+
+  // intentamos un self-heal inline (stop + start del SDK) sin esperar al
+
+  // watchdog de 15 min. Esto cubre el escenario clásico:
+
+  //   "GPS ON → WhatsApp 6 min → vuelvo a SentinelX → ya se recuperó".
+
+  useEffect(() => {
+
+    if (!gpsActive || Platform.OS === "web") {
+
+      setGpsHealth("ok");
+
+      return;
+
+    }
+
+    let cancelled = false;
+
+    const tick = async () => {
+
+      try {
+
+        const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
+
+        const lastOk = parseInt((await AsyncStorage.getItem("sentinelx_gps_bg_lastOk")) || "0", 10);
+
+        const ageMs = lastOk > 0 ? Date.now() - lastOk : Number.POSITIVE_INFINITY;
+
+        const next: "ok" | "stale" | "dead" =
+
+          ageMs < 2 * 60_000 ? "ok" : ageMs < 5 * 60_000 ? "stale" : "dead";
+
+        if (!cancelled) setGpsHealth(next);
+
+        if (next === "dead") {
+
+          // Self-heal silencioso: el service casi seguro está muerto.
+
+          const bg = await import("@/src/gps/backgroundTask");
+
+          await bg.stopBackgroundGps().catch(() => {});
+
+          await bg.startBackgroundGps().catch(() => {});
+
+        }
+
+      } catch { /* defensive */ }
+
+    };
+
+    tick(); // tick inmediato al activarse
+
+    const id = setInterval(tick, 30_000);
+
+    return () => { cancelled = true; clearInterval(id); };
+
+  }, [gpsActive]);
+
   // GPS tracking toggle — ADAPTIVE rate based on movement regime:
 
   //   • Vehicle (≥6 km/h): ping every 7 s          (range 5–10 s)
@@ -469,42 +548,47 @@ export default function GuardScreen() {
       gpsIntervalRef.current = null;
 
     }
-  // ✅ NUEVO BLOQUE BLINDADO DE ALTA DISPONIBILIDAD (PÁGINAS 10-11)
-  if (gpsActive) {
-    setGpsActive(false);
-    lastSentRef.current = null;
-    firstStaticAtRef.current = null;
-    currentRegimeRef.current = "vehicle";
 
-    if (Platform.OS !== "web") {
-      try {
-        const bg = await import("@/src/gps/backgroundTask");
-        const token = await AsyncStorage.getItem("sentinelx_token");
-        const baseUrl = await AsyncStorage.getItem("sentinelx_base_url");
+    if (gpsActive) {
 
-        if (token && baseUrl) {
-          // 1) Despachamos de forma segura los pings que se guardaron en la llamada
-          await bg.flushQueue(baseUrl, token).catch(() => {});
-          
-          // 2) Enviamos el aviso de desconexión instantánea a la red
-          await fetch(`${baseUrl}/api/v1/gps/ping`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-            body: JSON.stringify({ regime: "offline", lat: 0, lng: 0, precision: 0, velocidad: 0 }),
-          }).catch(() => {});
-        }
+      setGpsActive(false);
+      gpsActiveRef.current = false;
 
-        // 3) Apagamos los motores nativos del procesador de forma limpia
-        await bg.stopBackgroundGps().catch(() => {});
-        await bg.stopGpsWatchdog().catch(() => {});
-      } catch {}
-    }
+      lastSentRef.current = null;
 
-    // CORTAFUEGOS VISUAL: Retornamos de inmediato. Sin api.gpsOff() ni llamadas síncronas bloqueantes.
-    // Si la red parpadea post-llamada, la pantalla no se congela con círculos azules.
-    return;
-  }
+      firstStaticAtRef.current = null;
 
+      currentRegimeRef.current = "vehicle";
+
+      // Native: además de cortar el loop foreground, detenemos la
+
+      // background task para que el GPS no siga enviando con la app
+
+      // cerrada/bloqueada.
+
+      if (Platform.OS !== "web") {
+
+        try {
+
+          const { stopBackgroundGps } = await import("@/src/gps/backgroundTask");
+
+          await stopBackgroundGps();
+
+          await stopGpsWatchdog();
+
+        } catch {}
+
+      }
+
+      // Tell the backend immediately so the admin's live map drops this
+
+      // officer right away (without waiting for the 15-min stale window).
+
+      try { await api.gpsOff(); } catch {}
+
+      return;
+
+    }
 
     const perm = await Location.requestForegroundPermissionsAsync();
 
@@ -971,6 +1055,7 @@ export default function GuardScreen() {
             gpsIntervalRef.current = setTimeout(() => {}, 0);
 
             setGpsActive(true);
+            gpsActiveRef.current = true;
 
             // Kick off the loop immediately (first ping ASAP).
 
@@ -1268,6 +1353,8 @@ export default function GuardScreen() {
 
             gpsActive={gpsActive}
 
+            gpsHealth={gpsHealth}
+
             onToggleGps={toggleGps}
 
             confirmPanic={confirmPanic}
@@ -1482,6 +1569,8 @@ function HomeTab({
 
   gpsActive,
 
+  gpsHealth,
+
   onToggleGps,
 
   confirmPanic,
@@ -1493,6 +1582,8 @@ function HomeTab({
   turno: Turno | null;
 
   gpsActive: boolean;
+
+  gpsHealth: "ok" | "stale" | "dead";
 
   onToggleGps: () => void;
 
@@ -1630,19 +1721,17 @@ function HomeTab({
 
         <View style={styles.shiftCard}>
 
-          {/* Fila TURNO */}
-
-          <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 10 }}>
+          <View style={styles.shiftRow}>
 
             <Clock size={16} color={colors.tactical.telemetry} />
 
-            <Text style={[styles.shiftLabel, { width: 72, marginLeft: 10 }]}>TURNO</Text>
+            <Text style={styles.shiftLabel}>Turno</Text>
 
-            <Text style={[styles.shiftValue, { flex: 1 }]} numberOfLines={1}>
+            <Text style={styles.shiftValue} numberOfLines={1}>
 
               {turno.turno
 
-                ? `${turno.turno.nombre} · ${turno.turno.hora_inicio}–${turno.turno.hora_fin}`
+                ? `${turno.turno.nombre} · ${turno.turno.hora_inicio}–${turno.turno.hora_fin} (${turno.turno.duracion_horas}h)`
 
                 : "—"}
 
@@ -1650,35 +1739,23 @@ function HomeTab({
 
           </View>
 
-          <View style={{ height: 1, backgroundColor: "#ffffff12", marginLeft: 26 }} />
-
-          {/* Fila PUESTO */}
-
-          <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 10 }}>
+          <View style={styles.shiftRow}>
 
             <MapPin size={16} color={colors.tactical.telemetry} />
 
-            <Text style={[styles.shiftLabel, { width: 72, marginLeft: 10 }]}>PUESTO</Text>
+            <Text style={styles.shiftLabel}>Puesto</Text>
 
-            <Text style={[styles.shiftValue, { flex: 1, fontWeight: "700" }]} numberOfLines={1}>
-
-              {turno.puesto?.nombre || "—"}
-
-            </Text>
+            <Text style={styles.shiftValue} numberOfLines={1}>{turno.puesto?.nombre || "—"}</Text>
 
           </View>
 
-          <View style={{ height: 1, backgroundColor: "#ffffff12", marginLeft: 26 }} />
-
-          {/* Fila RELEVO */}
-
-          <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 10 }}>
+          <View style={styles.shiftRow}>
 
             <UserIcon size={16} color={colors.tactical.telemetry} />
 
-            <Text style={[styles.shiftLabel, { width: 72, marginLeft: 10 }]}>RELEVO</Text>
+            <Text style={styles.shiftLabel}>Relevo</Text>
 
-            <Text style={[styles.shiftValue, { flex: 1 }]} numberOfLines={1}>
+            <Text style={styles.shiftValue} numberOfLines={1}>
 
               {turno.relevo
 
@@ -1717,6 +1794,60 @@ function HomeTab({
         </View>
 
       </TouchableOpacity>
+
+      {/* GPS Health Banner — solo cuando hay degradación detectada.
+
+          Educa al usuario sobre OEM aggressive battery (Samsung, Xiaomi).
+
+          El self-heal silencioso ya corre en paralelo (useEffect health). */}
+
+      {gpsActive && gpsHealth !== "ok" && Platform.OS !== "web" ? (
+
+        <TouchableOpacity
+
+          style={{
+
+            backgroundColor: (gpsHealth === "dead" ? colors.tactical.warning : colors.tactical.telemetry) + "20",
+
+            borderColor: gpsHealth === "dead" ? colors.tactical.warning : colors.tactical.telemetry,
+
+            borderWidth: 1, borderRadius: 8, padding: 10, marginTop: 8,
+
+            flexDirection: "row", alignItems: "center", gap: 8,
+
+          }}
+
+          onPress={() => { try { Linking.openSettings(); } catch {} }}
+
+          testID="gps-health-banner"
+
+        >
+
+          <AlertTriangle size={18} color={gpsHealth === "dead" ? colors.tactical.warning : colors.tactical.telemetry} />
+
+          <View style={{ flex: 1 }}>
+
+            <Text style={{ color: colors.text.primary, fontWeight: "700", fontSize: 13 }}>
+
+              {gpsHealth === "dead" ? "GPS pausado por Android" : "GPS reanudando…"}
+
+            </Text>
+
+            <Text style={{ color: colors.text.secondary, fontSize: 11, marginTop: 2 }}>
+
+              {gpsHealth === "dead"
+
+                ? "Toca para abrir Ajustes y excluir SentinelX de optimización de batería."
+
+                : "Recuperando tracking tras inactividad."}
+
+            </Text>
+
+          </View>
+
+        </TouchableOpacity>
+
+      ) : null}
 
       {/* Panic button — single tap → confirmation modal */}
 

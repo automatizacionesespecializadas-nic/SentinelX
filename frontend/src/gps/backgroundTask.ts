@@ -288,7 +288,7 @@ async function fetchWithTimeout(
 
   options: RequestInit,
 
-  timeoutMs = 5000
+  timeoutMs = 8000  // 8s: cubre congelamiento de sockets One UI post-llamada
 
 ): Promise<Response> {
 
@@ -390,51 +390,85 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
 
   // 2) FALLBACK SINGULAR PROTEGIDO ANTI-CONGELAMIENTO (Uno por uno)
 
-   // ── 2) FALLBACK SINGULAR PROTEGIDO ANTI-CONGELAMIENTO ──
-  const remaining: QueuedPing[] = [];
+   // ── 2) FALLBACK SINGULAR PROTEGIDO ANTI-CONGELAMIENTO ──
 
-  for (let i = 0; i < q.length; i++) {
-    const p = q[i];
-    try {
-      const r = await fetchWithTimeout(`${baseUrl}/api/v1/gps/ping`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          lat: p.lat, lng: p.lng,
-          precision: p.precision, velocidad: p.velocidad,
-          heading: p.heading, altitude: p.altitude,
-          altitude_accuracy: p.altitude_accuracy,
-          mocked: p.mocked, provider: p.provider,
-          heading_source: p.heading_source, regime: p.regime,
-        }),
-      }, 5000); // Límite estricto de 5 segundos
+  const remaining: QueuedPing[] = [];
 
-      if (r.status === 403) {
-        await writeQueue([]);
-        return true;
-      }
-      if (!r.ok) {
-        remaining.push(p);
-      }
-    } catch (error) {
-      // CORTAFUEGOS INDESTRUCTIBLE: Si la red parpadea o da Timeout al colgar,
-      // metemos de golpe el punto actual y todos los elementos restantes de la cola
-      // en el arreglo en un solo milisegundo sin hacer más peticiones HTTP.
-      remaining.push(p);
-      for (let j = i + 1; j < q.length; j++) {
-        remaining.push(q[j]);
-      }
-      
-      console.warn('[SentinelX Protection] Red inestable post-llamada. Rompiendo flujo de red de forma segura.');
-      
-      // Detiene el bucle de inmediato liberando la CPU del teléfono
-      break; 
-    }
-  }
+  for (let i = 0; i < q.length; i++) {
 
+    const p = q[i];
+
+    try {
+
+      const r = await fetchWithTimeout(`${baseUrl}/api/v1/gps/ping`, {
+
+        method: "POST",
+
+        headers: {
+
+          "Content-Type": "application/json",
+
+          Authorization: `Bearer ${token}`,
+
+        },
+
+        body: JSON.stringify({
+
+          lat: p.lat, lng: p.lng,
+
+          precision: p.precision, velocidad: p.velocidad,
+
+          heading: p.heading, altitude: p.altitude,
+
+          altitude_accuracy: p.altitude_accuracy,
+
+          mocked: p.mocked, provider: p.provider,
+
+          heading_source: p.heading_source, regime: p.regime,
+
+        }),
+
+      }, 5000); // Límite estricto de 5 segundos
+
+      if (r.status === 403) {
+
+        await writeQueue([]);
+
+        return true;
+
+      }
+
+      if (!r.ok) {
+
+        remaining.push(p);
+
+      }
+
+    } catch (error) {
+
+      // CORTAFUEGOS INDESTRUCTIBLE: Si la red parpadea o da Timeout al colgar,
+
+      // metemos de golpe el punto actual y todos los elementos restantes de la cola
+
+      // en el arreglo en un solo milisegundo sin hacer más peticiones HTTP.
+
+      remaining.push(p);
+
+      for (let j = i + 1; j < q.length; j++) {
+
+        remaining.push(q[j]);
+
+      }
+
+      console.warn('[SentinelX Protection] Red inestable post-llamada. Rompiendo flujo de red de forma segura.');
+
+      // Detiene el bucle de inmediato liberando la CPU del teléfono
+
+      break;
+
+    }
+
+  }
 
   await writeQueue(remaining);
 
@@ -465,6 +499,18 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   const locations: Location.LocationObject[] = data?.locations || [];
 
   if (!locations.length) return;
+
+  // ── REINTENTO URGENTE POST-LLAMADA ──────────────────────────────────
+  // Si el task anterior abortó (One UI congela sockets post-llamada),
+  // hacer flush de la cola inmediatamente en el próximo tick del task.
+  try {
+    const urgentTs = parseInt((await AsyncStorage.getItem('sentinelx_gps_retry_urgent')) ?? '0', 10);
+    if (urgentTs > 0 && (Date.now() - urgentTs) < 90_000) {
+      const [tok, bUrl] = await Promise.all([AsyncStorage.getItem(TOKEN_KEY), AsyncStorage.getItem(BASE_URL_KEY)]);
+      if (tok && bUrl) { await flushQueue(bUrl, tok).catch(() => {}); }
+      await AsyncStorage.removeItem('sentinelx_gps_retry_urgent');
+    }
+  } catch {}
 
   const loc = locations[locations.length - 1];
 
@@ -640,7 +686,7 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
 
     }
 
-    return;
+    // Si isCellTower pero <3 min desde último ping → continuar al path normal
 
   }
 
@@ -812,8 +858,9 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
 
       await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
 
-        // NO limpiar LAST_KEY/FIRST_STATIC_KEY — causa gap en el mapa:
-        // el siguiente ping sale como primero y el punto desaparece.
+        // NO limpiar LAST_KEY/FIRST_STATIC_KEY — causa gap en el mapa:
+
+        // el siguiente ping sale como primero y el punto desaparece.
 
       await AsyncStorage.removeItem(ACCURACY_KEY);
 
@@ -849,13 +896,19 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
 
     try {
 
-      await AsyncStorage.setItem(
+      const errMsg = String(e?.message || e);
 
-        "sentinelx_gps_bg_lastErr",
+      try {
 
-        `${now}|net-${String(e?.message || e).slice(0, 50)}`
+        await AsyncStorage.setItem("sentinelx_gps_bg_lastErr",
 
-      );
+          `${now}|net-${errMsg.slice(0, 50)}`);
+
+      } catch {}
+
+      // Flag de reintento: post-llamada One UI congela sockets ~10-30s
+
+      try { await AsyncStorage.setItem('sentinelx_gps_retry_urgent', String(now)); } catch {}
 
     } catch {}
 
@@ -885,355 +938,103 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
 
 // ============================================================================
 
-// WATCHDOG TASK — SELF-HEAL MEJORADO
-
 // ============================================================================
-
+// WATCHDOG TASK — canal de respaldo cada ~15 min via WorkManager nativo.
+// RESPONSABILIDAD ÚNICA: detectar GPS genuinamente muerto (>20 min sin ping)
+// y hacer self-heal. NO es la solución al problema post-llamada — eso lo
+// cubren FIX-2 (isCellTower return), FIX-3/4 (retry_urgent) en el task principal.
+// ============================================================================
 const GPS_WATCHDOG_TASK = "sentinelx-gps-watchdog";
 
 TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
-
   try {
-
-    const [token, baseUrl] = await Promise.all([
-
+    const [token, baseUrl, accStored] = await Promise.all([
       AsyncStorage.getItem(TOKEN_KEY),
-
       AsyncStorage.getItem(BASE_URL_KEY),
-
+      AsyncStorage.getItem(ACCURACY_KEY),
     ]);
-
     if (!token || !baseUrl) return;
-
     const now = Date.now();
 
+    // Estímulo anti-suspensión MIUI/One UI — refrescar canal de notificación
+    // demuestra actividad legítima al OS sin hacer stop/start del service.
     await ensureGpsChannel().catch(() => {});
 
-    // SELF-HEAL MEJORADO
-
+    // ── SELF-HEAL CONDICIONAL ─────────────────────────────────────────────
+    // Threshold: 20 min > 15 min mínimo de WorkManager.
+    // Con heartbeat de 3 min, lastOk se actualiza frecuentemente.
+    // stale solo es true si el GPS está genuinamente muerto — no en cada tick.
     try {
-
       const lastOk = parseInt(
-
-        (await AsyncStorage.getItem("sentinelx_gps_bg_lastOk")) || "0",
-
-        10
-
+        (await AsyncStorage.getItem("sentinelx_gps_bg_lastOk")) || "0", 10
       );
-
-      const stale = now - lastOk > 6 * 60_000;  // 2x heartbeat de 3 min
+      const stale = lastOk > 0 && (now - lastOk) > 20 * 60_000;
 
       if (stale) {
-
-        console.warn("[SentinelX Watchdog] Stale detected. Forcing full restart.");
-
-        // Detener y limpiar estados
-
-        await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
-
-        await AsyncStorage.removeItem(LAST_KEY);
-
-        await AsyncStorage.removeItem(FIRST_STATIC_KEY);
-
-        await AsyncStorage.removeItem(ACCURACY_KEY);
-
-        // Delay para asegurar que el stop se propaga
-
-        // Sin delay — setTimeout bloquea el hilo JS en Samsung
-        // tras llamadas WhatsApp. Reiniciamos directamente.
-        // Reiniciar con precisión High
-
-        await Location.startLocationUpdatesAsync(
-
-          GPS_BG_TASK,
-
-          bgConfig(Location.Accuracy.High)
-
-        );
-
-        // Forzar ping inmediato para validar recuperación
-
-        const loc = await Location.getCurrentPositionAsync({
-
-          accuracy: Location.Accuracy.High,
-
-        }).catch(() => null);
-
-        if (loc) {
-
-          const accuracy = loc.coords.accuracy ?? 9999;
-
-          if (accuracy <= MAX_ACCURACY_M) {
-
-            await enqueuePing({
-
-              lat: loc.coords.latitude,
-
-              lng: loc.coords.longitude,
-
-              precision: accuracy,
-
-              velocidad: loc.coords.speed ?? 0,
-
-              heading: loc.coords.heading != null && loc.coords.heading >= 0
-
-                ? loc.coords.heading
-
-                : null,
-
-              altitude: loc.coords.altitude,
-
-              altitude_accuracy: loc.coords.altitudeAccuracy,
-
-              mocked: (loc as any).mocked === true,
-
-              provider: Platform.OS === "ios" ? "ios-corelocation" : "android-fused",
-
-              heading_source: "gnss",
-
-              regime: "watchdog",
-
-              ts: now,
-
-            });
-
-            await flushQueue(baseUrl, token);
-
-          }
-
+        // GPS genuinamente muerto — verificar canal antes de reiniciar
+        const channelOk = await ensureGpsChannel();
+        if (channelOk) {
+          await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
+          // NO limpiar LAST_KEY/FIRST_STATIC_KEY — causa desaparición del
+          // punto del mapa porque el siguiente ping sale como "primer ping".
+          await AsyncStorage.removeItem(ACCURACY_KEY);
+          const targetAcc = accStored
+            ? Number(accStored)
+            : Location.Accuracy.High;
+          await Location.startLocationUpdatesAsync(
+            GPS_BG_TASK, bgConfig(targetAcc)
+          );
+          // NO actualizar lastOk aquí — se actualiza cuando llegue ping real
+          // exitoso. Actualizarlo ahora ocultaría fallas del startLocationUpdates.
+          try { await AsyncStorage.setItem("sentinelx_gps_bg_selfheal", String(now)); } catch {}
         }
-
-        // Actualizar lastOk para evitar loops
-
-        await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(now));
-
-        await AsyncStorage.setItem("sentinelx_gps_bg_selfheal", String(now));
-
       }
+    } catch {}
 
-    } catch (error) {
-
-      console.error("[SentinelX Watchdog] Self-heal error:", error);
-
-    }
-
-    // PING DEL WATCHDOG
-
+    // ── PING DE RESPALDO ─────────────────────────────────────────────────
     const loc = await Location.getCurrentPositionAsync({
-
       accuracy: Location.Accuracy.High,
-
     }).catch(() => null);
 
     if (loc) {
-
       const accuracy = loc.coords.accuracy ?? 9999;
-
       if (accuracy <= MAX_ACCURACY_M) {
-
         await enqueuePing({
-
           lat: loc.coords.latitude,
-
           lng: loc.coords.longitude,
-
           precision: accuracy,
-
           velocidad: loc.coords.speed ?? 0,
-
           heading: loc.coords.heading != null && loc.coords.heading >= 0
-
-            ? loc.coords.heading
-
-            : null,
-
+            ? loc.coords.heading : null,
           altitude: loc.coords.altitude,
-
           altitude_accuracy: loc.coords.altitudeAccuracy,
-
           mocked: (loc as any).mocked === true,
-
           provider: Platform.OS === "ios" ? "ios-corelocation" : "android-fused",
-
           heading_source: "gnss",
-
           regime: "watchdog",
-
           ts: now,
-
         });
-
       }
-
     }
 
+    // Flush inmediato si hay red — envía pings acumulados post-llamada
     if (await hasInternet()) {
-
       const ok = await flushQueue(baseUrl, token);
-
       if (ok) {
-
-        await AsyncStorage.setItem("sentinelx_gps_bg_watchdogOk", String(now));
-
+        try { await AsyncStorage.setItem("sentinelx_gps_bg_watchdogOk", String(now)); } catch {}
       }
-
     }
 
   } catch (e: any) {
-
     try {
-
       await AsyncStorage.setItem(
-
         "sentinelx_gps_bg_lastErr",
-
         `${Date.now()}|wd-crash-${String(e?.message).slice(0, 30)}`
-
       );
-
     } catch {}
-
   }
-
 });
 
-// ============================================================================
-
-// FUNCIONES PÚBLICAS
-
-// ============================================================================
-
-export async function startBackgroundGps(opts?: { baseUrl?: string; token?: string }) {
-
-  let token = opts?.token;
-
-  if (!token) {
-
-    try {
-
-      const { storage } = await import("@/src/utils/storage");
-
-      token = await storage.secureGet<string>(TOKEN_KEY, "");
-
-    } catch {}
-
-  }
-
-  let baseUrl = opts?.baseUrl;
-
-  if (!baseUrl) {
-
-    try {
-
-      const { getBaseUrl } = await import("@/src/api/client");
-
-      baseUrl = getBaseUrl();
-
-    } catch {}
-
-  }
-
-  if (!token) throw new Error("Token no disponible (SecureStore vacío - vuelve a iniciar sesión).");
-
-  if (!baseUrl) throw new Error("EXPO_PUBLIC_BACKEND_URL no configurada en el build.");
-
-  await AsyncStorage.setItem(BASE_URL_KEY, baseUrl);
-
-  await AsyncStorage.setItem(TOKEN_KEY, token);
-
-  await ensureGpsChannel();
-
-  const already = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
-
-  if (already) {
-
-    return;
-
-  }
-
-  await AsyncStorage.removeItem(LAST_KEY);
-
-  await AsyncStorage.removeItem(FIRST_STATIC_KEY);
-
-  await AsyncStorage.removeItem(ACCURACY_KEY);
-
-  const initialAcc = Location.Accuracy.High;
-
-  await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc));
-
-  await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
-
-  await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now()));
-
-  if (Platform.OS === "android") {
-
-    try {
-
-      const alreadyOpt = await AsyncStorage.getItem("sentinelx_battery_opt_ok");
-
-      if (!alreadyOpt) {
-
-        const IntentLauncher = await import("expo-intent-launcher");
-
-        const Application = await import("expo-application");
-
-        const appId = (Application as any).applicationId ?? "com.sentinelx.app";
-
-        await IntentLauncher.startActivityAsync(
-
-          "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
-
-          { data: `package:${appId}` }
-
-        );
-
-        await AsyncStorage.setItem("sentinelx_battery_opt_ok", "1");
-
-      }
-
-    } catch {}
-
-  }
-
-  await startGpsWatchdog();
-
-}
-
-export async function stopBackgroundGps() {
-
-  const running = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
-
-  if (running) {
-
-    await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
-
-  }
-
-  await AsyncStorage.removeItem(LAST_KEY);
-
-  await AsyncStorage.removeItem(FIRST_STATIC_KEY);
-
-  await AsyncStorage.removeItem(ACCURACY_KEY);
-
-  await AsyncStorage.removeItem(QUEUE_KEY);
-
-  await stopGpsWatchdog();
-
-}
-
-export async function isBackgroundGpsRunning(): Promise<boolean> {
-
-  try {
-
-    return await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK);
-
-  } catch {
-
-    return false;
-
-  }
-
-}
 
 export async function startGpsWatchdog() {
 
