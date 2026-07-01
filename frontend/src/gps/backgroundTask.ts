@@ -540,6 +540,11 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
       await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
       // NO limpiar LAST_KEY/FIRST_STATIC_KEY — causa gap en el mapa.
       await AsyncStorage.removeItem(ACCURACY_KEY);
+      // FIX #4 (Fragmento 3): El servidor invalidó la sesión y detuvimos el FGS
+      // autónomamente. Debemos sincronizar el flag a false para que el watchdog
+      // nativo Kotlin NO reviva un servicio explícitamente terminado por el server.
+      // GuardScreen no se entera de este 403 → su useEffect nunca dispara false.
+      await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(false));
       return;
     }
 
@@ -676,6 +681,9 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
 
         if (recovered) {
           await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(now));
+          // Bug #1 FIX: selfheal representa "último self-heal EXITOSO",
+          // no "último intento". Solo actualizar cuando recovered=true.
+          await AsyncStorage.setItem("sentinelx_gps_bg_selfheal", String(now));
         } else {
           // No inflar lastOk artificialmente: dejamos que el próximo tick del
           // watchdog reintente. Registramos motivo para debugging.
@@ -686,7 +694,6 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
             );
           } catch {}
         }
-        await AsyncStorage.setItem("sentinelx_gps_bg_selfheal", String(now));
       }
     } catch (err) {
       console.error("[SentinelX Watchdog] Self-heal error:", err);
@@ -794,6 +801,12 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc));
   await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
   await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now()));
+  // FIX #4 (Fragmento 1): Sincronizar flag para el watchdog nativo Kotlin.
+  // GpsReviverWorker lee "sentinelx_gps_active" desde SQLite (RKStorage) para
+  // decidir si revivir el FGS tras kill del sistema. Este write elimina la race
+  // con el useEffect de GuardScreen (que corre post-render, ~50-500ms después).
+  // Formato: JSON.stringify(true) → "true" (4 chars, coincide con GuardScreen).
+  await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true));
 
   if (Platform.OS === "android") {
     try {
@@ -824,6 +837,11 @@ export async function stopBackgroundGps() {
   await AsyncStorage.removeItem(ACCURACY_KEY);
   await AsyncStorage.removeItem(QUEUE_KEY);
   await stopGpsWatchdog();
+  // FIX #4 (Fragmento 2): Sincronizar flag para el watchdog nativo Kotlin.
+  // Al detener explícitamente el GPS, el flag debe quedar en false para que
+  // GpsReviverWorker NO intente revivir un FGS que apagamos a propósito.
+  // Formato: JSON.stringify(false) → "false" (5 chars, coincide con GuardScreen).
+  await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(false));
 }
 
 export async function isBackgroundGpsRunning(): Promise<boolean> {
