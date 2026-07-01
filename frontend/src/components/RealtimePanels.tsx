@@ -12,13 +12,14 @@
  *
  * ═══════════════════════════════════════════════════════════════════════════
  * SIX SIGMA v3 FIXES (jul-2026)
- * ══════════════════════════════════════════════════════════════════════════
- * SS3-1: Grid 100% responsive con breakpoints dinámicos.
+ * ═════════════════════════════════════════════════════════════════════════
+ * SS3-1: Grid 100% responsive con breakpoints dinámicos + scrollbar width.
  *        - <640px: 1 columna (mobile)
  *        - 640-1023px: 2 columnas (tablet)
  *        - 1024-1439px: 3 columnas (desktop)
  *        - ≥1440px: 4 columnas (wide)
  *        Cálculo geométrico exacto: cardWidth = (usableW - gap*(cols-1)) / cols
+ *        Incluye SCROLLBAR_WIDTH para que las cards ocupen TODO el ancho.
  *        SIN Math.max que rompía el layout.
  *
  * SS3-2: Eliminada leyenda "● Activo"/"● Reposo" y divisor vertical "|".
@@ -120,15 +121,23 @@ export function GpsMapPanel() {
   }).length;
 
   // ═══════════════════════════════════════════════════════════════
-  // SS3-1: Grid responsive con breakpoints dinámicos
+  // SS3-1: Grid responsive con breakpoints dinámicos + scrollbar
   // ═══════════════════════════════════════════════════════════════
   const { width: winW } = useWindowDimensions();
   const cols = getColumnsForWidth(winW);
   const GRID_GAP = 12;
   const GRID_PAD = 16;
 
-  // Cálculo geométrico exacto: sin Math.max, sin doble descuento de padding
-  const containerInnerWidth = winW - GRID_PAD * 2;
+  // Ancho del scrollbar vertical (varía por OS/browser)
+  // Web: ~15-20px, Mobile: 0px (overlay scrollbar)
+  const SCROLLBAR_WIDTH = Platform.OS === "web" ? 20 : 0;
+
+  // Cálculo geométrico exacto:
+  // - Restamos padding del contenedor (GRID_PAD * 2)
+  // - Restamos ancho del scrollbar vertical
+  // - Restamos gaps entre columnas
+  // - Dividimos equitativamente entre las columnas
+  const containerInnerWidth = winW - GRID_PAD * 2 - SCROLLBAR_WIDTH;
   const cardWidth = (containerInnerWidth - GRID_GAP * (cols - 1)) / cols;
 
   return (
