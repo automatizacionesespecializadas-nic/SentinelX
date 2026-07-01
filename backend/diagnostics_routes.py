@@ -160,6 +160,28 @@ async def disable_diagnostics(
     return {"ok": True}
 
 
+@diagnostics_router.get("/my-status")
+async def get_my_status(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Estado del flag del USUARIO ACTUAL (móvil consume esto cada 60s).
+    Cualquier rol autenticado puede llamarlo — solo lee su propio flag.
+    Endpoint intencionalmente ligero (proyección mínima) para no impactar red."""
+    db = request.app.state.db
+    doc = await db.usuarios.find_one(
+        {"id": user.user_id},
+        {"_id": 0, "diagnostics_enabled_until": 1, "diagnostics_session_id": 1},
+    )
+    until = _as_aware((doc or {}).get("diagnostics_enabled_until"))
+    is_active = bool(until and until > _now())
+    return {
+        "is_active": is_active,
+        "enabled_until": until.isoformat() if until else None,
+        "session_id": (doc or {}).get("diagnostics_session_id") if is_active else None,
+    }
+
+
 @diagnostics_router.get("/status/{empleado_id}")
 async def get_diagnostics_status(
     empleado_id: str,

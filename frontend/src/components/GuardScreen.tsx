@@ -122,6 +122,10 @@ import { offlineQueue } from "@/src/utils/offlineQueue";
 
 import { startBackgroundGps, startGpsWatchdog, stopGpsWatchdog } from "@/src/gps/backgroundTask";
 
+import { logEvent } from "@/src/gps/diagnosticsLogger";
+
+import { useDiagnosticsSession } from "@/src/gps/useDiagnosticsSession";
+
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
 import * as IntentLauncher from "expo-intent-launcher";
@@ -222,6 +226,10 @@ export default function GuardScreen() {
   // permitimos 1 reset cada 5 min desde el AppState listener. Si el
   // problema es persistente, el WorkManager nativo (≤90s) se encarga.
   const lastZombieResetAtRef = useRef<number>(0);
+
+  // SIX SIGMA -- Diagnostics session poller. Solo actua cuando super_admin
+  // habilita el flag para este guardia. Cero costo si esta apagado.
+  useDiagnosticsSession(true);
 
   // Sync flag "sentinelx_gps_active" a AsyncStorage.
   // El Config Plugin nativo (GpsReviverWorker.kt) lee este flag desde
@@ -1114,6 +1122,11 @@ export default function GuardScreen() {
                     // le mostramos el mensaje (incluye el nombre del tenant).
 
                     if ((res as any).code === "GPS_LIMIT_REACHED") {
+
+                      logEvent("AUTH_403", {
+                        source: "fg_tick_ping",
+                        reason: "GPS_LIMIT_REACHED",
+                      }).catch(() => {});
 
                       // Cortar el loop ANTES del Alert: anular el ref
 

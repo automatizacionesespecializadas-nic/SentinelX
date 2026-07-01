@@ -22,6 +22,8 @@ import * as Location from "expo-location";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { Platform } from "react-native";
 
+import { logEvent } from "@/src/gps/diagnosticsLogger";
+
 export const GPS_BG_TASK = "sentinelx-gps-bg-task";
 
 const LAST_KEY = "sentinelx_gps_bg_last";
@@ -255,6 +257,12 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
     if (res.ok) {
       await writeQueue([]);
       await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now()));
+      logEvent("QUEUE_FLUSH", {
+        strategy: "batch",
+        sent: q.length,
+        remaining: 0,
+        all_success: true,
+      }).catch(() => {});
       return true;
     }
     // Si el batch no fue ok pero tampoco tiró excepción, dejamos que el fallback
@@ -262,6 +270,13 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
   } catch (_error) {
     // Red inestable en batch: dejamos la cola tal cual, no bloqueamos el hilo.
     // Retornamos false para reflejar el estado real: quedan pings pendientes.
+    logEvent("QUEUE_FLUSH", {
+      strategy: "batch",
+      sent: 0,
+      remaining: q.length,
+      all_success: false,
+      reason: "batch_network_broken",
+    }).catch(() => {});
     return false;
   }
 
@@ -333,6 +348,13 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
 
   // ESTADO REAL: allSuccess sólo si NO quedan pendientes y la red no se cortó.
   const allSuccess = !networkBroken && remaining.length === 0;
+  logEvent("QUEUE_FLUSH", {
+    strategy: "singular",
+    sent: q.length - remaining.length,
+    remaining: remaining.length,
+    all_success: allSuccess,
+    network_broken: networkBroken,
+  }).catch(() => {});
   return allSuccess;
 }
 
@@ -545,6 +567,7 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
       // nativo Kotlin NO reviva un servicio explícitamente terminado por el server.
       // GuardScreen no se entera de este 403 → su useEffect nunca dispara false.
       await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(false));
+      logEvent("AUTH_403", { source: "bg_task_ping", regime }).catch(() => {});
       return;
     }
 
@@ -567,6 +590,11 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
         `${now}|net-${String(e?.message || e).slice(0, 50)}`
       );
     } catch {}
+    logEvent("NETWORK_ERROR", {
+      source: "bg_task_ping",
+      message: String(e?.message || e).slice(0, 100),
+      regime,
+    }).catch(() => {});
   }
 
   if (directOk) {
@@ -635,7 +663,17 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
       );
       const stale = now - lastOk > 6 * 60_000; // 2x heartbeat de 3 min
 
+      logEvent("WATCHDOG_RUN", {
+        action: stale ? "self_heal" : "noop",
+        last_ok_age_seconds: lastOk > 0 ? Math.round((now - lastOk) / 1000) : null,
+        stale,
+      }).catch(() => {});
+
       if (stale) {
+        logEvent("ZOMBIE_DETECTED", {
+          source: "watchdog",
+          gap_ms: lastOk > 0 ? now - lastOk : null,
+        }).catch(() => {});
         console.warn("[SentinelX Watchdog] Stale detected. Forcing full restart.");
         await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
         await AsyncStorage.removeItem(LAST_KEY);
@@ -679,6 +717,10 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
           }
         }
 
+        logEvent("SELF_HEAL_ATTEMPT", {
+          recovered,
+          had_location_fix: !!loc,
+        }).catch(() => {});
         if (recovered) {
           await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(now));
           // Bug #1 FIX: selfheal representa "último self-heal EXITOSO",
@@ -787,6 +829,10 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
     console.log(
       `[GPS] Zombie state detectado (${Math.round(ageMs / 1000)}s sin ping). Re-registrando task.`
     );
+    logEvent("FGS_ZOMBIE_RESET", {
+      age_seconds: Math.round(ageMs / 1000),
+      source: "startBackgroundGps_zombie_detection",
+    }).catch(() => {});
     await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
     // 500ms de gracia para que Android desmonte el service nativo antes de re-registrar.
     await new Promise((r) => setTimeout(r, 500));
@@ -801,6 +847,7 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc));
   await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
   await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now()));
+  logEvent("FGS_START", { accuracy: "High", platform: Platform.OS }).catch(() => {});
   // FIX #4 (Fragmento 1): Sincronizar flag para el watchdog nativo Kotlin.
   // GpsReviverWorker lee "sentinelx_gps_active" desde SQLite (RKStorage) para
   // decidir si revivir el FGS tras kill del sistema. Este write elimina la race
@@ -832,6 +879,7 @@ export async function stopBackgroundGps() {
   if (running) {
     await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
   }
+  logEvent("FGS_STOP", { was_running: running }).catch(() => {});
   await AsyncStorage.removeItem(LAST_KEY);
   await AsyncStorage.removeItem(FIRST_STATIC_KEY);
   await AsyncStorage.removeItem(ACCURACY_KEY);

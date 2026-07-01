@@ -1,0 +1,159 @@
+/**
+ * SentinelX — Diagnostics Ring Buffer (Fase 3).
+ *
+ * Ring buffer LOCAL de eventos GPS/FGS/Watchdog en AsyncStorage.
+ * Diseño six-sigma para gama baja:
+ *   • Máx 200 eventos (~50 KB máx).
+ *   • Solo eventos NOTABLES — nunca cada ping (evita 10k writes/día).
+ *   • Fire-and-forget: NUNCA lanza excepciones al caller.
+ *   • Cursor por índice para push incremental sin duplicados.
+ *
+ * Consumido por:
+ *   • backgroundTask.ts   — emite eventos GPS.
+ *   • GuardScreen.tsx     — emite AUTH_403, APP_STATE_CHANGE.
+ *   • diagnosticsPusher.ts — lee y envía al backend.
+ */
+
+import AsyncStorage from "@react-native-async-storage/async-storage";
+
+const LOG_KEY = "sentinelx_gps_event_log";
+const CURSOR_KEY = "sentinelx_gps_event_log_cursor";
+const MAX_EVENTS = 200;
+
+export type DiagnosticEventType =
+  | "WATCHDOG_RUN"
+  | "ZOMBIE_DETECTED"
+  | "SELF_HEAL_ATTEMPT"
+  | "NETWORK_ERROR"
+  | "QUEUE_FLUSH"
+  | "FGS_START"
+  | "FGS_STOP"
+  | "FGS_ZOMBIE_RESET"
+  | "AUTH_403"
+  | "APP_STATE_CHANGE";
+
+export type DiagnosticEvent = {
+  seq: number;              // monotonically increasing local id
+  event_type: DiagnosticEventType;
+  event_data: Record<string, any>;
+  event_ts: number;         // epoch ms del dispositivo
+};
+
+type LogState = {
+  events: DiagnosticEvent[];
+  nextSeq: number;
+};
+
+async function readState(): Promise<LogState> {
+  try {
+    const raw = await AsyncStorage.getItem(LOG_KEY);
+    if (!raw) return { events: [], nextSeq: 1 };
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.events)) return { events: [], nextSeq: 1 };
+    return {
+      events: parsed.events,
+      nextSeq: typeof parsed.nextSeq === "number" ? parsed.nextSeq : parsed.events.length + 1,
+    };
+  } catch {
+    return { events: [], nextSeq: 1 };
+  }
+}
+
+async function writeState(state: LogState): Promise<void> {
+  try {
+    await AsyncStorage.setItem(LOG_KEY, JSON.stringify(state));
+  } catch {
+    // ignore — never bubble up
+  }
+}
+
+/**
+ * Registra un evento en el ring buffer. NON-BLOCKING, NEVER THROWS.
+ * ~1-3ms por write en gama baja. Ring buffer se auto-trima a 200 items.
+ */
+export async function logEvent(
+  event_type: DiagnosticEventType,
+  event_data: Record<string, any> = {}
+): Promise<void> {
+  try {
+    const state = await readState();
+    const evt: DiagnosticEvent = {
+      seq: state.nextSeq,
+      event_type,
+      event_data,
+      event_ts: Date.now(),
+    };
+    state.events.push(evt);
+    state.nextSeq += 1;
+    // Trim FIFO cuando pasa del máximo.
+    if (state.events.length > MAX_EVENTS) {
+      state.events.splice(0, state.events.length - MAX_EVENTS);
+    }
+    await writeState(state);
+  } catch {
+    // ignore — logger MUST NEVER break the caller
+  }
+}
+
+/**
+ * Lee eventos con seq > lastSentSeq (para push incremental).
+ * Si lastSentSeq no se pasa, devuelve el ring buffer completo (backfill).
+ */
+export async function getEventsSince(lastSentSeq = 0): Promise<DiagnosticEvent[]> {
+  const state = await readState();
+  if (lastSentSeq <= 0) return state.events.slice();
+  return state.events.filter((e) => e.seq > lastSentSeq);
+}
+
+/**
+ * Marca hasta qué seq fue enviado exitosamente. Los eventos ya enviados
+ * NO se borran del ring buffer (los borra el FIFO cuando llega al máximo);
+ * simplemente NO se re-envían.
+ */
+export async function markSent(lastSeq: number): Promise<void> {
+  try {
+    await AsyncStorage.setItem(CURSOR_KEY, String(lastSeq));
+  } catch {}
+}
+
+export async function getLastSentSeq(): Promise<number> {
+  try {
+    const raw = await AsyncStorage.getItem(CURSOR_KEY);
+    return raw ? parseInt(raw, 10) || 0 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Estadísticas para debugging (útil en la propia pantalla del super_admin
+ * cuando revisas por qué no llegan eventos).
+ */
+export async function getStats(): Promise<{
+  total: number;
+  lastSentSeq: number;
+  unsent: number;
+  firstTs: number | null;
+  lastTs: number | null;
+}> {
+  const state = await readState();
+  const lastSentSeq = await getLastSentSeq();
+  const unsent = state.events.filter((e) => e.seq > lastSentSeq).length;
+  return {
+    total: state.events.length,
+    lastSentSeq,
+    unsent,
+    firstTs: state.events[0]?.event_ts ?? null,
+    lastTs: state.events[state.events.length - 1]?.event_ts ?? null,
+  };
+}
+
+/**
+ * Reset completo. Solo se usa en logout o al recibir un session_id
+ * nuevo (el super_admin re-habilitó diagnósticos con sesión distinta).
+ */
+export async function resetLog(): Promise<void> {
+  try {
+    await AsyncStorage.multiRemove([LOG_KEY, CURSOR_KEY]);
+  } catch {}
+}
