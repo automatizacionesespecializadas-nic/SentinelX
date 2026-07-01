@@ -351,27 +351,72 @@ class GpsReviverWorker(
 // dependencies { } del build.gradle para que PhoneStateReceiver.kt y
 // GpsReviverWorker.kt puedan resolver las clases OneTimeWorkRequest,
 // OutOfQuotaPolicy, WorkManager, Worker, y WorkerParameters.
-const { withAppBuildGradle } = require("@expo/config-plugins");
+//
+// FIX build v0.0.48 (EAS falló con "Unresolved reference 'Worker'"):
+// Antes usábamos withAppBuildGradle (mod tipado). Problema: modifica una
+// representación interna del build.gradle, pero el autolinking de Expo
+// regenera el archivo DESPUÉS de nuestros mods, sobrescribiendo la
+// dependencia inyectada. Los .kt sí se escribían (visible en logs de EAS),
+// pero al compilar no se resolvían las clases androidx.work.
+//
+// Solución: usar withDangerousMod. Los dangerous mods corren AL FINAL de
+// la generación nativa, cuando app/build.gradle ya está materializado en
+// disco. Editamos el archivo directamente con fs.writeFileSync, así
+// GARANTIZAMOS que nadie lo sobrescribe después.
 const WORKMANAGER_DEP = 'implementation("androidx.work:work-runtime:2.9.1")';
-const WORKMANAGER_MARKER = "// SentinelX-workmanager-dep";
+const WORKMANAGER_MARKER = "// SentinelX-workmanager-dep v2";
 
 function withWorkManagerDependency(config) {
-  return withAppBuildGradle(config, (cfg) => {
-    let src = cfg.modResults.contents;
-    if (src.includes(WORKMANAGER_MARKER)) return cfg;
-    // Insertamos dentro del bloque `dependencies { ... }` del app build.gradle.
-    // Usamos regex tolerante para localizar la apertura del bloque.
-    const injected = `dependencies {\n    ${WORKMANAGER_MARKER}\n    ${WORKMANAGER_DEP}`;
-    const before = src;
-    src = src.replace(/dependencies\s*\{/, injected);
-    if (src === before) {
+  return withDangerousMod(config, ["android", async (cfg) => {
+    const buildGradlePath = path.join(
+      cfg.modRequest.platformProjectRoot,
+      "app",
+      "build.gradle"
+    );
+    if (!fs.existsSync(buildGradlePath)) {
       console.warn(
-        "[withSentinelXNativeFixes] dependencies { block no encontrado; skip WorkManager dep injection"
+        "[withSentinelXNativeFixes] app/build.gradle no existe todavía; skip"
       );
+      return cfg;
     }
-    cfg.modResults.contents = src;
+    let contents = fs.readFileSync(buildGradlePath, "utf8");
+
+    // Idempotencia: si ya está inyectada (por ejemplo re-run de prebuild),
+    // no duplicar.
+    if (contents.includes(WORKMANAGER_MARKER)) {
+      console.log(
+        "[withSentinelXNativeFixes] androidx.work ya inyectado; skip"
+      );
+      return cfg;
+    }
+
+    // Estrategia: encontrar el ÚLTIMO bloque `dependencies {` del archivo.
+    // En android/app/build.gradle el bloque final SIEMPRE es el del app
+    // module (los bloques `buildscript` viven en el project-level gradle,
+    // no aquí, pero por si acaso). lastIndexOf garantiza que golpeamos el
+    // correcto.
+    const marker = "dependencies {";
+    const lastIdx = contents.lastIndexOf(marker);
+    if (lastIdx === -1) {
+      console.warn(
+        "[withSentinelXNativeFixes] No se encontró 'dependencies {' en app/build.gradle. " +
+        "Kotlin compilará sin androidx.work y va a FALLAR."
+      );
+      return cfg;
+    }
+
+    // Insertamos justo después de la apertura del bloque, en su propia línea.
+    const insertAt = lastIdx + marker.length;
+    const injection =
+      `\n    ${WORKMANAGER_MARKER}\n    ${WORKMANAGER_DEP}`;
+    contents = contents.slice(0, insertAt) + injection + contents.slice(insertAt);
+
+    fs.writeFileSync(buildGradlePath, contents, "utf8");
+    console.log(
+      "[withSentinelXNativeFixes] ✔ androidx.work:work-runtime:2.9.1 inyectado en app/build.gradle"
+    );
     return cfg;
-  });
+  }]);
 }
 
 module.exports = function withSentinelXNativeFixes(config) {
