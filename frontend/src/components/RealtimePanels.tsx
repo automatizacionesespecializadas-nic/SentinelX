@@ -56,7 +56,7 @@ const isWeb = Platform.OS === "web";
 function getMaxColumnsForWidth(width: number): number {
   if (width < 480) return 1;         // Mobile / narrow
   if (width < 800) return 2;         // Tablet
-  return 3;                          // Hard cap: nunca más de 3 por fila
+  return 5;                          // Hard cap: nunca más de 3 por fila
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
