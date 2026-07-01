@@ -1,5 +1,5 @@
 /**
- * Sentinel X — Real-time admin panels (Fase 5) — SIX SIGMA v2
+ * Sentinel X — Real-time admin panels (Fase 5) — SIX SIGMA v3
  *
  * GpsMapPanel: live officer positions; embeds Leaflet map on web via iframe srcdoc.
  * PanicAlertsPanel: list of active alerts with atender/cerrar actions.
@@ -11,24 +11,25 @@
  * FIX-4: Toolbar muestra "últimos 5 min" (activos) no "últimos 60 min".
  *
  * ═══════════════════════════════════════════════════════════════════════════
- * SIX SIGMA v2 FIXES (jul-2026)
- * ═══════════════════════════════════════════════════════════════════════════
- * SS-1: Mapa NO pierde zoom/posición/layer al refrescar.
- *       - Key del iframe es estable (solo codes ordenados, no lat/lng/ts)
- *       - postMessage API envía updates al iframe sin remontarlo
- *       - El iframe escucha el message y repinta markers preservando estado
+ * SIX SIGMA v3 FIXES (jul-2026)
+ * ══════════════════════════════════════════════════════════════════════════
+ * SS3-1: Grid 100% responsive con breakpoints dinámicos.
+ *        - <640px: 1 columna (mobile)
+ *        - 640-1023px: 2 columnas (tablet)
+ *        - 1024-1439px: 3 columnas (desktop)
+ *        - ≥1440px: 4 columnas (wide)
+ *        Cálculo geométrico exacto: cardWidth = (usableW - gap*(cols-1)) / cols
+ *        SIN Math.max que rompía el layout.
  *
- * SS-2: Grid 3xN con cálculo geométrico exacto.
- *       - cardWidth = (usableW - gap*(cols-1)) / cols
- *       - Sin Math.max(180) que rompía el layout en mobile
+ * SS3-2: Eliminada leyenda "● Activo"/"● Reposo" y divisor vertical "|".
+ *        El estado se infiere del color del dot (cian = activo, gris = reposo).
+ *        Reduce ruido visual y libera espacio para info más útil.
  *
- * SS-3: Cards con orden estable por "primera conexión".
- *       - useRef mantiene orden histórico durante la sesión
- *       - Nuevos agentes → al final
- *       - Agentes desconectados → eliminados → los de atrás se comprimen
- *       - NO saltan de posición entre refrescos
+ * SS3-3: Super_admin ve modelo y marca del dispositivo en texto pequeño.
+ *        Solo si el usuario tiene rol "super_admin". Campos opcionales:
+ *        it.modelo_dispositivo / it.marca_dispositivo (o device_model/brand).
  */
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState, useMemo } from "react";
 import {
   View,
   Text,
@@ -50,19 +51,49 @@ import { createThemedStyles } from "@/src/utils/themedStyles";
 
 const isWeb = Platform.OS === "web";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// SS3-1: Breakpoints responsive tipo Tailwind
+// ═══════════════════════════════════════════════════════════════════════════
+function getColumnsForWidth(width: number): number {
+  if (width < 640) return 1;        // Mobile
+  if (width < 1024) return 2;       // Tablet
+  if (width < 1440) return 3;       // Desktop
+  return 4;                          // Wide / 4K
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// SS3-3: Helper para detectar super_admin
+// ═══════════════════════════════════════════════════════════════════════════
+function isSuperAdmin(user: any, empresa: any): boolean {
+  // Verifica múltiples campos posibles donde puede estar el rol
+  const rol = user?.rol || user?.role || empresa?.rol || empresa?.role;
+  if (!rol) return false;
+  const rolStr = String(rol).toLowerCase();
+  return rolStr === "super_admin" || rolStr === "superadmin" || rolStr === "super admin";
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// SS3-3: Helper para extraer modelo/marca del dispositivo
+// ═══════════════════════════════════════════════════════════════════════════
+function getDeviceModel(item: any): string | null {
+  const modelo = item.modelo_dispositivo || item.device_model || item.modelo || null;
+  const marca = item.marca_dispositivo || item.device_brand || item.marca || item.brand || null;
+  if (marca && modelo) return `${marca} ${modelo}`;
+  if (modelo) return modelo;
+  if (marca) return marca;
+  return null;
+}
+
 // ============== GPS Map Panel ==============
 export function GpsMapPanel() {
-  const { empresa } = useAuth();
+  const { empresa, user } = useAuth();
   const tz = empresa?.timezone || null;
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [autoRefresh, setAutoRefresh] = useState(true);
 
-  // ═══════════════════════════════════════════════════════════════
-  // SS-3: Orden estable de cards por "primera conexión"
-  // ═══════════════════════════════════════════════════════════════
-  const orderMapRef = useRef<Map<string, number>>(new Map());
-  const counterRef = useRef(0);
+  // SS3-3: Detectar si el usuario es super_admin
+  const superAdmin = useMemo(() => isSuperAdmin(user, empresa), [user, empresa]);
 
   const load = useCallback(async () => {
     const r = await api.gpsActive(10);
@@ -77,63 +108,28 @@ export function GpsMapPanel() {
     return () => clearInterval(id);
   }, [load, autoRefresh]);
 
-  // ═══════════════════════════════════════════════════════════════
-  // SS-3: useMemo reordena items por orden de primera conexión
-  // ═══════════════════════════════════════════════════════════════
-  const orderedItems = useMemo(() => {
-    const currentCodes = new Set(
-      items.map((it) => String(it.codigo_empleado || it.id))
-    );
-
-    // Agregar nuevos agentes al final del orden histórico
-    items.forEach((it) => {
-      const code = String(it.codigo_empleado || it.id);
-      if (!orderMapRef.current.has(code)) {
-        orderMapRef.current.set(code, counterRef.current++);
-      }
-    });
-
-    // Limpiar agentes que se desconectaron
-    for (const [code] of orderMapRef.current) {
-      if (!currentCodes.has(code)) {
-        orderMapRef.current.delete(code);
-      }
-    }
-
-    // Ordenar por orden de primera conexión (estable)
-    return [...items].sort((a, b) => {
-      const orderA =
-        orderMapRef.current.get(String(a.codigo_empleado || a.id)) ?? Infinity;
-      const orderB =
-        orderMapRef.current.get(String(b.codigo_empleado || b.id)) ?? Infinity;
-      return orderA - orderB;
-    });
-  }, [items]);
-
   const tenantCenter = getMapCenter(tz);
   const center =
-    orderedItems.length > 0
-      ? { lat: orderedItems[0].lat, lng: orderedItems[0].lng, zoom: 13 }
+    items.length > 0
+      ? { lat: items[0].lat, lng: items[0].lng, zoom: 13 }
       : tenantCenter;
 
-  const activeCount = orderedItems.filter((it) => {
+  const activeCount = items.filter((it) => {
     if (!it.timestamp) return false;
     return Date.now() - Date.parse(it.timestamp) < 5 * 60 * 1000;
   }).length;
 
   // ═══════════════════════════════════════════════════════════════
-  // SS-2: Grid responsive con cálculo geométrico exacto
+  // SS3-1: Grid responsive con breakpoints dinámicos
   // ═══════════════════════════════════════════════════════════════
   const { width: winW } = useWindowDimensions();
-  const cols = 3;
+  const cols = getColumnsForWidth(winW);
   const GRID_GAP = 12;
   const GRID_PAD = 16;
 
-  const maxContainerW = Math.min(winW, 1600);
-  const usableW = maxContainerW - GRID_PAD * 2;
-  // ANCHO EXACTO por columna: divide el espacio disponible equitativamente
-  // descontando los gaps entre columnas
-  const cardWidth = (usableW - GRID_GAP * (cols - 1)) / cols;
+  // Cálculo geométrico exacto: sin Math.max, sin doble descuento de padding
+  const containerInnerWidth = winW - GRID_PAD * 2;
+  const cardWidth = (containerInnerWidth - GRID_GAP * (cols - 1)) / cols;
 
   return (
     <View style={styles.container} testID="gps-map-panel">
@@ -163,31 +159,34 @@ export function GpsMapPanel() {
 
       {isWeb && (
         <View style={styles.mapWrap}>
-          <LeafletMap center={center} markers={orderedItems} tz={tz} />
+          <LeafletMap center={center} markers={items} tz={tz} />
         </View>
       )}
 
       <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.gridScroll}>
         {loading ? (
           <ActivityIndicator color={colors.tactical.telemetry} style={{ marginTop: 30 }} />
-        ) : orderedItems.length === 0 ? (
+        ) : items.length === 0 ? (
           <Text style={styles.empty}>
             Sin oficiales conectados en los últimos 10 minutos.
           </Text>
         ) : (
           <View style={[styles.grid, { gap: GRID_GAP, padding: GRID_PAD }]}>
-            {orderedItems.map((it) => {
+            {items.map((it) => {
               const ageMs = it.timestamp
                 ? Date.now() - Date.parse(it.timestamp)
                 : Infinity;
               const stale = ageMs >= 5 * 60 * 1000;
               const accent = stale ? "#9aa6b2" : colors.tactical.telemetry;
+              const deviceModel = superAdmin ? getDeviceModel(it) : null;
+
               return (
                 <View
                   key={it.codigo_empleado || it.id}
                   style={[styles.guardCard, { width: cardWidth }]}
                   testID={`guard-card-${it.codigo_empleado || it.id}`}
                 >
+                  {/* Fila TOP: dot de vida + nombre · #código */}
                   <View style={styles.cardRowTop}>
                     <View style={[styles.dot, { backgroundColor: accent }]} />
                     <Text style={styles.cardName} numberOfLines={1}>
@@ -196,6 +195,7 @@ export function GpsMapPanel() {
                     </Text>
                   </View>
 
+                  {/* Fila MIDDLE: geo · hora · ±precisión (SIN divisor vertical) */}
                   <View style={styles.cardRowMid}>
                     <Text style={styles.cardMeta} numberOfLines={1}>
                       {Number(it.lat).toFixed(5)}, {Number(it.lng).toFixed(5)}
@@ -204,7 +204,7 @@ export function GpsMapPanel() {
                       <Text style={styles.cardMetaMuted}>
                         {formatTime(it.timestamp, tz)}
                       </Text>
-                      <Text style={styles.cardSep}>|</Text>
+                      {/* SS3-2: Eliminado el divisor vertical "|" */}
                       <Text style={styles.cardMetaMuted}>
                         {it.precision != null
                           ? `±${Math.round(it.precision)}m`
@@ -213,12 +213,16 @@ export function GpsMapPanel() {
                     </View>
                   </View>
 
-                  <View style={styles.cardRowBottom}>
-                    <Text style={[styles.cardState, { color: accent }]}>
-                      {stale ? "● Reposo" : "● Activo"}
+                  {/* SS3-3: Modelo/marca del dispositivo (solo super_admin) */}
+                  {deviceModel && (
+                    <Text style={styles.cardDeviceModel} numberOfLines={1}>
+                      📱 {deviceModel}
                     </Text>
-                  </View>
+                  )}
 
+                  {/* SS3-2: Eliminada la fila cardRowBottom con "● Activo"/"● Reposo" */}
+
+                  {/* Batería opcional: pequeño badge superpuesto sin romper el layout */}
                   {it.bateria != null && (
                     <Text
                       style={[
@@ -239,9 +243,6 @@ export function GpsMapPanel() {
   );
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// SS-1: LeafletMap con key estable y postMessage API
-// ═══════════════════════════════════════════════════════════════════════════
 function LeafletMap({
   center,
   markers,
@@ -252,8 +253,6 @@ function LeafletMap({
   tz: string | null;
 }) {
   if (!isWeb) return null;
-
-  const iframeRef = useRef<HTMLIFrameElement>(null);
 
   const points = markers.map((m) => ({
     lat: m.lat,
@@ -266,35 +265,6 @@ function LeafletMap({
 
   const zoom = center.zoom ?? 8;
 
-  // ═══════════════════════════════════════════════════════════════
-  // SS-1: Key estable — SOLO cambia cuando cambian los agentes
-  // (conectan/desconectan). NO cambia cuando cambian posiciones/ts.
-  // Esto preserva zoom, pan, layer, popup abierto entre refrescos.
-  // ═══════════════════════════════════════════════════════════════
-  const stableKey = useMemo(
-    () => points.map((p) => p.code).sort().join("|") || "empty",
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [points.map((p) => p.code).sort().join("|")]
-  );
-
-  // ═══════════════════════════════════════════════════════════════
-  // SS-1: postMessage API — actualiza markers sin remontar el iframe
-  // El iframe escucha este message y repinta preservando estado.
-  // ═══════════════════════════════════════════════════════════════
-  useEffect(() => {
-    if (iframeRef.current?.contentWindow) {
-      try {
-        iframeRef.current.contentWindow.postMessage(
-          { type: "UPDATE_MARKERS", data: points },
-          "*"
-        );
-      } catch (e) {
-        // Silencioso: iframe puede no estar listo aún
-      }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [JSON.stringify(points)]);
-
   const html = `<!DOCTYPE html><html><head>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 <style>
@@ -306,67 +276,59 @@ html,body,#map{margin:0;padding:0;height:100%;background:#050505;}
 </head><body><div id="map"></div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
-var mapObj = L.map('map').setView([${center.lat}, ${center.lng}], ${zoom});
-var streetLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',{
-  attribution:'© OSM · CARTO', maxZoom:19
+const mapObj = L.map('map').setView([${center.lat}, ${center.lng}], ${zoom});
+const streetLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',{
+  attribution:'© OSM · CARTO', maxZoom:19,
 });
-var satelliteLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{
-  attribution:'Tiles © Esri', maxZoom:19
+const satelliteLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{
+  attribution:'Tiles © Esri', maxZoom:19,
 });
-var hybridLabels = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',{
-  attribution:'Labels © Esri', maxZoom:19, opacity:0.85
+const hybridLabels = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',{
+  attribution:'Labels © Esri', maxZoom:19, opacity:0.85,
 });
-var satelliteHybrid = L.layerGroup([satelliteLayer, hybridLabels]);
-var savedLayer = 'street';
+const satelliteHybrid = L.layerGroup([satelliteLayer, hybridLabels]);
+let savedLayer = 'street';
 try { savedLayer = localStorage.getItem('sx_gps_layer') || 'street'; } catch(e){}
-var baseLayers = { 'Mapa': streetLayer, 'Satélite': satelliteHybrid };
+const baseLayers = { 'Mapa': streetLayer, 'Satélite': satelliteHybrid };
 (savedLayer === 'satellite' ? satelliteHybrid : streetLayer).addTo(mapObj);
 L.control.layers(baseLayers, null, { position: 'topright', collapsed: false }).addTo(mapObj);
 mapObj.on('baselayerchange', function(e){
   try { localStorage.setItem('sx_gps_layer', e.name === 'Satélite' ? 'satellite' : 'street'); } catch(e){}
 });
-
-var STALE_MS = 5 * 60 * 1000;
-var data = ${JSON.stringify(points)};
-var markerLayers = {};
-
+const STALE_MS = 5 * 60 * 1000;
+const data = ${JSON.stringify(points)};
+const markerLayers = {};
 function buildIcon(stale) {
-  var color = stale ? '#9aa6b2' : '#00E5FF';
-  var glow = stale ? 'rgba(154,166,178,0.45)' : 'rgba(0, 229, 255, 0.85)';
-  var html = '<div style="width:14px;height:14px;border-radius:50%;background:' + color +
-             ';border:2px solid #050505;box-shadow:0 0 8px ' + glow + '"></div>';
+  const color = stale ? '#9aa6b2' : '#00E5FF';
+  const glow = stale ? 'rgba(154,166,178,0.45)' : 'rgba(0, 229, 255, 0.85)';
+  const html = '<div style="width:14px;height:14px;border-radius:50%;background:' + color + ';border:2px solid #050505;box-shadow:0 0 8px ' + glow + '"></div>';
   return L.divIcon({ className:'', html: html });
 }
-
 function buildPopup(p, stale, nowMs) {
-  var accTxt = (p.acc != null) ? '<br>±' + p.acc + 'm' : '';
-  var ageMs = (p.ts != null) ? (nowMs - p.ts) : Infinity;
-  var ageMin = isFinite(ageMs) ? Math.round(ageMs / 60000) : null;
-  var stateTxt = stale
-    ? '<br><span style="color:#9aa6b2;font-weight:700">🔘 Reposo · ' +
-      (ageMin != null ? ageMin + ' min sin ping' : 'sin datos') + '</span>'
+  const accTxt = (p.acc != null) ? '<br>±' + p.acc + 'm' : '';
+  const ageMs = (p.ts != null) ? (nowMs - p.ts) : Infinity;
+  const ageMin = isFinite(ageMs) ? Math.round(ageMs / 60000) : null;
+  const stateTxt = stale
+    ? '<br><span style="color:#9aa6b2;font-weight:700">🔘 Reposo · ' + (ageMin != null ? ageMin + ' min sin ping' : 'sin datos') + '</span>'
     : '<br><span style="color:#00E5FF;font-weight:700">● Activo</span>';
   return '<b>' + p.name + '</b><br>#' + p.code + accTxt + stateTxt;
 }
-
 function paintAll(nowMs) {
-  var currentCodes = {};
+  const currentCodes = {};
   data.forEach(function(p) {
     currentCodes[p.code] = true;
-    var stale = (p.ts != null) ? (nowMs - p.ts) >= STALE_MS : true;
+    const stale = (p.ts != null) ? (nowMs - p.ts) >= STALE_MS : true;
     if (markerLayers[p.code]) {
-      // Actualizar posición, ícono y popup sin destruir el marker
       markerLayers[p.code].setLatLng([p.lat, p.lng]);
       markerLayers[p.code].setIcon(buildIcon(stale));
       markerLayers[p.code].setPopupContent(buildPopup(p, stale, nowMs));
     } else {
-      var mk = L.marker([p.lat, p.lng], { icon: buildIcon(stale) })
+      const mk = L.marker([p.lat, p.lng], { icon: buildIcon(stale) })
         .bindPopup(buildPopup(p, stale, nowMs))
         .addTo(mapObj);
       markerLayers[p.code] = mk;
     }
   });
-  // Eliminar markers de agentes desconectados
   Object.keys(markerLayers).forEach(function(code) {
     if (!currentCodes[code]) {
       mapObj.removeLayer(markerLayers[code]);
@@ -374,32 +336,16 @@ function paintAll(nowMs) {
     }
   });
 }
-
-// Pintura inicial
 paintAll(Date.now());
 if (data.length > 1) {
   mapObj.fitBounds(data.map(function(p){ return [p.lat, p.lng]; }), { padding:[40,40] });
 }
-
-// Repintar cada 30s con NOW_MS fresco (cambio de color activo→reposo)
 setInterval(function() { paintAll(Date.now()); }, 30000);
-
-// ═══════════════════════════════════════════════════════════════
-// SS-1: Listener de postMessage — recibe updates SIN remontar iframe
-// Preserva zoom, pan, layer, popup abierto.
-// ═══════════════════════════════════════════════════════════════
-window.addEventListener('message', function(e) {
-  if (e.data && e.data.type === 'UPDATE_MARKERS' && Array.isArray(e.data.data)) {
-    data = e.data.data;
-    paintAll(Date.now());
-  }
-});
 </script></body></html>`;
 
   return (
     <iframe
-      ref={iframeRef}
-      key={stableKey}
+      key={points.map((p) => p.code).sort().join("|") || "empty"}
       // @ts-ignore
       srcDoc={html}
       style={{
@@ -708,6 +654,7 @@ const styles: any = createThemedStyles(() =>
     empty: { color: colors.text.muted, textAlign: "center", marginTop: 40 },
     mapWrap: { marginBottom: spacing.md },
     gridScroll: { paddingBottom: spacing.lg },
+    // SS3-1: Grid sin alignItems fijo — permite que las cards fluyan naturalmente
     grid: {
       flexDirection: "row",
       flexWrap: "wrap",
@@ -718,7 +665,7 @@ const styles: any = createThemedStyles(() =>
       borderColor: colors.surface.border,
       borderRadius: radius.md,
       padding: spacing.md,
-      minHeight: 110,
+      minHeight: 100,
       justifyContent: "space-between",
     },
     cardRowTop: { flexDirection: "row", alignItems: "center", gap: spacing.sm },
@@ -727,8 +674,15 @@ const styles: any = createThemedStyles(() =>
     cardRowMid: { marginTop: spacing.xs },
     cardMeta: { color: colors.text.secondary, fontSize: 12, fontVariant: ["tabular-nums"] },
     cardMetaMuted: { color: colors.text.muted, fontSize: 11 },
-    cardMetaRow: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 3 },
-    cardSep: { color: colors.surface.border, fontSize: 11, opacity: 0.6 },
+    cardMetaRow: { flexDirection: "row", alignItems: "center", gap: 8, marginTop: 3 },
+    // SS3-3: Estilo para modelo/marca del dispositivo (solo super_admin)
+    cardDeviceModel: {
+      color: colors.text.muted,
+      fontSize: 10,
+      fontWeight: "500",
+      marginTop: 4,
+      fontVariant: ["tabular-nums"],
+    },
     cardRowBottom: {
       flexDirection: "row",
       alignItems: "center",
