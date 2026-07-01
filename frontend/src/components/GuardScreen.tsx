@@ -169,13 +169,30 @@ async function resizeRawBase64(raw: string): Promise<string> {
  * el watchdog encargarse del rescate. Defensa profunda anti-deadlock.
  */
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  // SIX SIGMA CLEANUP: capturamos el timer para poder cancelarlo cuando la
+  // promesa original resuelva/rechace primero. Evita orphan setTimeouts y
+  // mantiene el pool de timers del RN limpio (defensa profunda en Doze).
+  // Patrón coherente con `backgroundTask.ts:fetchWithTimeout` (Opción C).
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+  const timeoutPromise = new Promise<T>((_, reject) => {
+    timeoutId = setTimeout(() => reject(new Error(`TIMEOUT:${label}`)), ms);
+  });
+
   return Promise.race<T>([
-    p,
-    new Promise<T>((_, reject) =>
-      setTimeout(() => reject(new Error(`TIMEOUT:${label}`)), ms)
-    ),
+    p.finally(() => {
+      if (timeoutId != null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+    }),
+    timeoutPromise,
   ]);
 }
+
+// SIX SIGMA rate-limit cooldown para stop/start de zombie detection en
+// AppState listener. Ver comentario del useRef `lastZombieResetAtRef`.
+const ZOMBIE_RESET_COOLDOWN_MS = 5 * 60_000;
 
 export default function GuardScreen() {
 
@@ -199,6 +216,12 @@ export default function GuardScreen() {
   // toggle real al colgar WhatsApp y dispara el restart del GPS.
   const gpsActiveRef = useRef(gpsActive);
   useEffect(() => { gpsActiveRef.current = gpsActive; }, [gpsActive]);
+
+  // SIX SIGMA rate-limit: previene loops de stop/start cuando el zombie
+  // state es persistente (ej: FGS repetidamente killed por Doze). Solo
+  // permitimos 1 reset cada 5 min desde el AppState listener. Si el
+  // problema es persistente, el WorkManager nativo (≤90s) se encarga.
+  const lastZombieResetAtRef = useRef<number>(0);
 
   // Sync flag "sentinelx_gps_active" a AsyncStorage.
   // El Config Plugin nativo (GpsReviverWorker.kt) lee este flag desde
@@ -272,13 +295,17 @@ export default function GuardScreen() {
 
     try {
 
-      const res = await api.turnoActual();
+      // SIX SIGMA: timeout 6s (< 10s de useMobileAutoRefresh) para evitar
+      // spinner infinito si backend cuelga y evitar solapamiento con el
+      // próximo tick del auto-refresh.
+      const res = await withTimeout(api.turnoActual(), 6000, "load-turno");
 
       if (res.ok) setTurno(res.data);
 
-    } catch {
+    } catch (e: any) {
 
       // Red caída u error inesperado — no dejar la UI en loading infinito.
+      console.warn("[GuardScreen] loadTurno timeout/error:", e?.message || e);
 
     } finally {
 
@@ -400,26 +427,48 @@ export default function GuardScreen() {
 
           // mientras el toggle GPS está ON, reiniciamos inmediatamente.
 
-          const lastOk = parseInt(
-
-            (await AsyncStorage.getItem("sentinelx_gps_bg_lastOk")) || "0", 10
-
-          );
+          // BONUS SIX SIGMA: timeout 1500ms sobre AsyncStorage. Si SQLite queda
+          // bloqueado post-VoIP (raro pero visto en Samsung), no colgamos el hilo.
+          let lastOk = 0;
+          try {
+            const rawLastOk = await withTimeout(
+              AsyncStorage.getItem("sentinelx_gps_bg_lastOk"),
+              1500,
+              "read-lastok"
+            );
+            lastOk = parseInt(rawLastOk || "0", 10);
+          } catch (e: any) {
+            console.warn("[GuardScreen] AsyncStorage lastOk timeout:", e?.message);
+          }
 
           const gapMs = Date.now() - lastOk;
 
-          const pausedByCall = gpsActiveRef.current && running && gapMs > 45_000;
+          // SIX SIGMA REFINADO: threshold 45s→90s (alineado con ciclo WorkManager
+          // nativo v5) + rate-limit 5min para evitar loops de reset si el problema
+          // es persistente. Preservamos la detección zombie (running=true pero FGS
+          // muerto) porque es EL bug histórico post-VoIP. NO downgradear a "!running".
+          const pausedByCall = gpsActiveRef.current && running && gapMs > 90_000;
 
           const stale = gapMs > 2 * 60_000;
 
-          if (pausedByCall || (running && stale)) {
+          const timeSinceLastReset = Date.now() - lastZombieResetAtRef.current;
+          const canReset = timeSinceLastReset >= ZOMBIE_RESET_COOLDOWN_MS;
+
+          if ((pausedByCall || (running && stale)) && canReset) {
 
             // Timeout 3s — si el SDK nativo de Google Play Services se cuelga
             // post-llamada en One UI 6.1, abortamos y dejamos al watchdog (15 min)
             // hacer el self-heal sin congelar el hilo JS (Hermes Freeze).
+            lastZombieResetAtRef.current = Date.now();
+            console.log(`[GPS] Zombie detected (gap=${Math.round(gapMs/1000)}s). Reset (rate-limited 5min).`);
             await withTimeout(bg.stopBackgroundGps(), 3000, "wake-stop").catch(() => {});
 
             await withTimeout(bg.startBackgroundGps(), 3000, "wake-start").catch(() => {});
+
+          } else if ((pausedByCall || (running && stale)) && !canReset) {
+
+            // Detectado pero rate-limited: WorkManager nativo se encargará en ≤90s.
+            console.log(`[GPS] Zombie detected but rate-limited (${Math.round(timeSinceLastReset/1000)}s < 300s cooldown). Delegando a WorkManager.`);
 
           }
 
@@ -1024,7 +1073,9 @@ export default function GuardScreen() {
 
                 if (shouldSend) {
 
-                  const res = await api.gpsPing(lat, lng, {
+                  // SIX SIGMA: timeout 8s evita que un backend lento cuelgue el tick
+                  // recursivo (si el await cuelga, el próximo tick nunca se programa).
+                  const res = await withTimeout(api.gpsPing(lat, lng, {
 
                     precision: accuracy,
 
@@ -1048,7 +1099,7 @@ export default function GuardScreen() {
 
                     regime,
 
-                  });
+                  }), 8000, "fg-ping");
 
                   if (!res.ok) {
 
