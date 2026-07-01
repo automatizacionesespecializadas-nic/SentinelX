@@ -70,6 +70,9 @@ async def _ensure_indexes(db) -> None:
             [("ubicacion", "2dsphere")],
             name="ix_ubicacion_2dsphere",
         )
+        # Diagnostic logs: TTL 30d + query indexes
+        from diagnostics_routes import ensure_diagnostics_indexes
+        await ensure_diagnostics_indexes(db)
     except Exception as ex:
         # Never block startup over an index issue — just log it.
         logging.warning("ensure_indexes: %s", ex)
@@ -387,6 +390,9 @@ app.include_router(permisos_router, prefix="/api/v1")
 
 from camaras_routes import router as camaras_router, count_camaras_danadas  # noqa: E402
 app.include_router(camaras_router, prefix="/api/v1")
+
+from diagnostics_routes import diagnostics_router  # noqa: E402
+app.include_router(diagnostics_router)
 
 app.add_middleware(
     CORSMiddleware,
