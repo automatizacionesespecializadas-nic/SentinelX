@@ -48,7 +48,7 @@ import { createThemedStyles } from "@/src/utils/themedStyles";
 const isWeb = Platform.OS === "web";
 
 // ═══════════════════════════════════════════════════════════════════════════
-// SS4-3: Breakpoints responsive — MAX 3 columnas por request UX
+// SS4-3: Breakpoints responsive — MAX 5 columnas por request UX
 // ═══════════════════════════════════════════════════════════════════════════
 // Retorna el número MÁXIMO de columnas para un ancho dado. El renderer
 // después combina esto con `items.length` para hacer que las cards llenen
@@ -56,7 +56,7 @@ const isWeb = Platform.OS === "web";
 function getMaxColumnsForWidth(width: number): number {
   if (width < 480) return 1;         // Mobile / narrow
   if (width < 800) return 2;         // Tablet
-  return 5;                          // Hard cap: nunca más de 3 por fila
+  return 5;                          // Hard cap: nunca más de 5 por fila
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -135,7 +135,7 @@ export function GpsMapPanel() {
   // Reserva scrollbar SOLO en web y SOLO si hay overflow real.
   const scrollbarWidth = Platform.OS === "web" && hasVerticalScroll ? 14 : 0;
   const availableW = Math.max(0, containerW - (GRID_PAD * 2) - scrollbarWidth);
-  const maxCols = containerW > 0 ? getMaxColumnsForWidth(availableW) : 3;
+  const maxCols = containerW > 0 ? getMaxColumnsForWidth(availableW) : 5;
   // Fill-row: si hay menos items que columnas máximas, usar menos columnas
   // para que cada card se expanda al ancho completo del row (elimina slots
   // vacíos residuales — la caja verde del screenshot). Mínimo 1 col.
