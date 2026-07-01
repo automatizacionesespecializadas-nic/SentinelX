@@ -17,6 +17,47 @@ export const TENANT_KEY = "sentinelx_tenant";
 
 export type ApiResult<T> = { ok: true; data: T } | { ok: false; error: string; status: number; code?: string };
 
+/**
+ * Race a promise against a hard timeout using pure-JS setTimeout.
+ *
+ * PROBLEMA QUE RESUELVE:
+ * En Android, tras eventos que alteran el estado del stack de red
+ * (llamada VoIP de WhatsApp/Telegram/Meet, transición Doze, cambio de
+ * red WiFi↔celular en Samsung One UI), el pool de conexiones OkHttp
+ * que React Native usa internamente puede quedar en estado zombie.
+ * En ese caso:
+ *   - `fetch()` nunca resuelve NI rechaza (deadlock nativo).
+ *   - `AbortController.abort()` a veces NO propaga al OkHttp en ese
+ *     estado — el signal se dispara en JS-land pero el nativo lo
+ *     ignora, y el await del fetch queda colgado para siempre.
+ *
+ * SecureStore.getItemAsync y AsyncStorage.getItem sufren un problema
+ * análogo: si el proceso fue suspendido mid-transaction, el módulo
+ * nativo puede no completar la operación y el await se cuelga.
+ *
+ * FIX:
+ * setTimeout en Hermes es 100% JS-land, no depende de ningún módulo
+ * nativo. SIEMPRE dispara en el tiempo prometido, incluso si todo el
+ * resto del proceso está esperando por I/O nativo. Al racear la
+ * promesa problemática contra un setTimeout que rechaza, GARANTIZAMOS
+ * que el await escapa en `ms` milisegundos.
+ *
+ * La promesa nativa queda huérfana en memoria hasta que el GC la
+ * limpia — es un leak pequeño y controlado, mucho mejor tradeoff que
+ * tener la UI/GPS pipeline congelada indefinidamente.
+ */
+function hardTimeout<T>(p: Promise<T>, ms: number, label = "hard-timeout"): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`HARD_TIMEOUT[${label}] after ${ms}ms`));
+    }, ms);
+    p.then(
+      (v) => { clearTimeout(timer); resolve(v); },
+      (e) => { clearTimeout(timer); reject(e); },
+    );
+  });
+}
+
 async function request<T>(
   method: string,
   path: string,
@@ -25,23 +66,36 @@ async function request<T>(
 ): Promise<ApiResult<T>> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (auth) {
-    const token = await storage.secureGet<string>(TOKEN_KEY, "");
+    // Hard timeout de 3s en la lectura del token: si SecureStore está
+    // deadlocked tras suspensión del proceso, tratamos como "sin
+    // token" y el backend responderá 401. Mucho mejor que colgar.
+    const token = await hardTimeout(
+      storage.secureGet<string>(TOKEN_KEY, ""),
+      3_000,
+      "secureGet-token",
+    ).catch(() => "");
     if (token) headers.Authorization = `Bearer ${token}`;
   }
-  // Timeout defensivo de 60s: evita que un fetch quede colgado para
-  // siempre (causa de spinners infinitos en home tras red inestable).
-  // 60s es generoso — login + carga de turno + assets se completa
-  // típicamente en <5s incluso en redes 3G. Si se excede, el caller
-  // recibe un error claro y puede reintentar.
+  // Doble protección: AbortController (limpieza correcta del native
+  // fetch cuando funciona) + hardTimeout (escape garantizado cuando
+  // el abort no propaga por OkHttp zombie). El hardTimeout está en
+  // 15s — suficiente para APIs sanas, corto para no bloquear la UI.
+  // Antes eran 60s con solo AbortController; ese timing dejaba
+  // spinners infinitos tras llamadas WhatsApp mientras OkHttp
+  // ignoraba el abort signal.
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-  const timeoutId = controller ? setTimeout(() => controller.abort(), 60_000) : null;
+  const timeoutId = controller ? setTimeout(() => controller.abort(), 15_000) : null;
   try {
-    const res = await fetch(`${BASE_URL}${API_PREFIX}${path}`, {
-      method,
-      headers,
-      body: body ? JSON.stringify(body) : undefined,
-      signal: controller?.signal,
-    });
+    const res = await hardTimeout(
+      fetch(`${BASE_URL}${API_PREFIX}${path}`, {
+        method,
+        headers,
+        body: body ? JSON.stringify(body) : undefined,
+        signal: controller?.signal,
+      }),
+      15_000,
+      `fetch:${method}:${path}`,
+    );
     const text = await res.text();
     let data: any = null;
     try {
@@ -69,8 +123,8 @@ async function request<T>(
     }
     return { ok: true, data: data as T };
   } catch (e: any) {
-    if (e?.name === "AbortError") {
-      return { ok: false, error: "Sin respuesta del servidor (60s). Verifica tu conexión.", status: 0 };
+    if (e?.name === "AbortError" || /HARD_TIMEOUT/.test(e?.message || "")) {
+      return { ok: false, error: "Sin respuesta del servidor (15s). Reintenta o verifica tu conexión.", status: 0 };
     }
     return { ok: false, error: e?.message || "Error de red", status: 0 };
   } finally {

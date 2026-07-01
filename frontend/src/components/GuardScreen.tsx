@@ -409,6 +409,33 @@ export default function GuardScreen() {
 
           }
 
+          // ── FGS MURIÓ silenciosamente (Samsung One UI post-VoIP WhatsApp) ──
+          // Escenario: JS-land tiene gpsActive=true, pero Location.hasStartedLocationUpdatesAsync
+          // devuelve false Y no hay notificación en el shade. La OS mató el FGS
+          // pero el proceso JS sobrevivió (banner verde stale). Intentamos revivir
+          // el FGS; si falla, sincronizamos gpsActive=false para no mentir en la UI.
+          else if (gpsActiveRef.current && !running) {
+
+            console.log("[GPS] FGS muerto detectado. Intentando revivir post-VoIP...");
+
+            const revived = await withTimeout(bg.startBackgroundGps(), 5000, "revive-fgs")
+
+              .then(() => true).catch((e) => { console.warn("[GPS] Revive falló:", e?.message); return false; });
+
+            if (!revived) {
+
+              console.warn("[GPS] FGS no pudo revivir. Sincronizando UI a estado real (gpsActive=false).");
+
+              setGpsActive(false);
+
+            } else {
+
+              console.log("[GPS] FGS revivido OK post-VoIP.");
+
+            }
+
+          }
+
           // Refrescar foreground: en vez de un no-op setTimeout (que NO
 
           // dispara el loop porque `tick` está cerrado en otro scope),

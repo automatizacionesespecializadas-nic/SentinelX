@@ -296,15 +296,25 @@ async function fetchWithTimeout(
 
   const id = setTimeout(() => controller.abort(), timeoutMs);
 
+  // HARDENED v2: race contra setTimeout puro para escapar cuando OkHttp
+  // queda zombie tras VoIP y no respeta el abort. El +500ms da chance
+  // al AbortController de disparar limpio en el caso feliz.
+
+  const hardTimeoutPromise = new Promise<Response>((_, reject) => {
+
+    setTimeout(() => reject(new Error("NETWORK_HARD_TIMEOUT")), timeoutMs + 500);
+
+  });
+
   try {
 
-    const response = await fetch(url, {
+    const response = await Promise.race([
 
-      ...options,
+      fetch(url, { ...options, signal: controller.signal }),
 
-      signal: controller.signal,
+      hardTimeoutPromise,
 
-    });
+    ]);
 
     clearTimeout(id);
 
@@ -314,9 +324,9 @@ async function fetchWithTimeout(
 
     clearTimeout(id);
 
-    if (error.name === "AbortError") {
+    if (error.name === "AbortError" || error.message === "NETWORK_HARD_TIMEOUT") {
 
-      console.warn(`[SentinelX Network] Petición abortada por Timeout de ${timeoutMs}ms.`);
+      console.warn(`[SentinelX Network] Petición abortada (${error.message || error.name}) tras ~${timeoutMs}ms.`);
 
       throw new Error("NETWORK_TIMEOUT_PROTECTION");
 
