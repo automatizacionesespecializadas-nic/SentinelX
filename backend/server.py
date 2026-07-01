@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 from pathlib import Path
 import os
 import logging
+from datetime import datetime, timezone
 
 ROOT = Path(__file__).parent
 load_dotenv(ROOT / ".env")
@@ -287,6 +288,19 @@ async def field_login(payload: FieldLoginRequest, request: Request):
 
     pin_rate_reset(rate_key)
     token = create_access_token(user["id"], user["empresa_id"], user["role"])
+    # Persist device fingerprint (super_admin will see it on the LiveGPS panel).
+    # Non-blocking: never fails the login if the write bumps into an issue.
+    if payload.device is not None:
+        try:
+            dev = payload.device.model_dump(exclude_none=True)
+            if dev:
+                dev["captured_at"] = datetime.now(timezone.utc)
+                await db.usuarios.update_one(
+                    {"id": user["id"]},
+                    {"$set": {"last_device": dev}},
+                )
+        except Exception:
+            pass
     await audit(db, type("U", (), {"user_id": user["id"], "empresa_id": user["empresa_id"], "role": user["role"]})(),
                 action="login", resource="auth",
                 user_nombre=user.get("nombre"),

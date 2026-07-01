@@ -327,11 +327,18 @@ async def gps_active(
         # waiting for the inactivity window.
         if last.get("off") is True or last.get("regime") == "offline":
             continue
-        # enrich with officer name
-        u = await db.usuarios.find_one({"id": last["user_id"]}, {"_id": 0, "nombre": 1, "codigo_empleado": 1})
+        # enrich with officer name + last known device (for super_admin UI)
+        u = await db.usuarios.find_one(
+            {"id": last["user_id"]},
+            {"_id": 0, "nombre": 1, "codigo_empleado": 1, "last_device": 1},
+        )
         if u:
             last["nombre"] = u.get("nombre")
             last["codigo_empleado"] = u.get("codigo_empleado")
+            # last_device only surfaces to super_admin (frontend RBAC).
+            # Sent to all admins to avoid extra branching; frontend gates the display.
+            if u.get("last_device"):
+                last["last_device"] = u["last_device"]
         # serialize timestamp
         if isinstance(last.get("timestamp"), datetime):
             last["timestamp"] = last["timestamp"].isoformat()

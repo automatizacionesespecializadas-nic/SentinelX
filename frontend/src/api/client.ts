@@ -137,8 +137,18 @@ export const api = {
     request<EmpresaPublic>("GET", `/tenants/resolve/${encodeURIComponent(dominio)}`),
   adminLogin: (tenant_code: string, email: string, password: string) =>
     request<TokenResponse>("POST", "/auth/admin-login", { tenant_code, email, password }),
-  fieldLogin: (tenant_code: string, codigo_empleado: string, pin: string) =>
-    request<TokenResponse>("POST", "/auth/field-login", { tenant_code, codigo_empleado, pin }),
+  fieldLogin: (
+    tenant_code: string,
+    codigo_empleado: string,
+    pin: string,
+    device?: Record<string, any>,
+  ) =>
+    request<TokenResponse>("POST", "/auth/field-login", {
+      tenant_code,
+      codigo_empleado,
+      pin,
+      ...(device ? { device } : {}),
+    }),
   fieldPrecheck: (tenant_code: string, codigo_empleado: string) =>
     request<{ nombre: string }>("POST", "/auth/field-precheck", { tenant_code, codigo_empleado }),
   me: () => request<TokenResponse>("GET", "/auth/me", undefined, true),

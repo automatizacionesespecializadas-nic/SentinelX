@@ -114,10 +114,19 @@ class AdminLoginRequest(BaseModel):
     password: str
 
 
+class DeviceInfoPayload(BaseModel):
+    model: Optional[str] = None
+    brand: Optional[str] = None
+    os_version: Optional[str] = None
+    app_version: Optional[str] = None
+    build_number: Optional[int] = None
+
+
 class FieldLoginRequest(BaseModel):
     tenant_code: str  # dominio_empresa
     codigo_empleado: str
     pin: str
+    device: Optional[DeviceInfoPayload] = None  # optional device fingerprint captured at login
 
 
 class FieldPrecheckRequest(BaseModel):

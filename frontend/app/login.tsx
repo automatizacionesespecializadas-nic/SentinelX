@@ -20,6 +20,8 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter, Redirect } from "expo-router";
 import { ShieldCheck, Lock, Mail, User, Delete, ArrowLeft, ChevronRight } from "lucide-react-native";
+import * as Device from "expo-device";
+import Constants from "expo-constants";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 import { colors, spacing, typography, radius, media } from "@/src/theme";
@@ -415,7 +417,19 @@ function MobilePinForm({
   const submit = async (finalPin: string) => {
     setLoading(true);
     setError("");
-    const res = await api.fieldLogin(empresa.dominio_empresa, codigo.trim(), finalPin);
+    // Capture device fingerprint (best-effort, non-blocking on failure).
+    let deviceInfo: Record<string, any> | undefined;
+    try {
+      deviceInfo = {
+        model: Device.modelName || undefined,
+        brand: Device.brand || undefined,
+        os_version: Device.osVersion || undefined,
+        app_version: Constants.expoConfig?.version || undefined,
+      };
+    } catch {
+      deviceInfo = undefined;
+    }
+    const res = await api.fieldLogin(empresa.dominio_empresa, codigo.trim(), finalPin, deviceInfo);
     setLoading(false);
     if (!res.ok) {
       setError(res.error);

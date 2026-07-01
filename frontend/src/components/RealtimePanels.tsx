@@ -34,7 +34,6 @@ import {
   Platform,
   ActivityIndicator,
   Alert,
-  useWindowDimensions,
 } from "react-native";
 import { Siren, MapPin, RefreshCw, CheckCircle2, XCircle, Volume2, VolumeX } from "lucide-react-native";
 import { api } from "@/src/api/client";
@@ -49,11 +48,14 @@ const isWeb = Platform.OS === "web";
 // ═══════════════════════════════════════════════════════════════════════════
 // SS4-3: Breakpoints responsive tipo Tailwind
 // ═══════════════════════════════════════════════════════════════════════════
+// Breakpoints basados en el ancho REAL del contenedor (no de la ventana),
+// para reaccionar bien cuando hay menús laterales o layouts anidados.
 function getColumnsForWidth(width: number): number {
-  if (width < 640) return 1;        // Mobile
-  if (width < 1024) return 2;       // Tablet
-  if (width < 1440) return 3;       // Desktop
-  return 4;                          // Wide / 4K
+  if (width < 480) return 1;         // Mobile / narrow
+  if (width < 800) return 2;         // Tablet
+  if (width < 1200) return 3;        // Desktop
+  if (width < 1600) return 4;        // Wide
+  return 5;                          // 4K+
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -70,8 +72,12 @@ function isSuperAdmin(user: any, empresa: any): boolean {
 // SS4-2: Helper para extraer modelo/marca del dispositivo
 // ═══════════════════════════════════════════════════════════════════════════
 function getDeviceModel(item: any): string | null {
-  const modelo = item.modelo_dispositivo || item.device_model || item.modelo || null;
-  const marca = item.marca_dispositivo || item.device_brand || item.marca || item.brand || null;
+  // Prioridad: last_device (nuevo, upsert en field-login) → legacy fields.
+  const ld = item.last_device || item.device || {};
+  const modelo =
+    ld.model || ld.modelo || item.modelo_dispositivo || item.device_model || item.modelo || null;
+  const marca =
+    ld.brand || ld.marca || item.marca_dispositivo || item.device_brand || item.marca || item.brand || null;
   if (marca && modelo) return `${marca} ${modelo}`;
   if (modelo) return modelo;
   if (marca) return marca;
@@ -114,22 +120,24 @@ export function GpsMapPanel() {
   }).length;
 
   // ═══════════════════════════════════════════════════════════════
-  // SS4-1: Grid responsive con ancho 100% de pantalla
+  // SIX SIGMA — Grid responsive basado en el ANCHO REAL del contenedor
+  // (no de la ventana). Mide via onLayout del ScrollView y detecta
+  // scroll vertical real para reservar espacio de scrollbar solo cuando
+  // hay overflow.
   // ═══════════════════════════════════════════════════════════════
-  const { width: winW } = useWindowDimensions();
-  const cols = getColumnsForWidth(winW);
+  const [containerW, setContainerW] = useState<number>(0);
+  const [hasVerticalScroll, setHasVerticalScroll] = useState<boolean>(false);
+  const containerHeightRef = useRef<number>(0);
   const GRID_GAP = 12;
   const GRID_PAD = 16;
 
-  // Scrollbar width (solo en web, ~17px en Windows/Linux, 0 en mobile)
-  const scrollbarWidth = Platform.OS === "web" ? 17 : 0;
-
-  // Cálculo geométrico exacto SIN límites artificiales:
-  // 1. Ancho disponible = winW - padding*2 - scrollbar
-  // 2. Restar gaps entre columnas
-  // 3. Dividir equitativamente entre columnas
-  const containerInnerWidth = winW - (GRID_PAD * 2) - scrollbarWidth;
-  const cardWidth = (containerInnerWidth - (GRID_GAP * (cols - 1))) / cols;
+  // Reserva scrollbar SOLO en web y SOLO si hay overflow real.
+  const scrollbarWidth = Platform.OS === "web" && hasVerticalScroll ? 14 : 0;
+  const availableW = Math.max(0, containerW - (GRID_PAD * 2) - scrollbarWidth);
+  const cols = containerW > 0 ? getColumnsForWidth(availableW) : 3;
+  const cardWidth = cols > 0 && availableW > 0
+    ? (availableW - (GRID_GAP * (cols - 1))) / cols
+    : 0;
 
   return (
     <View style={styles.container} testID="gps-map-panel">
@@ -163,7 +171,22 @@ export function GpsMapPanel() {
         </View>
       )}
 
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.gridScroll}>
+      <ScrollView
+        style={{ flex: 1 }}
+        contentContainerStyle={styles.gridScroll}
+        onLayout={(e) => {
+          const w = e.nativeEvent.layout.width;
+          const h = e.nativeEvent.layout.height;
+          if (Math.abs(w - containerW) > 0.5) setContainerW(w);
+          // Guardamos altura viewport para detectar overflow al llegar contentSize.
+          (containerHeightRef as any).current = h;
+        }}
+        onContentSizeChange={(_w, h) => {
+          const vpH = (containerHeightRef as any).current || 0;
+          const overflow = h > vpH + 1;
+          if (overflow !== hasVerticalScroll) setHasVerticalScroll(overflow);
+        }}
+      >
         {loading ? (
           <ActivityIndicator color={colors.tactical.telemetry} style={{ marginTop: 30 }} />
         ) : items.length === 0 ? (
