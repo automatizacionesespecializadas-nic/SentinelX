@@ -18,11 +18,13 @@
  *        - Campo opcional: it.modelo_dispositivo / it.marca_dispositivo
  *        - Texto pequeño (10px) con ícono 📱
  *
- * SS4-3: Grid responsive con breakpoints dinámicos
- *        - <640px: 1 columna (mobile)
- *        - 640-1023px: 2 columnas (tablet)
- *        - 1024-1439px: 3 columnas (desktop)
- *        - ≥1440px: 4 columnas (wide/4K)
+ * SS4-3: Grid responsive con breakpoints dinámicos + MAX 3 columnas
+ *        - <480px: 1 columna (mobile)
+ *        - 480-799px: 2 columnas (tablet)
+ *        - ≥800px: 3 columnas (hard cap por UX request)
+ *        - Fill-row: cuando items < maxCols, se usan menos columnas para
+ *          que cada card se expanda al 100% del row disponible (no hay
+ *          slots vacíos residuales).
  */
 import React, { useCallback, useEffect, useRef, useState, useMemo } from "react";
 import {
@@ -46,16 +48,15 @@ import { createThemedStyles } from "@/src/utils/themedStyles";
 const isWeb = Platform.OS === "web";
 
 // ═══════════════════════════════════════════════════════════════════════════
-// SS4-3: Breakpoints responsive tipo Tailwind
+// SS4-3: Breakpoints responsive — MAX 3 columnas por request UX
 // ═══════════════════════════════════════════════════════════════════════════
-// Breakpoints basados en el ancho REAL del contenedor (no de la ventana),
-// para reaccionar bien cuando hay menús laterales o layouts anidados.
-function getColumnsForWidth(width: number): number {
+// Retorna el número MÁXIMO de columnas para un ancho dado. El renderer
+// después combina esto con `items.length` para hacer que las cards llenen
+// el ancho disponible incluso cuando hay menos items que columnas máximas.
+function getMaxColumnsForWidth(width: number): number {
   if (width < 480) return 1;         // Mobile / narrow
   if (width < 800) return 2;         // Tablet
-  if (width < 1200) return 3;        // Desktop
-  if (width < 1600) return 4;        // Wide
-  return 5;                          // 4K+
+  return 3;                          // Hard cap: nunca más de 3 por fila
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -134,7 +135,11 @@ export function GpsMapPanel() {
   // Reserva scrollbar SOLO en web y SOLO si hay overflow real.
   const scrollbarWidth = Platform.OS === "web" && hasVerticalScroll ? 14 : 0;
   const availableW = Math.max(0, containerW - (GRID_PAD * 2) - scrollbarWidth);
-  const cols = containerW > 0 ? getColumnsForWidth(availableW) : 3;
+  const maxCols = containerW > 0 ? getMaxColumnsForWidth(availableW) : 3;
+  // Fill-row: si hay menos items que columnas máximas, usar menos columnas
+  // para que cada card se expanda al ancho completo del row (elimina slots
+  // vacíos residuales — la caja verde del screenshot). Mínimo 1 col.
+  const cols = Math.max(1, Math.min(items.length || 1, maxCols));
   const cardWidth = cols > 0 && availableW > 0
     ? (availableW - (GRID_GAP * (cols - 1))) / cols
     : 0;
