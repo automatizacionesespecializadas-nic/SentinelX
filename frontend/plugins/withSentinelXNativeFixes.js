@@ -647,7 +647,9 @@ class GpsReviverWorker(
             db.close()
             // JSON.stringify(true) === "true" (4 chars sin comillas).
             // Aceptamos también '"true"' por si JS wrappea doble (defense-in-depth).
-            value == "true" || value == "\"true\""
+            // NOTA: en el template literal JS \\ → \, y \" → ", por lo que
+            // "\\"true\\"" produce el Kotlin literal "\"true\"" (correcto).
+            value == "true" || value == "\\"true\\""
         } catch (e: Throwable) {
             if (allowRetry) {
                 Log.d(TAG, "readGpsActive retry tras excepción: \${e.message}")
