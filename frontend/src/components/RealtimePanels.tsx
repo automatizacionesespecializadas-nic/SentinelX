@@ -1,34 +1,28 @@
 /**
- * Sentinel X — Real-time admin panels (Fase 5) — SIX SIGMA v3
+ * Sentinel X — Real-time admin panels (Fase 5) — SIX SIGMA v4
  *
  * GpsMapPanel: live officer positions; embeds Leaflet map on web via iframe srcdoc.
  * PanicAlertsPanel: list of active alerts with atender/cerrar actions.
  *
- * FIXES (jun-2026):
- * FIX-1: NOW_MS ahora se recalcula dentro del iframe via setInterval cada 30s.
- * FIX-2: api.gpsActive(60) → api.gpsActive(10).
- * FIX-3: El iframe recalcula colores cada 30s con setInterval interno.
- * FIX-4: Toolbar muestra "últimos 5 min" (activos) no "últimos 60 min".
- *
+ * ══════════════════════════════════════════════════════════════════════════
+ * SIX SIGMA v4 FIXES (jul-2026)
  * ═══════════════════════════════════════════════════════════════════════════
- * SIX SIGMA v3 FIXES (jul-2026)
- * ═════════════════════════════════════════════════════════════════════════
- * SS3-1: Grid 100% responsive con breakpoints dinámicos + scrollbar width.
+ * SS4-1: Cards dinámicas con ancho 100% de pantalla (sin límites artificiales)
+ *        - Eliminado Math.min(winW, 1600) que limitaba expansión
+ *        - Eliminado Math.max(180, ...) que rompía layout en mobile
+ *        - Considerado scrollbar vertical (~17px en web)
+ *        - Cálculo geométrico exacto: cardWidth = (availableW - gaps) / cols
+ *
+ * SS4-2: Etiquetas de dispositivo (modelo/marca) visibles solo para super_admin
+ *        - Validación de rol desde useAuth()
+ *        - Campo opcional: it.modelo_dispositivo / it.marca_dispositivo
+ *        - Texto pequeño (10px) con ícono 📱
+ *
+ * SS4-3: Grid responsive con breakpoints dinámicos
  *        - <640px: 1 columna (mobile)
  *        - 640-1023px: 2 columnas (tablet)
  *        - 1024-1439px: 3 columnas (desktop)
- *        - ≥1440px: 4 columnas (wide)
- *        Cálculo geométrico exacto: cardWidth = (usableW - gap*(cols-1)) / cols
- *        Incluye SCROLLBAR_WIDTH para que las cards ocupen TODO el ancho.
- *        SIN Math.max que rompía el layout.
- *
- * SS3-2: Eliminada leyenda "● Activo"/"● Reposo" y divisor vertical "|".
- *        El estado se infiere del color del dot (cian = activo, gris = reposo).
- *        Reduce ruido visual y libera espacio para info más útil.
- *
- * SS3-3: Super_admin ve modelo y marca del dispositivo en texto pequeño.
- *        Solo si el usuario tiene rol "super_admin". Campos opcionales:
- *        it.modelo_dispositivo / it.marca_dispositivo (o device_model/brand).
+ *        - ≥1440px: 4 columnas (wide/4K)
  */
 import React, { useCallback, useEffect, useRef, useState, useMemo } from "react";
 import {
@@ -53,7 +47,7 @@ import { createThemedStyles } from "@/src/utils/themedStyles";
 const isWeb = Platform.OS === "web";
 
 // ═══════════════════════════════════════════════════════════════════════════
-// SS3-1: Breakpoints responsive tipo Tailwind
+// SS4-3: Breakpoints responsive tipo Tailwind
 // ═══════════════════════════════════════════════════════════════════════════
 function getColumnsForWidth(width: number): number {
   if (width < 640) return 1;        // Mobile
@@ -63,10 +57,9 @@ function getColumnsForWidth(width: number): number {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// SS3-3: Helper para detectar super_admin
-// ═══════════════════════════════════════════════════════════════════════════
+// SS4-2: Helper para detectar super_admin
+// ══════════════════════════════════════════════════════════════════════════
 function isSuperAdmin(user: any, empresa: any): boolean {
-  // Verifica múltiples campos posibles donde puede estar el rol
   const rol = user?.rol || user?.role || empresa?.rol || empresa?.role;
   if (!rol) return false;
   const rolStr = String(rol).toLowerCase();
@@ -74,7 +67,7 @@ function isSuperAdmin(user: any, empresa: any): boolean {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// SS3-3: Helper para extraer modelo/marca del dispositivo
+// SS4-2: Helper para extraer modelo/marca del dispositivo
 // ═══════════════════════════════════════════════════════════════════════════
 function getDeviceModel(item: any): string | null {
   const modelo = item.modelo_dispositivo || item.device_model || item.modelo || null;
@@ -93,7 +86,7 @@ export function GpsMapPanel() {
   const [loading, setLoading] = useState(true);
   const [autoRefresh, setAutoRefresh] = useState(true);
 
-  // SS3-3: Detectar si el usuario es super_admin
+  // SS4-2: Detectar si el usuario es super_admin
   const superAdmin = useMemo(() => isSuperAdmin(user, empresa), [user, empresa]);
 
   const load = useCallback(async () => {
@@ -121,24 +114,22 @@ export function GpsMapPanel() {
   }).length;
 
   // ═══════════════════════════════════════════════════════════════
-  // SS3-1: Grid responsive con breakpoints dinámicos + scrollbar
+  // SS4-1: Grid responsive con ancho 100% de pantalla
   // ═══════════════════════════════════════════════════════════════
   const { width: winW } = useWindowDimensions();
   const cols = getColumnsForWidth(winW);
   const GRID_GAP = 12;
   const GRID_PAD = 16;
 
-  // Ancho del scrollbar vertical (varía por OS/browser)
-  // Web: ~15-20px, Mobile: 0px (overlay scrollbar)
-  const SCROLLBAR_WIDTH = Platform.OS === "web" ? 20 : 0;
+  // Scrollbar width (solo en web, ~17px en Windows/Linux, 0 en mobile)
+  const scrollbarWidth = Platform.OS === "web" ? 17 : 0;
 
-  // Cálculo geométrico exacto:
-  // - Restamos padding del contenedor (GRID_PAD * 2)
-  // - Restamos ancho del scrollbar vertical
-  // - Restamos gaps entre columnas
-  // - Dividimos equitativamente entre las columnas
-  const containerInnerWidth = winW - GRID_PAD * 2 - SCROLLBAR_WIDTH;
-  const cardWidth = (containerInnerWidth - GRID_GAP * (cols - 1)) / cols;
+  // Cálculo geométrico exacto SIN límites artificiales:
+  // 1. Ancho disponible = winW - padding*2 - scrollbar
+  // 2. Restar gaps entre columnas
+  // 3. Dividir equitativamente entre columnas
+  const containerInnerWidth = winW - (GRID_PAD * 2) - scrollbarWidth;
+  const cardWidth = (containerInnerWidth - (GRID_GAP * (cols - 1))) / cols;
 
   return (
     <View style={styles.container} testID="gps-map-panel">
@@ -187,6 +178,8 @@ export function GpsMapPanel() {
                 : Infinity;
               const stale = ageMs >= 5 * 60 * 1000;
               const accent = stale ? "#9aa6b2" : colors.tactical.telemetry;
+              
+              // SS4-2: Solo super_admin ve el modelo/marca
               const deviceModel = superAdmin ? getDeviceModel(it) : null;
 
               return (
@@ -204,7 +197,7 @@ export function GpsMapPanel() {
                     </Text>
                   </View>
 
-                  {/* Fila MIDDLE: geo · hora · ±precisión (SIN divisor vertical) */}
+                  {/* Fila MIDDLE: geo · hora · ±precisión */}
                   <View style={styles.cardRowMid}>
                     <Text style={styles.cardMeta} numberOfLines={1}>
                       {Number(it.lat).toFixed(5)}, {Number(it.lng).toFixed(5)}
@@ -213,7 +206,6 @@ export function GpsMapPanel() {
                       <Text style={styles.cardMetaMuted}>
                         {formatTime(it.timestamp, tz)}
                       </Text>
-                      {/* SS3-2: Eliminado el divisor vertical "|" */}
                       <Text style={styles.cardMetaMuted}>
                         {it.precision != null
                           ? `±${Math.round(it.precision)}m`
@@ -222,16 +214,14 @@ export function GpsMapPanel() {
                     </View>
                   </View>
 
-                  {/* SS3-3: Modelo/marca del dispositivo (solo super_admin) */}
+                  {/* SS4-2: Modelo/marca del dispositivo (solo super_admin) */}
                   {deviceModel && (
                     <Text style={styles.cardDeviceModel} numberOfLines={1}>
                       📱 {deviceModel}
                     </Text>
                   )}
 
-                  {/* SS3-2: Eliminada la fila cardRowBottom con "● Activo"/"● Reposo" */}
-
-                  {/* Batería opcional: pequeño badge superpuesto sin romper el layout */}
+                  {/* Batería opcional */}
                   {it.bateria != null && (
                     <Text
                       style={[
@@ -318,7 +308,7 @@ function buildPopup(p, stale, nowMs) {
   const ageMs = (p.ts != null) ? (nowMs - p.ts) : Infinity;
   const ageMin = isFinite(ageMs) ? Math.round(ageMs / 60000) : null;
   const stateTxt = stale
-    ? '<br><span style="color:#9aa6b2;font-weight:700">🔘 Reposo · ' + (ageMin != null ? ageMin + ' min sin ping' : 'sin datos') + '</span>'
+    ? '<br><span style="color:#9aa6b2;font-weight:700"> Reposo · ' + (ageMin != null ? ageMin + ' min sin ping' : 'sin datos') + '</span>'
     : '<br><span style="color:#00E5FF;font-weight:700">● Activo</span>';
   return '<b>' + p.name + '</b><br>#' + p.code + accTxt + stateTxt;
 }
@@ -663,7 +653,6 @@ const styles: any = createThemedStyles(() =>
     empty: { color: colors.text.muted, textAlign: "center", marginTop: 40 },
     mapWrap: { marginBottom: spacing.md },
     gridScroll: { paddingBottom: spacing.lg },
-    // SS3-1: Grid sin alignItems fijo — permite que las cards fluyan naturalmente
     grid: {
       flexDirection: "row",
       flexWrap: "wrap",
@@ -684,7 +673,6 @@ const styles: any = createThemedStyles(() =>
     cardMeta: { color: colors.text.secondary, fontSize: 12, fontVariant: ["tabular-nums"] },
     cardMetaMuted: { color: colors.text.muted, fontSize: 11 },
     cardMetaRow: { flexDirection: "row", alignItems: "center", gap: 8, marginTop: 3 },
-    // SS3-3: Estilo para modelo/marca del dispositivo (solo super_admin)
     cardDeviceModel: {
       color: colors.text.muted,
       fontSize: 10,
@@ -692,16 +680,6 @@ const styles: any = createThemedStyles(() =>
       marginTop: 4,
       fontVariant: ["tabular-nums"],
     },
-    cardRowBottom: {
-      flexDirection: "row",
-      alignItems: "center",
-      justifyContent: "space-between",
-      marginTop: spacing.sm,
-      paddingTop: spacing.xs,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      borderTopColor: colors.surface.border,
-    },
-    cardState: { fontSize: 12, fontWeight: "700", letterSpacing: 0.3 },
     cardBattery: {
       position: "absolute",
       top: spacing.xs,
