@@ -345,12 +345,42 @@ class GpsReviverWorker(
   }]);
 }
 
+// ─── 4) Inyectar dependencia WorkManager en app/build.gradle ────────────────
+// La API de androidx.work no es exportada por expo-background-task al app
+// module, aunque él la use internamente. Debemos declararla explícita en
+// dependencies { } del build.gradle para que PhoneStateReceiver.kt y
+// GpsReviverWorker.kt puedan resolver las clases OneTimeWorkRequest,
+// OutOfQuotaPolicy, WorkManager, Worker, y WorkerParameters.
+const { withAppBuildGradle } = require("@expo/config-plugins");
+const WORKMANAGER_DEP = 'implementation("androidx.work:work-runtime:2.9.1")';
+const WORKMANAGER_MARKER = "// SentinelX-workmanager-dep";
+
+function withWorkManagerDependency(config) {
+  return withAppBuildGradle(config, (cfg) => {
+    let src = cfg.modResults.contents;
+    if (src.includes(WORKMANAGER_MARKER)) return cfg;
+    // Insertamos dentro del bloque `dependencies { ... }` del app build.gradle.
+    // Usamos regex tolerante para localizar la apertura del bloque.
+    const injected = `dependencies {\n    ${WORKMANAGER_MARKER}\n    ${WORKMANAGER_DEP}`;
+    const before = src;
+    src = src.replace(/dependencies\s*\{/, injected);
+    if (src === before) {
+      console.warn(
+        "[withSentinelXNativeFixes] dependencies { block no encontrado; skip WorkManager dep injection"
+      );
+    }
+    cfg.modResults.contents = src;
+    return cfg;
+  });
+}
+
 module.exports = function withSentinelXNativeFixes(config) {
   config = withGpsServiceHardening(config);
   config = withBatteryOptDialog(config);
-  // Opción A — Capa nativa anti-Samsung-kill
+  // Opción A.2 — Capa nativa anti-Samsung-kill (WorkManager Expedited)
   config = withPhoneStatePermission(config);
   config = withPhoneStateReceiverManifest(config);
   config = withPhoneStateReceiverSource(config);
+  config = withWorkManagerDependency(config);
   return config;
 };
