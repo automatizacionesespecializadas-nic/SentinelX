@@ -1,18 +1,55 @@
 /**
  * SentinelX — Expo Config Plugin para blindar el GPS background en Android.
  *
- *   1) Endurece <service LocationTaskService /> en AndroidManifest.xml con
- *      los 4 atributos esenciales para Android 14 (idempotente).
- *   2) Inyecta diálogo de Battery Optimization en MainApplication.kt.onCreate
- *      (única vez, persistido en SharedPreferences, defensive try/catch).
- *   3) (Opción A — Capa nativa) Inyecta un BroadcastReceiver Kotlin que
- *      escucha `android.intent.action.PHONE_STATE`. Cuando detecta
- *      `CALL_STATE_IDLE` (llamada finalizada), relanza el LocationTaskService
- *      con `startForegroundService()` para evitar el síntoma "Samsung One UI
- *      mata el FGS post-llamada VoIP de WhatsApp".
+ * ═══════════════════════════════════════════════════════════════════════════
+ *  ARQUITECTURA SIX-SIGMA v3 — Defense in Depth (4 capas)
+ * ═══════════════════════════════════════════════════════════════════════════
  *
- * Wiring en app.json (debe ir DESPUÉS de "expo-location"):
+ *   CAPA 1 — WATCHDOG SELF-PERPETUANTE (WorkManager)
+ *     GpsReviverWorker se re-encola a sí mismo cada 90-180s (adaptativo).
+ *     Corre independiente de llamadas, VoIP, Doze, kill del proceso.
+ *     Cubre WhatsApp/Meet/Zoom/Telegram/Doze/LMK — todo escenario.
+ *
+ *   CAPA 2 — PHONE STATE RECEIVER (llamadas SIM)
+ *     Reduce el gap del watchdog a 0 tras colgar una llamada celular
+ *     (dispara revive inmediato en vez de esperar ≤180s).
+ *
+ *   CAPA 3 — BOOT COMPLETED RECEIVER
+ *     Re-arma el watchdog tras reinicio del dispositivo — el chain
+ *     sobrevive al reboot sin necesidad de que el usuario abra la app.
+ *
+ *   CAPA 4 — MAIN APPLICATION KICKOFF
+ *     Al arrancar el proceso (open desde launcher, post-LMK), enqueue
+ *     inmediato del watchdog. Cubre kills totales del proceso.
+ *
+ * ═══════════════════════════════════════════════════════════════════════════
+ *  LÓGICA ADAPTATIVA DEL WORKER
+ * ═══════════════════════════════════════════════════════════════════════════
+ *
+ *   Cada iteración lee dos señales:
+ *     - active = valor de "sentinelx_gps_active" en AsyncStorage (JS escribe)
+ *     - fgsAlive = ActivityManager reporta LocationTaskService corriendo
+ *
+ *   Máquina de estados:
+ *     active=T & !fgsAlive → REVIVE + reschedule 90s   (post-kill: denso)
+ *     active=T & fgsAlive  → NO-OP  + reschedule 180s  (normal: eficiente)
+ *     active=F             → NO-OP  + reschedule 600s  (idle: bajo consumo)
+ *
+ * ═══════════════════════════════════════════════════════════════════════════
+ *  COMUNICACIÓN JS ↔ KOTLIN (sin native modules)
+ * ═══════════════════════════════════════════════════════════════════════════
+ *
+ *   JS escribe: AsyncStorage.setItem("sentinelx_gps_active", true|false)
+ *   Kotlin lee: SQLite RKStorage directamente (formato AsyncStorage 2.x
+ *   estable desde 2019, tabla catalystLocalStorage con columnas key/value).
+ *
+ * ═══════════════════════════════════════════════════════════════════════════
+ *  WIRING en app.json
+ * ═══════════════════════════════════════════════════════════════════════════
+ *
  *   "plugins": [ ..., "expo-location", "./plugins/withSentinelXNativeFixes" ]
+ *   (DEBE ir después de "expo-location" para que el hardening del service
+ *    tenga efecto sobre el manifest generado.)
  */
 
 const fs = require("fs");
@@ -24,8 +61,19 @@ const {
   AndroidConfig,
 } = require("@expo/config-plugins");
 
-// ─── 1) AndroidManifest <service> hardening ─────────────────────────────────
+// ═════════════════════════════════════════════════════════════════════════
+// CONSTANTES compartidas
+// ═════════════════════════════════════════════════════════════════════════
+
 const LOCATION_SERVICE_NAME = "expo.modules.location.LocationTaskService";
+const WORKMANAGER_DEP = 'implementation("androidx.work:work-runtime:2.9.1")';
+const WORKMANAGER_MARKER = "// SentinelX-workmanager-dep v3";
+const KICKOFF_MARKER = "// SentinelX-watchdog-kickoff v1";
+const BATT_OPT_MARKER = "// SentinelX-batt-opt-dialog v1";
+
+// ═════════════════════════════════════════════════════════════════════════
+// 1) AndroidManifest — Hardening del <service> LocationTaskService
+// ═════════════════════════════════════════════════════════════════════════
 
 function withGpsServiceHardening(config) {
   return withAndroidManifest(config, (cfg) => {
@@ -36,14 +84,8 @@ function withGpsServiceHardening(config) {
 
     const desiredAttrs = {
       "android:name": LOCATION_SERVICE_NAME,
-      // Android 14+: declarar AMBOS tipos para coexistir con VoIP de
-      // WhatsApp/Telegram/Meet. `location` solo no es suficiente — el SO
-      // arbitra recursos entre FGS y prioriza el audio call sobre el
-      // tracking. Al añadir `connectedDevice` (interacción continua con
-      // device externo: satélites GPS + torres celulares), Android lo
-      // trata como prioritario sobre VoIP y NO mata el service durante
-      // ni después de la llamada. Requiere FOREGROUND_SERVICE_CONNECTED_DEVICE
-      // permission ya declarado en app.json.
+      // Android 14+: declarar AMBOS tipos. `location|connectedDevice` da
+      // prioridad sobre VoIP en la arbitración del SO para FGS.
       "android:foregroundServiceType": "location|connectedDevice",
       "android:exported": "false",
       "android:stopWithTask": "false",
@@ -61,9 +103,103 @@ function withGpsServiceHardening(config) {
   });
 }
 
-// ─── 2) MainApplication.kt Battery Optimization dialog ──────────────────────
-const BATT_OPT_MARKER = "// SentinelX-batt-opt-dialog v1";
-const BATT_OPT_IMPORTS = [
+// ═════════════════════════════════════════════════════════════════════════
+// 2) Permisos consolidados
+// ═════════════════════════════════════════════════════════════════════════
+
+function withRequiredPermissions(config) {
+  return withAndroidManifest(config, (cfg) => {
+    const manifest = cfg.modResults;
+    if (!manifest.manifest["uses-permission"]) {
+      manifest.manifest["uses-permission"] = [];
+    }
+    if (!Array.isArray(manifest.manifest["uses-permission"])) {
+      manifest.manifest["uses-permission"] = [manifest.manifest["uses-permission"]];
+    }
+
+    // Redundancia intencional con app.json — defensa contra plugins que
+    // filtren la sección android.permissions durante el prebuild.
+    const requiredPerms = [
+      "android.permission.READ_PHONE_STATE",
+      "android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE",
+      "android.permission.RECEIVE_BOOT_COMPLETED",
+    ];
+
+    for (const permName of requiredPerms) {
+      const exists = manifest.manifest["uses-permission"].some(
+        (p) => p && p.$ && p.$["android:name"] === permName
+      );
+      if (!exists) {
+        manifest.manifest["uses-permission"].push({
+          $: { "android:name": permName },
+        });
+      }
+    }
+    return cfg;
+  });
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// 3) Receivers en AndroidManifest
+// ═════════════════════════════════════════════════════════════════════════
+
+function withReceiversManifest(config) {
+  return withAndroidManifest(config, (cfg) => {
+    const manifest = cfg.modResults;
+    const app = AndroidConfig.Manifest.getMainApplicationOrThrow(manifest);
+    if (!app.receiver) app.receiver = [];
+    if (!Array.isArray(app.receiver)) app.receiver = [app.receiver];
+
+    // 3a) PhoneStateReceiver — cellular calls (CAPA 2)
+    const phoneReceiverName = ".PhoneStateReceiver";
+    if (!app.receiver.find((r) => r?.$?.["android:name"] === phoneReceiverName)) {
+      app.receiver.push({
+        $: {
+          "android:name": phoneReceiverName,
+          "android:enabled": "true",
+          "android:exported": "true",
+        },
+        "intent-filter": [
+          {
+            $: { "android:priority": "999" },
+            action: [
+              { $: { "android:name": "android.intent.action.PHONE_STATE" } },
+            ],
+          },
+        ],
+      });
+    }
+
+    // 3b) BootCompletedReceiver — reboot resilience (CAPA 3)
+    const bootReceiverName = ".BootCompletedReceiver";
+    if (!app.receiver.find((r) => r?.$?.["android:name"] === bootReceiverName)) {
+      app.receiver.push({
+        $: {
+          "android:name": bootReceiverName,
+          "android:enabled": "true",
+          "android:exported": "true",
+          "android:directBootAware": "false",
+        },
+        "intent-filter": [
+          {
+            action: [
+              { $: { "android:name": "android.intent.action.BOOT_COMPLETED" } },
+              { $: { "android:name": "android.intent.action.QUICKBOOT_POWERON" } },
+              { $: { "android:name": "com.htc.intent.action.QUICKBOOT_POWERON" } },
+            ],
+          },
+        ],
+      });
+    }
+    return cfg;
+  });
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// 4) MainApplication.kt — Battery dialog + Watchdog kickoff (CAPA 4)
+// ═════════════════════════════════════════════════════════════════════════
+
+const MAIN_APP_IMPORTS = [
   "import android.content.Context",
   "import android.content.Intent",
   "import android.content.SharedPreferences",
@@ -71,8 +207,8 @@ const BATT_OPT_IMPORTS = [
   "import android.os.PowerManager",
   "import android.provider.Settings",
 ];
-const BATT_OPT_BLOCK = `
-    ${BATT_OPT_MARKER}
+
+const BATT_OPT_BLOCK = `    ${BATT_OPT_MARKER}
     try {
       val prefs: SharedPreferences = applicationContext.getSharedPreferences(
         "sentinelx_native_prefs", Context.MODE_PRIVATE
@@ -92,144 +228,97 @@ const BATT_OPT_BLOCK = `
     } catch (_: Throwable) { /* nunca crashear por esto */ }
 `;
 
-function withBatteryOptDialog(config) {
+const KICKOFF_BLOCK = `    ${KICKOFF_MARKER}
+    try {
+      GpsReviverWorker.scheduleImmediate(applicationContext)
+    } catch (_: Throwable) { /* no-op */ }
+`;
+
+function withMainApplicationHooks(config) {
   return withMainApplication(config, (cfg) => {
     let src = cfg.modResults.contents;
-    if (src.includes(BATT_OPT_MARKER)) return cfg;
-    for (const imp of BATT_OPT_IMPORTS) {
+
+    // Idempotencia global
+    const needsBattery = !src.includes(BATT_OPT_MARKER);
+    const needsKickoff = !src.includes(KICKOFF_MARKER);
+    if (!needsBattery && !needsKickoff) return cfg;
+
+    // Imports
+    for (const imp of MAIN_APP_IMPORTS) {
       if (!src.includes(imp)) {
         src = src.replace(/(package [^\n]+\n)/, `$1${imp}\n`);
       }
     }
+
+    // Insertar bloques dentro de onCreate justo después de super.onCreate()
+    const onCreateRegex =
+      /(override\s+fun\s+onCreate\s*\(\s*\)\s*\{\s*\n\s*super\.onCreate\s*\(\s*\)\s*\n)/;
     const before = src;
-    src = src.replace(
-      /(override\s+fun\s+onCreate\s*\(\s*\)\s*\{\s*\n\s*super\.onCreate\s*\(\s*\)\s*\n)/,
-      `$1${BATT_OPT_BLOCK}\n`
-    );
+    let injection = "";
+    if (needsBattery) injection += BATT_OPT_BLOCK;
+    if (needsKickoff) injection += KICKOFF_BLOCK;
+    src = src.replace(onCreateRegex, `$1${injection}\n`);
     if (src === before) {
       console.warn(
-        "[withSentinelXNativeFixes] onCreate() no encontrado; skip battery dialog injection"
+        "[withSentinelXNativeFixes] onCreate() no encontrado — skip hooks. Kill de proceso no re-armará el watchdog."
       );
     }
+
     cfg.modResults.contents = src;
     return cfg;
   });
 }
 
-// ─── 3a) Permiso READ_PHONE_STATE para que el receiver lea EXTRA_STATE ──────
-function withPhoneStatePermission(config) {
-  return withAndroidManifest(config, (cfg) => {
-    const manifest = cfg.modResults;
-    if (!manifest.manifest["uses-permission"]) {
-      manifest.manifest["uses-permission"] = [];
-    }
-    if (!Array.isArray(manifest.manifest["uses-permission"])) {
-      manifest.manifest["uses-permission"] = [manifest.manifest["uses-permission"]];
-    }
-    const permName = "android.permission.READ_PHONE_STATE";
-    const exists = manifest.manifest["uses-permission"].some(
-      (p) => p && p.$ && p.$["android:name"] === permName
-    );
-    if (!exists) {
-      manifest.manifest["uses-permission"].push({ $: { "android:name": permName } });
-    }
-    return cfg;
-  });
-}
+// ═════════════════════════════════════════════════════════════════════════
+// 5) Escribir archivos Kotlin (Receivers + Worker)
+// ═════════════════════════════════════════════════════════════════════════
 
-// ─── 3b) Declarar el <receiver> en el AndroidManifest ───────────────────────
-function withPhoneStateReceiverManifest(config) {
-  return withAndroidManifest(config, (cfg) => {
-    const manifest = cfg.modResults;
-    const app = AndroidConfig.Manifest.getMainApplicationOrThrow(manifest);
-    if (!app.receiver) app.receiver = [];
-    if (!Array.isArray(app.receiver)) app.receiver = [app.receiver];
+function withNativeKotlinSources(config) {
+  return withDangerousMod(config, [
+    "android",
+    async (cfg) => {
+      const packageName =
+        (cfg.android && cfg.android.package) ||
+        AndroidConfig.Package.getPackage(cfg) ||
+        "com.sentinelx.app";
+      const packagePath = packageName.replace(/\./g, "/");
+      const targetDir = path.join(
+        cfg.modRequest.platformProjectRoot,
+        "app/src/main/java",
+        packagePath
+      );
+      fs.mkdirSync(targetDir, { recursive: true });
 
-    const receiverName = ".PhoneStateReceiver";
-    const exists = app.receiver.find(
-      (r) => r && r.$ && r.$["android:name"] === receiverName
-    );
-    if (exists) return cfg;
-
-    app.receiver.push({
-      $: {
-        "android:name": receiverName,
-        "android:enabled": "true",
-        // exported=true necesario para recibir broadcasts del sistema.
-        "android:exported": "true",
-      },
-      "intent-filter": [{
-        $: { "android:priority": "999" },
-        action: [{ $: { "android:name": "android.intent.action.PHONE_STATE" } }],
-      }],
-    });
-    return cfg;
-  });
-}
-
-// ─── 3c) Escribir el archivo Kotlin PhoneStateReceiver.kt ───────────────────
-// Usamos withDangerousMod para escribir en el filesystem nativo durante el
-// build. El archivo se materializa en:
-//   android/app/src/main/java/<package_path>/PhoneStateReceiver.kt
-function withPhoneStateReceiverSource(config) {
-  return withDangerousMod(config, ["android", async (cfg) => {
-    const packageName =
-      (cfg.android && cfg.android.package) ||
-      AndroidConfig.Package.getPackage(cfg) ||
-      "com.sentinelx.app";
-    const packagePath = packageName.replace(/\./g, "/");
-    const targetDir = path.join(
-      cfg.modRequest.platformProjectRoot,
-      "app/src/main/java",
-      packagePath
-    );
-    fs.mkdirSync(targetDir, { recursive: true });
-
-    const kotlinSrc = `package ${packageName}
+      // ─── PhoneStateReceiver.kt (CAPA 2) ─────────────────────────────
+      const phoneStateKt = `package ${packageName}
 
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.telephony.TelephonyManager
 import android.util.Log
-import androidx.work.OneTimeWorkRequest
-import androidx.work.OutOfQuotaPolicy
-import androidx.work.WorkManager
 
 /**
- * SentinelX — PhoneStateReceiver (Opción A.2)
+ * SentinelX — PhoneStateReceiver (CAPA 2)
  *
- * Inyectado automáticamente por withSentinelXNativeFixes Config Plugin.
- * Escucha el broadcast del sistema android.intent.action.PHONE_STATE.
+ * Escucha llamadas CELULARES (SIM). Cuando termina una llamada
+ * (CALL_STATE_IDLE tras OFFHOOK/RINGING), dispara inmediato al
+ * GpsReviverWorker para reducir el gap del watchdog (~180s) a
+ * cero.
  *
- * Síntoma que resuelve: Samsung One UI 6.1 mata el LocationTaskService
- * inmediatamente después de que termina una llamada VoIP de WhatsApp/
- * Telegram/Meet, dejando los pings GPS muertos hasta el watchdog (15 min).
- *
- * Fix Android 12+ compliant: cuando detectamos transición a CALL_STATE_IDLE
- * (llamada terminó), ENCOLAMOS un OneTimeWorkRequest Expedited mediante
- * WorkManager. WorkManager tiene permisos especiales del SO para ejecutar
- * en background y puede lanzar foreground services SIN sufrir las
- * restricciones BAL (Background Activity Launch) que bloquean a un
- * BroadcastReceiver normal desde Android 12 (API 31).
- *
- * El Worker (GpsReviverWorker) hace el trabajo real de relanzar el
- * LocationTaskService. Si falla, WorkManager reintenta con backoff
- * exponencial automáticamente.
+ * IMPORTANTE: Este receiver NO se dispara para VoIP (WhatsApp,
+ * Meet, Zoom, Telegram). Para esos casos, la resiliencia viene
+ * de CAPA 1 (WorkManager watchdog periódico).
  */
 class PhoneStateReceiver : BroadcastReceiver() {
     private val TAG = "SentinelXPhoneState"
 
     override fun onReceive(context: Context, intent: Intent) {
         try {
-            val action = intent.action ?: return
-            if (action != "android.intent.action.PHONE_STATE") return
-
+            if (intent.action != "android.intent.action.PHONE_STATE") return
             val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE) ?: return
-            Log.d(TAG, "Phone state changed: \$state")
+            Log.d(TAG, "Phone state: \$state")
 
-            // Trackeamos en SharedPreferences si pasamos por OFFHOOK/RINGING,
-            // para SOLO actuar en transiciones LLAMADA->IDLE (no en arranque).
             val prefs = context.getSharedPreferences(
                 "sentinelx_native_prefs", Context.MODE_PRIVATE
             )
@@ -238,80 +327,110 @@ class PhoneStateReceiver : BroadcastReceiver() {
                 TelephonyManager.EXTRA_STATE_OFFHOOK,
                 TelephonyManager.EXTRA_STATE_RINGING -> {
                     prefs.edit().putBoolean("phone_was_active", true).apply()
-                    Log.d(TAG, "Llamada activa registrada en SharedPreferences")
                 }
                 TelephonyManager.EXTRA_STATE_IDLE -> {
                     val wasActive = prefs.getBoolean("phone_was_active", false)
-                    if (!wasActive) {
-                        Log.d(TAG, "IDLE sin llamada previa (boot/refresh), ignorar")
-                        return
-                    }
-                    // Transición LLAMADA -> IDLE confirmada.
+                    if (!wasActive) return  // boot/refresh, ignorar
                     prefs.edit().putBoolean("phone_was_active", false).apply()
-                    Log.d(TAG, "Llamada FINALIZADA. Encolando GpsReviverWorker...")
+
+                    Log.d(TAG, "Llamada finalizada. Kickoff inmediato del watchdog.")
                     try {
-                        // KEY FIX Android 12+: NO llamar startForegroundService
-                        // directo desde aquí — está bloqueado por restricción
-                        // BAL (Background Activity Launch). En su lugar
-                        // encolamos un Worker Expedited, que sí tiene
-                        // permisos del SO para lanzar foreground services.
-                        // Usamos OneTimeWorkRequest.Builder (Java-style API,
-                        // 100% compatible con work-runtime SIN -ktx) en vez
-                        // del DSL Kotlin OneTimeWorkRequestBuilder<T>().
-                        val workRequest = OneTimeWorkRequest.Builder(GpsReviverWorker::class.java)
-                            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-                            .build()
-                        WorkManager.getInstance(context).enqueue(workRequest)
-                        Log.d(TAG, "GpsReviverWorker encolado OK")
+                        GpsReviverWorker.scheduleImmediate(context)
                     } catch (e: Throwable) {
-                        Log.e(TAG, "Falló enqueue del Worker: \${e.message}")
+                        Log.e(TAG, "Kickoff fail: \${e.message}")
                     }
                 }
             }
         } catch (e: Throwable) {
-            // Nunca crashear el proceso del sistema por esto.
             Log.e(TAG, "onReceive crash: \${e.message}")
         }
     }
 }
 `;
+      fs.writeFileSync(
+        path.join(targetDir, "PhoneStateReceiver.kt"),
+        phoneStateKt,
+        "utf8"
+      );
 
-    const targetFile = path.join(targetDir, "PhoneStateReceiver.kt");
-    fs.writeFileSync(targetFile, kotlinSrc, "utf8");
+      // ─── BootCompletedReceiver.kt (CAPA 3) ──────────────────────────
+      const bootReceiverKt = `package ${packageName}
 
-    // ─── ESCRIBIR EL WORKER KOTLIN (GpsReviverWorker.kt) ────────────────
-    // Este es el componente clave para superar BAL en Android 12+.
-    // El Worker corre con permisos elevados del SO vía WorkManager y
-    // PUEDE llamar startForegroundService aunque venga de background.
-    const workerSrc = `package ${packageName}
-
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
-import androidx.core.content.ContextCompat
-import androidx.work.Worker
-import androidx.work.WorkerParameters
 
 /**
- * SentinelX — GpsReviverWorker (Opción A.2)
+ * SentinelX — BootCompletedReceiver (CAPA 3)
  *
- * Worker Expedited de WorkManager. Disparado por PhoneStateReceiver al
- * detectar fin de llamada VoIP. Su único trabajo es relanzar el
- * LocationTaskService de expo-location vía ContextCompat.startForegroundService.
+ * Al reiniciar el dispositivo, encola el GpsReviverWorker sin
+ * necesidad de que el usuario abra la app. Si el flag JS
+ * "sentinelx_gps_active" está en true, el chain reactiva el FGS
+ * automáticamente. Si está false, entra en modo idle (poll 600s).
+ */
+class BootCompletedReceiver : BroadcastReceiver() {
+    private val TAG = "SentinelXBoot"
+
+    override fun onReceive(context: Context, intent: Intent) {
+        try {
+            val action = intent.action ?: return
+            val validActions = setOf(
+                Intent.ACTION_BOOT_COMPLETED,
+                "android.intent.action.QUICKBOOT_POWERON",
+                "com.htc.intent.action.QUICKBOOT_POWERON",
+            )
+            if (action !in validActions) return
+            Log.d(TAG, "Boot completed. Armando watchdog GPS...")
+            GpsReviverWorker.scheduleImmediate(context)
+        } catch (e: Throwable) {
+            Log.e(TAG, "Boot handler crash: \${e.message}")
+        }
+    }
+}
+`;
+      fs.writeFileSync(
+        path.join(targetDir, "BootCompletedReceiver.kt"),
+        bootReceiverKt,
+        "utf8"
+      );
+
+      // ─── GpsReviverWorker.kt (CAPA 1 — self-perpetuating watchdog) ──
+      const workerKt = `package ${packageName}
+
+import android.app.ActivityManager
+import android.content.Context
+import android.content.Intent
+import android.database.sqlite.SQLiteDatabase
+import android.util.Log
+import androidx.core.content.ContextCompat
+import androidx.work.BackoffPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequest
+import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerParameters
+import java.util.concurrent.TimeUnit
+
+/**
+ * SentinelX — GpsReviverWorker (CAPA 1)
  *
- * Por qué funciona donde el receiver directo falla:
- *   Android 12+ (API 31) bloquea startForegroundService desde un
- *   BroadcastReceiver en background (restricción BAL). PERO un Worker
- *   Expedited tiene permisos especiales del SO para ejecutarse en
- *   background y, dentro de su contexto, PUEDE lanzar foreground services.
- *   Esto es lo que apps como Strava, Telegram y Glympse usan.
+ * Watchdog auto-perpetuante: cada iteración se re-encola con delay
+ * adaptativo. Corre independiente de llamadas, VoIP, Doze, y kills
+ * del proceso (WorkManager persiste en SQLite).
  *
- * Implementación con Worker síncrono (no CoroutineWorker) para máxima
- * compatibilidad con cualquier versión de work-runtime sin necesidad de
- * dependencia adicional de kotlinx-coroutines.
+ * MÁQUINA DE ESTADOS ADAPTATIVA:
+ *   active=T & !fgsAlive → REVIVE + reschedule 90s   (post-kill denso)
+ *   active=T & fgsAlive  → NO-OP  + reschedule 180s  (normal eficiente)
+ *   active=F             → NO-OP  + reschedule 600s  (idle bajo consumo)
  *
- * Si startForegroundService falla por cualquier motivo, retornamos
- * Result.retry() y WorkManager reintenta con backoff exponencial.
+ * COMUNICACIÓN JS:
+ *   Lee AsyncStorage vía SQLite directo. Formato estable de
+ *   @react-native-async-storage/async-storage 2.x:
+ *     - DB: <databases>/RKStorage
+ *     - Tabla: catalystLocalStorage(key TEXT, value TEXT)
+ *     - Valores JSON.stringify → boolean true = literal string "true"
  */
 class GpsReviverWorker(
     appContext: Context,
@@ -322,110 +441,214 @@ class GpsReviverWorker(
 
     override fun doWork(): Result {
         return try {
-            Log.d(TAG, "Worker corriendo. Relanzando LocationTaskService...")
             val ctx = applicationContext
+            val active = readGpsActive(ctx)
+            val fgsAlive = isFgsAlive(ctx)
+
+            val nextDelayMs: Long = when {
+                active && !fgsAlive -> {
+                    Log.w(TAG, "FGS muerto con GPS activo. Revive vía startForegroundService...")
+                    reviveFgs(ctx)
+                    90_000L
+                }
+                active && fgsAlive -> {
+                    Log.d(TAG, "FGS vivo. Reschedule normal 180s.")
+                    180_000L
+                }
+                else -> {
+                    Log.d(TAG, "GPS inactivo. Idle poll 600s.")
+                    600_000L
+                }
+            }
+
+            scheduleNext(ctx, nextDelayMs)
+            Result.success()
+        } catch (e: Throwable) {
+            Log.e(TAG, "Worker fail: \${e.message}. WorkManager reintentará.")
+            Result.retry()
+        }
+    }
+
+    private fun reviveFgs(ctx: Context) {
+        try {
             val svcIntent = Intent()
             svcIntent.setClassName(
                 ctx.packageName,
-                "expo.modules.location.LocationTaskService"
+                "${LOCATION_SERVICE_NAME}"
             )
             ContextCompat.startForegroundService(ctx, svcIntent)
-            Log.d(TAG, "LocationTaskService relanzado OK desde Worker (BAL bypassed)")
-            Result.success()
+            Log.d(TAG, "LocationTaskService relanzado desde Worker (BAL bypassed)")
         } catch (e: Throwable) {
-            Log.e(TAG, "Worker fail: \${e.message} — WorkManager reintentará")
-            Result.retry()
+            Log.e(TAG, "reviveFgs fail: \${e.message}")
+        }
+    }
+
+    /**
+     * Verifica si el LocationTaskService está corriendo AHORA.
+     * getRunningServices está deprecado desde API 26 PERO sigue
+     * funcionando para servicios del PROPIO paquete — que es
+     * exactamente nuestro caso. Google no ha removido esta
+     * funcionalidad y no hay alternativa oficial mejor.
+     */
+    private fun isFgsAlive(ctx: Context): Boolean {
+        return try {
+            val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            @Suppress("DEPRECATION")
+            val running = am.getRunningServices(Integer.MAX_VALUE) ?: return false
+            running.any { it.service.className == "${LOCATION_SERVICE_NAME}" }
+        } catch (e: Throwable) {
+            Log.w(TAG, "isFgsAlive fail: \${e.message}")
+            false
+        }
+    }
+
+    /**
+     * Lee AsyncStorage's SQLite DB directamente. Formato estable
+     * de @react-native-async-storage/async-storage 2.x.
+     *
+     * JS: AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true))
+     *   → stored as literal string "true" (4 chars) in TEXT column
+     *
+     * Robustez: si la DB no existe (primera instalación), retorna
+     * false. Si hay error de lectura, retorna false (fail-safe).
+     */
+    private fun readGpsActive(ctx: Context): Boolean {
+        return try {
+            val dbFile = ctx.getDatabasePath("RKStorage")
+            if (!dbFile.exists()) {
+                Log.d(TAG, "RKStorage no existe. GPS inactivo por defecto.")
+                return false
+            }
+            val db = SQLiteDatabase.openDatabase(
+                dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY
+            )
+            val cursor = db.rawQuery(
+                "SELECT value FROM catalystLocalStorage WHERE key = ? LIMIT 1",
+                arrayOf("sentinelx_gps_active")
+            )
+            val value = if (cursor.moveToFirst()) cursor.getString(0) else null
+            cursor.close()
+            db.close()
+            // JSON.stringify(true) === "true" (4 chars sin comillas).
+            // Aceptamos también "\\"true\\"" por si un futuro cambio JS
+            // wrappea en JSON.stringify dos veces (defense-in-depth).
+            value == "true" || value == "\\"true\\""
+        } catch (e: Throwable) {
+            Log.w(TAG, "readGpsActive fail: \${e.message}")
+            false
+        }
+    }
+
+    companion object {
+        private const val UNIQUE_NAME = "sentinelx_gps_watchdog"
+
+        /**
+         * Encola una ejecución del Worker inmediata (delay 0).
+         * REPLACE garantiza que no se acumulen workers duplicados.
+         */
+        @JvmStatic
+        fun scheduleImmediate(ctx: Context) {
+            scheduleNext(ctx, 0L)
+        }
+
+        /**
+         * Encola próxima ejecución del Worker con delay dado.
+         * Uso: llamado internamente por doWork() para el chain.
+         */
+        @JvmStatic
+        fun scheduleNext(ctx: Context, delayMs: Long) {
+            try {
+                val builder = OneTimeWorkRequest.Builder(GpsReviverWorker::class.java)
+                    .setBackoffCriteria(
+                        BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS
+                    )
+                if (delayMs > 0) {
+                    builder.setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
+                } else {
+                    // Solo pedir Expedited cuando es inmediato — es donde
+                    // realmente necesitamos bypass del BAL. Para el chain
+                    // periódico, delay > 0 ya evita el BAL naturalmente.
+                    builder.setExpedited(
+                        OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST
+                    )
+                }
+                WorkManager.getInstance(ctx).enqueueUniqueWork(
+                    UNIQUE_NAME, ExistingWorkPolicy.REPLACE, builder.build()
+                )
+            } catch (e: Throwable) {
+                android.util.Log.e("SentinelXGpsReviver", "scheduleNext fail: \${e.message}")
+            }
         }
     }
 }
 `;
-    const workerFile = path.join(targetDir, "GpsReviverWorker.kt");
-    fs.writeFileSync(workerFile, workerSrc, "utf8");
-    return cfg;
-  }]);
+      fs.writeFileSync(
+        path.join(targetDir, "GpsReviverWorker.kt"),
+        workerKt,
+        "utf8"
+      );
+
+      return cfg;
+    },
+  ]);
 }
 
-// ─── 4) Inyectar dependencia WorkManager en app/build.gradle ────────────────
-// La API de androidx.work no es exportada por expo-background-task al app
-// module, aunque él la use internamente. Debemos declararla explícita en
-// dependencies { } del build.gradle para que PhoneStateReceiver.kt y
-// GpsReviverWorker.kt puedan resolver las clases OneTimeWorkRequest,
-// OutOfQuotaPolicy, WorkManager, Worker, y WorkerParameters.
-//
-// FIX build v0.0.48 (EAS falló con "Unresolved reference 'Worker'"):
-// Antes usábamos withAppBuildGradle (mod tipado). Problema: modifica una
-// representación interna del build.gradle, pero el autolinking de Expo
-// regenera el archivo DESPUÉS de nuestros mods, sobrescribiendo la
-// dependencia inyectada. Los .kt sí se escribían (visible en logs de EAS),
-// pero al compilar no se resolvían las clases androidx.work.
-//
-// Solución: usar withDangerousMod. Los dangerous mods corren AL FINAL de
-// la generación nativa, cuando app/build.gradle ya está materializado en
-// disco. Editamos el archivo directamente con fs.writeFileSync, así
-// GARANTIZAMOS que nadie lo sobrescribe después.
-const WORKMANAGER_DEP = 'implementation("androidx.work:work-runtime:2.9.1")';
-const WORKMANAGER_MARKER = "// SentinelX-workmanager-dep v2";
+// ═════════════════════════════════════════════════════════════════════════
+// 6) Inyección de dependencia WorkManager en app/build.gradle
+// ═════════════════════════════════════════════════════════════════════════
 
 function withWorkManagerDependency(config) {
-  return withDangerousMod(config, ["android", async (cfg) => {
-    const buildGradlePath = path.join(
-      cfg.modRequest.platformProjectRoot,
-      "app",
-      "build.gradle"
-    );
-    if (!fs.existsSync(buildGradlePath)) {
-      console.warn(
-        "[withSentinelXNativeFixes] app/build.gradle no existe todavía; skip"
+  return withDangerousMod(config, [
+    "android",
+    async (cfg) => {
+      const buildGradlePath = path.join(
+        cfg.modRequest.platformProjectRoot,
+        "app",
+        "build.gradle"
       );
-      return cfg;
-    }
-    let contents = fs.readFileSync(buildGradlePath, "utf8");
-
-    // Idempotencia: si ya está inyectada (por ejemplo re-run de prebuild),
-    // no duplicar.
-    if (contents.includes(WORKMANAGER_MARKER)) {
+      if (!fs.existsSync(buildGradlePath)) {
+        console.warn(
+          "[withSentinelXNativeFixes] app/build.gradle no existe todavía; skip"
+        );
+        return cfg;
+      }
+      let contents = fs.readFileSync(buildGradlePath, "utf8");
+      if (contents.includes(WORKMANAGER_MARKER)) {
+        console.log("[withSentinelXNativeFixes] androidx.work ya inyectado; skip");
+        return cfg;
+      }
+      const marker = "dependencies {";
+      const lastIdx = contents.lastIndexOf(marker);
+      if (lastIdx === -1) {
+        console.warn(
+          "[withSentinelXNativeFixes] 'dependencies {' no encontrado — Kotlin fallará"
+        );
+        return cfg;
+      }
+      const insertAt = lastIdx + marker.length;
+      const injection = `\n    ${WORKMANAGER_MARKER}\n    ${WORKMANAGER_DEP}`;
+      contents = contents.slice(0, insertAt) + injection + contents.slice(insertAt);
+      fs.writeFileSync(buildGradlePath, contents, "utf8");
       console.log(
-        "[withSentinelXNativeFixes] androidx.work ya inyectado; skip"
+        "[withSentinelXNativeFixes] ✔ androidx.work:work-runtime:2.9.1 inyectado"
       );
       return cfg;
-    }
-
-    // Estrategia: encontrar el ÚLTIMO bloque `dependencies {` del archivo.
-    // En android/app/build.gradle el bloque final SIEMPRE es el del app
-    // module (los bloques `buildscript` viven en el project-level gradle,
-    // no aquí, pero por si acaso). lastIndexOf garantiza que golpeamos el
-    // correcto.
-    const marker = "dependencies {";
-    const lastIdx = contents.lastIndexOf(marker);
-    if (lastIdx === -1) {
-      console.warn(
-        "[withSentinelXNativeFixes] No se encontró 'dependencies {' en app/build.gradle. " +
-        "Kotlin compilará sin androidx.work y va a FALLAR."
-      );
-      return cfg;
-    }
-
-    // Insertamos justo después de la apertura del bloque, en su propia línea.
-    const insertAt = lastIdx + marker.length;
-    const injection =
-      `\n    ${WORKMANAGER_MARKER}\n    ${WORKMANAGER_DEP}`;
-    contents = contents.slice(0, insertAt) + injection + contents.slice(insertAt);
-
-    fs.writeFileSync(buildGradlePath, contents, "utf8");
-    console.log(
-      "[withSentinelXNativeFixes] ✔ androidx.work:work-runtime:2.9.1 inyectado en app/build.gradle"
-    );
-    return cfg;
-  }]);
+    },
+  ]);
 }
 
+// ═════════════════════════════════════════════════════════════════════════
+// EXPORT — Composición de todas las capas
+// ═════════════════════════════════════════════════════════════════════════
+
 module.exports = function withSentinelXNativeFixes(config) {
-  config = withGpsServiceHardening(config);
-  config = withBatteryOptDialog(config);
-  // Opción A.2 — Capa nativa anti-Samsung-kill (WorkManager Expedited)
-  config = withPhoneStatePermission(config);
-  config = withPhoneStateReceiverManifest(config);
-  config = withPhoneStateReceiverSource(config);
-  config = withWorkManagerDependency(config);
+  // Orden crítico: Manifest mods primero, luego DangerousMods (que operan
+  // sobre el filesystem ya materializado).
+  config = withGpsServiceHardening(config);        // Service hardening
+  config = withRequiredPermissions(config);        // Permisos runtime
+  config = withReceiversManifest(config);          // Receivers en manifest
+  config = withMainApplicationHooks(config);       // Battery + kickoff hooks
+  config = withNativeKotlinSources(config);        // .kt files (dangerous)
+  config = withWorkManagerDependency(config);      // gradle dep (dangerous)
   return config;
 };

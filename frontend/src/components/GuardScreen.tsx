@@ -200,6 +200,20 @@ export default function GuardScreen() {
   const gpsActiveRef = useRef(gpsActive);
   useEffect(() => { gpsActiveRef.current = gpsActive; }, [gpsActive]);
 
+  // Sync flag "sentinelx_gps_active" a AsyncStorage.
+  // El Config Plugin nativo (GpsReviverWorker.kt) lee este flag desde
+  // el SQLite de AsyncStorage para decidir si revivir el FGS tras un
+  // kill del sistema (WhatsApp VoIP, Doze, LMK, etc.). Sin este write,
+  // el watchdog nativo NUNCA sabe que el GPS estuvo activo y no revive.
+  useEffect(() => {
+    (async () => {
+      try {
+        const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
+        await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(gpsActive));
+      } catch { /* defensive */ }
+    })();
+  }, [gpsActive]);
+
   const [confirmPanic, setConfirmPanic] = useState(false);
 
   // Holds the active setTimeout handle for the adaptive GPS loop.
