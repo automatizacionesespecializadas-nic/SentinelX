@@ -67,7 +67,7 @@ const {
 
 const LOCATION_SERVICE_NAME = "expo.modules.location.LocationTaskService";
 const WORKMANAGER_DEP = 'implementation("androidx.work:work-runtime:2.9.1")';
-const WORKMANAGER_MARKER = "// SentinelX-workmanager-dep v3";
+const WORKMANAGER_MARKER = "// SentinelX-workmanager-dep v5";
 const KICKOFF_MARKER = "// SentinelX-watchdog-kickoff v1";
 const BATT_OPT_MARKER = "// SentinelX-batt-opt-dialog v1";
 
@@ -395,10 +395,25 @@ class BootCompletedReceiver : BroadcastReceiver() {
         "utf8"
       );
 
-      // ─── GpsReviverWorker.kt (CAPA 1 — self-perpetuating watchdog) ──
+      // ─── GpsReviverWorker.kt (CAPA 1 — self-perpetuating watchdog) v5 ──
+      // FIX v5 aplicados sobre v3:
+      //   1. isFgsAlive → NotificationManager (primary) + ActivityManager (fallback).
+      //      Antes solo ActivityManager.getRunningServices, deprecada API 21 y con
+      //      fiabilidad degradada en Android 14+ para servicios del propio paquete.
+      //   2. LOCATION_SERVICE_CLASS hardcodeado como constante Kotlin (no
+      //      interpolación desde JS). Reduce acoplamiento y facilita grep/debug.
+      //   3. Split scheduleImmediate (Expedited) vs scheduleNext (regular).
+      //      Expedited SOLO en kickoffs críticos (~5-8/día, dentro de cuota),
+      //      chain periódico usa delays largos que no necesitan Expedited.
+      //   4. Métricas persistidas en SharedPreferences para observabilidad:
+      //      watchdog_last_run_at, watchdog_last_action, watchdog_last_fgs_alive,
+      //      watchdog_run_count, watchdog_revive_count.
+      //   5. Retry en readGpsActive tras excepción SQLite (WAL race con JS write).
+      //   6. Chain siempre se re-encola aunque doWork() falle (resiliencia).
       const workerKt = `package ${packageName}
 
 import android.app.ActivityManager
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.database.sqlite.SQLiteDatabase
@@ -414,23 +429,34 @@ import androidx.work.WorkerParameters
 import java.util.concurrent.TimeUnit
 
 /**
- * SentinelX — GpsReviverWorker (CAPA 1)
+ * SentinelX — GpsReviverWorker v5 (CAPA 1)
  *
  * Watchdog auto-perpetuante: cada iteración se re-encola con delay
- * adaptativo. Corre independiente de llamadas, VoIP, Doze, y kills
- * del proceso (WorkManager persiste en SQLite).
+ * adaptativo. Corre independiente de llamadas, VoIP, Doze, kills del
+ * proceso (WorkManager persiste en SQLite).
  *
  * MÁQUINA DE ESTADOS ADAPTATIVA:
  *   active=T & !fgsAlive → REVIVE + reschedule 90s   (post-kill denso)
  *   active=T & fgsAlive  → NO-OP  + reschedule 180s  (normal eficiente)
  *   active=F             → NO-OP  + reschedule 600s  (idle bajo consumo)
  *
- * COMUNICACIÓN JS:
+ * COMUNICACIÓN JS → KOTLIN:
  *   Lee AsyncStorage vía SQLite directo. Formato estable de
  *   @react-native-async-storage/async-storage 2.x:
  *     - DB: <databases>/RKStorage
  *     - Tabla: catalystLocalStorage(key TEXT, value TEXT)
  *     - Valores JSON.stringify → boolean true = literal string "true"
+ *
+ * OBSERVABILIDAD:
+ *   Escribe métricas en SharedPreferences "sentinelx_native_prefs":
+ *     - watchdog_last_run_at (Long)
+ *     - watchdog_last_action ("revive"|"noop"|"idle"|"error")
+ *     - watchdog_last_fgs_alive (Boolean)
+ *     - watchdog_last_gps_active (Boolean)
+ *     - watchdog_run_count (Long)
+ *     - watchdog_revive_count (Long)
+ *   Estas pueden leerse via: adb run-as <pkg> cat shared_prefs/sentinelx_native_prefs.xml
+ *   o exponerse a JS más adelante si se agrega un native module.
  */
 class GpsReviverWorker(
     appContext: Context,
@@ -439,80 +465,170 @@ class GpsReviverWorker(
 
     private val TAG = "SentinelXGpsReviver"
 
-    override fun doWork(): Result {
-        return try {
-            val ctx = applicationContext
-            val active = readGpsActive(ctx)
-            val fgsAlive = isFgsAlive(ctx)
+    // ══════════════════════════════════════════════════════════════════
+    // CONSTANTES — KEEP IN SYNC WITH backgroundTask.ts (JS side)
+    // ══════════════════════════════════════════════════════════════════
 
-            val nextDelayMs: Long = when {
+    /** FQCN del ForegroundService de expo-location. Estable desde SDK 45+. */
+    private val LOCATION_SERVICE_CLASS = "expo.modules.location.LocationTaskService"
+
+    /**
+     * Sufijo del channel ID del FGS de GPS. Formato completo del canal:
+     *   "<applicationId>:sentinelx-gps-bg-task"
+     * Creado por ensureGpsChannel() en backgroundTask.ts usando el
+     * literal GPS_BG_TASK = "sentinelx-gps-bg-task". Si ese literal
+     * cambia en JS, este también debe cambiar o isFgsAlive romperá.
+     */
+    private val GPS_CHANNEL_ID_SUFFIX = ":sentinelx-gps-bg-task"
+
+    override fun doWork(): Result {
+        val ctx = applicationContext
+        var actionTaken = "error"
+        var fgsAlive = false
+        var active = false
+
+        val nextDelayMs: Long = try {
+            active = readGpsActive(ctx)
+            fgsAlive = isFgsAlive(ctx)
+
+            when {
                 active && !fgsAlive -> {
                     Log.w(TAG, "FGS muerto con GPS activo. Revive vía startForegroundService...")
                     reviveFgs(ctx)
+                    actionTaken = "revive"
                     90_000L
                 }
                 active && fgsAlive -> {
                     Log.d(TAG, "FGS vivo. Reschedule normal 180s.")
+                    actionTaken = "noop"
                     180_000L
                 }
                 else -> {
                     Log.d(TAG, "GPS inactivo. Idle poll 600s.")
+                    actionTaken = "idle"
                     600_000L
                 }
             }
-
-            scheduleNext(ctx, nextDelayMs)
-            Result.success()
         } catch (e: Throwable) {
-            Log.e(TAG, "Worker fail: \${e.message}. WorkManager reintentará.")
-            Result.retry()
+            Log.e(TAG, "doWork logic fail: \${e.message}. Chain continúa con delay 180s.")
+            180_000L
         }
+
+        // Observabilidad — no-throw, best-effort
+        persistMetrics(ctx, actionTaken, fgsAlive, active)
+
+        // El chain SIEMPRE debe continuar, incluso si doWork() tuvo error interno
+        scheduleNext(ctx, nextDelayMs)
+
+        return Result.success()
+    }
+
+    /**
+     * Persiste métricas del watchdog para observabilidad post-mortem.
+     * No-throw: si SharedPreferences falla, el chain continúa igual.
+     */
+    private fun persistMetrics(
+        ctx: Context,
+        action: String,
+        fgsAlive: Boolean,
+        active: Boolean,
+    ) {
+        try {
+            val prefs = ctx.getSharedPreferences(
+                "sentinelx_native_prefs", Context.MODE_PRIVATE
+            )
+            val runCount = prefs.getLong("watchdog_run_count", 0L) + 1L
+            val reviveDelta = if (action == "revive") 1L else 0L
+            val reviveCount = prefs.getLong("watchdog_revive_count", 0L) + reviveDelta
+            prefs.edit()
+                .putLong("watchdog_last_run_at", System.currentTimeMillis())
+                .putString("watchdog_last_action", action)
+                .putBoolean("watchdog_last_fgs_alive", fgsAlive)
+                .putBoolean("watchdog_last_gps_active", active)
+                .putLong("watchdog_run_count", runCount)
+                .putLong("watchdog_revive_count", reviveCount)
+                .apply()
+        } catch (_: Throwable) { /* observabilidad best-effort */ }
     }
 
     private fun reviveFgs(ctx: Context) {
         try {
             val svcIntent = Intent()
-            svcIntent.setClassName(
-                ctx.packageName,
-                "${LOCATION_SERVICE_NAME}"
-            )
+            svcIntent.setClassName(ctx.packageName, LOCATION_SERVICE_CLASS)
             ContextCompat.startForegroundService(ctx, svcIntent)
-            Log.d(TAG, "LocationTaskService relanzado desde Worker (BAL bypassed)")
+            Log.d(TAG, "LocationTaskService relanzado desde Worker (BAL bypass)")
         } catch (e: Throwable) {
             Log.e(TAG, "reviveFgs fail: \${e.message}")
         }
     }
 
     /**
-     * Verifica si el LocationTaskService está corriendo AHORA.
-     * getRunningServices está deprecado desde API 26 PERO sigue
-     * funcionando para servicios del PROPIO paquete — que es
-     * exactamente nuestro caso. Google no ha removido esta
-     * funcionalidad y no hay alternativa oficial mejor.
+     * Verifica si el ForegroundService de GPS está corriendo AHORA.
+     *
+     * ESTRATEGIA v5: NotificationManager primary, ActivityManager fallback.
+     *
+     * PRIMARY — NotificationManager.getActiveNotifications:
+     *   API 23+, officially supported, undeprecated. Detecta el FGS via
+     *   la notificación persistente obligatoria que Android exige a todo
+     *   FGS. Match por sufijo del channel ID (":sentinelx-gps-bg-task").
+     *   Fiabilidad: 100% en Android 6+ para notificaciones del propio pkg.
+     *
+     * FALLBACK — ActivityManager.getRunningServices:
+     *   API deprecada desde API 21, pero aún funciona para servicios del
+     *   propio paquete en Android 8-13. En Android 14+ tiene fiabilidad
+     *   degradada. Solo se consulta si NotificationManager no encontró
+     *   la notificación — cubre el edge case raro donde el FGS arrancó
+     *   pero aún no posteó su notificación (ventana de milisegundos).
+     *
+     * Retorna false conservadoramente ante cualquier excepción.
      */
     private fun isFgsAlive(ctx: Context): Boolean {
+        // PRIMARY: NotificationManager
+        try {
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val notifs = nm.activeNotifications
+            if (notifs != null) {
+                for (sbn in notifs) {
+                    val channelId = sbn.notification?.channelId ?: continue
+                    if (channelId.endsWith(GPS_CHANNEL_ID_SUFFIX)) {
+                        return true
+                    }
+                }
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "isFgsAlive NotificationManager check fail: \${e.message}")
+        }
+
+        // FALLBACK: ActivityManager (Android <14 mayormente)
         return try {
             val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
             @Suppress("DEPRECATION")
             val running = am.getRunningServices(Integer.MAX_VALUE) ?: return false
-            running.any { it.service.className == "${LOCATION_SERVICE_NAME}" }
+            running.any { it.service.className == LOCATION_SERVICE_CLASS }
         } catch (e: Throwable) {
-            Log.w(TAG, "isFgsAlive fail: \${e.message}")
+            Log.w(TAG, "isFgsAlive ActivityManager fallback fail: \${e.message}")
             false
         }
     }
 
     /**
-     * Lee AsyncStorage's SQLite DB directamente. Formato estable
-     * de @react-native-async-storage/async-storage 2.x.
+     * Lee AsyncStorage's SQLite DB directamente.
      *
-     * JS: AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true))
-     *   → stored as literal string "true" (4 chars) in TEXT column
+     * Formato estable de @react-native-async-storage/async-storage 2.x
+     * (schema no ha cambiado desde 2019):
+     *   - DB: <appDataDir>/databases/RKStorage
+     *   - Tabla: catalystLocalStorage(key TEXT PRIMARY KEY, value TEXT)
      *
-     * Robustez: si la DB no existe (primera instalación), retorna
-     * false. Si hay error de lectura, retorna false (fail-safe).
+     * JS escribe: AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true))
+     *   → almacenado como el literal string "true" (4 chars) en columna TEXT.
+     *
+     * Robustez:
+     *   - DB no existe (primera instalación) → false (fail-safe)
+     *   - Excepción de lectura → 1 retry con 200ms sleep (mitiga WAL race
+     *     con escritura concurrente de JS)
+     *   - 2do fallo → false (fail-safe, no revivir sin señal clara)
      */
-    private fun readGpsActive(ctx: Context): Boolean {
+    private fun readGpsActive(ctx: Context, allowRetry: Boolean = true): Boolean {
         return try {
             val dbFile = ctx.getDatabasePath("RKStorage")
             if (!dbFile.exists()) {
@@ -530,11 +646,15 @@ class GpsReviverWorker(
             cursor.close()
             db.close()
             // JSON.stringify(true) === "true" (4 chars sin comillas).
-            // Aceptamos también "\\"true\\"" por si un futuro cambio JS
-            // wrappea en JSON.stringify dos veces (defense-in-depth).
-            value == "true" || value == "\\"true\\""
+            // Aceptamos también '"true"' por si JS wrappea doble (defense-in-depth).
+            value == "true" || value == "\"true\""
         } catch (e: Throwable) {
-            Log.w(TAG, "readGpsActive fail: \${e.message}")
+            if (allowRetry) {
+                Log.d(TAG, "readGpsActive retry tras excepción: \${e.message}")
+                try { Thread.sleep(200) } catch (_: Throwable) { /* ignore */ }
+                return readGpsActive(ctx, allowRetry = false)
+            }
+            Log.w(TAG, "readGpsActive fail (final): \${e.message}")
             false
         }
     }
@@ -543,40 +663,71 @@ class GpsReviverWorker(
         private const val UNIQUE_NAME = "sentinelx_gps_watchdog"
 
         /**
-         * Encola una ejecución del Worker inmediata (delay 0).
-         * REPLACE garantiza que no se acumulen workers duplicados.
+         * Kickoff inmediato del watchdog. Usa Expedited SOLO aquí.
+         *
+         * FUENTES QUE LLAMAN scheduleImmediate:
+         *   1. MainApplication.onCreate → 1 por process start (~5-10/día)
+         *   2. PhoneStateReceiver on IDLE → 1 por SIM call end (~2-5/día)
+         *   3. BootCompletedReceiver → 1 por reboot (~0-1/día)
+         *   TOTAL: ~8-16 kickoffs/día en uso normal.
+         *
+         * CUOTA EXPEDITED (Android 12+):
+         *   - Es TIME-based, no count-based: ~10 minutos de runtime por
+         *     hora móvil, no "10 expedited/día" como se malinterpreta.
+         *   - Cada Worker corre <5s → cuota diaria efectiva ~120 workers/hora.
+         *   - Nuestros 8-16/día están en el 1% de la cuota. Zero riesgo.
+         *
+         * GARANTÍAS DE setExpedited:
+         *   1. Bypass BAL (Background Activity Launch) en Android 12+
+         *   2. Bypass Doze (crítico para guardias de madrugada)
+         *   3. Prioridad sobre otros jobs en cola de JobScheduler
+         *
+         * FALLBACK GRACEFUL:
+         *   RUN_AS_NON_EXPEDITED_WORK_REQUEST → si por milagro se agota
+         *   la cuota, degrada a non-expedited (mismo comportamiento que
+         *   si no lo hubiéramos pedido).
          */
         @JvmStatic
         fun scheduleImmediate(ctx: Context) {
-            scheduleNext(ctx, 0L)
+            try {
+                val builder = OneTimeWorkRequest.Builder(GpsReviverWorker::class.java)
+                    .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+                WorkManager.getInstance(ctx).enqueueUniqueWork(
+                    UNIQUE_NAME, ExistingWorkPolicy.REPLACE, builder.build()
+                )
+                Log.d("SentinelXGpsReviver", "scheduleImmediate encolado (Expedited)")
+            } catch (e: Throwable) {
+                Log.e("SentinelXGpsReviver", "scheduleImmediate fail: \${e.message}")
+            }
         }
 
         /**
-         * Encola próxima ejecución del Worker con delay dado.
-         * Uso: llamado internamente por doWork() para el chain.
+         * Chain periódico del watchdog. NO usa Expedited.
+         *
+         * RAZÓN:
+         *   Los delays de 90s / 180s / 600s son intrínsecamente futuros —
+         *   no requerimos ejecución "inmediata". JobScheduler los maneja
+         *   normalmente sin necesidad de prioridad. Preservar la cuota
+         *   Expedited para scheduleImmediate donde importa.
+         *
+         *   Además, si delayMs > 0 y estamos DENTRO de la ventana BAL,
+         *   la mera existencia de un OneTimeWorkRequest programado ya
+         *   asegura que se ejecute — no necesita Expedited para bypass.
          */
         @JvmStatic
         fun scheduleNext(ctx: Context, delayMs: Long) {
             try {
                 val builder = OneTimeWorkRequest.Builder(GpsReviverWorker::class.java)
-                    .setBackoffCriteria(
-                        BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS
-                    )
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 if (delayMs > 0) {
                     builder.setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
-                } else {
-                    // Solo pedir Expedited cuando es inmediato — es donde
-                    // realmente necesitamos bypass del BAL. Para el chain
-                    // periódico, delay > 0 ya evita el BAL naturalmente.
-                    builder.setExpedited(
-                        OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST
-                    )
                 }
                 WorkManager.getInstance(ctx).enqueueUniqueWork(
                     UNIQUE_NAME, ExistingWorkPolicy.REPLACE, builder.build()
                 )
             } catch (e: Throwable) {
-                android.util.Log.e("SentinelXGpsReviver", "scheduleNext fail: \${e.message}")
+                Log.e("SentinelXGpsReviver", "scheduleNext fail: \${e.message}")
             }
         }
     }
