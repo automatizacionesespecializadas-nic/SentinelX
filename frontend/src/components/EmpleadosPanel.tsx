@@ -37,12 +37,14 @@ import {
   KeyRound,
   Lock,
   Copy,
+  Activity,
 } from "lucide-react-native";
 import CrudPanel, { DateTimePickerField } from "@/src/components/CrudPanel";
 import { RESOURCES } from "@/src/resources";
 import { api, TOKEN_KEY } from "@/src/api/client";
 import { storage } from "@/src/utils/storage";
 import { useAuth } from "@/src/context/AuthContext";
+import { DiagnosticsToggleModal } from "@/src/components/GpsLogsPanel";
 import { colors, spacing, radius, typography } from "@/src/theme";
 import { createThemedStyles } from "@/src/utils/themedStyles";
 
@@ -91,7 +93,9 @@ type CredentialModalState =
   | null;
 
 export default function EmpleadosPanel({ presetFilter }: { presetFilter?: string | null } = {}) {
-  const { empresa } = useAuth();
+  const { empresa, user } = useAuth();
+  const isSuper = user?.role === "super_admin";
+  const [diagModalId, setDiagModalId] = useState<{ id: string; nombre: string } | null>(null);
   const [innerTab, setInnerTab] = useState<"activos" | "bajas">("activos");
   const [modal, setModal] = useState<BajaModalState>(null);
   // Counter to force-refresh the bajas tab after baja/reactivar actions.
@@ -217,9 +221,18 @@ export default function EmpleadosPanel({ presetFilter }: { presetFilter?: string
             )}
           </TouchableOpacity>
         )}
+        {isSuper && isGuard ? (
+          <TouchableOpacity
+            onPress={() => setDiagModalId({ id: item.id, nombre: item.nombre })}
+            style={styles.extraActionBtn}
+            testID={`empleado-diagnostico-${item.id}`}
+          >
+            <Activity size={16} color={colors.tactical.telemetry} />
+          </TouchableOpacity>
+        ) : null}
       </>
     );
-  }, [actionBusy, onRegenPin, onResetPassword]);
+  }, [actionBusy, onRegenPin, onResetPassword, isSuper]);
 
   return (
     <View style={{ flex: 1 }}>
@@ -277,6 +290,15 @@ export default function EmpleadosPanel({ presetFilter }: { presetFilter?: string
         state={credModal}
         onClose={() => setCredModal(null)}
       />
+
+      {/* Modal: diagnóstico GPS (solo super_admin) */}
+      {diagModalId ? (
+        <DiagnosticsToggleModal
+          empleadoId={diagModalId.id}
+          empleadoNombre={diagModalId.nombre}
+          onClose={() => setDiagModalId(null)}
+        />
+      ) : null}
     </View>
   );
 }

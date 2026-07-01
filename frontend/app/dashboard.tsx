@@ -73,6 +73,7 @@ import GuardScreen from "@/src/components/GuardScreen";
 import { GpsMapPanel, PanicAlertsPanel } from "@/src/components/RealtimePanels";
 import { HistorialGpsPanel } from "@/src/components/HistorialGpsPanel";
 import { ExecutivePanel, AuditPanel, ReportsPanel } from "@/src/components/ExecutivePanels";
+import { GpsLogsPanel } from "@/src/components/GpsLogsPanel";
 import { HorasTrabajadasPanel } from "@/src/components/HorasTrabajadasPanel";
 import { LivePanel } from "@/src/components/LivePanel";
 import { CapacitacionesPorEmpleado } from "@/src/components/CapacitacionesPorEmpleado";
@@ -430,6 +431,7 @@ const ADMIN_TABS: TabDef[] = [
   { key: "ejecutivo", label: "Ejecutivo", icon: BarChart3, group: "reportes", roles: _REPORTS_VIEW },
   { key: "horas-trabajadas", label: "Horas Trabajadas", icon: Clock, group: "reportes", roles: _REPORTS_VIEW },
   { key: "auditoria", label: "Auditoría", icon: ScrollText, group: "reportes", roles: _ADMIN_WRITE },
+  { key: "logs-gps", label: "Logs GPS", icon: Activity, group: "reportes", roles: ["super_admin"] },
   // Permisos — matriz de accesos (solo super_admin y admin_empresa)
   { key: "permisos", label: "Permisos", icon: Lock, group: "permisos", roles: ["super_admin", "admin_empresa"] },
 ];
@@ -649,6 +651,8 @@ function AdminTabsView({ role }: { role: string }) {
           <HorasTrabajadasPanel />
         ) : tab === "auditoria" ? (
           <AuditPanel />
+        ) : tab === "logs-gps" ? (
+          <GpsLogsPanel />
         ) : tab === "reportes" ? (
           <ReportsPanel />
         ) : tab === "cap-empleado" ? (
