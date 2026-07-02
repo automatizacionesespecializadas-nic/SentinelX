@@ -16,12 +16,15 @@ import {
   KeyboardAvoidingView,
   Platform,
   ScrollView,
+  Linking,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter, Redirect } from "expo-router";
-import { ShieldCheck, Lock, Mail, User, Delete, ArrowLeft, ChevronRight } from "lucide-react-native";
+import { ShieldCheck, Lock, Mail, User, Delete, ArrowLeft, ChevronRight, Camera as CameraIcon, RefreshCcw, Check } from "lucide-react-native";
 import * as Device from "expo-device";
 import Constants from "expo-constants";
+import { CameraView, useCameraPermissions } from "expo-camera";
+import * as ImageManipulator from "expo-image-manipulator";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 import { colors, spacing, typography, radius, media } from "@/src/theme";
@@ -409,10 +412,13 @@ function MobilePinForm({
 }) {
   const [codigo, setCodigo] = useState("");
   const [pin, setPin] = useState("");
-  const [step, setStep] = useState<"codigo" | "pin">("codigo");
+  const [step, setStep] = useState<"codigo" | "selfie" | "pin">("codigo");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [guardName, setGuardName] = useState("");
+  // Selfie state: base64 (JPEG, no data: prefix) captured at login.
+  // Held in memory only — NEVER persisted to device storage.
+  const [selfieBase64, setSelfieBase64] = useState<string | null>(null);
 
   const submit = async (finalPin: string) => {
     setLoading(true);
@@ -429,13 +435,22 @@ function MobilePinForm({
     } catch {
       deviceInfo = undefined;
     }
-    const res = await api.fieldLogin(empresa.dominio_empresa, codigo.trim(), finalPin, deviceInfo);
+    const res = await api.fieldLogin(
+      empresa.dominio_empresa,
+      codigo.trim(),
+      finalPin,
+      deviceInfo,
+      selfieBase64 || undefined,
+    );
     setLoading(false);
     if (!res.ok) {
       setError(res.error);
       setPin("");
       return;
     }
+    // Clear selfie from memory after successful upload (defensive: no
+    // long-lived base64 sitting in state after we're done with it).
+    setSelfieBase64(null);
     onSuccess(res.data.access_token, res.data.user, res.data.empresa, (res.data as any).permisos);
   };
 
@@ -481,7 +496,28 @@ function MobilePinForm({
       return;
     }
     setGuardName(res.data.nombre || "");
+    // Native: capture identity selfie BEFORE PIN. Web: skip (no camera flow,
+    // web guard login is a dev/QA affordance only).
+    if (Platform.OS !== "web") {
+      setStep("selfie");
+    } else {
+      setStep("pin");
+    }
+  };
+
+  // Called by SelfieCapture when the guard confirms the photo.
+  const onSelfieConfirmed = (base64: string) => {
+    setSelfieBase64(base64);
     setStep("pin");
+  };
+
+  // Called if the guard aborts the selfie step (back button / permission
+  // denial). Returns to código entry so they can retry.
+  const onSelfieCancelled = () => {
+    setSelfieBase64(null);
+    setStep("codigo");
+    setPin("");
+    setError("");
   };
 
   const onBackToCodigo = () => {
@@ -495,10 +531,30 @@ function MobilePinForm({
       setStep("codigo");
       setPin("");
       setError("");
+      setSelfieBase64(null);
+    } else if (step === "selfie") {
+      onSelfieCancelled();
     } else {
       onChangeTenant();
     }
   };
+
+  // ══════════════════════════════════════════════════════════════════
+  // SELFIE STEP — fullscreen camera capture (identity verification)
+  // ══════════════════════════════════════════════════════════════════
+  // Renders BEFORE the PIN step, only on native. When the guard
+  // confirms the photo, it's stored in-memory and we advance to PIN.
+  // The base64 is NEVER persisted to disk — sent with fieldLogin and
+  // then cleared from state on successful login.
+  if (step === "selfie") {
+    return (
+      <SelfieCapture
+        guardName={guardName}
+        onConfirm={onSelfieConfirmed}
+        onCancel={onSelfieCancelled}
+      />
+    );
+  }
 
   return (
     <View style={styles.pinContainer} testID="mobile-pin-login">
@@ -613,6 +669,218 @@ function NumPad({ onDigit, onDelete }: { onDigit: (d: string) => void; onDelete:
   );
 }
 
+// ═══════════════════════════════════════════════════════════════════════
+// SelfieCapture — full-screen front-camera capture (identity check)
+// ═══════════════════════════════════════════════════════════════════════
+// Fullscreen native camera flow ONLY (expo-camera). We deliberately do
+// NOT use expo-image-picker to avoid any gallery-selection surface: the
+// selfie must be taken live, not pulled from the device storage.
+//
+// Flow:
+//   1. Mount → request camera permission → show CameraView (front lens).
+//   2. Guard taps Capturar → CameraView.takePictureAsync().
+//   3. Preview shown for 2 s → auto-continue with onConfirm(base64).
+//      A "Repetir" button appears during the preview so the guard can
+//      cancel the auto-advance and retake if the shot is bad.
+//   4. Image is resized to 480×640 JPEG q=0.55 via expo-image-manipulator
+//      → ~25-45 KB base64. Never written to filesystem.
+//
+// Permission UX per <handle_permissions_contract>:
+//   - undetermined → single request
+//   - denied + canAskAgain → show pre-permission rationale + retry
+//   - denied + !canAskAgain → show "Abrir Configuración" button
+function SelfieCapture({
+  guardName,
+  onConfirm,
+  onCancel,
+}: {
+  guardName: string;
+  onConfirm: (base64: string) => void;
+  onCancel: () => void;
+}) {
+  const [permission, requestPermission] = useCameraPermissions();
+  const [capturing, setCapturing] = useState(false);
+  const [preview, setPreview] = useState<string | null>(null);
+  const cameraRef = React.useRef<any>(null);
+  const previewTimerRef = React.useRef<any>(null);
+  const previewBase64Ref = React.useRef<string | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      // Cleanup any pending auto-advance timer if the component unmounts
+      // mid-preview (guard hits back button, orientation change, etc.).
+      if (previewTimerRef.current) {
+        clearTimeout(previewTimerRef.current);
+        previewTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const capture = React.useCallback(async () => {
+    if (capturing || !cameraRef.current) return;
+    setCapturing(true);
+    try {
+      const photo = await cameraRef.current.takePictureAsync({
+        quality: 0.7,
+        skipProcessing: false,
+        // No `base64: true` here — we resize FIRST, then get b64 from the
+        // manipulated result. Avoids holding the full-res base64 in RAM.
+      });
+      if (!photo?.uri) throw new Error("Sin URI de captura");
+      // Resize to a small thumbnail (~480x640) + moderate JPEG compression.
+      // Result is a base64 string ~25-45 KB — small enough for the bitácora
+      // evidencia_base64 field without bloating requests.
+      const manipulated = await ImageManipulator.manipulateAsync(
+        photo.uri,
+        [{ resize: { width: 480 } }],
+        { compress: 0.55, format: ImageManipulator.SaveFormat.JPEG, base64: true },
+      );
+      const b64 = manipulated.base64 || "";
+      if (!b64) throw new Error("Sin base64 tras procesar");
+      previewBase64Ref.current = b64;
+      setPreview(manipulated.uri);
+      // 2s auto-advance
+      previewTimerRef.current = setTimeout(() => {
+        if (previewBase64Ref.current) {
+          onConfirm(previewBase64Ref.current);
+        }
+      }, 2000);
+    } catch (e: any) {
+      console.warn("[Selfie] capture failed:", e?.message);
+      setCapturing(false);
+    }
+  }, [capturing, onConfirm]);
+
+  const retake = React.useCallback(() => {
+    if (previewTimerRef.current) {
+      clearTimeout(previewTimerRef.current);
+      previewTimerRef.current = null;
+    }
+    previewBase64Ref.current = null;
+    setPreview(null);
+    setCapturing(false);
+  }, []);
+
+  // ── Permission not yet resolved ──
+  if (!permission) {
+    return (
+      <View style={styles.selfieContainer}>
+        <ActivityIndicator color={colors.tactical.telemetry} />
+      </View>
+    );
+  }
+
+  // ── Permission denied ──
+  if (!permission.granted) {
+    return (
+      <View style={styles.selfieContainer}>
+        <View style={styles.selfiePermCard}>
+          <CameraIcon size={48} color={colors.tactical.telemetry} />
+          <Text style={styles.selfiePermTitle}>Verificación de identidad</Text>
+          <Text style={styles.selfiePermText}>
+            Para confirmar que es usted quien inicia el turno, necesitamos una
+            selfie con la cámara frontal. La foto se envía únicamente al
+            supervisor y no se guarda en su teléfono.
+          </Text>
+          {permission.canAskAgain ? (
+            <TouchableOpacity
+              style={styles.primaryBtn}
+              onPress={async () => { await requestPermission(); }}
+              testID="selfie-permission-request"
+              activeOpacity={0.85}
+            >
+              <CameraIcon size={20} color={colors.bg.obsidian} />
+              <Text style={styles.primaryBtnText}>Permitir cámara</Text>
+            </TouchableOpacity>
+          ) : (
+            <TouchableOpacity
+              style={styles.primaryBtn}
+              onPress={() => {
+                Linking.openSettings?.();
+              }}
+              testID="selfie-open-settings"
+              activeOpacity={0.85}
+            >
+              <Text style={styles.primaryBtnText}>Abrir Configuración</Text>
+            </TouchableOpacity>
+          )}
+          <TouchableOpacity onPress={onCancel} style={styles.backBtn} testID="selfie-cancel">
+            <ArrowLeft size={18} color={colors.text.secondary} />
+            <Text style={styles.backText}>Cancelar</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+    );
+  }
+
+  // ── Preview state (2 s auto-advance) ──
+  if (preview) {
+    return (
+      <View style={styles.selfieContainer}>
+        <Image source={{ uri: preview }} style={styles.selfiePreview} resizeMode="cover" />
+        <View style={styles.selfieOverlayTop}>
+          <Text style={styles.selfieOverlayTitle}>Foto capturada ✓</Text>
+          <Text style={styles.selfieOverlaySub}>Continuando…</Text>
+        </View>
+        <View style={styles.selfieOverlayBottom}>
+          <TouchableOpacity
+            onPress={retake}
+            style={[styles.selfieRetakeBtn]}
+            testID="selfie-retake"
+            activeOpacity={0.85}
+          >
+            <RefreshCcw size={18} color={colors.text.primary} />
+            <Text style={styles.selfieRetakeText}>Repetir</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+    );
+  }
+
+  // ── Live camera state ──
+  return (
+    <View style={styles.selfieContainer}>
+      <CameraView
+        ref={cameraRef}
+        style={StyleSheet.absoluteFill}
+        facing="front"
+        // No mediaType, no gallery: this is a live capture only.
+      />
+      {/* Circular guide overlay */}
+      <View style={styles.selfieGuideOverlay} pointerEvents="none">
+        <View style={styles.selfieGuideCircle} />
+      </View>
+      <View style={styles.selfieOverlayTop}>
+        <TouchableOpacity onPress={onCancel} style={styles.selfieBackBtn} testID="selfie-back">
+          <ArrowLeft size={20} color="#fff" />
+        </TouchableOpacity>
+        <View style={{ flex: 1 }}>
+          <Text style={styles.selfieOverlayTitle}>Toma tu selfie</Text>
+          {guardName ? (
+            <Text style={styles.selfieOverlaySub}>{guardName.trim()}</Text>
+          ) : null}
+        </View>
+      </View>
+      <View style={styles.selfieOverlayBottom}>
+        <TouchableOpacity
+          onPress={capture}
+          disabled={capturing}
+          style={[styles.selfieShutter, capturing && { opacity: 0.5 }]}
+          testID="selfie-capture"
+          activeOpacity={0.7}
+        >
+          {capturing ? (
+            <ActivityIndicator color={colors.bg.obsidian} />
+          ) : (
+            <Check size={32} color={colors.bg.obsidian} strokeWidth={3} />
+          )}
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+}
+
+
 // ====================== STYLES ======================
 const styles: any = createThemedStyles(() => StyleSheet.create({
   container: { flex: 1, backgroundColor: colors.bg.obsidian },
@@ -708,6 +976,100 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
 
   changePwdLink: { alignSelf: "center", paddingVertical: spacing.sm, marginTop: spacing.xs },
   changePwdLinkText: { color: colors.tactical.telemetry, fontSize: 13, fontWeight: "600", textDecorationLine: "underline" },
+
+  // ── Selfie capture styles ──
+  selfieContainer: {
+    flex: 1,
+    backgroundColor: "#000",
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  selfiePreview: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0 },
+  selfieGuideOverlay: {
+    position: "absolute",
+    top: 0, left: 0, right: 0, bottom: 0,
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  selfieGuideCircle: {
+    width: 260,
+    height: 340,
+    borderRadius: 170,
+    borderWidth: 3,
+    borderColor: colors.tactical.telemetry,
+    borderStyle: "dashed",
+    opacity: 0.75,
+  },
+  selfieOverlayTop: {
+    position: "absolute",
+    top: 0, left: 0, right: 0,
+    paddingTop: 48,
+    paddingHorizontal: spacing.lg,
+    paddingBottom: spacing.md,
+    backgroundColor: "rgba(0,0,0,0.55)",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+  },
+  selfieOverlayBottom: {
+    position: "absolute",
+    bottom: 0, left: 0, right: 0,
+    paddingBottom: 44,
+    paddingTop: spacing.md,
+    backgroundColor: "rgba(0,0,0,0.55)",
+    alignItems: "center",
+    gap: spacing.sm,
+  },
+  selfieOverlayTitle: { color: "#fff", fontSize: 16, fontWeight: "700" },
+  selfieOverlaySub: { color: "#e6edf3", fontSize: 12, opacity: 0.85, marginTop: 2 },
+  selfieBackBtn: {
+    padding: 8,
+    borderRadius: 24,
+    backgroundColor: "rgba(255,255,255,0.15)",
+  },
+  selfieShutter: {
+    width: 80,
+    height: 80,
+    borderRadius: 40,
+    backgroundColor: colors.tactical.telemetry,
+    justifyContent: "center",
+    alignItems: "center",
+    borderWidth: 4,
+    borderColor: "#fff",
+  },
+  selfieRetakeBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: 10,
+    borderRadius: 24,
+    backgroundColor: "rgba(255,255,255,0.18)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.35)",
+  },
+  selfieRetakeText: { color: "#fff", fontSize: 14, fontWeight: "600" },
+  selfiePermCard: {
+    backgroundColor: colors.surface.card,
+    borderRadius: 16,
+    padding: spacing.lg,
+    margin: spacing.lg,
+    alignItems: "center",
+    gap: spacing.md,
+    maxWidth: 400,
+  },
+  selfiePermTitle: {
+    color: colors.text.primary,
+    fontSize: 18,
+    fontWeight: "700",
+    textAlign: "center",
+  },
+  selfiePermText: {
+    color: colors.text.secondary,
+    fontSize: 13,
+    textAlign: "center",
+    lineHeight: 19,
+  },
 }));
 
 const changePwdStyles: any = createThemedStyles(() => StyleSheet.create({

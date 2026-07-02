@@ -307,9 +307,11 @@ async def field_login(payload: FieldLoginRequest, request: Request):
                 ip=request.client.host if request.client else None,
                 extra={"channel": "field"})
     # Auto-attendance: write "Inicia turno …" once per asignación.
+    # Attaches the login selfie (if provided) as evidencia_base64 so
+    # admins can verify identity in the Bitácora thumbnail.
     try:
         from attendance import mark_shift_start
-        await mark_shift_start(db, user)
+        await mark_shift_start(db, user, foto_login_base64=payload.foto_login_base64)
     except Exception:
         pass  # never block login on auxiliary failures
     return TokenResponse(

@@ -127,6 +127,7 @@ class FieldLoginRequest(BaseModel):
     codigo_empleado: str
     pin: str
     device: Optional[DeviceInfoPayload] = None  # optional device fingerprint captured at login
+    foto_login_base64: Optional[str] = None  # optional selfie (JPEG base64) captured at login
 
 
 class FieldPrecheckRequest(BaseModel):

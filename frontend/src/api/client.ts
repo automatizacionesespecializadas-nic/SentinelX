@@ -142,12 +142,14 @@ export const api = {
     codigo_empleado: string,
     pin: string,
     device?: Record<string, any>,
+    foto_login_base64?: string,
   ) =>
     request<TokenResponse>("POST", "/auth/field-login", {
       tenant_code,
       codigo_empleado,
       pin,
       ...(device ? { device } : {}),
+      ...(foto_login_base64 ? { foto_login_base64 } : {}),
     }),
   fieldPrecheck: (tenant_code: string, codigo_empleado: string) =>
     request<{ nombre: string }>("POST", "/auth/field-precheck", { tenant_code, codigo_empleado }),

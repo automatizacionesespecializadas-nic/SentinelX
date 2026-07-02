@@ -76,6 +76,7 @@ async def _write_bitacora(
     asign: dict,
     fecha_op: str,
     descripcion: str,
+    evidencia_base64: Optional[str] = None,
 ) -> None:
     await db.bitacora.insert_one(
         {
@@ -87,16 +88,23 @@ async def _write_bitacora(
             "fecha_operativa": fecha_op,
             "descripcion": descripcion,
             "origen": "sistema",
-            "evidencia_base64": None,
+            "evidencia_base64": evidencia_base64,
             "created_at": _dt.utcnow(),
             "deleted_at": None,
         }
     )
 
 
-async def mark_shift_start(db, user_doc: Dict[str, Any]) -> None:
+async def mark_shift_start(
+    db, user_doc: Dict[str, Any], foto_login_base64: Optional[str] = None
+) -> None:
     """Called after a successful field-login. No-op if there is no
-    asignación for today or if the start marker is already present."""
+    asignación for today or if the start marker is already present.
+
+    If `foto_login_base64` is provided (guard selfie captured at login),
+    it is stored in the bitácora line's `evidencia_base64` field. Shown
+    as a thumbnail in the Bitácora panel — identity verification only.
+    """
     empresa_id = user_doc["empresa_id"]
     fecha_op = await _today_fecha_op(db, empresa_id)
     asign = await _find_today_asignacion(db, empresa_id, user_doc["id"], fecha_op)
@@ -116,6 +124,7 @@ async def mark_shift_start(db, user_doc: Dict[str, Any]) -> None:
         asign=asign,
         fecha_op=fecha_op,
         descripcion=desc,
+        evidencia_base64=foto_login_base64,
     )
 
 

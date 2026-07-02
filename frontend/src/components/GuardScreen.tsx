@@ -308,6 +308,41 @@ const loadTurno = useCallback(async () => {
 
     loadTurno();
 
+    // ════════════════════════════════════════════════════════════════
+    // SIX SIGMA — HIDRATACIÓN DE ESTADO GPS AL MONTAR
+    // ════════════════════════════════════════════════════════════════
+    // Bug: al hacer slide-up y reabrir SentinelX (o al re-abrir tras
+    // kill del proceso), el botón "Compartir ubicación" arrancaba en
+    // gris aunque el servicio nativo estuviera vivo. Root cause: el
+    // state React se inicializa siempre en `false`, y ningún efecto lo
+    // sincronizaba con el estado REAL del servicio background.
+    //
+    // Fix: al montar, si (a) TaskManager reporta la tarea GPS activa Y
+    // (b) AsyncStorage tiene `sentinelx_gps_active=true`, sincronizar
+    // UI a `gpsActive=true` (botón verde). Idempotente: solo SUBE el
+    // switch cuando el servicio nativo real está activo — nunca lo
+    // baja. Cero side-effects: no arranca ni detiene servicios, solo
+    // espeja el estado real.
+    if (Platform.OS !== "web") {
+      (async () => {
+        try {
+          const bg = await import("@/src/gps/backgroundTask");
+          const running = await bg.isBackgroundGpsRunning().catch(() => false);
+          if (!running) return;
+          const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
+          const flag = await AsyncStorage.getItem("sentinelx_gps_active");
+          const active = flag === JSON.stringify(true) || flag === "true";
+          if (active) {
+            console.log("[GPS] Hydrating UI: service alive → restoring green state.");
+            setGpsActive(true);
+          }
+        } catch (e: any) {
+          console.warn("[GPS] Hydration skipped:", e?.message);
+        }
+      })();
+    }
+
+
     const unsub = offlineQueue.subscribe((count, isOnline) => {
 
       setPending(count);
