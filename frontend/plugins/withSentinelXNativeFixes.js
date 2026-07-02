@@ -505,8 +505,6 @@ class GpsReviverWorker(
     workerParams: WorkerParameters,
 ) : Worker(appContext, workerParams) {
 
-    private val TAG = "SentinelXGpsReviver"
-
     // ══════════════════════════════════════════════════════════════════
     // CONSTANTES — KEEP IN SYNC WITH backgroundTask.ts (JS side)
     // ══════════════════════════════════════════════════════════════════
@@ -694,9 +692,8 @@ class GpsReviverWorker(
             db.close()
             
             // ✅ FIX v4: Manejar todos los casos de serialización
-            val isActive = value == "true" || 
-                          value == "\\"true\\"" || 
-                          value == "\\\\"true\\\\"" ||
+            val isActive = value == "true" ||
+                          value == "\\"true\\"" ||
                           value == "1"
             
             Log.d(TAG, "readGpsActive: value='\$value', isActive=\$isActive")
@@ -713,6 +710,7 @@ class GpsReviverWorker(
     }
 
     companion object {
+        private const val TAG = "SentinelXGpsReviver"
         private const val UNIQUE_NAME = "sentinelx_gps_watchdog"
 
         /**
