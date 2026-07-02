@@ -558,18 +558,14 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
       body: JSON.stringify(pingBody),
     });
 
-    if (res.status === 403) {
-      await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
-      // NO limpiar LAST_KEY/FIRST_STATIC_KEY — causa gap en el mapa.
-      await AsyncStorage.removeItem(ACCURACY_KEY);
-      // FIX #4 (Fragmento 3): El servidor invalidó la sesión y detuvimos el FGS
-      // autónomamente. Debemos sincronizar el flag a false para que el watchdog
-      // nativo Kotlin NO reviva un servicio explícitamente terminado por el server.
-      // GuardScreen no se entera de este 403 → su useEffect nunca dispara false.
-      await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(false));
-      logEvent("AUTH_403", { source: "bg_task_ping", regime }).catch(() => {});
-      return;
-    }
+    // Línea ~430
+if (res.status === 403) {
+  await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
+  await AsyncStorage.removeItem(ACCURACY_KEY);
+  // ✅ AGREGAR:
+  await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(false));
+  return;
+}
 
     if (res.ok) {
       directOk = true;
@@ -847,6 +843,7 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc));
   await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
   await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now()));
+  await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true));
   logEvent("FGS_START", { accuracy: "High", platform: Platform.OS }).catch(() => {});
   // FIX #4 (Fragmento 1): Sincronizar flag para el watchdog nativo Kotlin.
   // GpsReviverWorker lee "sentinelx_gps_active" desde SQLite (RKStorage) para
