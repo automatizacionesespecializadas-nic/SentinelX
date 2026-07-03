@@ -71,6 +71,13 @@ async def _ensure_indexes(db) -> None:
             [("ubicacion", "2dsphere")],
             name="ix_ubicacion_2dsphere",
         )
+        # Bitácora: acelera el enriquecimiento de /gps/active (últ. selfie
+        # de "Inicia turno" por oficial en ventana 24h). Compuesto por
+        # (oficial_id, created_at desc) para hacer $first eficiente.
+        await db.bitacora.create_index(
+            [("oficial_id", 1), ("created_at", -1)],
+            name="ix_bitacora_oficial_fecha",
+        )
         # Diagnostic logs: TTL 30d + query indexes
         from diagnostics_routes import ensure_diagnostics_indexes
         await ensure_diagnostics_indexes(db)

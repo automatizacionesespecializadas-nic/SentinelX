@@ -36,6 +36,7 @@ import {
   Platform,
   ActivityIndicator,
   Alert,
+  Image,
 } from "react-native";
 import { Siren, MapPin, RefreshCw, CheckCircle2, XCircle, Volume2, VolumeX } from "lucide-react-native";
 import { api } from "@/src/api/client";
@@ -48,16 +49,21 @@ import { createThemedStyles } from "@/src/utils/themedStyles";
 const isWeb = Platform.OS === "web";
 
 // ═══════════════════════════════════════════════════════════════════════════
-// SS4-3: Breakpoints responsive — MAX 5 columnas por request UX
+// SS4-3: Breakpoints responsive dinámicos — MAX 5 columnas × 3 filas por página
 // ═══════════════════════════════════════════════════════════════════════════
 // Retorna el número MÁXIMO de columnas para un ancho dado. El renderer
 // después combina esto con `items.length` para hacer que las cards llenen
 // el ancho disponible incluso cuando hay menos items que columnas máximas.
 function getMaxColumnsForWidth(width: number): number {
-  if (width < 480) return 1;         // Mobile / narrow
+  if (width < 480) return 1;         // Mobile
   if (width < 800) return 2;         // Tablet
-  return 5;                          // Hard cap: nunca más de 5 por fila
+  if (width < 1200) return 3;        // Desktop
+  if (width < 1600) return 4;        // Wide
+  return 5;                          // Ultra-wide / 4K
 }
+
+// Máximo de filas visibles antes de paginar (spec: 5 cols × 3 filas = 15 cards)
+const MAX_ROWS_PER_PAGE = 3;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SS4-2: Helper para detectar super_admin
@@ -92,6 +98,9 @@ export function GpsMapPanel() {
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [autoRefresh, setAutoRefresh] = useState(true);
+  // Página actual de la grilla (0-indexed). Se resetea a 0 cuando el pool
+  // se recompacta por debajo del total de la página actual.
+  const [page, setPage] = useState<number>(0);
 
   // SS4-2: Detectar si el usuario es super_admin
   const superAdmin = useMemo(() => isSuperAdmin(user, empresa), [user, empresa]);
@@ -121,6 +130,56 @@ export function GpsMapPanel() {
   }).length;
 
   // ═══════════════════════════════════════════════════════════════
+  // SIX SIGMA — Estabilidad de posiciones
+  // ═══════════════════════════════════════════════════════════════
+  // El backend `/gps/active` retorna guardias ordenados por timestamp
+  // descendente, lo que causaba que las cards ROTARAN cada 15s cuando
+  // los pings cambiaban de orden. La UX correcta: cada guardia mantiene
+  // su posición desde que aparece hasta que se desconecta.
+  //
+  // Regla acordada con el cliente:
+  //   • Guardia nuevo → posición final (append)
+  //   • Guardia que ya estaba → misma posición mientras siga en el pool
+  //   • Guardia que se desconecta → se remueve; los siguientes se corren
+  //     hacia la izquierda para rellenar el hueco (compactación)
+  //
+  // Implementación: mantenemos un ref con `user_ids` en el orden de
+  // primera aparición. En cada fetch, filtramos ids que ya no están
+  // (compactación automática) y agregamos los nuevos al final.
+  const orderRef = useRef<string[]>([]);
+  const idOf = useCallback((it: any): string | null => {
+    return it?.user_id || it?.oficial_id || it?.id || null;
+  }, []);
+  const orderedItems = useMemo(() => {
+    const idsInResponse = new Set<string>();
+    for (const it of items) {
+      const id = idOf(it);
+      if (id) idsInResponse.add(id);
+    }
+    // Compactación: eliminar ids que ya no aparecen (guardia desconectado).
+    // Los remanentes conservan su orden relativo → shift natural al hueco.
+    orderRef.current = orderRef.current.filter((id) => idsInResponse.has(id));
+    // Append: agregar nuevos ids al final en el orden en que aparecen.
+    const existing = new Set(orderRef.current);
+    for (const it of items) {
+      const id = idOf(it);
+      if (id && !existing.has(id)) {
+        orderRef.current.push(id);
+        existing.add(id);
+      }
+    }
+    // Mapear orderedIds → items reales (preservando el orden estable).
+    const byId = new Map<string, any>();
+    for (const it of items) {
+      const id = idOf(it);
+      if (id) byId.set(id, it);
+    }
+    return orderRef.current
+      .map((id) => byId.get(id))
+      .filter((x) => x !== undefined);
+  }, [items, idOf]);
+
+  // ═══════════════════════════════════════════════════════════════
   // SIX SIGMA — Grid responsive basado en el ANCHO REAL del contenedor
   // (no de la ventana). Mide via onLayout del ScrollView y detecta
   // scroll vertical real para reservar espacio de scrollbar solo cuando
@@ -136,10 +195,23 @@ export function GpsMapPanel() {
   const scrollbarWidth = Platform.OS === "web" && hasVerticalScroll ? 14 : 0;
   const availableW = Math.max(0, containerW - (GRID_PAD * 2) - scrollbarWidth);
   const maxCols = containerW > 0 ? getMaxColumnsForWidth(availableW) : 5;
-  // Fill-row: si hay menos items que columnas máximas, usar menos columnas
-  // para que cada card se expanda al ancho completo del row (elimina slots
-  // vacíos residuales — la caja verde del screenshot). Mínimo 1 col.
-  const cols = Math.max(1, Math.min(items.length || 1, maxCols));
+
+  // ═══════════════════════════════════════════════════════════════
+  // Paginación: MAX_ROWS_PER_PAGE (3) × maxCols → cards por página.
+  // Estabilidad: cuando la data se recompacta y la página actual queda
+  // vacía, cae automáticamente a la última página válida.
+  // ═══════════════════════════════════════════════════════════════
+  const pageSize = maxCols * MAX_ROWS_PER_PAGE;
+  const totalPages = Math.max(1, Math.ceil(orderedItems.length / pageSize));
+  useEffect(() => {
+    if (page >= totalPages) setPage(Math.max(0, totalPages - 1));
+  }, [page, totalPages]);
+  const pagedItems = orderedItems.slice(page * pageSize, (page + 1) * pageSize);
+
+  // Fill-row: si en la página actual hay menos items que columnas máximas,
+  // usamos menos columnas para que cada card se expanda al 100% del row
+  // disponible (elimina slots vacíos residuales). Mínimo 1 col.
+  const cols = Math.max(1, Math.min(pagedItems.length || 1, maxCols));
   const cardWidth = cols > 0 && availableW > 0
     ? (availableW - (GRID_GAP * (cols - 1))) / cols
     : 0;
@@ -199,71 +271,142 @@ export function GpsMapPanel() {
             Sin oficiales conectados en los últimos 10 minutos.
           </Text>
         ) : (
-          <View style={[styles.grid, { gap: GRID_GAP, padding: GRID_PAD }]}>
-            {items.map((it) => {
-              const ageMs = it.timestamp
-                ? Date.now() - Date.parse(it.timestamp)
-                : Infinity;
-              const stale = ageMs >= 5 * 60 * 1000;
-              const accent = stale ? "#9aa6b2" : colors.tactical.telemetry;
-              
-              // SS4-2: Solo super_admin ve el modelo/marca
-              const deviceModel = superAdmin ? getDeviceModel(it) : null;
+          <>
+            <View style={[styles.grid, { gap: GRID_GAP, padding: GRID_PAD }]}>
+              {pagedItems.map((it) => {
+                const ageMs = it.timestamp
+                  ? Date.now() - Date.parse(it.timestamp)
+                  : Infinity;
+                const stale = ageMs >= 5 * 60 * 1000;
+                const accent = stale ? "#9aa6b2" : colors.tactical.telemetry;
 
-              return (
-                <View
-                  key={it.codigo_empleado || it.id}
-                  style={[styles.guardCard, { width: cardWidth }]}
-                  testID={`guard-card-${it.codigo_empleado || it.id}`}
-                >
-                  {/* Fila TOP: dot de vida + nombre · #código */}
-                  <View style={styles.cardRowTop}>
-                    <View style={[styles.dot, { backgroundColor: accent }]} />
-                    <Text style={styles.cardName} numberOfLines={1}>
-                      {it.nombre}
-                      {it.codigo_empleado ? ` · #${it.codigo_empleado}` : ""}
-                    </Text>
-                  </View>
+                // SS4-2: Solo super_admin ve el modelo/marca
+                const deviceModel = superAdmin ? getDeviceModel(it) : null;
 
-                  {/* Fila MIDDLE: geo · hora · ±precisión */}
-                  <View style={styles.cardRowMid}>
-                    <Text style={styles.cardMeta} numberOfLines={1}>
-                      {Number(it.lat).toFixed(5)}, {Number(it.lng).toFixed(5)}
-                    </Text>
-                    <View style={styles.cardMetaRow}>
-                      <Text style={styles.cardMetaMuted}>
-                        {formatTime(it.timestamp, tz)}
-                      </Text>
-                      <Text style={styles.cardMetaMuted}>
-                        {it.precision != null
-                          ? `±${Math.round(it.precision)}m`
-                          : "—"}
+                // SIX SIGMA — Avatar circular de identidad (selfie de login)
+                // Preferimos el campo `identidad_base64` que el backend puede
+                // exponer desde el último "Inicia turno" del oficial. Si no
+                // existe, caemos a la inicial del nombre sobre círculo.
+                const selfie: string | null =
+                  it.identidad_base64 ||
+                  it.selfie_base64 ||
+                  it.last_selfie_base64 ||
+                  null;
+                const initial =
+                  (it.nombre || "?").trim().charAt(0).toUpperCase() || "?";
+
+                return (
+                  <View
+                    key={it.codigo_empleado || it.id}
+                    style={[styles.guardCard, { width: cardWidth }]}
+                    testID={`guard-card-${it.codigo_empleado || it.id}`}
+                  >
+                    {/* Fila TOP: avatar + dot de vida + nombre · #código */}
+                    <View style={styles.cardRowTop}>
+                      {selfie ? (
+                        <Image
+                          source={{ uri: `data:image/jpeg;base64,${selfie}` }}
+                          style={styles.cardAvatar}
+                        />
+                      ) : (
+                        <View style={[styles.cardAvatar, styles.cardAvatarFallback]}>
+                          <Text style={styles.cardAvatarInitial}>{initial}</Text>
+                        </View>
+                      )}
+                      <View style={[styles.dot, { backgroundColor: accent }]} />
+                      <Text style={styles.cardName} numberOfLines={1}>
+                        {it.nombre}
+                        {it.codigo_empleado ? ` · #${it.codigo_empleado}` : ""}
                       </Text>
                     </View>
+
+                    {/* Fila MIDDLE: geo · hora · ±precisión */}
+                    <View style={styles.cardRowMid}>
+                      <Text style={styles.cardMeta} numberOfLines={1}>
+                        {Number(it.lat).toFixed(5)}, {Number(it.lng).toFixed(5)}
+                      </Text>
+                      <View style={styles.cardMetaRow}>
+                        <Text style={styles.cardMetaMuted}>
+                          {formatTime(it.timestamp, tz)}
+                        </Text>
+                        <Text style={styles.cardMetaMuted}>
+                          {it.precision != null
+                            ? `±${Math.round(it.precision)}m`
+                            : "—"}
+                        </Text>
+                      </View>
+                    </View>
+
+                    {/* SS4-2: Modelo/marca del dispositivo (solo super_admin) */}
+                    {deviceModel && (
+                      <Text style={styles.cardDeviceModel} numberOfLines={1}>
+                        📱 {deviceModel}
+                      </Text>
+                    )}
+
+                    {/* Batería opcional */}
+                    {it.bateria != null && (
+                      <Text
+                        style={[
+                          styles.cardBattery,
+                          Number(it.bateria) < 25 && { color: colors.tactical.panic },
+                        ]}
+                      >
+                        🔋 {Math.round(it.bateria)}%
+                      </Text>
+                    )}
                   </View>
+                );
+              })}
+            </View>
 
-                  {/* SS4-2: Modelo/marca del dispositivo (solo super_admin) */}
-                  {deviceModel && (
-                    <Text style={styles.cardDeviceModel} numberOfLines={1}>
-                      📱 {deviceModel}
-                    </Text>
-                  )}
-
-                  {/* Batería opcional */}
-                  {it.bateria != null && (
-                    <Text
-                      style={[
-                        styles.cardBattery,
-                        Number(it.bateria) < 25 && { color: colors.tactical.panic },
-                      ]}
-                    >
-                      🔋 {Math.round(it.bateria)}%
-                    </Text>
-                  )}
-                </View>
-              );
-            })}
-          </View>
+            {/* Paginación: solo se muestra si hay más de una página. */}
+            {totalPages > 1 && (
+              <View style={styles.paginator} testID="gps-paginator">
+                <TouchableOpacity
+                  onPress={() => setPage((p) => Math.max(0, p - 1))}
+                  disabled={page === 0}
+                  style={[
+                    styles.paginatorBtn,
+                    page === 0 && styles.paginatorBtnDisabled,
+                  ]}
+                  testID="gps-page-prev"
+                >
+                  <Text
+                    style={[
+                      styles.paginatorBtnText,
+                      page === 0 && styles.paginatorBtnTextDisabled,
+                    ]}
+                  >
+                    ‹ Anterior
+                  </Text>
+                </TouchableOpacity>
+                <Text style={styles.paginatorCounter} testID="gps-page-counter">
+                  {page + 1} / {totalPages}
+                </Text>
+                <TouchableOpacity
+                  onPress={() =>
+                    setPage((p) => Math.min(totalPages - 1, p + 1))
+                  }
+                  disabled={page >= totalPages - 1}
+                  style={[
+                    styles.paginatorBtn,
+                    page >= totalPages - 1 && styles.paginatorBtnDisabled,
+                  ]}
+                  testID="gps-page-next"
+                >
+                  <Text
+                    style={[
+                      styles.paginatorBtnText,
+                      page >= totalPages - 1 && styles.paginatorBtnTextDisabled,
+                    ]}
+                  >
+                    Siguiente ›
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            )}
+          </>
         )}
       </ScrollView>
     </View>
@@ -695,6 +838,23 @@ const styles: any = createThemedStyles(() =>
       justifyContent: "space-between",
     },
     cardRowTop: { flexDirection: "row", alignItems: "center", gap: spacing.sm },
+    cardAvatar: {
+      width: 32,
+      height: 32,
+      borderRadius: 16,
+      backgroundColor: colors.bg.obsidian,
+      borderWidth: 1,
+      borderColor: colors.surface.border,
+    },
+    cardAvatarFallback: {
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    cardAvatarInitial: {
+      color: colors.tactical.telemetry,
+      fontSize: 14,
+      fontWeight: "800",
+    },
     cardName: { color: colors.text.primary, fontSize: 14, fontWeight: "700", flex: 1 },
     dot: { width: 10, height: 10, borderRadius: 5 },
     cardRowMid: { marginTop: spacing.xs },
@@ -715,6 +875,43 @@ const styles: any = createThemedStyles(() =>
       color: colors.text.secondary,
       fontSize: 10,
       fontWeight: "600",
+    },
+    paginator: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: spacing.md,
+      paddingVertical: spacing.sm,
+      paddingHorizontal: spacing.md,
+    },
+    paginatorBtn: {
+      paddingHorizontal: spacing.md,
+      paddingVertical: 6,
+      borderRadius: radius.sm,
+      borderWidth: 1,
+      borderColor: colors.tactical.telemetry,
+      backgroundColor: colors.tactical.telemetry + "15",
+    },
+    paginatorBtnDisabled: {
+      borderColor: colors.surface.border,
+      backgroundColor: "transparent",
+    },
+    paginatorBtnText: {
+      color: colors.tactical.telemetry,
+      fontSize: 12,
+      fontWeight: "700",
+      letterSpacing: 0.3,
+    },
+    paginatorBtnTextDisabled: {
+      color: colors.text.muted,
+    },
+    paginatorCounter: {
+      color: colors.text.primary,
+      fontSize: 12,
+      fontWeight: "700",
+      fontVariant: ["tabular-nums"],
+      minWidth: 48,
+      textAlign: "center",
     },
     filterChip: {
       paddingHorizontal: spacing.sm,

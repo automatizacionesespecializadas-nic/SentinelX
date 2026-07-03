@@ -355,6 +355,7 @@ async def gps_active(
         },
     ]
     items = []
+    active_user_ids: List[str] = []
     async for row in db.gps_pings.aggregate(pipeline):
         last = row["last"]
         last.pop("_id", None)
@@ -381,6 +382,48 @@ async def gps_active(
         if isinstance(last.get("timestamp"), datetime):
             last["timestamp"] = last["timestamp"].isoformat()
         items.append(last)
+        active_user_ids.append(last["user_id"])
+
+    # SIX SIGMA — Enriquecer con la selfie de "Inicia turno" (último 24h)
+    # ------------------------------------------------------------------
+    # El operador de PWA distingue guardias de un vistazo por su foto.
+    # Buscamos, por cada oficial activo, el ÚLTIMO registro de bitácora
+    # que describa "Inicia turno" y contenga `evidencia_base64` en las
+    # últimas 24 horas — coincide con la ventana operativa del turno.
+    # La query es indexada por oficial_id+created_at y sólo trae el
+    # campo evidencia_base64 (proyección estricta) para minimizar payload.
+    if active_user_ids:
+        selfie_cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+        # Un aggregate único agrupado por oficial_id → última selfie.
+        selfie_pipeline = [
+            {
+                "$match": {
+                    "oficial_id": {"$in": active_user_ids},
+                    "created_at": {"$gte": selfie_cutoff},
+                    "descripcion": {"$regex": r"^Inicia turno"},
+                    "evidencia_base64": {"$ne": None},
+                }
+            },
+            {"$sort": {"created_at": -1}},
+            {
+                "$group": {
+                    "_id": "$oficial_id",
+                    "selfie": {"$first": "$evidencia_base64"},
+                }
+            },
+        ]
+        selfie_map: Dict[str, str] = {}
+        async for doc in db.bitacora.aggregate(selfie_pipeline):
+            if doc.get("selfie"):
+                selfie_map[doc["_id"]] = doc["selfie"]
+        # Inyectar campo `identidad_base64` (nombre semántico distinto del
+        # rectangular `evidencia_base64` de la bitácora — el frontend lo
+        # renderiza como avatar circular pequeño 32x32).
+        for it in items:
+            sf = selfie_map.get(it["user_id"])
+            if sf:
+                it["identidad_base64"] = sf
+
     return items
 
 

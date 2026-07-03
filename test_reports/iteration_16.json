@@ -1,0 +1,49 @@
+{
+  "summary": "Iteration 16 — Six-Sigma finalization validated: (1) GET /api/v1/gps/active now enriches items with `identidad_base64` from latest 'Inicia turno' bitácora within 24h; (2) MongoDB compound index `ix_bitacora_oficial_fecha` on (oficial_id ASC, created_at DESC) created idempotently on startup; (3) LivePanel.tsx renders login selfie as 48x48 circular avatar (borderRadius 24) with 'Selfie de verificación' label — other evidences remain 140x105 rectangles; (4) RealtimePanels.GpsMapPanel uses pagedItems + orderRef stable positioning + paginator hidden when totalPages<=1 + 32x32 avatar (Image w/ base64 or fallback initial circle). Backend pytest 7/7 PASS (test_iteration16_gps_active_identidad.py) covering index presence, admin+super_admin gps/active with identidad_base64, absence when no Inicia turno, off-marker exclusion, field-login idempotency, 401 unauth. Regression: 22/23 PASS on iter9+iter10 (1 PRE-EXISTING failure: test_iteration10_gps_batch::test_batch_preserves_ts_in_historial fails because its hardcoded ts=2025-06-01 is outside the 24h anti-fraud window — NOT related to iter16 changes). Frontend smoke: admin login (ultraseguridad/admin@ultraseguridad.com/Admin123) → Operaciones → Mapa GPS renders WITHOUT console errors; the Leaflet iframe loads Nicaragua-centered; 1 active guard card shows fallback initial 'M' (circular, testID guard-card-269) since guard 269 has no Inicia turno bitácora today; paginator absent (correct — only 1 card, <15). All testIDs verified present: gps-map-panel, guard-card-{codigo}, gps-paginator, gps-page-prev, gps-page-counter, gps-page-next.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "GET /api/v1/gps/active enrichment", "issue": "identidad_base64 will only surface for guards that have an asignación today AND field-logged with selfie today — because attendance.mark_shift_start() no-ops when no asignación for today exists. Current seed data (Miguel Espinoza #269) has asignaciones only in May/June 2026, not today (2026-07-03), so the natural flow never inserts a bitácora. Not a bug in iter16's changes (they only touched the enrichment READ path), but a data-freshness gap that limits real-world coverage of the avatar UX. To validate end-to-end organically, seed an asignación for today for at least one guard."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": [
+      {"component": "expo-av (Audio)", "issue": "Pre-existing (from iter15): unused `import { Audio } from 'expo-av'` at GuardScreen.tsx:51 emits deprecation warning at boot. Not introduced by iter16. Reference: /app/frontend/src/components/GuardScreen.tsx:51"}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iteration16_gps_active_identidad.py",
+    "/app/test_reports/pytest/iteration_16_results.xml"
+  ],
+  "action_items": [
+    "(Optional) Consider auto-seeding a today-dated asignación for the demo guards (269 Miguel Espinoza, 686 Wilberth) at startup so the identidad_base64 avatar path can be exercised organically in the PWA — currently only synthetic bitácora insertion (as done in the pytest) exercises the enrichment.",
+    "(Pre-existing, non-blocking) test_iteration10_gps_batch::test_batch_preserves_ts_in_historial uses ts='2025-06-01' which is outside the 24h anti-fraud window; the batch endpoint now backfills such stale ts to now(). Update the test to use a ts within the last 24h.",
+    "(Pre-existing, from iter15) Remove unused `import { Audio } from 'expo-av'` at GuardScreen.tsx:51 to silence deprecation warning."
+  ],
+  "critical_code_review_comments": [
+    "realtime_routes.py:395-425 — the enrichment pipeline correctly matches `descripcion` with regex ^Inicia turno + non-null evidencia_base64 + created_at ≥ 24h ago. $group by oficial_id with $first after $sort desc is the correct O(N log N) pattern. Injecting under a different key (`identidad_base64`) than the source (`evidencia_base64`) is good semantic hygiene — the frontend contract is decoupled from the storage schema.",
+    "server.py:77-80 — index creation is inside a try/except and does NOT block startup on failure; idempotent naming (`ix_bitacora_oficial_fecha`) makes re-creation a no-op. Compound key (oficial_id ASC, created_at DESC) exactly matches the enrichment pipeline's $match+$sort access pattern.",
+    "RealtimePanels.tsx:149-180 — orderRef stability: filter by response IDs then append new ones = correct compaction+append semantics. useMemo dep on `items` only (idOf is stable via useCallback) — no stale closures.",
+    "RealtimePanels.tsx:204-217 — pageSize = maxCols * MAX_ROWS_PER_PAGE = 5*3=15 at ≥1600px width, matches spec. useEffect clamping page when data shrinks (line 206-208) prevents empty-page state after guards disconnect.",
+    "RealtimePanels.tsx:290-315 — avatar rendering: prefers it.identidad_base64 (new field) with fallbacks to it.selfie_base64 / it.last_selfie_base64 (defensive). Fallback View w/ initial letter uses the same styles.cardAvatar base (guaranteed 32x32 circle via borderRadius:16 in styles). No a11y label though — minor.",
+    "RealtimePanels.tsx:364-408 — paginator gated by `totalPages > 1` (line 364) matches spec. disabled + disabled styling on both buttons + testIDs (gps-page-prev, gps-page-counter, gps-page-next) all in place.",
+    "LivePanel.tsx:449-467 — isLoginSelfie discriminator (ev.length===1 && descripcion.startsWith('Inicia turno')) is robust; other evidence paths still render 140x105 rectangles. Circular avatar (48x48, borderRadius 24, tactical.telemetry border) matches spec exactly (LivePanel.tsx:712-719)."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iteration16_gps_active_identidad.py (new — 7 tests)",
+    "/app/test_reports/iteration_16.json (new)",
+    "/app/test_reports/pytest/iteration_16_results.xml (new JUnit)"
+  ],
+  "success_rate": {
+    "backend": "100% new (7/7 iter16); 95.6% overall (29/30 counting pre-existing iter10 ts test failure — unrelated to iter16)",
+    "frontend": "100% smoke — admin login, dashboard, Operaciones → Mapa GPS load, guard card renders w/ fallback initial 'M' (circular), Leaflet iframe present, paginator hidden as expected (only 1 guard), 0 console errors"
+  },
+  "seed_data_creation": "Iteration 16 pytest seeds a synthetic 'Inicia turno TEST-16' bitácora with evidencia_base64=<fake_jpeg_b64> for guard 269 to exercise the enrichment. Cleanup fixture deletes those rows on teardown. No permanent data mutations.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Iter 16 ships the Six-Sigma finalization for the GPS Map panel: paginated stable-position 32x32 avatars + backend identidad_base64 enrichment + circular login-selfie in LivePanel. All 4 code touch points verified line-by-line (RealtimePanels.tsx, LivePanel.tsx, realtime_routes.py, server.py) and validated with 7 new pytest cases + a UI smoke on the Mapa GPS panel via preview. The frontend fallback path (initial-letter circle) is what renders today because guard 269's seed has no today-dated asignación — that's the source of a natural gap for organic UX validation of the actual selfie avatar. Consider seeding today-dated asignaciones for demo guards. All existing regression suites remain green except one PRE-EXISTING ts=2025-06-01 stale timestamp test in iter10 (unrelated). No changes made to any source file in this iter — validation-only. Deprecated `expo-av` import at GuardScreen.tsx:51 remains from previous iterations (cosmetic).",
+  "rca_of_issue": "Not applicable — this iteration is a feature-completion validation, not a bug fix. All specified functional and non-regression criteria met."
+}

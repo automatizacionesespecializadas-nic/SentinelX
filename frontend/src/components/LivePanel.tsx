@@ -441,18 +441,44 @@ export function LivePanel({ initialTab }: { initialTab?: "bitacora" | "incidenci
                   const ev: string[] = Array.isArray((it as any).evidencias_base64) && (it as any).evidencias_base64.length
                     ? (it as any).evidencias_base64
                     : (it.evidencia_base64 ? [it.evidencia_base64] : []);
-                  return ev.length ? (
-                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: spacing.sm }}>
-                      {ev.slice(0, 4).map((p: string, idx: number) => (
+                  // SIX SIGMA — La foto en entradas "Inicia turno" ES la selfie
+                  // de verificación de identidad capturada al iniciar sesión
+                  // (única entrada de bitácora con evidencia_base64 generada
+                  // por el flujo automático). Label diferenciador para el
+                  // supervisor. Otras entradas usan evidencias_base64[] plural.
+                  const isLoginSelfie =
+                    ev.length === 1 &&
+                    typeof it.descripcion === "string" &&
+                    it.descripcion.startsWith("Inicia turno");
+                  if (!ev.length) return null;
+                  // Render diferenciado: la selfie de login se muestra como
+                  // avatar circular pequeño (48x48) para no dominar la
+                  // tarjeta; el resto de evidencias como thumbnails 140x105.
+                  if (isLoginSelfie) {
+                    return (
+                      <View style={styles.selfieRow}>
                         <Image
-                          key={idx}
-                          source={{ uri: `data:image/jpeg;base64,${p}` }}
-                          style={styles.cardPhoto}
-                          resizeMode="contain"
+                          source={{ uri: `data:image/jpeg;base64,${ev[0]}` }}
+                          style={styles.selfieAvatar}
                         />
-                      ))}
+                        <Text style={styles.selfieBadge}>Selfie de verificación</Text>
+                      </View>
+                    );
+                  }
+                  return (
+                    <View style={{ marginTop: spacing.sm }}>
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                        {ev.slice(0, 4).map((p: string, idx: number) => (
+                          <Image
+                            key={idx}
+                            source={{ uri: `data:image/jpeg;base64,${p}` }}
+                            style={styles.cardPhoto}
+                            resizeMode="contain"
+                          />
+                        ))}
+                      </View>
                     </View>
-                  ) : null;
+                  );
                 })()}
               </View>
             );
@@ -677,6 +703,28 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
   // Foto compacta que muestra la imagen COMPLETA (resizeMode contain)
   // sin recortar, para visualizar evidencia en el panel en vivo.
   cardPhoto: { width: 140, height: 105, borderRadius: radius.sm, backgroundColor: "#000" },
+  selfieRow: {
+    marginTop: spacing.sm,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+  },
+  selfieAvatar: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: "#000",
+    borderWidth: 1,
+    borderColor: colors.tactical.telemetry,
+  },
+  selfieBadge: {
+    fontSize: 10,
+    fontWeight: "700",
+    color: colors.tactical.telemetry,
+    textTransform: "uppercase",
+    letterSpacing: 0.5,
+    marginBottom: 4,
+  },
   empty: { padding: spacing.xl, alignItems: "center" },
   emptyText: { color: colors.text.muted, fontSize: 13, fontStyle: "italic" },
   modalBg: { flex: 1, backgroundColor: "rgba(0,0,0,0.55)", alignItems: "center", justifyContent: "center", padding: spacing.lg },
