@@ -265,6 +265,33 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
       }).catch(() => {});
       return true;
     }
+    // SIX SIGMA FQ-2 — Fase 403 replicada en el BATCH.
+    // ────────────────────────────────────────────────
+    // Si el server responde 403 con code="GPS_LIMIT_REACHED" al BATCH
+    // completo, es porque el guardia perdió su slot en el pool (VoIP,
+    // Doze, handoff). NO caer al fallback singular — cada intento
+    // singular reciba el MISMO 403 y con FQ-1 pre-fix la cola quedaba
+    // PURGADA. Ahora: preservar la cola, retornar false (pending), y
+    // dejar que el próximo ciclo/NetInfo listener reintente cuando el
+    // pool tenga slot. El backend con ventana extendida (60 min) suele
+    // resolver esto en 1-2 pings más.
+    if (res.status === 403) {
+      let errCode: string | null = null;
+      try {
+        const errBody = await res.clone().json();
+        errCode = errBody?.detail?.code ?? null;
+      } catch { /* body ilegible → tratamos como 403 duro */ }
+      if (errCode === "GPS_LIMIT_REACHED") {
+        logEvent("GPS_LIMIT_REACHED_TEMP", {
+          source: "flush_batch",
+          queue_size: q.length,
+        }).catch(() => {});
+        // NO purgar, NO fallback singular. Esperar próximo ciclo.
+        return false;
+      }
+      // 403 duro (sesión invalidada) en el batch → cae al singular
+      // para que el path singular haga la limpieza autoritaria.
+    }
     // Si el batch no fue ok pero tampoco tiró excepción, dejamos que el fallback
     // singular intente uno por uno (podría ser 413/500 esporádico).
   } catch (_error) {
@@ -320,7 +347,41 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
       );
 
       if (r.status === 403) {
-        // Sesión inválida: no tiene sentido retener la cola.
+        // SIX SIGMA FQ-1 — Fase 403 replicada en fallback singular.
+        // ────────────────────────────────────────────────────────
+        // Antes: CUALQUIER 403 vaciaba la cola. Post-VoIP el primer
+        // ping del fallback recibía 403 GPS_LIMIT_REACHED (transitorio)
+        // → cola de 30-50 pings ACUMULADOS se perdía silenciosamente.
+        // Ahora: distinguimos GPS_LIMIT_REACHED (transitorio, preservar
+        // cola completa) del 403 duro (sesión inválida, purgar).
+        let errCode: string | null = null;
+        try {
+          const errBody = await r.clone().json();
+          errCode = errBody?.detail?.code ?? null;
+        } catch { /* body ilegible → tratamos como 403 duro */ }
+        if (errCode === "GPS_LIMIT_REACHED") {
+          // Cuota temporal. Preservar el ping actual + todos los que
+          // faltan. Cortar el loop — pedir singular a 50 pings más va
+          // a recibir 50x el mismo 403. Esperar próximo ciclo/NetInfo.
+          remaining.push(p);
+          for (let j = i + 1; j < q.length; j++) {
+            remaining.push(q[j]);
+          }
+          logEvent("GPS_LIMIT_REACHED_TEMP", {
+            source: "flush_singular",
+            preserved: remaining.length,
+            already_sent: anySent,
+          }).catch(() => {});
+          await writeQueue(remaining);
+          if (anySent) {
+            try {
+              await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now()));
+            } catch {}
+          }
+          return false;
+        }
+        // 403 duro: sesión invalidada por el server. No tiene sentido
+        // retener la cola (el server rechazará todo el resto igual).
         await writeQueue([]);
         return true;
       }
