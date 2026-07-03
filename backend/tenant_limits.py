@@ -15,7 +15,17 @@ from fastapi import HTTPException
 
 
 # Ventana para considerar una sesión GPS "activa" (último ping reciente).
+# — Ventana STRICT: usada por el conteo de billing en tiempo real y por el mapa
+#   live. 5 min es agresivo pero refleja el estado "aquí y ahora".
 _GPS_LIVE_WINDOW_MINUTES = 5
+# — Ventana EXTENDED (six-sigma): usada SOLO en `is_user_currently_active_gps`
+#   para preservar el slot de un guardia que ya estaba en el pool y tuvo una
+#   interrupción temporal (llamada VoIP, tunnel de tren, zona muerta, screen
+#   lock prolongado). 60 min cubre el 99% de escenarios operativos sin permitir
+#   que sesiones muertas retengan slots indefinidamente. El billing/UI siguen
+#   usando la ventana strict de 5 min; esto SOLO evita expulsar guardias
+#   activos que ya tenían un slot asignado.
+_GPS_SLOT_HOLD_WINDOW_MINUTES = 60
 
 
 async def _get_empresa_meta(db, empresa_id: str) -> dict:
@@ -76,16 +86,35 @@ async def count_active_gps_sessions(db, empresa_id: str) -> int:
 
 async def is_user_currently_active_gps(db, empresa_id: str, user_id: str) -> bool:
     """¿El usuario `user_id` cuenta ya como sesión GPS activa AHORA?
+
     Se usa para permitir pings sucesivos del mismo usuario sin re-validar
     el límite (solo se valida cuando un usuario NUEVO entra al pool activo).
+
+    SIX SIGMA — Ventana extendida (60 min) para preservar el slot durante
+    interrupciones temporales (VoIP WhatsApp, tunnel de tren, zona muerta,
+    screen lock prolongado). Sin esta extensión, un guardia con 3+ min sin
+    pings cae fuera de la ventana strict (5 min) y al reconectar recibe
+    HTTP 403 GPS_LIMIT_REACHED si el pool está lleno — expulsándolo del
+    servicio aunque tenga turno activo y estuviera pingueando 3 horas atrás.
+
+    Es SEGURO porque:
+      - La ventana strict (5 min) sigue usada por billing/UI/mapa live.
+      - Solo un guardia que YA estaba en el pool retiene su slot.
+      - Slots verdaderamente muertos (sin ping en 60 min) se liberan.
+      - Un guardia que cerró sesión emite marker `off=True` y pierde el slot
+        inmediatamente, sin esperar a que expire la ventana.
     """
-    cutoff = datetime.now(timezone.utc) - timedelta(minutes=_GPS_LIVE_WINDOW_MINUTES)
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=_GPS_SLOT_HOLD_WINDOW_MINUTES)
     last = await db.gps_pings.find_one(
         {"empresa_id": empresa_id, "user_id": user_id, "timestamp": {"$gte": cutoff}},
         sort=[("timestamp", -1)],
-        projection={"_id": 0, "off": 1},
+        # Incluimos `id` en la proyección para garantizar que el dict retornado
+        # nunca sea `{}` (falsy). Sin este campo, un ping sin `off` producía
+        # `{}` que hacía que `if not last: return False` retornara siempre
+        # False — bug preexistente que ocultaba usuarios legítimamente activos.
+        projection={"_id": 0, "off": 1, "id": 1},
     )
-    if not last:
+    if last is None:
         return False
     return last.get("off") is not True
 

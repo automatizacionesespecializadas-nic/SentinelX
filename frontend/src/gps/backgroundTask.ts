@@ -465,9 +465,22 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
             );
             await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(now));
           } else if (r.status === 403) {
-            await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
-            await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(false));
-            logEvent("AUTH_403", { source: "bg_task_cell_ping" }).catch(() => {});
+            // SIX SIGMA — Mismo criterio que en bg_task_ping: distinguir
+            // cuota temporal (GPS_LIMIT_REACHED) de sesión invalidada real.
+            let errCode: string | null = null;
+            try {
+              const errBody = await r.clone().json();
+              errCode = errBody?.detail?.code ?? null;
+            } catch { /* body ilegible */ }
+            if (errCode === "GPS_LIMIT_REACHED") {
+              logEvent("GPS_LIMIT_REACHED_TEMP", { source: "bg_task_cell_ping" }).catch(() => {});
+              // no return especial — el heartbeat estático simplemente falló
+              // este tick, el próximo lo reintentará sin más
+            } else {
+              await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
+              await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(false));
+              logEvent("AUTH_403", { source: "bg_task_cell_ping", code: errCode }).catch(() => {});
+            }
           }
         } catch {
           await enqueuePing({ ...cellPing, ts: now });
@@ -567,6 +580,25 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
     });
 
     if (res.status === 403) {
+      // SIX SIGMA — Diferenciamos 403 "cuota temporal" (guardia salió de la
+      // ventana de 5 min por VoIP/tunnel/Doze y volvió cuando el pool ya
+      // estaba lleno) del 403 "sesión invalidada" (usuario desactivado, rol
+      // insuficiente, tenant suspendido). Solo el segundo justifica apagar
+      // el FGS — el primero es transitorio y debe encolarse + reintentar.
+      let errCode: string | null = null;
+      try {
+        const errBody = await res.clone().json();
+        errCode = errBody?.detail?.code ?? null;
+      } catch { /* body ilegible o vacío → tratamos como 403 duro */ }
+      if (errCode === "GPS_LIMIT_REACHED") {
+        // Cuota temporal — NO detener FGS. Encolar y dejar que el ciclo
+        // normal + NetInfo listener reintenten. El backend con ventana
+        // extendida (60 min) suele resolver esto en 1-2 pings más.
+        logEvent("GPS_LIMIT_REACHED_TEMP", { source: "bg_task_ping", regime }).catch(() => {});
+        await enqueuePing(pingBody);
+        return;
+      }
+      // 403 duro: sesión invalidada por el server → apagar FGS + sync flag.
       await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
       // NO limpiar LAST_KEY/FIRST_STATIC_KEY — causa gap en el mapa.
       await AsyncStorage.removeItem(ACCURACY_KEY);
@@ -575,7 +607,7 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
       // nativo Kotlin NO reviva un servicio explícitamente terminado por el server.
       // GuardScreen no se entera de este 403 → su useEffect nunca dispara false.
       await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(false));
-      logEvent("AUTH_403", { source: "bg_task_ping", regime }).catch(() => {});
+      logEvent("AUTH_403", { source: "bg_task_ping", regime, code: errCode }).catch(() => {});
       return;
     }
 
