@@ -496,20 +496,47 @@ const loadTurno = useCallback(async () => {
 
             console.log("[GPS] FGS muerto detectado. Intentando revivir post-VoIP...");
 
-            const revived = await withTimeout(bg.startBackgroundGps(), 5000, "revive-fgs")
-
-              .then(() => true).catch((e) => { console.warn("[GPS] Revive falló:", e?.message); return false; });
+            // SIX SIGMA F2 — Revive con retry defensivo.
+            // ────────────────────────────────
+            // Post-VoIP el módem tarda 5-15s en estabilizarse. Un solo
+            // timeout de 5s fallaba con alta probabilidad → veneno del
+            // flag → watchdog Kotlin ya no revivía. Ahora: T1 con 5s;
+            // si falla, espera 3s (handoff LTE/VoLTE) y T2 con 10s.
+            // Sólo si AMBOS fallan sincronizamos UI a false.
+            const t1Start = Date.now();
+            let revived = await withTimeout(bg.startBackgroundGps(), 5000, "revive-fgs-1")
+              .then(() => true)
+              .catch((e: any) => {
+                console.warn("[GPS] Revive T1 falló:", e?.message);
+                logEvent("REVIVE_FGS_TIMEOUT_1", {
+                  elapsed_ms: Date.now() - t1Start,
+                  error: String(e?.message || "").slice(0, 120),
+                }).catch(() => {});
+                return false;
+              });
 
             if (!revived) {
+              // Esperar 3s a que el módem/GPS terminen de estabilizar
+              // antes del segundo intento.
+              await new Promise((r) => setTimeout(r, 3000));
+              const t2Start = Date.now();
+              revived = await withTimeout(bg.startBackgroundGps(), 10000, "revive-fgs-2")
+                .then(() => true)
+                .catch((e: any) => {
+                  console.warn("[GPS] Revive T2 falló:", e?.message);
+                  logEvent("REVIVE_FGS_TIMEOUT_2", {
+                    elapsed_ms: Date.now() - t2Start,
+                    error: String(e?.message || "").slice(0, 120),
+                  }).catch(() => {});
+                  return false;
+                });
+            }
 
-              console.warn("[GPS] FGS no pudo revivir. Sincronizando UI a estado real (gpsActive=false).");
-
+            if (!revived) {
+              console.warn("[GPS] FGS no pudo revivir tras 2 intentos. Sincronizando UI a false.");
               setGpsActive(false);
-
             } else {
-
               console.log("[GPS] FGS revivido OK post-VoIP.");
-
             }
 
           }
@@ -1118,33 +1145,33 @@ if (shouldSend) {
 
                     if ((res as any).code === "GPS_LIMIT_REACHED") {
 
-                      logEvent("AUTH_403", {
+                      // SIX SIGMA F1 — Fase 403 replicada en foreground.
+                      // ────────────────────────────────────────────────
+                      // 403 GPS_LIMIT_REACHED es TRANSITORIO: el guardia
+                      // perdió su slot por VoIP/Doze/handoff, o el pool
+                      // del tenant está momentáneamente saturado. NO es
+                      // sesión invalidada. Antes: apagábamos toggle +
+                      // Alert modal + veneno del flag → watchdog Kotlin
+                      // no revivía tras cualquier kill del proceso.
+                      // Ahora: backoff 30s y reintento, sin tocar UI.
+                      // El BACKEND (Fase 403 en bg_task_ping) ya tolera
+                      // esto correctamente; replicamos aquí para paridad.
+                      logEvent("FG_TICK_403_TOLERATED", {
                         source: "fg_tick_ping",
-                        reason: "GPS_LIMIT_REACHED",
+                        regime,
+                        gap_since_lastsent_ms: last ? now - last.t : null,
                       }).catch(() => {});
 
-                      // Cortar el loop ANTES del Alert: anular el ref
-
-                      // hace que el próximo `tick` salga limpio.
-
+                      // Reagendar próximo tick con backoff. NO tocamos
+                      // gpsIntervalRef, gpsActive, ni ninguno de los refs
+                      // de trayectoria — el loop debe seguir vivo para
+                      // recuperar cuando el pool vuelva a tener slot.
                       if (gpsIntervalRef.current) {
-
-                        clearTimeout(gpsIntervalRef.current);
-
-                        gpsIntervalRef.current = null;
-
+                        gpsIntervalRef.current = setTimeout(
+                          tick,
+                          ERROR_BACKOFF_MS,
+                        );
                       }
-
-                      setGpsActive(false);
-
-                      lastSentRef.current = null;
-
-                      firstStaticAtRef.current = null;
-
-                      currentRegimeRef.current = "vehicle";
-
-                      Alert.alert("Límite de GPS alcanzado", res.error);
-
                       return;
 
                     }
