@@ -237,8 +237,7 @@ const MAIN_APP_IMPORTS = [
   "import android.provider.Settings",
 ];
 
-const BATT_OPT_BLOCK = `
-${BATT_OPT_MARKER}
+const BATT_OPT_BLOCK = `${BATT_OPT_MARKER}
 try {
   val prefs: SharedPreferences = applicationContext.getSharedPreferences(
     "sentinelx_native_prefs", Context.MODE_PRIVATE
@@ -258,8 +257,7 @@ try {
 } catch (_: Throwable) { /* nunca crashear por esto */ }
 `;
 
-const KICKOFF_BLOCK = `
-${KICKOFF_MARKER}
+const KICKOFF_BLOCK = ` ${KICKOFF_MARKER}
 try {
   GpsReviverWorker.scheduleImmediate(applicationContext)
 } catch (_: Throwable) { /* no-op */ }
