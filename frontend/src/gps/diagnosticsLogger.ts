@@ -30,7 +30,13 @@ export type DiagnosticEventType =
   | "FGS_STOP"
   | "FGS_ZOMBIE_RESET"
   | "AUTH_403"
-  | "APP_STATE_CHANGE";
+  | "APP_STATE_CHANGE"
+  // SIX SIGMA F1+F2+F4 — Post-VoIP hardening telemetry.
+  | "FG_TICK_403_TOLERATED"       // F1: 403 GPS_LIMIT_REACHED tolerado sin apagar UI.
+  | "REVIVE_FGS_TIMEOUT_1"        // F2: primer intento de revive-FGS agotó 5s.
+  | "REVIVE_FGS_TIMEOUT_2"        // F2: segundo intento (tras 3s de espera) agotó 10s.
+  | "GPS_LIMIT_REACHED_TEMP"      // Fase 403 background: mismo criterio en bg_task_ping.
+  | "NET_RECOVERED_FLUSH";        // Fase C: NetInfo rising-edge disparó flush.
 
 export type DiagnosticEvent = {
   seq: number;              // monotonically increasing local id
