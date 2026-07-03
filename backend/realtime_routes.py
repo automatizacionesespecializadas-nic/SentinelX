@@ -81,13 +81,48 @@ async def _send_expo_push(tokens: List[str], title: str, body: str, data: Option
 
 
 # ============== GPS PING (officer location stream) ==============
+# Guardrail anti-replay/anti-fraude para timestamps backfilled desde la
+# cola offline del cliente. Ventana admitida: [now-24h, now+5min].
+# - 24h atrás: cubre turnos largos + Doze prolongado + relojes desfasados.
+# - 5min adelante: tolera skew de reloj cliente vs. server (NTP drift).
+# Fuera de la ventana el server ignora el ts del cliente y usa now().
+_GPS_TS_PAST_TOLERANCE_S = 24 * 60 * 60
+_GPS_TS_FUTURE_TOLERANCE_S = 5 * 60
+
+
+def _resolve_ping_timestamp(ts_raw: Any) -> datetime:
+    """Convierte `ts` (Unix ms) del cliente a datetime UTC con validación.
+    Si el ts está fuera de la ventana permitida, cae a _now() (fail-safe).
+    """
+    now_utc = _now()
+    if not isinstance(ts_raw, (int, float)) or ts_raw <= 0:
+        return now_utc
+    try:
+        ts_dt = datetime.fromtimestamp(ts_raw / 1000.0, tz=timezone.utc)
+    except (OSError, OverflowError, ValueError):
+        return now_utc
+    delta_s = (now_utc - ts_dt).total_seconds()
+    # delta_s > 0 → cliente en el pasado; delta_s < 0 → cliente en el futuro
+    if delta_s > _GPS_TS_PAST_TOLERANCE_S:
+        return now_utc  # demasiado viejo: probable replay o queue corrupta
+    if delta_s < -_GPS_TS_FUTURE_TOLERANCE_S:
+        return now_utc  # cliente adelantado: probable reloj mal ajustado
+    return ts_dt
+
+
 @rt_router.post("/gps/ping")
 async def gps_ping(
     payload: Dict[str, Any],
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
-    """Officer broadcasts current location. Stored for live map + history."""
+    """Officer broadcasts current location. Stored for live map + history.
+
+    Acepta opcionalmente `ts` (Unix ms) del cliente para preservar el
+    timestamp de CAPTURA original cuando el ping viene del fallback
+    singular tras un batch fallido (backfill). Validado con guardrails
+    anti-fraude/anti-replay — ver _resolve_ping_timestamp.
+    """
     lat = payload.get("lat")
     lng = payload.get("lng")
     if lat is None or lng is None:
@@ -96,6 +131,10 @@ async def gps_ping(
     # Cuota de GPS en vivo por tenant. Si el usuario YA está en el pool
     # activo, el helper deja pasar el ping (no se duplica la cuota).
     await enforce_gps_limit(db, user.empresa_id, user.user_id)
+    ts_final = _resolve_ping_timestamp(payload.get("ts"))
+    # Marcamos si el ping viene backfilled (offline queue singular flush).
+    # El mapa live puede mostrar estos con visual diferenciado.
+    is_backfilled = ts_final is not None and (_now() - ts_final).total_seconds() > 30
     doc = {
         "id": _uuid(),
         "empresa_id": user.empresa_id,
@@ -110,7 +149,10 @@ async def gps_ping(
         # "pedestrian" | "static_heartbeat". Useful for analytics and to
         # let the live map render different icons per state.
         "regime": payload.get("regime"),
-        "timestamp": _now(),
+        "timestamp": ts_final,
+        # `queued=True` cuando el ping se envió desde la cola offline
+        # con backfill (>30s de retraso vs. captura). Útil para historial.
+        "queued": is_backfilled,
     }
     await db.gps_pings.insert_one(doc)
     # Audit-grade historical track for the provider/legal trail. We use a
@@ -146,6 +188,9 @@ async def gps_ping(
             # del rumbo (gnss=chip, derived=interpolado). Auditoría forense.
             "provider": payload.get("provider"),
             "heading_source": payload.get("heading_source"),
+            # Marca coherente con el batch: True si el ping viene backfilled
+            # desde la cola offline singular (>30s de retraso vs. captura).
+            "queued": is_backfilled,
         })
     except Exception:
         logging.exception("historial_gps insert failed")
@@ -204,16 +249,9 @@ async def gps_ping_batch(
         except (TypeError, ValueError):
             continue
         # Preservar timestamp de CAPTURA original cuando viene en el ping.
-        # El cliente envía `ts` en ms epoch. Si falta, usamos _now().
-        ts_raw = p.get("ts")
-        ts_dt: datetime
-        if isinstance(ts_raw, (int, float)) and ts_raw > 0:
-            try:
-                ts_dt = datetime.fromtimestamp(ts_raw / 1000.0, tz=timezone.utc)
-            except (OSError, OverflowError, ValueError):
-                ts_dt = _now()
-        else:
-            ts_dt = _now()
+        # El cliente envía `ts` en ms epoch. Usamos el helper que aplica
+        # los guardrails anti-replay/anti-fraude ([-24h, +5min]).
+        ts_dt = _resolve_ping_timestamp(p.get("ts"))
         if latest_ts is None or ts_dt > latest_ts:
             latest_ts = ts_dt
 

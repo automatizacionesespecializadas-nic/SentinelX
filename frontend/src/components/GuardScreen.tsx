@@ -190,7 +190,7 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
 
 // SIX SIGMA rate-limit cooldown para stop/start de zombie detection en
 // AppState listener. Ver comentario del useRef `lastZombieResetAtRef`.
-//const ZOMBIE_RESET_COOLDOWN_MS = 5 * 60_000;
+const ZOMBIE_RESET_COOLDOWN_MS = 5 * 60_000;
 
 export default function GuardScreen() {
 
@@ -219,7 +219,7 @@ export default function GuardScreen() {
   // state es persistente (ej: FGS repetidamente killed por Doze). Solo
   // permitimos 1 reset cada 5 min desde el AppState listener. Si el
   // problema es persistente, el WorkManager nativo (≤90s) se encarga.
-  //const lastZombieResetAtRef = useRef<number>(0);
+  const lastZombieResetAtRef = useRef<number>(0);
 
   // SIX SIGMA -- Diagnostics session poller. Solo actua cuando super_admin
   // habilita el flag para este guardia. Cero costo si esta apagado.
@@ -471,25 +471,21 @@ const loadTurno = useCallback(async () => {
           // nativo v5) + rate-limit 5min para evitar loops de reset si el problema
           // es persistente. Preservamos la detección zombie (running=true pero FGS
           // muerto) porque es EL bug histórico post-VoIP. NO downgradear a "!running".
-         // ✅ CORREGIDO — Threshold 90s + rate-limit 5min
-const ZOMBIE_RESET_COOLDOWN_MS = 5 * 60_000; // Agregar como constante
-const lastZombieResetAtRef = useRef<number>(0);
+          // ✅ CORREGIDO — Threshold 90s + rate-limit 5min (usa refs del scope del componente)
+          const pausedByCall = gpsActiveRef.current && running && gapMs > 90_000;
+          const stale = gapMs > 2 * 60_000;
+          const timeSinceLastReset = Date.now() - lastZombieResetAtRef.current;
+          const canReset = timeSinceLastReset >= ZOMBIE_RESET_COOLDOWN_MS;
 
-// ... dentro del AppState listener:
-const pausedByCall = gpsActiveRef.current && running && gapMs > 90_000; // ← 45s → 90s
-const stale = gapMs > 2 * 60_000;
+          if ((pausedByCall || (running && stale)) && canReset) {
+            lastZombieResetAtRef.current = Date.now();
+            console.log(`[GPS] Zombie detected (gap=${Math.round(gapMs/1000)}s). Reset (rate-limited 5min).`);
+            await withTimeout(bg.stopBackgroundGps(), 3000, "wake-stop").catch(() => {});
+            await withTimeout(bg.startBackgroundGps(), 3000, "wake-start").catch(() => {});
+          } else if ((pausedByCall || (running && stale)) && !canReset) {
+            console.log(`[GPS] Zombie detected but rate-limited (${Math.round(timeSinceLastReset/1000)}s < 300s).`);
+          }
 
-const timeSinceLastReset = Date.now() - lastZombieResetAtRef.current;
-const canReset = timeSinceLastReset >= ZOMBIE_RESET_COOLDOWN_MS;
-
-if ((pausedByCall || (running && stale)) && canReset) {
-  lastZombieResetAtRef.current = Date.now();
-  console.log(`[GPS] Zombie detected (gap=${Math.round(gapMs/1000)}s). Reset (rate-limited 5min).`);
-  await withTimeout(bg.stopBackgroundGps(), 3000, "wake-stop").catch(() => {});
-  await withTimeout(bg.startBackgroundGps(), 3000, "wake-start").catch(() => {});
-} else if ((pausedByCall || (running && stale)) && !canReset) {
-  console.log(`[GPS] Zombie detected but rate-limited (${Math.round(timeSinceLastReset/1000)}s < 300s).`);
-}
 
           // ── FGS MURIÓ silenciosamente (Samsung One UI post-VoIP WhatsApp) ──
           // Escenario: JS-land tiene gpsActive=true, pero Location.hasStartedLocationUpdatesAsync

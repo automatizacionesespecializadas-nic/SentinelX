@@ -308,6 +308,12 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
             provider: p.provider,
             heading_source: p.heading_source,
             regime: p.regime,
+            // FASE B — Backfill: preservar timestamp de captura ORIGINAL
+            // para que el server almacene el ping con la hora real (no
+            // la del flush). El server valida contra ventana [-24h, +5min]
+            // y cae a now() si está fuera. Sin este ts, la trayectoria
+            // post-VoIP queda "aplastada" al momento del flush.
+            ts: p.ts,
           }),
         },
         5000
@@ -460,6 +466,8 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
             await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(now));
           } else if (r.status === 403) {
             await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
+            await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(false));
+            logEvent("AUTH_403", { source: "bg_task_cell_ping" }).catch(() => {});
           }
         } catch {
           await enqueuePing({ ...cellPing, ts: now });
@@ -558,14 +566,18 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
       body: JSON.stringify(pingBody),
     });
 
-    // Línea ~430
-if (res.status === 403) {
-  await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
-  await AsyncStorage.removeItem(ACCURACY_KEY);
-  // ✅ AGREGAR:
-  await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(false));
-  return;
-}
+    if (res.status === 403) {
+      await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
+      // NO limpiar LAST_KEY/FIRST_STATIC_KEY — causa gap en el mapa.
+      await AsyncStorage.removeItem(ACCURACY_KEY);
+      // FIX #4 (Fragmento 3): El servidor invalidó la sesión y detuvimos el FGS
+      // autónomamente. Debemos sincronizar el flag a false para que el watchdog
+      // nativo Kotlin NO reviva un servicio explícitamente terminado por el server.
+      // GuardScreen no se entera de este 403 → su useEffect nunca dispara false.
+      await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(false));
+      logEvent("AUTH_403", { source: "bg_task_ping", regime }).catch(() => {});
+      return;
+    }
 
     if (res.ok) {
       directOk = true;
