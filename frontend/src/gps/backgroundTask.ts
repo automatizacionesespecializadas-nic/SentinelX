@@ -945,7 +945,6 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc));
   await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
   await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now()));
-  await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true));
   logEvent("FGS_START", { accuracy: "High", platform: Platform.OS }).catch(() => {});
   // FIX #4 (Fragmento 1): Sincronizar flag para el watchdog nativo Kotlin.
   // GpsReviverWorker lee "sentinelx_gps_active" desde SQLite (RKStorage) para
