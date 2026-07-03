@@ -794,6 +794,96 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
 // FUNCIONES PÚBLICAS
 // ============================================================================
 
+// ─────────────────────────────────────────────────────────────────────────
+// FASE C — NetInfo event-driven flush (post-VoIP / post-network-recovery)
+// ─────────────────────────────────────────────────────────────────────────
+// Objetivo: cuando la red vuelve tras una pérdida (VoIP WhatsApp, zona muerta,
+// tower handoff), disparamos INMEDIATAMENTE un flushQueue en vez de esperar
+// al siguiente ping programado (que puede tardar hasta 3-5 min en modo
+// static_heartbeat). Ventaja frente a un polling ciego de 2s: reintentamos
+// EXACTAMENTE cuando la capa nativa confirma conectividad operativa.
+//
+// Guardrails six-sigma:
+//   • Idempotente: si la cola está vacía, flushQueue retorna true al instante.
+//   • Rising-edge only: solo dispara en transición offline→online, nunca en
+//     online→online (cambios de calidad WiFi/cellular sin corte real).
+//   • Debounce 800ms: absorbe flicker durante estabilización del módem post-VoIP.
+//   • Guard concurrente: si ya hay un flush en curso, no lo duplicamos.
+//   • Zero-cost WiFi: WiFi estable no dispara transiciones → listener nunca ejecuta.
+//   • Fail-safe: cualquier error en el listener se traga (nunca crashea el FGS).
+let _netInfoUnsub: (() => void) | null = null;
+let _wasOnline = true; // asumimos online al inicio (evita flush espurio al montar)
+let _flushDebounceTimer: any = null;
+let _flushInProgress = false;
+
+async function _flushOnRecovery(reason: string): Promise<void> {
+  if (_flushInProgress) return;
+  _flushInProgress = true;
+  try {
+    const [token, baseUrl] = await Promise.all([
+      AsyncStorage.getItem(TOKEN_KEY),
+      AsyncStorage.getItem(BASE_URL_KEY),
+    ]);
+    if (!token || !baseUrl) return;
+    const q = await readQueue();
+    if (q.length === 0) return; // nada que flushear, no gastamos handshake
+    logEvent("NET_RECOVERED_FLUSH", {
+      reason,
+      queue_size: q.length,
+    }).catch(() => {});
+    await flushQueue(baseUrl, token);
+  } catch {
+    // silencioso — el ciclo normal reintentará en el próximo ping
+  } finally {
+    _flushInProgress = false;
+  }
+}
+
+async function subscribeNetInfoForFlush(): Promise<void> {
+  if (_netInfoUnsub) return; // ya suscrito, idempotente
+  try {
+    const NetInfoMod = await import("@react-native-community/netinfo");
+    const NetInfo = (NetInfoMod as any).default ?? NetInfoMod;
+    // Inicializar `_wasOnline` con el estado REAL para no disparar flush
+    // espurio en el arranque si el device ya está online (caso normal).
+    try {
+      const initial = await NetInfo.fetch();
+      _wasOnline = !!(initial?.isConnected && initial?.isInternetReachable !== false);
+    } catch {
+      _wasOnline = true;
+    }
+    _netInfoUnsub = NetInfo.addEventListener((state: any) => {
+      const isOnline = !!(state?.isConnected && state?.isInternetReachable !== false);
+      // Rising-edge detection: solo actuamos en OFFLINE→ONLINE.
+      if (!_wasOnline && isOnline) {
+        // Debounce para absorber flicker del módem post-VoIP.
+        if (_flushDebounceTimer) clearTimeout(_flushDebounceTimer);
+        _flushDebounceTimer = setTimeout(() => {
+          _flushDebounceTimer = null;
+          _flushOnRecovery(`transport=${state?.type ?? "unknown"}`).catch(() => {});
+        }, 800);
+      }
+      _wasOnline = isOnline;
+    });
+  } catch (e: any) {
+    // Si el módulo no está disponible (build web / SSR / tests), no rompemos.
+    console.warn("[NetInfo] subscribe skipped:", e?.message);
+  }
+}
+
+function unsubscribeNetInfoForFlush(): void {
+  try {
+    if (_flushDebounceTimer) {
+      clearTimeout(_flushDebounceTimer);
+      _flushDebounceTimer = null;
+    }
+    if (_netInfoUnsub) {
+      _netInfoUnsub();
+      _netInfoUnsub = null;
+    }
+  } catch {}
+}
+
 export async function startBackgroundGps(opts?: { baseUrl?: string; token?: string }) {
   let token = opts?.token;
   if (!token) {
@@ -881,9 +971,16 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   }
 
   await startGpsWatchdog();
+  // FASE C: activar listener event-driven de recuperación de red. Idempotente.
+  // Se dispara al detectar transición offline→online (post-VoIP, cambio de tower,
+  // recuperación de zona muerta) y flushea la cola sin esperar el próximo ping.
+  await subscribeNetInfoForFlush();
 }
 
 export async function stopBackgroundGps() {
+  // FASE C: desregistrar listener NetInfo ANTES de detener el FGS para evitar
+  // que un evento residual dispare un flush cuando ya no tenemos autorización.
+  unsubscribeNetInfoForFlush();
   const running = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
   if (running) {
     await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
