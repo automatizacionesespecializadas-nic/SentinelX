@@ -99,6 +99,7 @@ const WORKMANAGER_DEP = 'implementation("androidx.work:work-runtime:2.9.1")';
 const WORKMANAGER_MARKER = "// SentinelX-workmanager-dep v4";
 const KICKOFF_MARKER = "// SentinelX-watchdog-kickoff v1";
 const BATT_OPT_MARKER = "// SentinelX-batt-opt-dialog v1";
+const EXIT_REASON_MARKER = "// SentinelX-exit-reason-probe v1";
 
 // ═════════════════════════════════════════════════════════════════════════
 // 1) AndroidManifest — Hardening del <service> LocationTaskService
@@ -263,6 +264,68 @@ try {
 } catch (_: Throwable) { /* no-op */ }
 `;
 
+// SIX SIGMA D1 — Sonda de causa de muerte del proceso.
+// ════════════════════════════════════════════════════════════════════════════
+// getHistoricalProcessExitReasons (API 30+) devuelve los últimos exits de la
+// app. Al arranque del proceso leemos el ÚLTIMO exit y lo persistimos en la
+// misma tabla SQLite de AsyncStorage (RKStorage.catalystLocalStorage) bajo la
+// clave "sentinelx_last_exit_reason". El lado JS lo lee al arrancar
+// startBackgroundGps y lo emite como logEvent("PROCESS_EXIT_REASON", ...) al
+// server. Un ref idempotente ("sentinelx_last_exit_reported_ts") evita
+// duplicados. Cristobal S24 Ultra = Android 14 → API 34 → compatible.
+const EXIT_REASON_BLOCK = `${EXIT_REASON_MARKER}
+try {
+  if (android.os.Build.VERSION.SDK_INT >= 30) {
+    val am = applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+    val reasons = am.getHistoricalProcessExitReasons(applicationContext.packageName, 0, 1)
+    if (reasons.isNotEmpty()) {
+      val r = reasons[0]
+      val reasonName = when (r.reason) {
+        android.app.ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY"
+        android.app.ApplicationExitInfo.REASON_ANR -> "ANR"
+        android.app.ApplicationExitInfo.REASON_CRASH -> "CRASH"
+        android.app.ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH_NATIVE"
+        android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE_RESOURCE_USAGE"
+        android.app.ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF"
+        android.app.ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "INIT_FAILURE"
+        android.app.ApplicationExitInfo.REASON_OTHER -> "OTHER"
+        android.app.ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "PERMISSION_CHANGE"
+        android.app.ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED"
+        android.app.ApplicationExitInfo.REASON_UNKNOWN -> "UNKNOWN"
+        android.app.ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
+        android.app.ApplicationExitInfo.REASON_USER_STOPPED -> "USER_STOPPED"
+        else -> "UNMAPPED_" + r.reason
+      }
+      val jo = org.json.JSONObject()
+      jo.put("reason", r.reason)
+      jo.put("reason_name", reasonName)
+      jo.put("description", r.description ?: "")
+      jo.put("importance", r.importance)
+      jo.put("pss", r.pss)
+      jo.put("rss", r.rss)
+      jo.put("timestamp", r.timestamp)
+      jo.put("process", r.processName ?: "")
+      val json = jo.toString()
+      val dbFile = applicationContext.getDatabasePath("RKStorage")
+      if (dbFile.exists()) {
+        val db = android.database.sqlite.SQLiteDatabase.openDatabase(
+          dbFile.absolutePath, null, android.database.sqlite.SQLiteDatabase.OPEN_READWRITE
+        )
+        try {
+          db.execSQL("CREATE TABLE IF NOT EXISTS catalystLocalStorage(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+          val stmt = db.compileStatement("INSERT OR REPLACE INTO catalystLocalStorage(key,value) VALUES(?,?)")
+          try {
+            stmt.bindString(1, "sentinelx_last_exit_reason")
+            stmt.bindString(2, json)
+            stmt.executeInsert()
+          } finally { stmt.close() }
+        } finally { db.close() }
+      }
+    }
+  }
+} catch (_: Throwable) { /* nunca crashear por esto */ }
+`;
+
 function withMainApplicationHooks(config) {
   return withMainApplication(config, (cfg) => {
     let src = cfg.modResults.contents;
@@ -270,7 +333,8 @@ function withMainApplicationHooks(config) {
     // Idempotencia global
     const needsBattery = !src.includes(BATT_OPT_MARKER);
     const needsKickoff = !src.includes(KICKOFF_MARKER);
-    if (!needsBattery && !needsKickoff) return cfg;
+    const needsExitReason = !src.includes(EXIT_REASON_MARKER);
+    if (!needsBattery && !needsKickoff && !needsExitReason) return cfg;
 
     // Imports
     for (const imp of MAIN_APP_IMPORTS) {
@@ -287,6 +351,7 @@ function withMainApplicationHooks(config) {
     const before = src;
     let injection = "";
     if (needsBattery) injection += BATT_OPT_BLOCK;
+    if (needsExitReason) injection += EXIT_REASON_BLOCK;
     if (needsKickoff) injection += KICKOFF_BLOCK;
     src = src.replace(onCreateRegex, `$1${injection}\n`);
     

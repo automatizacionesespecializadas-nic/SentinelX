@@ -36,7 +36,9 @@ export type DiagnosticEventType =
   | "REVIVE_FGS_TIMEOUT_1"        // F2: primer intento de revive-FGS agotó 5s.
   | "REVIVE_FGS_TIMEOUT_2"        // F2: segundo intento (tras 3s de espera) agotó 10s.
   | "GPS_LIMIT_REACHED_TEMP"      // Fase 403 background: mismo criterio en bg_task_ping.
-  | "NET_RECOVERED_FLUSH";        // Fase C: NetInfo rising-edge disparó flush.
+  | "NET_RECOVERED_FLUSH"         // Fase C: NetInfo rising-edge disparó flush.
+  // SIX SIGMA D1 — Sonda de causa de muerte del proceso.
+  | "PROCESS_EXIT_REASON";        // D1: reason code del último exit del proceso Java.
 
 export type DiagnosticEvent = {
   seq: number;              // monotonically increasing local id

@@ -999,6 +999,16 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   await AsyncStorage.setItem(TOKEN_KEY, token);
   await ensureGpsChannel();
 
+  // SIX SIGMA D1 — Sonda de causa de muerte del proceso previo.
+  // ─────────────────────────────────────────────────────────────
+  // Corre en modo fire-and-forget: si Kotlin persistió un exit reason
+  // desde la última muerte del proceso, lo reportamos como
+  // logEvent("PROCESS_EXIT_REASON", ...) sin bloquear el arranque de
+  // GPS. Sólo Android >= API 30; iOS/web NO-OP.
+  import("./processExitReasonProbe")
+    .then((m) => m.probeAndReportLastExitReason())
+    .catch(() => {});
+
   const already = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
   if (already) {
     // OPCIÓN C (4): ZOMBIE STATE DETECTION (Android 14 + One UI 6.1)

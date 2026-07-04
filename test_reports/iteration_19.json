@@ -1,0 +1,43 @@
+{
+  "summary": "Iter19 — SIX SIGMA D1 (process exit reason probe, Android-only) + D3 (manifest permissions: SCHEDULE_EXACT_ALARM, USE_EXACT_ALARM, POST_NOTIFICATIONS, FOREGROUND_SERVICE_SPECIAL_USE) — ALL grep/structural contracts PASS. app.json android.permissions = 17 (4 new confirmed). withSentinelXNativeFixes.js: EXIT_REASON_MARKER declared 1×, EXIT_REASON_BLOCK declared 1× with 13 REASON_* when-branches + else (>=12 required), needsExitReason wired in idempotency + injection order (BATT → EXIT_REASON → KICKOFF), KICKOFF_MARKER/BATT_OPT_MARKER/needsKickoff/needsBattery intact. processExitReasonProbe.ts exports probeAndReportLastExitReason (Android-only, top-level try/catch, reads 2 AsyncStorage keys, emits logEvent PROCESS_EXIT_REASON). backgroundTask.ts: exactly 1 dynamic import('./processExitReasonProbe') at line 1008, immediately after ensureGpsChannel() at line 1000, fire-and-forget with .catch(()=>{}). diagnosticsLogger.ts: DiagnosticEventType union now includes 'PROCESS_EXIT_REASON' (line 41). Metro bundled 2813 modules on web (new probe is a separate dynamic chunk — not in main count). No new TS2xxx errors from iter19 files. Backend untouched — iter16 + iter9 + iter8 + timeout-fix regression 36/36 PASS in 11.88s. Preview PWA loads clean (SentinelX login screen renders, only 3 pre-existing benign warnings). Pre-existing (non-iter19) stale-fixture failures in test_sentinelx_auth/test_fase* suites unchanged from iter17/18.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": [
+      {"component": "expo-av", "issue": "Expo AV has been deprecated and will be removed in SDK 54. Use expo-audio + expo-video. Pre-existing (not introduced by iter19), still surfaces as console warning on preview load."}
+    ]
+  },
+  "test_report_links": [
+    "/app/test_reports/pytest/iteration_19_results.xml",
+    "/app/backend/tests/test_iteration16_gps_active_identidad.py",
+    "/app/backend/tests/test_iteration9_gps_queue.py",
+    "/app/backend/tests/test_regression_timeout_fix.py",
+    "/app/backend/tests/test_iteration8_regression.py"
+  ],
+  "action_items": [
+    "None from iter19. All D1+D3 contracts satisfied.",
+    "(Pre-existing, carry-over) Plan expo-av → expo-audio + expo-video migration before SDK 54 upgrade.",
+    "(Pre-existing, carry-over) Refresh stale seed data referenced by test_sentinelx_auth (agsprotect tenant, codigo 269/110) and test_fase4/5/6 fixtures — not iter19 scope."
+  ],
+  "critical_code_review_comments": [
+    "EXIT_REASON_BLOCK correctly wrapped in try/catch(_: Throwable) — matches promise of 'nunca crashea'.",
+    "Injection order in withMainApplicationHooks builds `injection` as BATT_OPT_BLOCK + EXIT_REASON_BLOCK + KICKOFF_BLOCK — EXIT_REASON goes BEFORE KICKOFF as specified.",
+    "processExitReasonProbe.ts double-guards timestamp (`typeof payload.timestamp !== 'number'`) before idempotency comparison — prevents NaN reports.",
+    "Dynamic import('./processExitReasonProbe') is fire-and-forget (.then().catch(()=>{})) — will NOT block GPS startup even if the probe throws or the chunk fails to resolve."
+  ],
+  "updated_files": [],
+  "success_rate": {
+    "backend": "100% on iter19-relevant regression (36/36: iter16 identidad 7/7, iter9 GPS queue 6/6, iter8 regression 8/8, timeout-fix 15/15). Pre-existing non-iter19 stale-fixture failures unchanged.",
+    "frontend": "100% smoke on Preview PWA — SentinelX login screen renders, only 3 pre-existing benign warnings (expo-av, shadow*, pointerEvents), 0 page errors, 0 red screen. Metro bundle 2813 modules web (new probe ships as separate dynamic chunk)."
+  },
+  "seed_data_creation": "None — iter19 is instrumentation-only (JS + Kotlin config plugin), no server contracts changed, no seed data touched.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Iter19 is aditivo (D1 exit-reason probe + D3 permissions). Kotlin EXIT_REASON_BLOCK only executes on a real EAS build (API 30+); Expo Go / preview web will NEVER trigger it, so the JS probe (probeAndReportLastExitReason) simply reads null from AsyncStorage and returns silently. To validate the full loop end-to-end, an EAS build on a real Android 14 device is required — main agent should coordinate with Cristobal (S24 Ultra) once iter20 (D2 CoroutineWorker.setForeground + D4 AlarmManager exact + D5 WakeLock) is bundled. Backend untouched; treat iter16/iter9/iter8/timeout-fix suites as the regression baseline (36/36 green).",
+  "rca_of_issue": "N/A — no bug in iter19 scope. Root cause of Cristobal's 22-min / 13-min gaps is the process being killed by the OS (Android 14 One UI 'Sleeping apps' / LMK), which iter19 instrument to detect via ApplicationExitInfo. The fix will land in iter20."
+}
