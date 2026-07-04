@@ -36,7 +36,6 @@ import {
   Platform,
   ActivityIndicator,
   Alert,
-  Image,
 } from "react-native";
 import { Siren, MapPin, RefreshCw, CheckCircle2, XCircle, Volume2, VolumeX } from "lucide-react-native";
 import { api } from "@/src/api/client";
@@ -91,6 +90,22 @@ function getDeviceModel(item: any): string | null {
   return null;
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// SIX SIGMA — Duración conectado en HH:MM:SS (super_admin panel)
+// ═══════════════════════════════════════════════════════════════════════════
+// Formatea milliseconds → HH:MM:SS. Robusto a valores negativos (clock drift
+// leve entre cliente/servidor) → cae a "00:00:00". Cap superior: 99h para
+// mantener el ancho visual del card estable.
+function formatConnectedDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "00:00:00";
+  const totalSec = Math.floor(ms / 1000);
+  const h = Math.min(99, Math.floor(totalSec / 3600));
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const pad = (n: number) => n.toString().padStart(2, "0");
+  return `${pad(h)}:${pad(m)}:${pad(s)}`;
+}
+
 // ============== GPS Map Panel ==============
 export function GpsMapPanel() {
   const { empresa, user } = useAuth();
@@ -104,6 +119,16 @@ export function GpsMapPanel() {
 
   // SS4-2: Detectar si el usuario es super_admin
   const superAdmin = useMemo(() => isSuperAdmin(user, empresa), [user, empresa]);
+
+  // SIX SIGMA — Tick de 1 s para animar el contador HH:MM:SS de tiempo
+  // conectado. Sólo se activa cuando hay super_admin viendo el panel;
+  // en otros roles renderNow queda estático (ahorra re-renders).
+  const [renderNow, setRenderNow] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (!superAdmin) return;
+    const id = setInterval(() => setRenderNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [superAdmin]);
 
   const load = useCallback(async () => {
     const r = await api.gpsActive(10);
@@ -143,40 +168,44 @@ export function GpsMapPanel() {
   //   • Guardia que se desconecta → se remueve; los siguientes se corren
   //     hacia la izquierda para rellenar el hueco (compactación)
   //
-  // Implementación: mantenemos un ref con `user_ids` en el orden de
-  // primera aparición. En cada fetch, filtramos ids que ya no están
-  // (compactación automática) y agregamos los nuevos al final.
-  const orderRef = useRef<string[]>([]);
+  // ═══════════════════════════════════════════════════════════════
+  // SIX SIGMA — Slot-map MONOTÓNICO: cada guardia recibe su slot al
+  // primer avistamiento y lo CONSERVA durante toda la sesión del
+  // navegador. Nunca se remueve un slot; si un guardia se desconecta
+  // temporalmente, su posición queda RESERVADA (no compactada) para
+  // cuando reaparezca. Los guardias NUEVOS reciben el siguiente slot
+  // libre (al final). Esto elimina la rotación reportada por el
+  // operador: si A registró primero y B después, A SIEMPRE se
+  // renderizará antes que B mientras ambos estén presentes.
+  //
+  // Bug previo: `orderRef.current.filter(id => idsInResponse.has(id))`
+  // removía ids que faltaran 1 tick del fetch → al reaparecer se
+  // agregaban al FINAL → rotación visible. Además la mutación dentro
+  // del useMemo era impura (React Strict Mode invoca 2× en dev).
+  //
+  // Ahora: sólo AGREGAMOS (nunca removemos). Idempotente: si el memo
+  // corre 2×, el segundo pase encuentra los ids ya asignados y
+  // no cambia nada. Nueva llave estable: slotMap.size = next_slot.
+  // ═══════════════════════════════════════════════════════════════
+  const slotMapRef = useRef<Map<string, number>>(new Map());
   const idOf = useCallback((it: any): string | null => {
     return it?.user_id || it?.oficial_id || it?.id || null;
   }, []);
   const orderedItems = useMemo(() => {
-    const idsInResponse = new Set<string>();
+    // Asignar slot a IDs nuevos (monotónico, jamás se remueve).
     for (const it of items) {
       const id = idOf(it);
-      if (id) idsInResponse.add(id);
-    }
-    // Compactación: eliminar ids que ya no aparecen (guardia desconectado).
-    // Los remanentes conservan su orden relativo → shift natural al hueco.
-    orderRef.current = orderRef.current.filter((id) => idsInResponse.has(id));
-    // Append: agregar nuevos ids al final en el orden en que aparecen.
-    const existing = new Set(orderRef.current);
-    for (const it of items) {
-      const id = idOf(it);
-      if (id && !existing.has(id)) {
-        orderRef.current.push(id);
-        existing.add(id);
+      if (id && !slotMapRef.current.has(id)) {
+        slotMapRef.current.set(id, slotMapRef.current.size);
       }
     }
-    // Mapear orderedIds → items reales (preservando el orden estable).
-    const byId = new Map<string, any>();
-    for (const it of items) {
-      const id = idOf(it);
-      if (id) byId.set(id, it);
-    }
-    return orderRef.current
-      .map((id) => byId.get(id))
-      .filter((x) => x !== undefined);
+    // Ordenar por slot ascendente. Si un ID no tiene slot (imposible tras
+    // el loop anterior), va al final. Array.sort de V8 es estable.
+    return items.slice().sort((a, b) => {
+      const sa = slotMapRef.current.get(idOf(a) as string) ?? Infinity;
+      const sb = slotMapRef.current.get(idOf(b) as string) ?? Infinity;
+      return sa - sb;
+    });
   }, [items, idOf]);
 
   // ═══════════════════════════════════════════════════════════════
@@ -283,17 +312,14 @@ export function GpsMapPanel() {
                 // SS4-2: Solo super_admin ve el modelo/marca
                 const deviceModel = superAdmin ? getDeviceModel(it) : null;
 
-                // SIX SIGMA — Avatar circular de identidad (selfie de login)
-                // Preferimos el campo `identidad_base64` que el backend puede
-                // exponer desde el último "Inicia turno" del oficial. Si no
-                // existe, caemos a la inicial del nombre sobre círculo.
-                const selfie: string | null =
-                  it.identidad_base64 ||
-                  it.selfie_base64 ||
-                  it.last_selfie_base64 ||
-                  null;
-                const initial =
-                  (it.nombre || "?").trim().charAt(0).toUpperCase() || "?";
+                // SIX SIGMA — Tiempo total conectado (HH:MM:SS) sólo para
+                // super_admin. Calculado desde `session_started_at` (backend
+                // detecta inicio de sesión GPS continua con tolerancia de 15
+                // min entre pings) hasta el tick actual (renderNow). Se
+                // repinta cada 1s vía renderNow para animar los segundos.
+                const connectedFor: string | null = (superAdmin && it.session_started_at)
+                  ? formatConnectedDuration(renderNow - Date.parse(it.session_started_at))
+                  : null;
 
                 return (
                   <View
@@ -301,18 +327,8 @@ export function GpsMapPanel() {
                     style={[styles.guardCard, { width: cardWidth }]}
                     testID={`guard-card-${it.codigo_empleado || it.id}`}
                   >
-                    {/* Fila TOP: avatar + dot de vida + nombre · #código */}
+                    {/* Fila TOP: dot de vida + nombre · #código */}
                     <View style={styles.cardRowTop}>
-                      {selfie ? (
-                        <Image
-                          source={{ uri: `data:image/jpeg;base64,${selfie}` }}
-                          style={styles.cardAvatar}
-                        />
-                      ) : (
-                        <View style={[styles.cardAvatar, styles.cardAvatarFallback]}>
-                          <Text style={styles.cardAvatarInitial}>{initial}</Text>
-                        </View>
-                      )}
                       <View style={[styles.dot, { backgroundColor: accent }]} />
                       <Text style={styles.cardName} numberOfLines={1}>
                         {it.nombre}
@@ -341,6 +357,13 @@ export function GpsMapPanel() {
                     {deviceModel && (
                       <Text style={styles.cardDeviceModel} numberOfLines={1}>
                         📱 {deviceModel}
+                      </Text>
+                    )}
+
+                    {/* Tiempo total conectado (solo super_admin) */}
+                    {connectedFor && (
+                      <Text style={styles.cardConnected} numberOfLines={1}>
+                        ⏱ {connectedFor}
                       </Text>
                     )}
 
@@ -838,23 +861,6 @@ const styles: any = createThemedStyles(() =>
       justifyContent: "space-between",
     },
     cardRowTop: { flexDirection: "row", alignItems: "center", gap: spacing.sm },
-    cardAvatar: {
-      width: 32,
-      height: 32,
-      borderRadius: 16,
-      backgroundColor: colors.bg.obsidian,
-      borderWidth: 1,
-      borderColor: colors.surface.border,
-    },
-    cardAvatarFallback: {
-      alignItems: "center",
-      justifyContent: "center",
-    },
-    cardAvatarInitial: {
-      color: colors.tactical.telemetry,
-      fontSize: 14,
-      fontWeight: "800",
-    },
     cardName: { color: colors.text.primary, fontSize: 14, fontWeight: "700", flex: 1 },
     dot: { width: 10, height: 10, borderRadius: 5 },
     cardRowMid: { marginTop: spacing.xs },
@@ -867,6 +873,14 @@ const styles: any = createThemedStyles(() =>
       fontWeight: "500",
       marginTop: 4,
       fontVariant: ["tabular-nums"],
+    },
+    cardConnected: {
+      color: colors.tactical.telemetry,
+      fontSize: 11,
+      fontWeight: "700",
+      marginTop: 2,
+      fontVariant: ["tabular-nums"],
+      letterSpacing: 0.4,
     },
     cardBattery: {
       position: "absolute",

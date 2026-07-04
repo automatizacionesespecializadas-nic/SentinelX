@@ -1,0 +1,39 @@
+{
+  "summary": "iter21 (3 surgical GPS-panel changes) validated end-to-end. Backend: 40/40 pytest green — new session_started_at aggregate honours gap>15min rule (session starts at ping now-5m for [now-40m,now-30m,now-25m,now-5m,now-1m]), single-ping edge case returns that ping, iter16 identidad_base64 still exposed. Frontend grep contracts (1..4): slotMapRef=useRef<Map<string,number>> exactly 1× (line 190), no orderRef.current.filter, no cardAvatar in styles, no react-native Image import, no <Image source={...}> inside GpsMapPanel; formatConnectedDuration (line 99), renderNow (line 126), cardConnected (styles+use) each exactly 1 declaration + coherent uses; ⏱ block wrapped by {connectedFor && (…)} predicated on (superAdmin && it.session_started_at). Metro bundled 2792 web modules (in expected 2792-2815 range). PWA smoke tests: admin_empresa → 1 guard card, 0 imgs in card, no ⏱ timer (correct: super_admin only); super_admin → 1 guard card, 0 imgs, ⏱ 00:07:26 rendered, timer ticks 00:07:26 → 00:07:28 after 2.2s (1s interval works), 0 console errors, 0 page errors.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": [
+      {"component": "expo-av", "issue": "Deprecated (pre-existing, not iter21). Migrate to expo-audio + expo-video before SDK 54. Reference: package.json"}
+    ]
+  },
+  "test_report_links": [
+    "/app/test_reports/pytest/iteration_21_results.xml",
+    "/app/backend/tests/test_iteration21_session_started_at.py",
+    "/app/backend/tests/test_iteration16_gps_active_identidad.py"
+  ],
+  "action_items": [
+    "None from iter21. All contracts satisfied.",
+    "(Pre-existing) expo-av migration to expo-audio + expo-video before SDK 54.",
+    "(Ops note) Metro runs in CI mode — auto-restart when RealtimePanels.tsx is edited is NOT triggered. `sudo supervisorctl restart expo` is required to serve fresh bundle. During this iteration Metro built its cache at 15:24 but iter21 code landed at 15:30; a stale bundle briefly showed the pre-iter21 avatar 'M'. After expo restart, bundle rebuilt clean and DOM confirmed no avatar."
+  ],
+  "critical_code_review_comments": [
+    "slot-map monotónico impl (lines 190-209) is pure inside useMemo per the comment, but slotMapRef.current.set(...) IS a mutation — however it is idempotent (guarded by !has(id)) so Strict Mode double-invoke is safe as the spec claims.",
+    "Backend session detection (realtime_routes.py:437-468) walks ts_list desc; correctly breaks when gap > SESSION_MAX_GAP=15min. isinstance(datetime) guards protect against string leftovers.",
+    "renderNow useEffect gated by `if (!superAdmin) return` — no 1s timer runs for admin_empresa (validated: admin_empresa render is stable, no timer text).",
+    "identidad_base64 still injected in items even though frontend GpsMapPanel no longer renders it — LivePanel/bitácora still consumes it (spec intact)."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iteration21_session_started_at.py (new — 4 tests, all passing)"
+  ],
+  "success_rate": {
+    "backend": "100% (40/40 — iter21 4/4, iter16 7/7, iter9 6/6, iter8 8/8, timeout-fix 15/15)",
+    "frontend": "100% smoke — 2 role flows tested (admin_empresa + super_admin), all 4 grep contracts pass, bundle 2792 modules, 0 console/page errors, timer ticks 1Hz"
+  },
+  "seed_data_creation": "In-test only: gps_pings docs tagged with note='iter21-session' inserted and deleted per test (5 in gap-detection test, 1 in single-ping test, 1 in schema test, 1 in identidad regression). All cleaned in teardown. No bitácora seed persisted beyond the identidad regression test (removed in finally).",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "iter21 is closed. Backend test /app/backend/tests/test_iteration21_session_started_at.py is now part of the regression suite (4 tests, ~2s). Frontend: guard cards no longer contain photos/avatars; super_admin sees ⏱ HH:MM:SS ticking at 1Hz derived from `session_started_at` (ISO string) sent by /api/v1/gps/active. Metro is in CI mode — always `sudo supervisorctl restart expo` before frontend smoke if source has been edited. No React Native red screens; only pre-existing benign warnings (expo-av deprecation)."
+}

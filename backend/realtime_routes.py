@@ -424,6 +424,55 @@ async def gps_active(
             if sf:
                 it["identidad_base64"] = sf
 
+    # SIX SIGMA — Tiempo total conectado (session_started_at)
+    # ─────────────────────────────────────────────────────────
+    # Para cada oficial activo, detectamos el inicio de la SESIÓN CONTINUA
+    # de GPS actual: el ping más antiguo hasta el latest sin gap > 15 min
+    # entre pings consecutivos. Esto es más semántico que "primer ping del
+    # día" — respeta el toggle GPS off/on real del guardia.
+    # Frontend (super_admin) calcula `Date.now() - session_started_at` y
+    # renderiza HH:MM:SS. Aggregate único agrupado por user_id → array de
+    # timestamps sorted desc, cap 400 (~7h a 1 ping/min).
+    if active_user_ids:
+        SESSION_MAX_GAP = timedelta(minutes=15)
+        session_cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+        session_pipeline = [
+            {"$match": {
+                "user_id": {"$in": active_user_ids},
+                "timestamp": {"$gte": session_cutoff},
+            }},
+            {"$sort": {"timestamp": -1}},
+            {"$group": {
+                "_id": "$user_id",
+                "timestamps": {"$push": "$timestamp"},
+            }},
+            {"$project": {
+                "_id": 1,
+                "timestamps": {"$slice": ["$timestamps", 400]},
+            }},
+        ]
+        session_start_map: Dict[str, datetime] = {}
+        async for doc in db.gps_pings.aggregate(session_pipeline):
+            ts_list = doc.get("timestamps") or []
+            if not ts_list:
+                continue
+            # Walk desc; detener al primer gap > SESSION_MAX_GAP.
+            session_start = ts_list[0]
+            for k in range(1, len(ts_list)):
+                if not isinstance(ts_list[k], datetime) or not isinstance(ts_list[k - 1], datetime):
+                    break
+                gap = ts_list[k - 1] - ts_list[k]
+                if gap > SESSION_MAX_GAP:
+                    break
+                session_start = ts_list[k]
+            session_start_map[doc["_id"]] = session_start
+        for it in items:
+            ts = session_start_map.get(it["user_id"])
+            if ts:
+                it["session_started_at"] = (
+                    ts.isoformat() if isinstance(ts, datetime) else ts
+                )
+
     return items
 
 
