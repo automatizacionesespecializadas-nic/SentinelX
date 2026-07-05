@@ -424,7 +424,7 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
       //  3) Con 160+ requests seriales el matching tardaba 3-4 min.
       //     Fix: paralelismo controlado de 4 requests en vuelo.
       const BATCH = 10;
-      const OSRM_CONCURRENCY = 4;
+      const OSRM_CONCURRENCY = 8;
       const OSRM_REGIMES = new Set(["vehicle"]); // sólo estos van a OSRM
       const fetchMatch = async (slice: any[]) => {
         const coords = slice.map((p) => p.lng + "," + p.lat).join(";");
@@ -538,6 +538,13 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
           if (cancelled) break;
           const b = batches[my];
           const rawCoords: [number, number][] = b.pts.map((p: any) => [p.lat, p.lng] as [number, number]);
+          // Iter 32 (Fix D) — Micro-batches de 1 punto crashean OSRM
+          // (HTTP 400 "coordinates" con un solo lng,lat). Los tratamos
+          // como fallback directo — un solo punto no es una ruta.
+          if (b.pts.length < 2) {
+            out[my] = { coords: rawCoords, conf: -1, rawCoords };
+            continue;
+          }
           if (!b.goesToOsrm) {
             // Non-vehicle → sólo crudo, sin llamar a OSRM.
             out[my] = { coords: rawCoords, conf: -1, rawCoords };
@@ -832,6 +839,12 @@ const hybridLayer = L.layerGroup();
 const hybridStats = { total: SNAP_SEGS.length, useOsrm: 0, useRaw: 0, rejConf: 0, rejRatio: 0, rejFallback: 0 };
 let prevEnd = null;  // último punto pintado (para conectar segmentos)
 
+// Iter 32 (Fix bug D orden) — __pbCyanCoords se inicializa AQUÍ, antes
+// del forEach que puede empujar coords a él. Antes se inicializaba
+// después del hybridLayer.eachLayer y fallaba con "Cannot read
+// properties of undefined (reading 'push')".
+window.__pbCyanCoords = [];
+
 // Iter 30 — para non-super_admin, cuando dibujamos un rawCoords que
 // contiene saltos > GAP_HIDE_M (500 m), NO lo pintamos como línea recta:
 // el gap-fill lo va a rellenar con la ruta OSRM inferida. Sólo super_admin
@@ -915,13 +928,21 @@ SNAP_SEGS.forEach(seg => {
     if (useOsrm) pl.bindTooltip('OSRM ' + (seg.conf*100).toFixed(0) + '% conf', { sticky:true, direction:'top' });
     pl.addTo(hybridLayer);
     endPt = coordsToDraw[coordsToDraw.length - 1];
+    // Iter 32 — agregar SOLO las coords que se ven en cyan al pool del playback
+    if (useOsrm) coordsToDraw.forEach(c => window.__pbCyanCoords.push(c));
   } else if (isRejectedVehicle) {
     // No pintamos nada — pero mantenemos el prevEnd para no romper puentes.
     endPt = seg.rawCoords[seg.rawCoords.length - 1];
   } else {
-    // non-super_admin dibujando crudo NO-VEHICLE (fallback/pedestrian) →
-    // chunkear para ocultar gaps > 500 m.
-    endPt = drawPolylineSkippingGaps(coordsToDraw, { color, weight, opacity: 0.95 }, hybridLayer);
+    // Iter 32 (Fix A) — non-super_admin dibujando crudo NO-VEHICLE
+    // (fallback/pedestrian/static). En vez de plata que se ve blanca
+    // cerca de los stops, pintamos en cyan tenue (opacity 0.55) para
+    // mantener coherencia visual con el resto del trazado. El chunkeo
+    // sigue vigente para ocultar saltos > 500 m.
+    const nonVehOpts = { color: '#00E5FF', weight: 3, opacity: 0.55 };
+    endPt = drawPolylineSkippingGaps(coordsToDraw, nonVehOpts, hybridLayer);
+    // Añadir estas coords al pool cyan para el playback (Fix 2 de Iter 31).
+    coordsToDraw.forEach(c => window.__pbCyanCoords.push(c));
   }
 
   if (useOsrm) hybridStats.useOsrm++; else hybridStats.useRaw++;
@@ -944,21 +965,6 @@ console.log('[Modo Híbrido v3 — mejor-de-dos]', hybridStats);
 const IS_SUPER_ADMIN_HDR = ${isSuperAdmin};
 const GAP_THRESHOLD_M = 300;
 
-// Coords cyan colectadas para el playback (Fix 2 — Iter 31).
-// El marker se proyectará sobre la coord cyan más cercana para que
-// el círculo recorra la curva OSRM en vez de saltar en línea recta
-// entre puntos crudos.
-window.__pbCyanCoords = [];
-hybridLayer.eachLayer(l => {
-  if (l instanceof L.Polyline) {
-    const opts = l.options || {};
-    if (opts.color === '#00E5FF') {
-      const ll = l.getLatLngs();
-      ll.forEach(x => window.__pbCyanCoords.push([x.lat, x.lng]));
-    }
-  }
-});
-
 if (!IS_SUPER_ADMIN_HDR) {
   // ─── (A) Gaps entre pings consecutivos con d > 300 m ───
   const gaps = [];
@@ -974,7 +980,7 @@ if (!IS_SUPER_ADMIN_HDR) {
     // con 2 endpoints → dibujar la ruta inferida en cyan encima del
     // hybridLayer, con tooltip que aclara que es INFERIDA (no medida).
     (async () => {
-      const CONC = 4;
+      const CONC = 8;
       let gIdx = 0;
       const workers = Array.from({length: CONC}, async () => {
         while (gIdx < gaps.length) {
@@ -1028,7 +1034,7 @@ if (!IS_SUPER_ADMIN_HDR) {
   if (rejVehicleToFix.length) {
     console.log('[REROUTE VEH] batches rechazados a reprocesar:', rejVehicleToFix.length);
     (async () => {
-      const CONC = 4;
+      const CONC = 8;
       let ri = 0;
       const workers = Array.from({length: CONC}, async () => {
         while (ri < rejVehicleToFix.length) {
@@ -1046,10 +1052,23 @@ if (!IS_SUPER_ADMIN_HDR) {
             const geo = j.routes && j.routes[0] && j.routes[0].geometry;
             if (geo && geo.coordinates && geo.coordinates.length >= 2) {
               const coords = geo.coordinates.map(c => [c[1], c[0]]);
+              // Iter 32 (Fix B) — filtro ratio Six Sigma también aquí:
+              // si el route/v1 devolvió una ruta que se aleja demasiado
+              // de la longitud cruda del batch, es una INVENCIÓN (el
+              // guardia estaba fuera de red vial). En vez de dibujar
+              // esa fantasía, pintamos el rawCoords en cyan tenue.
+              const Lo = polylineLengthM(coords);
+              const Lr = polylineLengthM(s.rawCoords);
+              const ratio = Lr > 0 ? Lo / Lr : 0;
+              if (ratio < HYBRID_MIN_RATIO || ratio > HYBRID_MAX_RATIO) {
+                // Invención — pintar rawCoords tenue.
+                L.polyline(s.rawCoords, { color:'#00E5FF', weight:3, opacity:0.55 }).addTo(hybridLayer);
+                s.rawCoords.forEach(c => window.__pbCyanCoords.push(c));
+                continue;
+              }
               const pl = L.polyline(coords, { color:'#00E5FF', weight:4, opacity:0.9 });
               pl.bindTooltip('Ruta OSRM inferida (batch reprocesado)', { sticky:true, direction:'top' });
               pl.addTo(hybridLayer);
-              // Añadir a __pbCyanCoords para el playback (Fix 2).
               coords.forEach(c => window.__pbCyanCoords.push(c));
             }
           } catch(_) {}
