@@ -2,7 +2,7 @@
  * SentinelX — Expo Config Plugin para blindar el GPS background en Android.
  * 
  * ═══════════════════════════════════════════════════════════════════════════
- * ARQUITECTURA SIX-SIGMA v4 — Defense in Depth (4 capas)
+ * ARQUITECTURA SIX-SIGMA v5 — Defense in Depth (5 capas)
  * ═══════════════════════════════════════════════════════════════════════════
  * 
  * CAPA 1 — WATCHDOG SELF-PERPETUANTE (WorkManager)
@@ -21,6 +21,16 @@
  * CAPA 4 — MAIN APPLICATION KICKOFF
  *   Al arrancar el proceso (open desde launcher, post-LMK), enqueue
  *   inmediato del watchdog. Cubre kills totales del proceso.
+ * 
+ * CAPA 5 — ALARM MANAGER DOZE BYPASS  (SIX SIGMA D4 — Iter 20)
+ *   AlarmManager.setExactAndAllowWhileIdle cada 3 minutos. Es la
+ *   ÚNICA API en Android 12+ que perfora Doze deep sleep. Cuando el
+ *   OS mata el proceso por VoIP/LMK, WorkManager puede tardar 13-22
+ *   min en su próximo tick. AlarmManager despierta el kernel en el
+ *   instante exacto y dispara AlarmReceiver → scheduleImmediate
+ *   inmediato. Requiere permiso SCHEDULE_EXACT_ALARM (auto en
+ *   Android <13, user-grant o USE_EXACT_ALARM en 13+). Con WakeLock
+ *   PARTIAL de 10s durante el broadcast.
  * 
  * ═══════════════════════════════════════════════════════════════════════════
  * LÓGICA ADAPTATIVA DEL WORKER
@@ -153,6 +163,14 @@ function withRequiredPermissions(config) {
       "android.permission.READ_PHONE_STATE",
       "android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE",
       "android.permission.RECEIVE_BOOT_COMPLETED",
+      // SIX SIGMA D5 — WakeLock durante doWork() del watchdog.
+      "android.permission.WAKE_LOCK",
+      // SIX SIGMA D4 — 5ª CAPA: AlarmManager.setExactAndAllowWhileIdle
+      // bypassa Doze deep sleep en Android 12+. Ambos permisos declarados
+      // por redundancia — SCHEDULE_EXACT_ALARM (user-grant, API 31+),
+      // USE_EXACT_ALARM (auto-grant, API 33+ para apps de monitoreo).
+      "android.permission.SCHEDULE_EXACT_ALARM",
+      "android.permission.USE_EXACT_ALARM",
     ];
 
     for (const permName of requiredPerms) {
@@ -221,6 +239,24 @@ function withReceiversManifest(config) {
         ],
       });
     }
+
+    // 3c) AlarmReceiver — 5ª CAPA (Doze-bypass) — SIX SIGMA D4
+    // Broadcast privado programado por AlarmManager.setExactAndAllowWhileIdle
+    // cada 3 minutos. Es la ÚNICA API en Android 12+ que perfora Doze deep
+    // sleep. Al recibir, dispara scheduleImmediate(worker) y se re-arma solo
+    // para +3 minutos.
+    const alarmReceiverName = ".AlarmReceiver";
+    if (!app.receiver.find((r) => r?.$?.["android:name"] === alarmReceiverName)) {
+      app.receiver.push({
+        $: {
+          "android:name": alarmReceiverName,
+          "android:enabled": "true",
+          // exported=false → sólo lo despierta nuestro propio PendingIntent.
+          "android:exported": "false",
+          "android:directBootAware": "false",
+        },
+      });
+    }
     return cfg;
   });
 }
@@ -261,6 +297,11 @@ try {
 const KICKOFF_BLOCK = ` ${KICKOFF_MARKER}
 try {
   GpsReviverWorker.scheduleImmediate(applicationContext)
+  // SIX SIGMA D4 — Armamos también la 5ª CAPA (AlarmManager Doze-bypass)
+  // sincrónicamente con el kickoff del WorkManager. Redundancia intencional:
+  // si WorkManager tarda >3min en la primera tick (típico en Doze),
+  // el AlarmManager cubre el gap.
+  GpsReviverWorker.armAlarm(applicationContext)
 } catch (_: Throwable) { /* no-op */ }
 `;
 
@@ -449,6 +490,8 @@ class PhoneStateReceiver : BroadcastReceiver() {
                     Log.d(TAG, "Llamada finalizada. Kickoff inmediato del watchdog.")
                     try {
                         GpsReviverWorker.scheduleImmediate(context)
+                        // SIX SIGMA D4 — re-armar 5ª capa AlarmManager al colgar
+                        GpsReviverWorker.armAlarm(context)
                     } catch (e: Throwable) {
                         Log.e(TAG, "Kickoff fail: \${e.message}")
                     }
@@ -496,6 +539,8 @@ class BootCompletedReceiver : BroadcastReceiver() {
             if (action !in validActions) return
             Log.d(TAG, "Boot completed. Armando watchdog GPS...")
             GpsReviverWorker.scheduleImmediate(context)
+            // SIX SIGMA D4 — re-armar 5ª capa AlarmManager tras reboot
+            GpsReviverWorker.armAlarm(context)
         } catch (e: Throwable) {
             Log.e(TAG, "Boot handler crash: \${e.message}")
         }
@@ -508,14 +553,90 @@ class BootCompletedReceiver : BroadcastReceiver() {
         "utf8"
       );
 
+      // ─── AlarmReceiver.kt (CAPA 5 — Doze bypass — SIX SIGMA D4) ──────
+      const alarmReceiverKt = `package ${packageName}
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.os.PowerManager
+import android.util.Log
+
+/**
+ * SentinelX — AlarmReceiver (CAPA 5 — SIX SIGMA D4)
+ *
+ * PROBLEMA QUE RESUELVE:
+ * En Android 12+ el OS puede matar el proceso durante una llamada
+ * VoIP (WhatsApp/Meet/Zoom) y luego mantenerlo apagado por 13-22
+ * minutos vía Doze deep sleep antes de que WorkManager pueda ejecutar
+ * su tick programado. AlarmManager.setExactAndAllowWhileIdle es la
+ * ÚNICA API oficial que perfora Doze deep sleep y garantiza wake-up
+ * a la hora exacta programada.
+ *
+ * FLUJO:
+ *   1. MainApplication.onCreate / PhoneStateReceiver.IDLE / BootCompleted
+ *      llaman GpsReviverWorker.armAlarm(ctx) → programa broadcast a +3min.
+ *   2. En T+3min: Doze o no, el OS despierta el kernel y dispara este
+ *      broadcast. Adquirimos WakeLock (10s), disparamos scheduleImmediate
+ *      del watchdog, y re-armamos el AlarmManager para +3min más.
+ *   3. El chain se auto-perpetúa mientras el device esté encendido.
+ *
+ * WAKELOCK EN onReceive:
+ *   Los BroadcastReceiver ya reciben un WakeLock implícito del sistema
+ *   por la duración del onReceive (típ. <10s). Igual adquirimos un
+ *   PARTIAL_WAKE_LOCK explícito por 10s para cubrir el gap entre el
+ *   retorno de onReceive y que el Worker termine de encolar.
+ */
+class AlarmReceiver : BroadcastReceiver() {
+    companion object { private const val TAG = "SentinelXAlarm" }
+
+    override fun onReceive(context: Context, intent: Intent) {
+        val pm = context.applicationContext
+            .getSystemService(Context.POWER_SERVICE) as PowerManager
+        val wl = pm.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "SentinelX::AlarmReceiverWL"
+        )
+        try {
+            wl.acquire(10_000L)  // 10s cap — safety
+            Log.d(TAG, "AlarmReceiver tick: enqueue watchdog + re-arm alarm")
+            try {
+                GpsReviverWorker.scheduleImmediate(context)
+            } catch (e: Throwable) {
+                Log.e(TAG, "scheduleImmediate fail: \${e.message}")
+            }
+            // Re-arm chain (+3 min). Idempotente vía FLAG_UPDATE_CURRENT.
+            try {
+                GpsReviverWorker.armAlarm(context)
+            } catch (e: Throwable) {
+                Log.e(TAG, "armAlarm fail: \${e.message}")
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "onReceive crash: \${e.message}")
+        } finally {
+            try { if (wl.isHeld) wl.release() } catch (_: Throwable) {}
+        }
+    }
+}
+`;
+      fs.writeFileSync(
+        path.join(targetDir, "AlarmReceiver.kt"),
+        alarmReceiverKt,
+        "utf8"
+      );
+
       // ─── GpsReviverWorker.kt (CAPA 1 — self-perpetuating watchdog) v4 ──
       const workerKt = `package ${packageName}
 
 import android.app.ActivityManager
+import android.app.AlarmManager
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.database.sqlite.SQLiteDatabase
+import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.work.BackoffPolicy
@@ -590,6 +711,17 @@ class GpsReviverWorker(
         var fgsAlive = false
         var active = false
 
+        // SIX SIGMA D5 — PARTIAL_WAKE_LOCK durante toda la iteración.
+        // WorkManager NO garantiza CPU wake si el device está en Doze,
+        // así que lo pedimos explícitamente. Cap 30s para que jamás
+        // se quede colgado — si algo se cuelga adentro, el OS libera.
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val wakeLock = pm.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "SentinelX::GpsReviverWorkerWL"
+        )
+        try { wakeLock.acquire(30_000L) } catch (_: Throwable) { /* best-effort */ }
+
         val nextDelayMs: Long = try {
             active = readGpsActive(ctx)
             fgsAlive = isFgsAlive(ctx)
@@ -622,6 +754,13 @@ class GpsReviverWorker(
 
         // El chain SIEMPRE debe continuar, incluso si doWork() tuvo error interno
         scheduleNext(ctx, nextDelayMs)
+        // SIX SIGMA D4 — cada tick del watchdog re-arma también la 5ª CAPA
+        // (AlarmManager). Si Doze deshabilitó el WorkManager por N minutos,
+        // el AlarmManager es el disparador que nos revivió — mantengamos
+        // el pulso de +3 min desde este punto.
+        try { armAlarm(ctx) } catch (_: Throwable) { /* best-effort */ }
+
+        try { if (wakeLock.isHeld) wakeLock.release() } catch (_: Throwable) {}
 
         return Result.success()
     }
@@ -856,6 +995,84 @@ class GpsReviverWorker(
                 )
             } catch (e: Throwable) {
                 Log.e(TAG, "scheduleNext fail: \${e.message}")
+            }
+        }
+
+        // ═══════════════════════════════════════════════════════════════
+        // SIX SIGMA D4 — 5ª CAPA: AlarmManager Doze-bypass
+        // ═══════════════════════════════════════════════════════════════
+        private const val ALARM_REQ_CODE = 0x5E4715  // "SENTL5" arbitrary
+        private const val ALARM_INTERVAL_MS = 180_000L  // 3 min
+
+        /**
+         * Programa un AlarmReceiver broadcast para +3 min usando la API
+         * MÁS RESILIENTE disponible según version+permission:
+         *
+         *   API 31+ con permiso SCHEDULE_EXACT_ALARM y user grant
+         *       → setExactAndAllowWhileIdle (perfora Doze, hora exacta)
+         *   API 23+ sin permiso exacto
+         *       → setAndAllowWhileIdle (perfora Doze, hora inexacta,
+         *         mínimo enforced ~9-15 min en deep Doze)
+         *   API <23 (irrelevante — nuestro minSdk es 24)
+         *       → set (bloqueado por Doze, pero mejor que nada)
+         *
+         * PENDING INTENT:
+         *   FLAG_UPDATE_CURRENT + FLAG_IMMUTABLE (API 31+ requiere immutable)
+         *   → idempotente. Múltiples llamadas de armAlarm sólo re-programan
+         *   el mismo alarm, no crean un chain de duplicados.
+         */
+        @JvmStatic
+        fun armAlarm(ctx: Context) {
+            try {
+                val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                    ?: return
+                val intent = Intent(ctx, AlarmReceiver::class.java).apply {
+                    setPackage(ctx.packageName)
+                    action = "com.sentinelx.action.ALARM_TICK"
+                }
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                val pi = PendingIntent.getBroadcast(ctx, ALARM_REQ_CODE, intent, flags)
+                val triggerAt = SystemClock.elapsedRealtime() + ALARM_INTERVAL_MS
+
+                // Tier 1 — Exact + AllowWhileIdle (perfora Doze deep sleep)
+                if (android.os.Build.VERSION.SDK_INT >= 31) {
+                    if (am.canScheduleExactAlarms()) {
+                        am.setExactAndAllowWhileIdle(
+                            AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                            triggerAt,
+                            pi
+                        )
+                        Log.d(TAG, "armAlarm: setExactAndAllowWhileIdle +3min")
+                        return
+                    } else {
+                        Log.w(TAG, "SCHEDULE_EXACT_ALARM no autorizado — degradando a setAndAllowWhileIdle")
+                    }
+                } else if (android.os.Build.VERSION.SDK_INT >= 23) {
+                    am.setExactAndAllowWhileIdle(
+                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                        triggerAt,
+                        pi
+                    )
+                    Log.d(TAG, "armAlarm: setExactAndAllowWhileIdle +3min (API<31)")
+                    return
+                }
+
+                // Tier 2 — Inexact + AllowWhileIdle (Doze mínimo ~9-15min)
+                if (android.os.Build.VERSION.SDK_INT >= 23) {
+                    am.setAndAllowWhileIdle(
+                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                        triggerAt,
+                        pi
+                    )
+                    Log.d(TAG, "armAlarm: setAndAllowWhileIdle +3min (fallback)")
+                    return
+                }
+
+                // Tier 3 — set (pre-Doze, no aplica en minSdk 24+)
+                am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+                Log.d(TAG, "armAlarm: set +3min (legacy)")
+            } catch (e: Throwable) {
+                Log.e(TAG, "armAlarm fail: \${e.message}")
             }
         }
     }
