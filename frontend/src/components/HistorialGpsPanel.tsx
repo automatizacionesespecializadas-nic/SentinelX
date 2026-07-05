@@ -882,6 +882,65 @@ SNAP_SEGS.forEach(seg => {
 try { window.HYBRID_STATS = hybridStats; window.SNAP_SEGS = SNAP_SEGS; } catch(_){}
 console.log('[Modo Híbrido v3 — mejor-de-dos]', hybridStats);
 
+// ═══ GAP FILL (Opción A) — SÓLO PARA NON-SUPER_ADMIN ══════════════════
+// Iter 29 — El usuario reportó una línea recta larga en Ticuantepe.
+// Análisis empírico del CSV real: hay UN gap de 7.4 km / 13 min sin
+// pings entre dos puntos vehicle consecutivos — típico de un drop del
+// foreground service durante una llamada WhatsApp. Para audiencias
+// operativas (admin, gerente, supervisor) preferimos INFERIR la ruta
+// más probable con OSRM route/v1 punto-a-punto, así el mapa se ve
+// completo y no engaña con una línea recta imposible.
+//
+// Super_admin NO recibe esta corrección — mantiene la línea recta
+// cruda para poder detectar visualmente los gaps y auditar el drop.
+const IS_SUPER_ADMIN_HDR = ${isSuperAdmin};
+const GAP_THRESHOLD_M = 500;
+if (!IS_SUPER_ADMIN_HDR) {
+  const gaps = [];
+  for (let i = 1; i < latlngs.length; i++) {
+    const [la1, lo1] = latlngs[i-1];
+    const [la2, lo2] = latlngs[i];
+    const d = haversineM(la1, lo1, la2, lo2);
+    if (d > GAP_THRESHOLD_M) gaps.push({ from: latlngs[i-1], to: latlngs[i], gapM: d });
+  }
+  if (gaps.length) {
+    console.log('[GAP FILL] gaps detectados:', gaps.length);
+    // Fetches concurrentes (máx 4 en vuelo). Cada gap → OSRM route/v1
+    // con 2 endpoints → dibujar la ruta inferida en cyan encima del
+    // hybridLayer, con tooltip que aclara que es INFERIDA (no medida).
+    (async () => {
+      const CONC = 4;
+      let gIdx = 0;
+      const workers = Array.from({length: CONC}, async () => {
+        while (gIdx < gaps.length) {
+          const my = gIdx++;
+          const g = gaps[my];
+          const url = 'https://router.project-osrm.org/route/v1/driving/' +
+            g.from[1] + ',' + g.from[0] + ';' + g.to[1] + ',' + g.to[0] +
+            '?geometries=geojson&overview=full';
+          try {
+            const r = await fetch(url);
+            if (!r.ok) continue;
+            const j = await r.json();
+            const geo = j.routes && j.routes[0] && j.routes[0].geometry;
+            if (geo && geo.coordinates && geo.coordinates.length >= 2) {
+              const coords = geo.coordinates.map(c => [c[1], c[0]]);
+              const pl = L.polyline(coords, { color:'#00E5FF', weight:4, opacity:0.9 });
+              pl.bindTooltip(
+                'Ruta inferida — sin pings ~' + (g.gapM/1000).toFixed(1) + ' km',
+                { sticky:true, direction:'top' }
+              );
+              pl.addTo(hybridLayer);
+            }
+          } catch(_) {}
+        }
+      });
+      await Promise.all(workers);
+      console.log('[GAP FILL] completado');
+    })();
+  }
+}
+
 // Resumen en consola para análisis offline.
 console.log('[Modo Auditoría] Confidence por segmento:', confSummary, 'segs:', SNAP_SEGS.length);
 
