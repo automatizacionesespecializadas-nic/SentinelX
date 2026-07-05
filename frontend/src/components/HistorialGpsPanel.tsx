@@ -489,25 +489,20 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
   const first = points[0];
 
   // ═══════════════════════════════════════════════════════════════════════
-  // SIX SIGMA — UX por rol (Iter 25)
+  // SIX SIGMA — UX por rol (Iter 25 / 26)
   // ─────────────────────────────────────────────────────────────────────
-  // super_admin: mantiene los 3 toggles (raw / snap / compare) para debug.
-  // Otros roles (admin_empresa, gerente, supervisor): NO ven el toggle;
-  // se les muestra la capa MÁS PRECISA disponible automáticamente:
-  //   - "snap" (OSRM) si la confianza promedio del snapping ≥ 0.5
-  //   - "raw" (GPS crudo) si OSRM tiene baja confianza (evita líneas
-  //     inventadas por interpolación de OSRM en zonas sin cobertura).
+  // TODOS los roles arrancan en modo "hybrid" — línea GPS cruda plata
+  // como base + segmentos OSRM cyan solo con confianza ≥ 0.7 encima.
+  // Esto pinta lo más real posible: donde OSRM confía, corrige el zig-zag
+  // del GPS; donde OSRM inventa (conf<0.7 o fallback), se descarta y
+  // queda visible la ruta cruda del guardia.
+  //
+  // super_admin: 4 botones (Híbrido / Solo GPS crudo / Solo OSRM /
+  //   Comparación) para auditar cualquier ruta.
+  // otros roles: sin toggle; se muestra sólo "hybrid".
   // ═══════════════════════════════════════════════════════════════════════
   const isSuperAdmin = user?.role === "super_admin";
-  const avgConfidence = (() => {
-    if (!snappedSegs || snappedSegs.length === 0) return 0;
-    const withConf = snappedSegs.filter((s) => s.conf >= 0);
-    if (withConf.length === 0) return 0;  // todos fallback route → poca precisión
-    return withConf.reduce((sum, s) => sum + s.conf, 0) / withConf.length;
-  })();
-  const defaultMode: "raw" | "snap" | "compare" = isSuperAdmin
-    ? "compare"
-    : (avgConfidence >= 0.5 ? "snap" : "raw");
+  const defaultMode: "raw" | "snap" | "compare" | "hybrid" = "hybrid";
 
   const html = `<!DOCTYPE html><html><head>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
@@ -561,15 +556,10 @@ html,body{margin:0;padding:0;height:100%;background:#050505;font-family:system-u
   <div><span class="dot" style="background:#22C55E"></span>Inicio</div>
   <div><span class="dot" style="background:#EF4444"></span>Fin</div>
   <div><span class="dot" style="background:#00E5FF"></span>Posición actual</div>
-  <div style="margin-top:4px;border-top:1px solid #1f2933;padding-top:4px;">
-    <div><span style="display:inline-block;width:14px;height:2px;background:#9aa6b2;margin-right:6px;vertical-align:middle;border-top:1px dashed #9aa6b2;"></span>GPS crudo</div>
-    <div><span style="display:inline-block;width:14px;height:3px;background:#22C55E;margin-right:6px;vertical-align:middle;"></span>Confidence ≥ 90%</div>
-    <div><span style="display:inline-block;width:14px;height:3px;background:#F1C40F;margin-right:6px;vertical-align:middle;"></span>Confidence ≥ 70%</div>
-    <div><span style="display:inline-block;width:14px;height:3px;background:#EF4444;margin-right:6px;vertical-align:middle;"></span>Confidence &lt; 70%</div>
-  </div>
 </div>
 ${isSuperAdmin ? `<div id="controlBar">
   <span class="cb-label">Modo auditoría</span>
+  <button class="audit-btn${defaultMode === "hybrid" ? " active" : ""}" id="btnHybrid">Híbrido</button>
   <button class="audit-btn${defaultMode === "raw" ? " active" : ""}" id="btnRaw">Solo GPS crudo</button>
   <button class="audit-btn${defaultMode === "snap" ? " active" : ""}" id="btnSnap">Solo OSRM</button>
   <button class="audit-btn${defaultMode === "compare" ? " active" : ""}" id="btnCompare">Comparación</button>
@@ -723,6 +713,33 @@ SNAP_SEGS.forEach(seg => {
 });
 snapLayer.addTo(m);
 
+// ═══ MODO HÍBRIDO INTELIGENTE (Iter 26) ═══════════════════════════════
+// El usuario reportó (con capturas) que:
+//   - En algunos tramos el GPS crudo dibuja la carretera MEJOR que OSRM
+//     (OSRM inventa atajos rectos que no existen en el terreno).
+//   - En otros tramos OSRM aporta valor (endereza el zigzag GPS crudo
+//     hacia la geometría real de la calle).
+//
+// Solución: el modo "Híbrido" pinta ambas capas con reglas estrictas:
+//   1. rawLine (color plata continua) SIEMPRE como base — nunca miente,
+//      son los puntos reales del guardia.
+//   2. Encima, SOLO los segmentos OSRM con conf >= HYBRID_MIN_CONF (0.7)
+//      pintados en cyan (#00E5FF) — representa "corrección OSRM confiable".
+//   3. Se descartan silenciosamente segmentos con conf < 0.7 y fallback
+//      (conf === -1), que son los que suelen inventar atajos rectos.
+//
+// Resultado: donde OSRM sirve, gana el cyan sobre plata. Donde inventa,
+// sólo se ve el crudo plata — la verdad del GPS.
+const HYBRID_MIN_CONF = 0.7;
+const hybridLayer = L.layerGroup();
+SNAP_SEGS.forEach(seg => {
+  if (!seg.coords || seg.coords.length < 2) return;
+  if (seg.conf === -1 || seg.conf < HYBRID_MIN_CONF) return;
+  const pl = L.polyline(seg.coords, { color:'#00E5FF', weight:4, opacity:0.9 });
+  pl.bindTooltip('OSRM ' + (seg.conf*100).toFixed(0) + '% confianza', { sticky:true, direction:'top' });
+  pl.addTo(hybridLayer);
+});
+
 // Resumen en consola para análisis offline.
 console.log('[Modo Auditoría] Confidence por segmento:', confSummary, 'segs:', SNAP_SEGS.length);
 
@@ -749,35 +766,45 @@ function setBtnInactive(ids) {
 }
 
 function setMode(mode){
-  setBtnInactive(['btnRaw','btnSnap','btnCompare']);
+  setBtnInactive(['btnRaw','btnSnap','btnCompare','btnHybrid']);
+  // Reset todas las capas primero
+  if(m.hasLayer(rawLine)) m.removeLayer(rawLine);
+  if(m.hasLayer(snapLayer)) m.removeLayer(snapLayer);
+  if(m.hasLayer(hybridLayer)) m.removeLayer(hybridLayer);
+
   if(mode==='raw'){
     setBtnActive('btnRaw');
-    if(!m.hasLayer(rawLine)) rawLine.addTo(m);
-    if(m.hasLayer(snapLayer)) m.removeLayer(snapLayer);
     rawLine.setStyle({color:'#00E5FF', weight:4, opacity:0.95, dashArray:null});
+    rawLine.addTo(m);
   } else if(mode==='snap'){
     setBtnActive('btnSnap');
-    if(m.hasLayer(rawLine)) m.removeLayer(rawLine);
-    if(!m.hasLayer(snapLayer)) snapLayer.addTo(m);
+    snapLayer.addTo(m);
+  } else if(mode==='hybrid'){
+    // Modo híbrido: rawLine (plata continua) como base + OSRM≥0.7 encima.
+    setBtnActive('btnHybrid');
+    rawLine.setStyle({color:'#e6edf3', weight:3, opacity:0.9, dashArray:null});
+    rawLine.addTo(m);
+    hybridLayer.addTo(m);
   } else {
     setBtnActive('btnCompare');
-    if(!m.hasLayer(rawLine)) rawLine.addTo(m);
-    if(!m.hasLayer(snapLayer)) snapLayer.addTo(m);
     rawLine.setStyle({color:'#9aa6b2', weight:2, opacity:0.85, dashArray:'4 4'});
+    rawLine.addTo(m);
+    snapLayer.addTo(m);
   }
 }
 
 // Attach listeners SOLO si los botones existen (super_admin path).
 if (IS_SUPER_ADMIN) {
+  const btnHybrid = document.getElementById('btnHybrid');
   const btnRaw = document.getElementById('btnRaw');
   const btnSnap = document.getElementById('btnSnap');
   const btnCompare = document.getElementById('btnCompare');
+  if (btnHybrid) btnHybrid.addEventListener('click', () => setMode('hybrid'));
   if (btnRaw) btnRaw.addEventListener('click', () => setMode('raw'));
   if (btnSnap) btnSnap.addEventListener('click', () => setMode('snap'));
   if (btnCompare) btnCompare.addEventListener('click', () => setMode('compare'));
 }
-// Aplicar el modo inicial (super_admin=compare por default;
-// otros roles=snap si confianza OSRM ≥ 0.5, raw si no).
+// Aplicar el modo inicial.
 setMode(DEFAULT_MODE);
 
 // Marcadores de paradas (clusters >2min en radio 20m) — popup con tz tenant.
