@@ -317,7 +317,17 @@ export function HistorialGpsPanel() {
 // segmento por separado para poder colorearlo según confianza y permitir
 // análisis offline (Verde≥0.9, Amarillo≥0.7, Rojo<0.7). conf=-1 indica
 // fallback de /route (sin confidence calculable).
-type SnapSeg = { coords: [number, number][]; conf: number };
+//
+// Iter 27 (SIX SIGMA — filtro por longitud): añadimos `rawCoords` con
+// los puntos crudos del batch que generó este segmento. En el modo
+// híbrido usamos la razón L_osrm/L_raw para detectar "invenciones" que
+// pasan el filtro de confidence pero geométricamente son atajos falsos
+// o rodeos alucinados.
+type SnapSeg = {
+  coords: [number, number][];
+  conf: number;
+  rawCoords?: [number, number][];
+};
 
 function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | null }) {
   // SIX SIGMA (Iter 25) — necesitamos el rol para decidir UX.
@@ -395,10 +405,27 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
       }
       if (!cancelled) setStops(stopList);
       const cleaned = arr;
-      // Configuración aprobada por el usuario como "la más precisa":
-      // batches de 80 puntos + radio dinámico + tidy=true + fallback a
-      // /route cuando /match falla.
-      const BATCH = 80;
+      // Iter 27 — CONFIG SIX SIGMA (raíz confirmada empíricamente):
+      //
+      //  1) El servidor OSRM PÚBLICO (router.project-osrm.org) tiene
+      //     un límite duro de ~11 puntos por request /match/v1. Con
+      //     12+ devuelve HTTP 400 "Too many trace coordinates". Por eso
+      //     el 100% de batches del historial caían al fallback /route
+      //     (líneas rectas inventadas). Fix: BATCH = 10.
+      //
+      //  2) Puntos con regime=static / static_heartbeat / cell_heartbeat
+      //     / pedestrian generan confidence ≈ 0.000 en el matching
+      //     (OSRM no puede inferir carretera cuando el guardia está
+      //     parado o caminando por callejones). Puntos regime=vehicle
+      //     dan confidence 0.9+ consistentemente. Fix: sólo enviar a
+      //     OSRM los puntos vehicle, los demás se dibujan sólo como
+      //     línea cruda.
+      //
+      //  3) Con 160+ requests seriales el matching tardaba 3-4 min.
+      //     Fix: paralelismo controlado de 4 requests en vuelo.
+      const BATCH = 10;
+      const OSRM_CONCURRENCY = 4;
+      const OSRM_REGIMES = new Set(["vehicle"]); // sólo estos van a OSRM
       const fetchMatch = async (slice: any[]) => {
         const coords = slice.map((p) => p.lng + "," + p.lat).join(";");
         const ts = slice.map((p) => Math.floor(new Date(p.t).getTime() / 1000)).join(";");
@@ -443,12 +470,14 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
           const j = await r.json();
           if (j.code !== "Ok" || !j.matchings?.length) return null;
           const segs: SnapSeg[] = [];
+          const rawCoords: [number, number][] = slice.map((p: any) => [p.lat, p.lng]);
           for (const m of j.matchings) {
             const conf = typeof m.confidence === "number" ? m.confidence : 0;
             if (m.geometry?.coordinates?.length) {
               segs.push({
                 coords: m.geometry.coordinates.map((c: number[]) => [c[1], c[0]] as [number, number]),
                 conf,
+                rawCoords,
               });
             }
           }
@@ -472,15 +501,63 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
           return [{ coords, conf: -1 }] as SnapSeg[];
         } catch { return null; }
       };
-      const out: SnapSeg[] = [];
-      for (let i = 0; i < cleaned.length; i += BATCH) {
-        const slice = cleaned.slice(i, i + BATCH);
-        let segs = await fetchMatch(slice);
-        if (!segs || segs.length === 0) segs = await fetchRoute(slice);
-        if (segs && segs.length) out.push(...segs);
-        else out.push({ coords: slice.map((p) => [p.lat, p.lng] as [number, number]), conf: -1 });
+      // Iter 27 — CONSTRUCCIÓN DE BATCHES INTELIGENTES:
+      //   - Puntos vehicle contiguos → van a /match/v1 en batches de 10.
+      //   - Puntos non-vehicle (static/pedestrian/heartbeat) → NO se
+      //     envían a OSRM (confidence garantizada ≈ 0). Se dibujan solo
+      //     como línea cruda con conf=-1 (fallback silencioso).
+      type Batch = { pts: any[]; goesToOsrm: boolean };
+      const batches: Batch[] = [];
+      let cur: any[] = [];
+      let curVehicle = false;
+      for (const p of cleaned) {
+        const isVeh = OSRM_REGIMES.has(p.r);
+        if (cur.length && curVehicle !== isVeh) {
+          batches.push({ pts: cur, goesToOsrm: curVehicle });
+          cur = [];
+        }
+        cur.push(p);
+        curVehicle = isVeh;
+        // Vehicle batches se cortan a BATCH puntos (límite OSRM público).
+        if (curVehicle && cur.length >= BATCH) {
+          batches.push({ pts: cur, goesToOsrm: true });
+          cur = [];
+        }
       }
-      if (!cancelled && out.length) setSnappedSegs(out);
+      if (cur.length) batches.push({ pts: cur, goesToOsrm: curVehicle });
+
+      // Procesar en paralelo con concurrency controlada. Los índices se
+      // preservan (out[i] corresponde a batches[i]) para mantener el
+      // orden cronológico del recorrido.
+      const out: SnapSeg[] = new Array(batches.length);
+      let idx = 0;
+      const workers = Array.from({ length: OSRM_CONCURRENCY }, async () => {
+        while (true) {
+          const my = idx++;
+          if (my >= batches.length) break;
+          if (cancelled) break;
+          const b = batches[my];
+          if (!b.goesToOsrm) {
+            // Non-vehicle → sólo crudo, sin llamar a OSRM.
+            out[my] = { coords: b.pts.map((p: any) => [p.lat, p.lng] as [number, number]), conf: -1 };
+            continue;
+          }
+          let segs = await fetchMatch(b.pts);
+          if (!segs || segs.length === 0) segs = await fetchRoute(b.pts);
+          if (segs && segs.length) {
+            // Puede haber múltiples matchings por batch — guardamos el primero
+            // (los de más son gaps). rawCoords ya viene en fetchMatch.
+            out[my] = segs[0];
+            // Si hay múltiples matchings, los apilamos más adelante:
+            for (let k = 1; k < segs.length; k++) out.push(segs[k]);
+          } else {
+            out[my] = { coords: b.pts.map((p: any) => [p.lat, p.lng] as [number, number]), conf: -1 };
+          }
+        }
+      });
+      await Promise.all(workers);
+      const finalOut = out.filter(Boolean);
+      if (!cancelled && finalOut.length) setSnappedSegs(finalOut);
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -713,32 +790,74 @@ SNAP_SEGS.forEach(seg => {
 });
 snapLayer.addTo(m);
 
-// ═══ MODO HÍBRIDO INTELIGENTE (Iter 26) ═══════════════════════════════
-// El usuario reportó (con capturas) que:
-//   - En algunos tramos el GPS crudo dibuja la carretera MEJOR que OSRM
-//     (OSRM inventa atajos rectos que no existen en el terreno).
-//   - En otros tramos OSRM aporta valor (endereza el zigzag GPS crudo
-//     hacia la geometría real de la calle).
+// ═══ MODO HÍBRIDO INTELIGENTE v2 (Iter 27 — SIX SIGMA) ═════════════════
+// Reto: en datos reales de campo (ver CSV de 2723 puntos del guardia
+// 352 el 04-jul), el 70%+ de batches OSRM tienen confidence < 0.7,
+// por lo que un umbral estricto pinta muy poco. Necesitamos dos
+// discriminadores complementarios para separar "OSRM útil" de
+// "OSRM inventado":
 //
-// Solución: el modo "Híbrido" pinta ambas capas con reglas estrictas:
-//   1. rawLine (color plata continua) SIEMPRE como base — nunca miente,
-//      son los puntos reales del guardia.
-//   2. Encima, SOLO los segmentos OSRM con conf >= HYBRID_MIN_CONF (0.7)
-//      pintados en cyan (#00E5FF) — representa "corrección OSRM confiable".
-//   3. Se descartan silenciosamente segmentos con conf < 0.7 y fallback
-//      (conf === -1), que son los que suelen inventar atajos rectos.
+//   1) CONFIDENCE ≥ HYBRID_MIN_CONF (0.5)
+//      - Filtro base. Descarta match malos y fallback.
 //
-// Resultado: donde OSRM sirve, gana el cyan sobre plata. Donde inventa,
-// sólo se ve el crudo plata — la verdad del GPS.
-const HYBRID_MIN_CONF = 0.7;
+//   2) RATIO DE LONGITUD ∈ [MIN_RATIO, MAX_RATIO] (0.5 .. 1.7)
+//      - Compara distancia OSRM del seg vs distancia cruda del batch
+//        que lo originó. Si OSRM es demasiado corto (atajo inventado)
+//        o demasiado largo (rodeo alucinado), lo rechaza aunque
+//        confidence sea alta. Este segundo filtro es el "SIX SIGMA":
+//        atrapa las invenciones que pasan el filtro de confidence.
+//
+// El resultado: donde OSRM CORRIGE bien (por ejemplo GPS zigzag en
+// una recta de carretera) se ve la línea cyan encima del crudo plata.
+// Donde OSRM INVENTA (atajo por un puente que no existe, calle
+// perpendicular por error), NO se pinta cyan y queda visible sólo
+// la ruta cruda del guardia — la verdad del GPS.
+const HYBRID_MIN_CONF = 0.5;
+const HYBRID_MIN_RATIO = 0.5;   // OSRM no puede ser <50% de la ruta cruda
+const HYBRID_MAX_RATIO = 1.7;   // OSRM no puede ser >170% de la ruta cruda
+
+const R_EARTH = 6371000;
+const _toRad = d => (d * Math.PI) / 180;
+function haversineM(la1, lo1, la2, lo2) {
+  const dLat = _toRad(la2 - la1), dLon = _toRad(lo2 - lo1);
+  const a = Math.sin(dLat / 2) ** 2 +
+    Math.cos(_toRad(la1)) * Math.cos(_toRad(la2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R_EARTH * Math.asin(Math.sqrt(a));
+}
+function polylineLengthM(coords) {
+  let L = 0;
+  for (let i = 1; i < coords.length; i++) {
+    L += haversineM(coords[i-1][0], coords[i-1][1], coords[i][0], coords[i][1]);
+  }
+  return L;
+}
+
 const hybridLayer = L.layerGroup();
+const hybridStats = { total: SNAP_SEGS.length, accepted: 0, rejConf: 0, rejRatio: 0, rejFallback: 0 };
 SNAP_SEGS.forEach(seg => {
   if (!seg.coords || seg.coords.length < 2) return;
-  if (seg.conf === -1 || seg.conf < HYBRID_MIN_CONF) return;
+  if (seg.conf === -1) { hybridStats.rejFallback++; return; }
+  if (seg.conf < HYBRID_MIN_CONF) { hybridStats.rejConf++; return; }
+  // Segundo discriminador: ratio de longitud
+  if (seg.rawCoords && seg.rawCoords.length >= 2) {
+    const Lo = polylineLengthM(seg.coords);
+    const Lr = polylineLengthM(seg.rawCoords);
+    if (Lr > 0) {
+      const ratio = Lo / Lr;
+      if (ratio < HYBRID_MIN_RATIO || ratio > HYBRID_MAX_RATIO) {
+        hybridStats.rejRatio++;
+        return;
+      }
+    }
+  }
+  hybridStats.accepted++;
   const pl = L.polyline(seg.coords, { color:'#00E5FF', weight:4, opacity:0.9 });
-  pl.bindTooltip('OSRM ' + (seg.conf*100).toFixed(0) + '% confianza', { sticky:true, direction:'top' });
+  pl.bindTooltip('OSRM ' + (seg.conf*100).toFixed(0) + '% conf', { sticky:true, direction:'top' });
   pl.addTo(hybridLayer);
 });
+// Expose para debug del super_admin (F12 → window.HYBRID_STATS).
+try { window.HYBRID_STATS = hybridStats; window.SNAP_SEGS = SNAP_SEGS; } catch(_){}
+console.log('[Modo Híbrido v2]', hybridStats);
 
 // Resumen en consola para análisis offline.
 console.log('[Modo Auditoría] Confidence por segmento:', confSummary, 'segs:', SNAP_SEGS.length);
