@@ -316,6 +316,21 @@ export function GpsLogsPanel() {
                     <Text style={styles.sessionName} numberOfLines={1}>
                       {s.empleado_nombre}
                     </Text>
+                    {/* SIX SIGMA — Eliminar directo desde el sidebar.
+                        Solo visible en sesiones NO activas (backend valida 409 igual). */}
+                    {!s.is_active && (
+                      <TouchableOpacity
+                        onPress={(e: any) => {
+                          e?.stopPropagation?.();
+                          deleteSession(s.session_id, s.empleado_nombre || "esta sesión");
+                        }}
+                        style={styles.sidebarTrashBtn}
+                        testID={`delete-session-sidebar-${s.session_id}`}
+                        hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                      >
+                        <Trash2 size={12} color={colors.tactical.panic} />
+                      </TouchableOpacity>
+                    )}
                   </View>
                   <Text style={styles.sessionMeta} numberOfLines={1}>
                     {s.event_count} eventos · {s.device?.model || "?"} · {
@@ -478,8 +493,14 @@ function getStyles() {
       borderColor: "transparent",
     },
     sessionCardActive: { borderColor: colors.tactical.telemetry },
-    sessionName: { ...typography.body, color: colors.text.primary, fontWeight: "600" as const },
+    sessionName: { ...typography.body, color: colors.text.primary, fontWeight: "600" as const, flex: 1 as const },
     sessionMeta: { ...typography.small, color: colors.text.muted, marginTop: 2 },
+    sidebarTrashBtn: {
+      padding: 4,
+      borderRadius: radius.sm,
+      backgroundColor: "transparent",
+      opacity: 0.75,
+    },
     timeline: {
       flex: 1 as const,
       backgroundColor: colors.surface.card,
