@@ -537,21 +537,24 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
           if (my >= batches.length) break;
           if (cancelled) break;
           const b = batches[my];
+          const rawCoords: [number, number][] = b.pts.map((p: any) => [p.lat, p.lng] as [number, number]);
           if (!b.goesToOsrm) {
             // Non-vehicle → sólo crudo, sin llamar a OSRM.
-            out[my] = { coords: b.pts.map((p: any) => [p.lat, p.lng] as [number, number]), conf: -1 };
+            out[my] = { coords: rawCoords, conf: -1, rawCoords };
             continue;
           }
           let segs = await fetchMatch(b.pts);
           if (!segs || segs.length === 0) segs = await fetchRoute(b.pts);
           if (segs && segs.length) {
-            // Puede haber múltiples matchings por batch — guardamos el primero
-            // (los de más son gaps). rawCoords ya viene en fetchMatch.
+            // Aseguramos rawCoords para el ratio-check del hybrid.
+            segs[0].rawCoords = rawCoords;
             out[my] = segs[0];
-            // Si hay múltiples matchings, los apilamos más adelante:
-            for (let k = 1; k < segs.length; k++) out.push(segs[k]);
+            for (let k = 1; k < segs.length; k++) {
+              segs[k].rawCoords = rawCoords;
+              out.push(segs[k]);
+            }
           } else {
-            out[my] = { coords: b.pts.map((p: any) => [p.lat, p.lng] as [number, number]), conf: -1 };
+            out[my] = { coords: rawCoords, conf: -1, rawCoords };
           }
         }
       });
@@ -790,31 +793,24 @@ SNAP_SEGS.forEach(seg => {
 });
 snapLayer.addTo(m);
 
-// ═══ MODO HÍBRIDO INTELIGENTE v2 (Iter 27 — SIX SIGMA) ═════════════════
-// Reto: en datos reales de campo (ver CSV de 2723 puntos del guardia
-// 352 el 04-jul), el 70%+ de batches OSRM tienen confidence < 0.7,
-// por lo que un umbral estricto pinta muy poco. Necesitamos dos
-// discriminadores complementarios para separar "OSRM útil" de
-// "OSRM inventado":
+// ═══ MODO HÍBRIDO SIX SIGMA v3 (Iter 28) — MEJOR-DE-DOS POR SEGMENTO ═══
+// El usuario pidió explícitamente: por cada tramo del recorrido
+// **elegir UNA sola línea** (la mejor). Nada de superponer crudo+OSRM.
 //
-//   1) CONFIDENCE ≥ HYBRID_MIN_CONF (0.5)
-//      - Filtro base. Descarta match malos y fallback.
+// REGLAS (aplicadas segmento por segmento):
+//   ACEPTAR OSRM (pintar en cyan) si:
+//     - seg.conf >= HYBRID_MIN_CONF (0.5), Y
+//     - ratio L_osrm / L_raw ∈ [0.5, 1.7] (evita atajos/rodeos inventados).
+//   ACEPTAR CRUDO (pintar en plata) si:
+//     - conf === -1 (fallback route/v1 o non-vehicle), O
+//     - conf < HYBRID_MIN_CONF, O
+//     - ratio fuera de rango.
 //
-//   2) RATIO DE LONGITUD ∈ [MIN_RATIO, MAX_RATIO] (0.5 .. 1.7)
-//      - Compara distancia OSRM del seg vs distancia cruda del batch
-//        que lo originó. Si OSRM es demasiado corto (atajo inventado)
-//        o demasiado largo (rodeo alucinado), lo rechaza aunque
-//        confidence sea alta. Este segundo filtro es el "SIX SIGMA":
-//        atrapa las invenciones que pasan el filtro de confidence.
-//
-// El resultado: donde OSRM CORRIGE bien (por ejemplo GPS zigzag en
-// una recta de carretera) se ve la línea cyan encima del crudo plata.
-// Donde OSRM INVENTA (atajo por un puente que no existe, calle
-// perpendicular por error), NO se pinta cyan y queda visible sólo
-// la ruta cruda del guardia — la verdad del GPS.
+// El resultado es UN SOLO TRAZADO CONTINUO donde en cada tramo se ve
+// SOLO el que gana el duelo — sin duplicación, sin líneas fantasma.
 const HYBRID_MIN_CONF = 0.5;
-const HYBRID_MIN_RATIO = 0.5;   // OSRM no puede ser <50% de la ruta cruda
-const HYBRID_MAX_RATIO = 1.7;   // OSRM no puede ser >170% de la ruta cruda
+const HYBRID_MIN_RATIO = 0.5;
+const HYBRID_MAX_RATIO = 1.7;
 
 const R_EARTH = 6371000;
 const _toRad = d => (d * Math.PI) / 180;
@@ -833,31 +829,58 @@ function polylineLengthM(coords) {
 }
 
 const hybridLayer = L.layerGroup();
-const hybridStats = { total: SNAP_SEGS.length, accepted: 0, rejConf: 0, rejRatio: 0, rejFallback: 0 };
+const hybridStats = { total: SNAP_SEGS.length, useOsrm: 0, useRaw: 0, rejConf: 0, rejRatio: 0, rejFallback: 0 };
+let prevEnd = null;  // último punto pintado (para conectar segmentos)
 SNAP_SEGS.forEach(seg => {
   if (!seg.coords || seg.coords.length < 2) return;
-  if (seg.conf === -1) { hybridStats.rejFallback++; return; }
-  if (seg.conf < HYBRID_MIN_CONF) { hybridStats.rejConf++; return; }
-  // Segundo discriminador: ratio de longitud
-  if (seg.rawCoords && seg.rawCoords.length >= 2) {
+
+  // ─── DECISIÓN: OSRM o crudo? (mejor-de-dos) ───
+  let useOsrm = false;
+  if (seg.conf >= HYBRID_MIN_CONF && seg.rawCoords && seg.rawCoords.length >= 2) {
     const Lo = polylineLengthM(seg.coords);
     const Lr = polylineLengthM(seg.rawCoords);
     if (Lr > 0) {
       const ratio = Lo / Lr;
-      if (ratio < HYBRID_MIN_RATIO || ratio > HYBRID_MAX_RATIO) {
+      if (ratio >= HYBRID_MIN_RATIO && ratio <= HYBRID_MAX_RATIO) {
+        useOsrm = true;
+      } else {
         hybridStats.rejRatio++;
-        return;
       }
     }
+  } else if (seg.conf === -1) {
+    hybridStats.rejFallback++;
+  } else if (seg.conf < HYBRID_MIN_CONF) {
+    hybridStats.rejConf++;
   }
-  hybridStats.accepted++;
-  const pl = L.polyline(seg.coords, { color:'#00E5FF', weight:4, opacity:0.9 });
-  pl.bindTooltip('OSRM ' + (seg.conf*100).toFixed(0) + '% conf', { sticky:true, direction:'top' });
+
+  // ─── DIBUJAR SÓLO UNA CAPA (no ambas) ───
+  const coordsToDraw = useOsrm ? seg.coords : (seg.rawCoords || seg.coords);
+  const color = useOsrm ? '#00E5FF' : '#e6edf3';
+  const weight = useOsrm ? 4 : 3;
+
+  // Puente entre segmentos consecutivos: si el último punto pintado y
+  // el primer punto actual difieren (típico cuando cambia OSRM↔crudo),
+  // conectamos con una línea del mismo color del segmento actual — así
+  // no quedan huecos visuales en el trazo.
+  const first = coordsToDraw[0];
+  if (prevEnd && (prevEnd[0] !== first[0] || prevEnd[1] !== first[1])) {
+    // Sólo puenteamos si la distancia es pequeña (<200 m) para evitar
+    // unir tramos legítimamente distantes (gaps por señal perdida).
+    const gap = haversineM(prevEnd[0], prevEnd[1], first[0], first[1]);
+    if (gap < 200) {
+      L.polyline([prevEnd, first], { color, weight, opacity: 0.85 }).addTo(hybridLayer);
+    }
+  }
+
+  const pl = L.polyline(coordsToDraw, { color, weight, opacity: 0.95 });
+  if (useOsrm) pl.bindTooltip('OSRM ' + (seg.conf*100).toFixed(0) + '% conf', { sticky:true, direction:'top' });
   pl.addTo(hybridLayer);
+
+  if (useOsrm) hybridStats.useOsrm++; else hybridStats.useRaw++;
+  prevEnd = coordsToDraw[coordsToDraw.length - 1];
 });
-// Expose para debug del super_admin (F12 → window.HYBRID_STATS).
 try { window.HYBRID_STATS = hybridStats; window.SNAP_SEGS = SNAP_SEGS; } catch(_){}
-console.log('[Modo Híbrido v2]', hybridStats);
+console.log('[Modo Híbrido v3 — mejor-de-dos]', hybridStats);
 
 // Resumen en consola para análisis offline.
 console.log('[Modo Auditoría] Confidence por segmento:', confSummary, 'segs:', SNAP_SEGS.length);
@@ -899,10 +922,10 @@ function setMode(mode){
     setBtnActive('btnSnap');
     snapLayer.addTo(m);
   } else if(mode==='hybrid'){
-    // Modo híbrido: rawLine (plata continua) como base + OSRM≥0.7 encima.
+    // Iter 28 — modo "mejor-de-dos": el hybridLayer ya contiene TODO
+    // el trazado (mezcla de OSRM cyan + crudo plata por segmento).
+    // NO se dibuja rawLine encima — el usuario pidió UNA sola línea.
     setBtnActive('btnHybrid');
-    rawLine.setStyle({color:'#e6edf3', weight:3, opacity:0.9, dashArray:null});
-    rawLine.addTo(m);
     hybridLayer.addTo(m);
   } else {
     setBtnActive('btnCompare');
