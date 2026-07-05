@@ -908,10 +908,10 @@ SNAP_SEGS.forEach(seg => {
   const first = coordsToDraw[0];
   if (prevEnd && (prevEnd[0] !== first[0] || prevEnd[1] !== first[1])) {
     const gap = haversineM(prevEnd[0], prevEnd[1], first[0], first[1]);
-    // Iter 30 — puente ampliado a 350 m para captar mini-gaps entre
-    // batches consecutivos (el círculo pequeño que reportó el usuario).
-    if (gap < 350) {
-      L.polyline([prevEnd, first], { color, weight, opacity: 0.85 }).addTo(hybridLayer);
+    // V3+C — puente ampliado a 800 m con color intermedio (cyan tenue)
+    // para eliminar TODO corte visible en el trazado.
+    if (gap < 800) {
+      L.polyline([prevEnd, first], { color: '#00E5FF', weight: 3, opacity: 0.7 }).addTo(hybridLayer);
     }
   }
 
@@ -931,8 +931,12 @@ SNAP_SEGS.forEach(seg => {
     // Iter 32 — agregar SOLO las coords que se ven en cyan al pool del playback
     if (useOsrm) coordsToDraw.forEach(c => window.__pbCyanCoords.push(c));
   } else if (isRejectedVehicle) {
-    // No pintamos nada — pero mantenemos el prevEnd para no romper puentes.
-    endPt = seg.rawCoords[seg.rawCoords.length - 1];
+    // V3 — Sin rerouting: los batches vehicle rechazados por conf/ratio
+    // se pintan como rawCoords en cyan tenue (sin fetch OSRM extra).
+    // El puente ampliado (800 m) evita cualquier corte visible.
+    const rejOpts = { color: '#00E5FF', weight: 3, opacity: 0.55 };
+    endPt = drawPolylineSkippingGaps(coordsToDraw, rejOpts, hybridLayer);
+    coordsToDraw.forEach(c => window.__pbCyanCoords.push(c));
   } else {
     // Iter 32 (Fix A) — non-super_admin dibujando crudo NO-VEHICLE
     // (fallback/pedestrian/static). En vez de plata que se ve blanca
@@ -1013,71 +1017,10 @@ if (!IS_SUPER_ADMIN_HDR) {
     })();
   }
 
-  // ─── (B) Rerouting de batches VEHICLE rechazados por conf/ratio ─────
-  // Iter 31 — En cada batch de 10 puntos vehicle rechazado (los blancos
-  // que reportaste), llamamos route/v1 con los 2 endpoints para pintar
-  // la ruta OSRM más probable en cyan encima. Así el trazado queda
-  // continuo sin líneas rectas cortas blancas.
-  const rejVehicle = SNAP_SEGS.filter(s =>
-    s.conf >= 0 &&  // 0..1 → vino de /match, es batch vehicle
-    s.rawCoords && s.rawCoords.length >= 2
-  );
-  // Filtro adicional: excluir los que YA fueron aceptados por hybrid.
-  const rejVehicleToFix = rejVehicle.filter(s => {
-    const Lo = polylineLengthM(s.coords);
-    const Lr = polylineLengthM(s.rawCoords);
-    if (Lr === 0) return false;
-    const ratio = Lo / Lr;
-    if (s.conf >= HYBRID_MIN_CONF && ratio >= HYBRID_MIN_RATIO && ratio <= HYBRID_MAX_RATIO) return false;
-    return true;
-  });
-  if (rejVehicleToFix.length) {
-    console.log('[REROUTE VEH] batches rechazados a reprocesar:', rejVehicleToFix.length);
-    (async () => {
-      const CONC = 8;
-      let ri = 0;
-      const workers = Array.from({length: CONC}, async () => {
-        while (ri < rejVehicleToFix.length) {
-          const my = ri++;
-          const s = rejVehicleToFix[my];
-          const from = s.rawCoords[0];
-          const to = s.rawCoords[s.rawCoords.length - 1];
-          const url = 'https://router.project-osrm.org/route/v1/driving/' +
-            from[1] + ',' + from[0] + ';' + to[1] + ',' + to[0] +
-            '?geometries=geojson&overview=full';
-          try {
-            const r = await fetch(url);
-            if (!r.ok) continue;
-            const j = await r.json();
-            const geo = j.routes && j.routes[0] && j.routes[0].geometry;
-            if (geo && geo.coordinates && geo.coordinates.length >= 2) {
-              const coords = geo.coordinates.map(c => [c[1], c[0]]);
-              // Iter 32 (Fix B) — filtro ratio Six Sigma también aquí:
-              // si el route/v1 devolvió una ruta que se aleja demasiado
-              // de la longitud cruda del batch, es una INVENCIÓN (el
-              // guardia estaba fuera de red vial). En vez de dibujar
-              // esa fantasía, pintamos el rawCoords en cyan tenue.
-              const Lo = polylineLengthM(coords);
-              const Lr = polylineLengthM(s.rawCoords);
-              const ratio = Lr > 0 ? Lo / Lr : 0;
-              if (ratio < HYBRID_MIN_RATIO || ratio > HYBRID_MAX_RATIO) {
-                // Invención — pintar rawCoords tenue.
-                L.polyline(s.rawCoords, { color:'#00E5FF', weight:3, opacity:0.55 }).addTo(hybridLayer);
-                s.rawCoords.forEach(c => window.__pbCyanCoords.push(c));
-                continue;
-              }
-              const pl = L.polyline(coords, { color:'#00E5FF', weight:4, opacity:0.9 });
-              pl.bindTooltip('Ruta OSRM inferida (batch reprocesado)', { sticky:true, direction:'top' });
-              pl.addTo(hybridLayer);
-              coords.forEach(c => window.__pbCyanCoords.push(c));
-            }
-          } catch(_) {}
-        }
-      });
-      await Promise.all(workers);
-      console.log('[REROUTE VEH] completado');
-    })();
-  }
+  // V3 — Rerouting de batches vehicle rechazados DESACTIVADO.
+  // Motivo: agregaba 20-30 fetches OSRM extra (~10 s de latencia).
+  // En su lugar, esos batches se pintan como rawCoords en cyan tenue
+  // en el forEach principal, y el puente de 800 m elimina cortes.
 }
 
 // Resumen en consola para análisis offline.
