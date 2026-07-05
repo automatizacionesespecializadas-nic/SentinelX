@@ -831,6 +831,39 @@ function polylineLengthM(coords) {
 const hybridLayer = L.layerGroup();
 const hybridStats = { total: SNAP_SEGS.length, useOsrm: 0, useRaw: 0, rejConf: 0, rejRatio: 0, rejFallback: 0 };
 let prevEnd = null;  // último punto pintado (para conectar segmentos)
+
+// Iter 30 — para non-super_admin, cuando dibujamos un rawCoords que
+// contiene saltos > GAP_HIDE_M (500 m), NO lo pintamos como línea recta:
+// el gap-fill lo va a rellenar con la ruta OSRM inferida. Sólo super_admin
+// ve la línea recta cruda (verdad forense sobre drops).
+const GAP_HIDE_M_HDR = 500;
+const _IS_SUPER_ADMIN_INIT = ${isSuperAdmin};
+
+function drawPolylineSkippingGaps(coords, opts, layer) {
+  // Chunkea coords en sub-polylines cortando cuando la distancia entre
+  // dos puntos consecutivos > GAP_HIDE_M_HDR. Devuelve el último punto
+  // realmente pintado para que el "puente" siga funcionando.
+  let chunk = [coords[0]];
+  let lastDrawn = null;
+  for (let i = 1; i < coords.length; i++) {
+    const d = haversineM(coords[i-1][0], coords[i-1][1], coords[i][0], coords[i][1]);
+    if (d > GAP_HIDE_M_HDR) {
+      if (chunk.length >= 2) {
+        L.polyline(chunk, opts).addTo(layer);
+        lastDrawn = chunk[chunk.length - 1];
+      }
+      chunk = [coords[i]];
+    } else {
+      chunk.push(coords[i]);
+    }
+  }
+  if (chunk.length >= 2) {
+    L.polyline(chunk, opts).addTo(layer);
+    lastDrawn = chunk[chunk.length - 1];
+  }
+  return lastDrawn || coords[coords.length - 1];
+}
+
 SNAP_SEGS.forEach(seg => {
   if (!seg.coords || seg.coords.length < 2) return;
 
@@ -858,26 +891,32 @@ SNAP_SEGS.forEach(seg => {
   const color = useOsrm ? '#00E5FF' : '#e6edf3';
   const weight = useOsrm ? 4 : 3;
 
-  // Puente entre segmentos consecutivos: si el último punto pintado y
-  // el primer punto actual difieren (típico cuando cambia OSRM↔crudo),
-  // conectamos con una línea del mismo color del segmento actual — así
-  // no quedan huecos visuales en el trazo.
+  // Puente entre segmentos consecutivos.
   const first = coordsToDraw[0];
   if (prevEnd && (prevEnd[0] !== first[0] || prevEnd[1] !== first[1])) {
-    // Sólo puenteamos si la distancia es pequeña (<200 m) para evitar
-    // unir tramos legítimamente distantes (gaps por señal perdida).
     const gap = haversineM(prevEnd[0], prevEnd[1], first[0], first[1]);
-    if (gap < 200) {
+    // Iter 30 — puente ampliado a 350 m para captar mini-gaps entre
+    // batches consecutivos (el círculo pequeño que reportó el usuario).
+    if (gap < 350) {
       L.polyline([prevEnd, first], { color, weight, opacity: 0.85 }).addTo(hybridLayer);
     }
   }
 
-  const pl = L.polyline(coordsToDraw, { color, weight, opacity: 0.95 });
-  if (useOsrm) pl.bindTooltip('OSRM ' + (seg.conf*100).toFixed(0) + '% conf', { sticky:true, direction:'top' });
-  pl.addTo(hybridLayer);
+  // Dibujado: OSRM en una sola polyline; crudo chunkeado para no pintar
+  // saltos > 500 m en non-super_admin.
+  let endPt;
+  if (useOsrm || _IS_SUPER_ADMIN_INIT) {
+    const pl = L.polyline(coordsToDraw, { color, weight, opacity: 0.95 });
+    if (useOsrm) pl.bindTooltip('OSRM ' + (seg.conf*100).toFixed(0) + '% conf', { sticky:true, direction:'top' });
+    pl.addTo(hybridLayer);
+    endPt = coordsToDraw[coordsToDraw.length - 1];
+  } else {
+    // non-super_admin dibujando crudo → chunkear para ocultar gaps.
+    endPt = drawPolylineSkippingGaps(coordsToDraw, { color, weight, opacity: 0.95 }, hybridLayer);
+  }
 
   if (useOsrm) hybridStats.useOsrm++; else hybridStats.useRaw++;
-  prevEnd = coordsToDraw[coordsToDraw.length - 1];
+  prevEnd = endPt;
 });
 try { window.HYBRID_STATS = hybridStats; window.SNAP_SEGS = SNAP_SEGS; } catch(_){}
 console.log('[Modo Híbrido v3 — mejor-de-dos]', hybridStats);
@@ -894,7 +933,7 @@ console.log('[Modo Híbrido v3 — mejor-de-dos]', hybridStats);
 // Super_admin NO recibe esta corrección — mantiene la línea recta
 // cruda para poder detectar visualmente los gaps y auditar el drop.
 const IS_SUPER_ADMIN_HDR = ${isSuperAdmin};
-const GAP_THRESHOLD_M = 500;
+const GAP_THRESHOLD_M = 300;
 if (!IS_SUPER_ADMIN_HDR) {
   const gaps = [];
   for (let i = 1; i < latlngs.length; i++) {
