@@ -320,6 +320,10 @@ export function HistorialGpsPanel() {
 type SnapSeg = { coords: [number, number][]; conf: number };
 
 function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | null }) {
+  // SIX SIGMA (Iter 25) — necesitamos el rol para decidir UX.
+  // super_admin: 3 toggles (raw/snap/compare) para debug.
+  // otros roles: sin toggle, capa más precisa auto-elegida.
+  const { user } = useAuth();
   const points = items.map((p) => ({
     lat: p.ubicacion.coordinates[1],
     lng: p.ubicacion.coordinates[0],
@@ -483,11 +487,36 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
   }, [items]);
   if (!isWeb) return null;
   const first = points[0];
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // SIX SIGMA — UX por rol (Iter 25)
+  // ─────────────────────────────────────────────────────────────────────
+  // super_admin: mantiene los 3 toggles (raw / snap / compare) para debug.
+  // Otros roles (admin_empresa, gerente, supervisor): NO ven el toggle;
+  // se les muestra la capa MÁS PRECISA disponible automáticamente:
+  //   - "snap" (OSRM) si la confianza promedio del snapping ≥ 0.5
+  //   - "raw" (GPS crudo) si OSRM tiene baja confianza (evita líneas
+  //     inventadas por interpolación de OSRM en zonas sin cobertura).
+  // ═══════════════════════════════════════════════════════════════════════
+  const isSuperAdmin = user?.role === "super_admin";
+  const avgConfidence = (() => {
+    if (!snappedSegs || snappedSegs.length === 0) return 0;
+    const withConf = snappedSegs.filter((s) => s.conf >= 0);
+    if (withConf.length === 0) return 0;  // todos fallback route → poca precisión
+    return withConf.reduce((sum, s) => sum + s.conf, 0) / withConf.length;
+  })();
+  const defaultMode: "raw" | "snap" | "compare" = isSuperAdmin
+    ? "compare"
+    : (avgConfidence >= 0.5 ? "snap" : "raw");
+
   const html = `<!DOCTYPE html><html><head>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 <style>
-html,body{margin:0;padding:0;height:100%;background:#050505;font-family:system-ui,-apple-system,sans-serif;color:#e6edf3;}
-#map{position:absolute;top:0;left:0;right:0;bottom:88px;}
+html,body{margin:0;padding:0;height:100%;background:#050505;font-family:system-ui,-apple-system,sans-serif;color:#e6edf3;position:relative;overflow:hidden;}
+/* SIX SIGMA (Iter 25) — el bottom del mapa se ajusta al layout:
+   - super_admin: 132px (44 controlBar + 88 playback)
+   - otros roles: 88px (solo playback) */
+#map{position:absolute;top:0;left:0;right:0;bottom:${isSuperAdmin ? 132 : 88}px;}
 .leaflet-control-layers{background:#0f1418 !important;color:#e6edf3 !important;border:1px solid #1f2933 !important;}
 .leaflet-control-layers-expanded{padding:8px 12px !important;}
 .leaflet-control-layers label{color:#e6edf3 !important;font-size:12px;}
@@ -516,30 +545,35 @@ html,body{margin:0;padding:0;height:100%;background:#050505;font-family:system-u
 .regimeBadge.vehicle{background:rgba(0,229,255,0.22);color:#00E5FF;}
 .regimeBadge.pedestrian{background:rgba(46,204,113,0.22);color:#2ECC71;}
 .regimeBadge.static_heartbeat{background:rgba(241,196,15,0.22);color:#F1C40F;}
-/* Modo Auditoría — barra de botones */
-.audit-bar{position:absolute;top:10px;right:10px;z-index:1000;display:flex;gap:6px;}
-.audit-btn{background:#0f1418;border:1px solid #1f2933;color:#e6edf3;padding:6px 10px;
-  border-radius:6px;font:12px system-ui,-apple-system,sans-serif;cursor:pointer;font-weight:600;
-  box-shadow:0 2px 8px rgba(0,0,0,0.5);}
+/* Modo Auditoría — barra CONDICIONAL debajo del mapa (solo super_admin) */
+#controlBar{position:absolute;bottom:88px;left:0;right:0;height:44px;background:#0f1418;
+  border-top:1px solid #1f2933;box-sizing:border-box;padding:6px 14px;
+  display:flex;align-items:center;gap:8px;}
+#controlBar .cb-label{color:#9aa6b2;font-size:11px;text-transform:uppercase;letter-spacing:1px;
+  margin-right:6px;}
+.audit-btn{background:#1f2933;border:1px solid #2c3540;color:#e6edf3;padding:6px 12px;
+  border-radius:6px;font:12px system-ui,-apple-system,sans-serif;cursor:pointer;font-weight:600;}
 .audit-btn:hover{border-color:#00E5FF;}
 .audit-btn.active{background:#00E5FF;color:#050505;border-color:#00E5FF;}
 </style></head><body>
-<div id="map" style="position:absolute;top:0;left:0;right:0;bottom:88px;"></div>
+<div id="map"></div>
 <div class="legend">
   <div><span class="dot" style="background:#22C55E"></span>Inicio</div>
   <div><span class="dot" style="background:#EF4444"></span>Fin</div>
   <div><span class="dot" style="background:#00E5FF"></span>Posición actual</div>
   <div style="margin-top:4px;border-top:1px solid #1f2933;padding-top:4px;">
-  <div><span style="display:inline-block;width:14px;height:2px;background:#9aa6b2;margin-right:6px;vertical-align:middle;border-top:1px dashed #9aa6b2;"></span>GPS crudo</div>
-  <div><span style="display:inline-block;width:14px;height:3px;background:#22C55E;margin-right:6px;vertical-align:middle;"></span>Confidence ≥ 90%</div>
-  <div><span style="display:inline-block;width:14px;height:3px;background:#F1C40F;margin-right:6px;vertical-align:middle;"></span>Confidence ≥ 70%</div>
-  <div><span style="display:inline-block;width:14px;height:3px;background:#EF4444;margin-right:6px;vertical-align:middle;"></span>Confidence &lt; 70%</div>
+    <div><span style="display:inline-block;width:14px;height:2px;background:#9aa6b2;margin-right:6px;vertical-align:middle;border-top:1px dashed #9aa6b2;"></span>GPS crudo</div>
+    <div><span style="display:inline-block;width:14px;height:3px;background:#22C55E;margin-right:6px;vertical-align:middle;"></span>Confidence ≥ 90%</div>
+    <div><span style="display:inline-block;width:14px;height:3px;background:#F1C40F;margin-right:6px;vertical-align:middle;"></span>Confidence ≥ 70%</div>
+    <div><span style="display:inline-block;width:14px;height:3px;background:#EF4444;margin-right:6px;vertical-align:middle;"></span>Confidence &lt; 70%</div>
+  </div>
 </div>
-<div class="audit-bar">
-  <button class="audit-btn" id="btnRaw">Solo GPS crudo</button>
-  <button class="audit-btn" id="btnSnap">Solo OSRM</button>
-  <button class="audit-btn active" id="btnCompare">Comparación</button>
-</div>
+${isSuperAdmin ? `<div id="controlBar">
+  <span class="cb-label">Modo auditoría</span>
+  <button class="audit-btn${defaultMode === "raw" ? " active" : ""}" id="btnRaw">Solo GPS crudo</button>
+  <button class="audit-btn${defaultMode === "snap" ? " active" : ""}" id="btnSnap">Solo OSRM</button>
+  <button class="audit-btn${defaultMode === "compare" ? " active" : ""}" id="btnCompare">Comparación</button>
+</div>` : ""}
 <div id="playback">
   <div class="row">
     <button id="playBtn">▶ Reproducir</button>
@@ -696,27 +730,55 @@ console.log('[Modo Auditoría] Confidence por segmento:', confSummary, 'segs:', 
 let fullLine = rawLine;
 
 // ═══ MODO AUDITORÍA — controles de visibilidad de capas ═══════════════
+// SIX SIGMA (Iter 25) — UX por rol.
+// IS_SUPER_ADMIN=true  → los 3 botones existen y son clickeables (debug).
+// IS_SUPER_ADMIN=false → los botones NO existen en DOM; setMode() se
+//   invoca UNA VEZ al inicio con la capa más precisa disponible.
+const IS_SUPER_ADMIN = ${isSuperAdmin};
+const DEFAULT_MODE = ${JSON.stringify(defaultMode)};
+
+function setBtnActive(id) {
+  const el = document.getElementById(id);
+  if (el) el.classList.add('active');
+}
+function setBtnInactive(ids) {
+  ids.forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.classList.remove('active');
+  });
+}
+
 function setMode(mode){
-  ['btnRaw','btnSnap','btnCompare'].forEach(id => document.getElementById(id).classList.remove('active'));
+  setBtnInactive(['btnRaw','btnSnap','btnCompare']);
   if(mode==='raw'){
-    document.getElementById('btnRaw').classList.add('active');
+    setBtnActive('btnRaw');
     if(!m.hasLayer(rawLine)) rawLine.addTo(m);
     if(m.hasLayer(snapLayer)) m.removeLayer(snapLayer);
     rawLine.setStyle({color:'#00E5FF', weight:4, opacity:0.95, dashArray:null});
   } else if(mode==='snap'){
-    document.getElementById('btnSnap').classList.add('active');
+    setBtnActive('btnSnap');
     if(m.hasLayer(rawLine)) m.removeLayer(rawLine);
     if(!m.hasLayer(snapLayer)) snapLayer.addTo(m);
   } else {
-    document.getElementById('btnCompare').classList.add('active');
+    setBtnActive('btnCompare');
     if(!m.hasLayer(rawLine)) rawLine.addTo(m);
     if(!m.hasLayer(snapLayer)) snapLayer.addTo(m);
     rawLine.setStyle({color:'#9aa6b2', weight:2, opacity:0.85, dashArray:'4 4'});
   }
 }
-document.getElementById('btnRaw').addEventListener('click', () => setMode('raw'));
-document.getElementById('btnSnap').addEventListener('click', () => setMode('snap'));
-document.getElementById('btnCompare').addEventListener('click', () => setMode('compare'));
+
+// Attach listeners SOLO si los botones existen (super_admin path).
+if (IS_SUPER_ADMIN) {
+  const btnRaw = document.getElementById('btnRaw');
+  const btnSnap = document.getElementById('btnSnap');
+  const btnCompare = document.getElementById('btnCompare');
+  if (btnRaw) btnRaw.addEventListener('click', () => setMode('raw'));
+  if (btnSnap) btnSnap.addEventListener('click', () => setMode('snap'));
+  if (btnCompare) btnCompare.addEventListener('click', () => setMode('compare'));
+}
+// Aplicar el modo inicial (super_admin=compare por default;
+// otros roles=snap si confianza OSRM ≥ 0.5, raw si no).
+setMode(DEFAULT_MODE);
 
 // Marcadores de paradas (clusters >2min en radio 20m) — popup con tz tenant.
 STOPS.forEach(s => {
