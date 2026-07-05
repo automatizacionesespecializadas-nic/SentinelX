@@ -268,6 +268,56 @@ async def list_sessions(
         it.pop("_id", None)
         it["is_active"] = active_map.get(it["empleado_id"]) == session_id
 
+    # SIX SIGMA — Agregar sesiones ACTIVAS aún sin eventos flusheados.
+    # ─────────────────────────────────────────────────────────────────
+    # El pipeline anterior sólo devuelve sesiones que YA tienen ≥1 evento
+    # en diagnostic_logs. Una sesión recién iniciada por el guardia puede
+    # no haber flusheado eventos al server aún (buffer local, red flaky).
+    # Aquí sintetizamos entradas para las session_ids activas que faltan
+    # → así el super_admin ve la sesión en curso apenas se habilita, con
+    # `event_count=0` y `start_ts=None` (frontend renderiza "En curso").
+    already_listed = {i["session_id"] for i in items}
+    missing_active_ids = [
+        sid for sid in active_map.values() if sid not in already_listed
+    ]
+    if missing_active_ids:
+        # Buscar los usuarios que tienen esas session_ids para el enrich.
+        reverse_map = {sid: eid for eid, sid in active_map.items()}
+        empleados_por_id: Dict[str, Any] = {}
+        async for u in db.usuarios.find(
+            {"id": {"$in": list(reverse_map.values())}},
+            {"_id": 0, "id": 1, "nombre": 1, "codigo_empleado": 1,
+             "empresa_id": 1, "last_device": 1,
+             "diagnostics_enabled_until": 1},
+        ):
+            empleados_por_id[u["id"]] = u
+        for sid in missing_active_ids:
+            eid = reverse_map.get(sid)
+            u = empleados_por_id.get(eid or "", {})
+            nombre = u.get("nombre") or ""
+            if u.get("codigo_empleado"):
+                nombre = f"{nombre} · #{u['codigo_empleado']}"
+            enabled_until = u.get("diagnostics_enabled_until")
+            items.append({
+                "session_id": sid,
+                "empleado_id": eid,
+                "empleado_nombre": nombre.strip() or "—",
+                "tenant_id": u.get("empresa_id"),
+                "device": u.get("last_device") or {},
+                "start_ts": None,       # sin eventos aún → frontend muestra "En curso"
+                "end_ts": (
+                    int(enabled_until.timestamp() * 1000)
+                    if isinstance(enabled_until, datetime) else None
+                ),
+                "event_count": 0,
+                "is_active": True,
+            })
+        # Re-sort: sesiones sin start_ts van al TOPE (más recientes por semántica).
+        items.sort(
+            key=lambda x: (x.get("end_ts") or 0),
+            reverse=True,
+        )
+
     if active_only:
         items = [i for i in items if i["is_active"]]
 
@@ -364,6 +414,53 @@ async def push_diagnostics(
     ]
     result = await db.diagnostic_logs.insert_many(docs, ordered=False)
     return {"ok": True, "inserted": len(result.inserted_ids)}
+
+
+@diagnostics_router.delete("/sessions/{session_id}")
+async def delete_session(
+    session_id: str,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Elimina una sesión de diagnóstico completa (super_admin only).
+
+    NO permite eliminar la sesión ACTIVA (evita que el guardia pierda su
+    flag mid-turno). Para eliminar una sesión activa primero deshabilitar
+    diagnósticos vía /disable, luego eliminar.
+    """
+    _require_super_admin(user)
+    if not session_id or len(session_id) < 8:
+        raise HTTPException(status_code=400, detail="session_id inválido.")
+
+    db = request.app.state.db
+    # Protección: verificar que la sesión NO esté activa en ningún usuario.
+    active_user = await db.usuarios.find_one(
+        {"diagnostics_session_id": session_id,
+         "diagnostics_enabled_until": {"$gt": _now()}},
+        {"_id": 0, "id": 1, "nombre": 1},
+    )
+    if active_user:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Sesión ACTIVA para {active_user.get('nombre','?')}. "
+                "Deshabilita diagnósticos primero (/disable)."
+            ),
+        )
+
+    # Ejecutar delete masivo. Idempotente: si no había eventos, deleted=0.
+    result = await db.diagnostic_logs.delete_many({"session_id": session_id})
+
+    # Auditoría (super_admin action).
+    audit(
+        request,
+        actor=user,
+        action="diagnostics_session_delete",
+        target=session_id,
+        extra={"deleted_count": result.deleted_count},
+    )
+
+    return {"ok": True, "session_id": session_id, "deleted": result.deleted_count}
 
 
 # ────────────────────────────────────────────────────────────────────────

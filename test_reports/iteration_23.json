@@ -1,0 +1,55 @@
+{
+  "summary": "Iter23 A+B tested. Grep contracts (splash-image path, list_sessions enrichment identifiers, DELETE endpoint, api.delete, GpsLogsPanel Trash2/Alert/deleteSession, botón condicional !is_active) all PASS. Frontend web preview loads cleanly with SentinelX branding and no runtime errors. Backend regression tests (list, list-forbidden-non-super, my-status, delete-bad-id-400, delete-no-auth-401) all PASS. CRITICAL BUG discovered in B1 implementation: la sesión activa recién habilitada NO aparece en list_sessions — la lógica de síntesis está gated por empleado_ids extraídos del aggregate previo, así que si el empleado tiene 0 eventos, active_map queda vacío y missing_active_ids nunca se llena. Se rompe exactamente el use-case que B1 prometió arreglar. Adicionalmente el DELETE endpoint tiene un bug de auditoría (llamada a audit() sin await y con firma incorrecta — nunca se registra el evento).",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "GET /api/v1/gps/diagnostics/sessions",
+        "issue": "B1 fix INCOMPLETO: la síntesis de sesión activa-sin-eventos NO funciona. active_map se construye SOLO para empleados presentes en `empleado_ids` (que viene del aggregate de diagnostic_logs). Si el empleado no tiene eventos flusheados, empleado_ids no lo incluye → active_map queda vacío para ese empleado → missing_active_ids queda vacío → la sesión sintética nunca se agrega. Reproducido en preview con hnavarro@sentinelx-app.com: enable OK devolvió session_id, pero GET /sessions (con y sin ?empleado_id=) no incluyó la sesión. Reference: /app/backend/diagnostics_routes.py:252-263. FIX: construir active_map con una query global `db.usuarios.find({\"diagnostics_enabled_until\": {\"$gt\": now}})` en vez de restringirlo a empleado_ids. Cuando hay filtro empleado_id, restringir también esa segunda query a {\"id\": empleado_id}.",
+        "priority": "CRITICAL"
+      },
+      {
+        "endpoint": "DELETE /api/v1/gps/diagnostics/sessions/{session_id}",
+        "issue": "audit() está mal llamado — (a) NO usa `await` (audit es async, la coroutine se crea y descarta sin ejecutarse — Python emite RuntimeWarning pero no falla la request); (b) firma incorrecta: pasa `request` como primer arg posicional (audit espera `db`), usa kwargs inexistentes `actor=`, `target=` (audit espera positional `user`, `resource_id` y kwarg `extra=`), y OMITE el argumento obligatorio `resource`. Como resultado, NINGUNA operación DELETE queda auditada. Reference: /app/backend/diagnostics_routes.py:455-461. FIX: `await audit(db, user, \"diagnostics_session_delete\", \"diagnostics_gps\", session_id, extra={\"deleted_count\": result.deleted_count})`.",
+        "priority": "HIGH"
+      }
+    ],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [
+      {
+        "flow": "GpsLogsPanel — lista de sesiones activas",
+        "issue": "El componente muestra 'En curso, sin eventos aún' cuando start_ts=null, pero por el bug B1 arriba, la sesión activa recién habilitada NUNCA llega al frontend en primer lugar (backend no la devuelve). El usuario NO verá su sesión hasta que el móvil flushee al menos 1 evento.",
+        "affected_testIDs": []
+      }
+    ],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iteration23_diagnostics.py",
+    "/app/test_reports/pytest/iteration_23_results.xml"
+  ],
+  "action_items": [
+    "FIX CRÍTICO backend: en `list_sessions` (/app/backend/diagnostics_routes.py:252-263), construir `active_map` con una query GLOBAL a usuarios `{\"diagnostics_enabled_until\": {\"$gt\": now}}` (respetando el filtro empleado_id si vino en query). No restringir por empleado_ids extraídos del aggregate.",
+    "FIX backend audit: en DELETE /sessions/{session_id} (/app/backend/diagnostics_routes.py:455-461), reemplazar por `await audit(db, user, \"diagnostics_session_delete\", \"diagnostics_gps\", session_id, extra={\"deleted_count\": result.deleted_count})`. Actualmente ninguna eliminación queda auditada.",
+    "Retest B1 & DELETE-audit tras fix — reusar /app/backend/tests/test_iteration23_diagnostics.py."
+  ],
+  "critical_code_review_comments": [
+    "diagnostics_routes.py línea 455-461: `audit()` call sin await + firma incorrecta. Silent failure: coroutine nunca corre.",
+    "diagnostics_routes.py línea 252-263: active_map dependencia de empleado_ids del aggregate anula el propósito de la síntesis B1."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iteration23_diagnostics.py"
+  ],
+  "success_rate": {
+    "backend": "56% (5/9 pytest — 4 fallos causados por el bug B1 mencionado)",
+    "frontend": "100% (carga de web preview OK, sin errores runtime, splash logo SentinelX aplicado correctamente)"
+  },
+  "seed_data_creation": "Ninguno. Se usó al super_admin hnavarro@sentinelx-app.com como empleado de prueba para enable/disable diagnostics; se dejó limpio (disable ejecutado tras el test).",
+  "retest_needed": true,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Iter23 tiene 2 bugs backend: (1) B1 synth no funciona porque active_map depende de empleado_ids del aggregate previo — usar query global a usuarios con diagnostics_enabled_until>now; (2) audit() en DELETE está roto (no await + firma incorrecta). Tras el fix, re-ejecutar `pytest /app/backend/tests/test_iteration23_diagnostics.py -v` — se esperan 9/9 verdes. Los grep contracts (5) pasan, splash-image existe, GpsLogsPanel tiene botón Eliminar condicional.",
+  "rca_of_issue": "B1 bug root cause: en `list_sessions`, después del aggregate sobre `diagnostic_logs`, se hace `empleado_ids = {i['empleado_id'] for i in items}` (línea 253). Luego el query a `usuarios` para construir `active_map` usa `{\"id\": {\"$in\": list(empleado_ids)}}` (línea 258). Si el empleado que acaba de tener enable NO tiene ningún evento en diagnostic_logs (que es exactamente el escenario que B1 pretende cubrir), su id no está en empleado_ids, así que la query a usuarios lo excluye, y `active_map` no lo contiene. Por consecuencia, `missing_active_ids` (línea 280) también queda vacío y no se sintetiza nada. Reproducción: 1) POST /gps/diagnostics/enable con empleado sin logs previos, 2) GET /gps/diagnostics/sessions — el session_id devuelto por enable NO aparece. Mitigación: reemplazar el query de active_map por uno global sobre usuarios (con diagnostics_enabled_until>now), o hacerlo respetando el filtro empleado_id si vino. Además, audit() en DELETE está mal llamado y no persiste evento — RCA: cambio de firma en audit.py (que requiere db+user positional y resource obligatorio) vs el patrón usado en el commit."
+}

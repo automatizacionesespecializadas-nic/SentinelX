@@ -20,6 +20,7 @@ import {
   ActivityIndicator,
   ScrollView,
   Platform,
+  Alert,
 } from "react-native";
 import {
   RefreshCw,
@@ -31,6 +32,7 @@ import {
   ShieldOff,
   Wifi,
   ArrowUpCircle,
+  Trash2,
 } from "lucide-react-native";
 
 import { api } from "@/src/api/client";
@@ -147,6 +149,47 @@ export function GpsLogsPanel() {
     if (res.ok) setLogs(res.data.items);
     setLoadingLogs(false);
   }, [typeFilter]);
+
+  // SIX SIGMA — Eliminar sesión (super_admin, sesiones NO activas).
+  // ─────────────────────────────────────────────────────────────
+  // Backend valida `is_active` y devuelve 409 si sigue activa. Al éxito
+  // deseleccionamos la sesión y refrescamos la lista. UI usa Alert.alert
+  // en móvil y window.confirm en web (RN Web fallback).
+  const deleteSession = useCallback(async (sid: string, nombre: string) => {
+    const msg = `¿Eliminar todos los logs de la sesión de ${nombre}? Esta acción no se puede deshacer.`;
+    const proceed = await new Promise<boolean>((resolve) => {
+      if (Platform.OS === "web") {
+        resolve(typeof window !== "undefined" && window.confirm(msg));
+      } else {
+        Alert.alert(
+          "Confirmar eliminación",
+          msg,
+          [
+            { text: "Cancelar", style: "cancel", onPress: () => resolve(false) },
+            { text: "Eliminar", style: "destructive", onPress: () => resolve(true) },
+          ],
+          { cancelable: true, onDismiss: () => resolve(false) },
+        );
+      }
+    });
+    if (!proceed) return;
+    const res = await api.delete<{ ok: boolean; deleted: number }>(
+      `/gps/diagnostics/sessions/${encodeURIComponent(sid)}`
+    );
+    if (res.ok) {
+      // Deseleccionar y refrescar la lista.
+      setSelectedSid(null);
+      setLogs([]);
+      loadSessions();
+    } else {
+      const errMsg = (res as any)?.error || "No se pudo eliminar.";
+      if (Platform.OS === "web") {
+        if (typeof window !== "undefined") window.alert(errMsg);
+      } else {
+        Alert.alert("Error", errMsg);
+      }
+    }
+  }, [loadSessions]);
 
   useEffect(() => {
     if (isSuper) loadSessions();
@@ -275,7 +318,11 @@ export function GpsLogsPanel() {
                     </Text>
                   </View>
                   <Text style={styles.sessionMeta} numberOfLines={1}>
-                    {s.event_count} eventos · {s.device?.model || "?"} · {formatDateTime(new Date(s.end_ts).toISOString(), tz)}
+                    {s.event_count} eventos · {s.device?.model || "?"} · {
+                      s.end_ts
+                        ? formatDateTime(new Date(s.end_ts).toISOString(), tz)
+                        : (s.is_active ? "En curso, sin eventos aún" : "—")
+                    }
                   </Text>
                 </TouchableOpacity>
               ))}
@@ -303,6 +350,19 @@ export function GpsLogsPanel() {
                   <Download size={14} color={colors.text.secondary} />
                   <Text style={styles.iconBtnTxt}>Exportar JSON</Text>
                 </TouchableOpacity>
+                {!selectedSession.is_active && (
+                  <TouchableOpacity
+                    onPress={() => deleteSession(
+                      selectedSession.session_id,
+                      selectedSession.empleado_nombre || "esta sesión",
+                    )}
+                    style={[styles.iconBtn, { marginLeft: 6, borderColor: colors.tactical.panic }]}
+                    testID="delete-session-btn"
+                  >
+                    <Trash2 size={14} color={colors.tactical.panic} />
+                    <Text style={[styles.iconBtnTxt, { color: colors.tactical.panic }]}>Eliminar</Text>
+                  </TouchableOpacity>
+                )}
               </View>
 
               {/* Filtros */}
