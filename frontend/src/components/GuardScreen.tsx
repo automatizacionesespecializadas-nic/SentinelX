@@ -209,11 +209,15 @@ export default function GuardScreen() {
   // Espejo sincronizado de `gpsActive` para lecturas dentro de
   // callbacks de larga vida (AppState listener) que se montan UNA
   // sola vez y por tanto cierran sobre el valor inicial del state
-  // (closure stale). El useEffect de abajo mantiene `.current`
-  // siempre actualizado, así el listener post-llamada SÍ ve el
-  // toggle real al colgar WhatsApp y dispara el restart del GPS.
+  // (closure stale).
+  //
+  // SIX SIGMA v6 — sincronía INSTANTÁNEA junto a cada setGpsActive.
+  // El patrón anterior (useEffect [gpsActive] → ref.current = ...) dejaba
+  // 1 frame de vulnerabilidad: el AppState listener podía leer el ref
+  // viejo entre el setState y el flush del efecto (crítico al colgar
+  // VoIP). Ahora .current se actualiza en el MISMO tick sincrónicamente
+  // en las 4 sedes que llaman setGpsActive(true|false).
   const gpsActiveRef = useRef(gpsActive);
-  useEffect(() => { gpsActiveRef.current = gpsActive; }, [gpsActive]);
 
   // SIX SIGMA rate-limit: previene loops de stop/start cuando el zombie
   // state es persistente (ej: FGS repetidamente killed por Doze). Solo
@@ -335,6 +339,7 @@ const loadTurno = useCallback(async () => {
           if (active) {
             console.log("[GPS] Hydrating UI: service alive → restoring green state.");
             setGpsActive(true);
+            gpsActiveRef.current = true; // SIX SIGMA v6 — sync inmediata
           }
         } catch (e: any) {
           console.warn("[GPS] Hydration skipped:", e?.message);
@@ -535,6 +540,7 @@ const loadTurno = useCallback(async () => {
             if (!revived) {
               console.warn("[GPS] FGS no pudo revivir tras 2 intentos. Sincronizando UI a false.");
               setGpsActive(false);
+              gpsActiveRef.current = false; // SIX SIGMA v6 — sync inmediata
             } else {
               console.log("[GPS] FGS revivido OK post-VoIP.");
             }
@@ -691,6 +697,7 @@ const loadTurno = useCallback(async () => {
   // ✅ NUEVO BLOQUE BLINDADO DE ALTA DISPONIBILIDAD (PÁGINAS 10-11)
   if (gpsActive) {
     setGpsActive(false);
+    gpsActiveRef.current = false; // SIX SIGMA v6 — sync inmediata (evita race con AppState listener)
     lastSentRef.current = null;
     firstStaticAtRef.current = null;
     currentRegimeRef.current = "vehicle";
@@ -1221,6 +1228,7 @@ if (shouldSend) {
             gpsIntervalRef.current = setTimeout(() => {}, 0);
 
             setGpsActive(true);
+            gpsActiveRef.current = true; // SIX SIGMA v6 — sync inmediata (AppState listener necesita ver true YA)
 
             // Kick off the loop immediately (first ping ASAP).
 
