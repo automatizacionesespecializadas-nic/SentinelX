@@ -276,21 +276,37 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
     // pool tenga slot. El backend con ventana extendida (60 min) suele
     // resolver esto en 1-2 pings más.
     if (res.status === 403) {
+      // SIX SIGMA FQ-3 — Default CONSERVADOR ante body no parseable.
+      // ─────────────────────────────────────────────────────────────
+      // Interpretación estricta del contrato del backend:
+      //   • body JSON con detail.code === "GPS_LIMIT_REACHED"
+      //       → cuota temporal. Preservar cola.
+      //   • body JSON con detail.code definido y distinto
+      //       → sesión inválida real. Caer al singular para limpieza.
+      //   • body vacío / no-JSON / error de red al leer body (post-VoIP)
+      //       → INDETERMINADO. Por defecto conservador: tratar como
+      //         transitorio y preservar cola. Un 403 duro genuino
+      //         SIEMPRE viene con body JSON (FastAPI HTTPException).
       let errCode: string | null = null;
+      let bodyParsed = false;
       try {
         const errBody = await res.clone().json();
         errCode = errBody?.detail?.code ?? null;
-      } catch { /* body ilegible → tratamos como 403 duro */ }
-      if (errCode === "GPS_LIMIT_REACHED") {
+        bodyParsed = true;
+      } catch { /* bodyParsed=false → tratamos como transitorio */ }
+      if (errCode === "GPS_LIMIT_REACHED" || !bodyParsed) {
         logEvent("GPS_LIMIT_REACHED_TEMP", {
           source: "flush_batch",
           queue_size: q.length,
+          body_parsed: bodyParsed,
+          code: errCode,
         }).catch(() => {});
         // NO purgar, NO fallback singular. Esperar próximo ciclo.
         return false;
       }
-      // 403 duro (sesión invalidada) en el batch → cae al singular
-      // para que el path singular haga la limpieza autoritaria.
+      // 403 duro con code explícito (ej "USER_DISABLED", "TENANT_SUSPENDED")
+      // → cae al singular para que el path singular haga la limpieza
+      // autoritaria.
     }
     // Si el batch no fue ok pero tampoco tiró excepción, dejamos que el fallback
     // singular intente uno por uno (podría ser 413/500 esporádico).
@@ -347,22 +363,26 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
       );
 
       if (r.status === 403) {
-        // SIX SIGMA FQ-1 — Fase 403 replicada en fallback singular.
-        // ────────────────────────────────────────────────────────
-        // Antes: CUALQUIER 403 vaciaba la cola. Post-VoIP el primer
-        // ping del fallback recibía 403 GPS_LIMIT_REACHED (transitorio)
-        // → cola de 30-50 pings ACUMULADOS se perdía silenciosamente.
-        // Ahora: distinguimos GPS_LIMIT_REACHED (transitorio, preservar
-        // cola completa) del 403 duro (sesión inválida, purgar).
+        // SIX SIGMA FQ-3 — Default CONSERVADOR ante body no parseable.
+        // ─────────────────────────────────────────────────────────────
+        // Bug histórico (build 50): CUALQUIER 403 → writeQueue([]) purga.
+        // Bug intermedio (build 55): body no parseable caía en "duro"
+        //   → cola de 30-50 pings post-VoIP se perdía silenciosamente.
+        // Ahora: solo purga cuando `errCode` es no-null y ≠ GPS_LIMIT_REACHED.
+        // Body vacío o error de parseo (típico post-VoIP mid-response) =
+        // se preserva la cola completa.
         let errCode: string | null = null;
+        let bodyParsed = false;
         try {
           const errBody = await r.clone().json();
           errCode = errBody?.detail?.code ?? null;
-        } catch { /* body ilegible → tratamos como 403 duro */ }
-        if (errCode === "GPS_LIMIT_REACHED") {
-          // Cuota temporal. Preservar el ping actual + todos los que
-          // faltan. Cortar el loop — pedir singular a 50 pings más va
-          // a recibir 50x el mismo 403. Esperar próximo ciclo/NetInfo.
+          bodyParsed = true;
+        } catch { /* bodyParsed=false → tratamos como transitorio */ }
+        if (errCode === "GPS_LIMIT_REACHED" || !bodyParsed) {
+          // Cuota temporal o body indeterminado. Preservar el ping
+          // actual + todos los que faltan. Cortar el loop — pedir
+          // singular a 50 pings más va a recibir 50x el mismo 403.
+          // Esperar próximo ciclo/NetInfo.
           remaining.push(p);
           for (let j = i + 1; j < q.length; j++) {
             remaining.push(q[j]);
@@ -371,6 +391,8 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
             source: "flush_singular",
             preserved: remaining.length,
             already_sent: anySent,
+            body_parsed: bodyParsed,
+            code: errCode,
           }).catch(() => {});
           await writeQueue(remaining);
           if (anySent) {
@@ -380,8 +402,14 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
           }
           return false;
         }
-        // 403 duro: sesión invalidada por el server. No tiene sentido
-        // retener la cola (el server rechazará todo el resto igual).
+        // 403 duro CONFIRMADO por body (code explícito, ej "USER_DISABLED"):
+        // sesión invalidada por el server. No tiene sentido retener la cola
+        // (el server rechazará todo el resto igual).
+        logEvent("AUTH_403", {
+          source: "flush_singular_hard",
+          code: errCode,
+          purged: q.length,
+        }).catch(() => {});
         await writeQueue([]);
         return true;
       }
@@ -526,18 +554,27 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
             );
             await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(now));
           } else if (r.status === 403) {
-            // SIX SIGMA — Mismo criterio que en bg_task_ping: distinguir
-            // cuota temporal (GPS_LIMIT_REACHED) de sesión invalidada real.
+            // SIX SIGMA FQ-3 — Default CONSERVADOR ante body no parseable.
+            // Solo apagar FGS cuando `errCode` confirme explícitamente
+            // sesión invalidada (no-null y ≠ GPS_LIMIT_REACHED).
             let errCode: string | null = null;
+            let bodyParsed = false;
             try {
               const errBody = await r.clone().json();
               errCode = errBody?.detail?.code ?? null;
-            } catch { /* body ilegible */ }
-            if (errCode === "GPS_LIMIT_REACHED") {
-              logEvent("GPS_LIMIT_REACHED_TEMP", { source: "bg_task_cell_ping" }).catch(() => {});
+              bodyParsed = true;
+            } catch { /* bodyParsed=false → tratamos como transitorio */ }
+            if (errCode === "GPS_LIMIT_REACHED" || !bodyParsed) {
+              logEvent("GPS_LIMIT_REACHED_TEMP", {
+                source: "bg_task_cell_ping",
+                body_parsed: bodyParsed,
+                code: errCode,
+              }).catch(() => {});
               // no return especial — el heartbeat estático simplemente falló
-              // este tick, el próximo lo reintentará sin más
+              // este tick, el próximo lo reintentará sin más. FGS PRESERVADO.
             } else {
+              // 403 duro CONFIRMADO (code explícito ≠ GPS_LIMIT_REACHED)
+              // → sesión invalidada real. Apagar FGS y sincronizar flag.
               await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
               await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(false));
               logEvent("AUTH_403", { source: "bg_task_cell_ping", code: errCode }).catch(() => {});
@@ -641,25 +678,46 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
     });
 
     if (res.status === 403) {
-      // SIX SIGMA — Diferenciamos 403 "cuota temporal" (guardia salió de la
-      // ventana de 5 min por VoIP/tunnel/Doze y volvió cuando el pool ya
-      // estaba lleno) del 403 "sesión invalidada" (usuario desactivado, rol
-      // insuficiente, tenant suspendido). Solo el segundo justifica apagar
-      // el FGS — el primero es transitorio y debe encolarse + reintentar.
+      // SIX SIGMA FQ-3 — Default CONSERVADOR ante body no parseable.
+      // ─────────────────────────────────────────────────────────────
+      // Este es el path crítico: el ping principal del background task.
+      // Si erróneamente apagamos el FGS aquí, el watchdog Kotlin NO lo
+      // revive (porque el flag se envenena a false) y el guardia queda
+      // silencioso HASTA que toque el toggle manualmente.
+      //
+      // Nuevo contrato:
+      //   • body JSON con detail.code === "GPS_LIMIT_REACHED"
+      //       → cuota temporal (VoIP/Doze). Preservar FGS + encolar.
+      //   • body JSON con detail.code definido y distinto
+      //       → sesión inválida real (USER_DISABLED, TENANT_SUSPENDED, etc).
+      //         Apagar FGS + envenenar flag intencionalmente.
+      //   • body vacío / no-JSON / parse failure (post-VoIP mid-body)
+      //       → INDETERMINADO. Default: preservar FGS + encolar.
+      //         Un 403 duro genuino de FastAPI SIEMPRE incluye body JSON.
       let errCode: string | null = null;
+      let bodyParsed = false;
       try {
         const errBody = await res.clone().json();
         errCode = errBody?.detail?.code ?? null;
-      } catch { /* body ilegible o vacío → tratamos como 403 duro */ }
-      if (errCode === "GPS_LIMIT_REACHED") {
-        // Cuota temporal — NO detener FGS. Encolar y dejar que el ciclo
-        // normal + NetInfo listener reintenten. El backend con ventana
-        // extendida (60 min) suele resolver esto en 1-2 pings más.
-        logEvent("GPS_LIMIT_REACHED_TEMP", { source: "bg_task_ping", regime }).catch(() => {});
+        bodyParsed = true;
+      } catch { /* bodyParsed=false → tratamos como transitorio */ }
+      if (errCode === "GPS_LIMIT_REACHED" || !bodyParsed) {
+        // Cuota temporal O body indeterminado → NO detener FGS.
+        // Encolar y dejar que el ciclo normal + NetInfo listener
+        // reintenten. El backend con ventana extendida (60 min) suele
+        // resolver esto en 1-2 pings más.
+        logEvent("GPS_LIMIT_REACHED_TEMP", {
+          source: "bg_task_ping",
+          regime,
+          body_parsed: bodyParsed,
+          code: errCode,
+        }).catch(() => {});
         await enqueuePing(pingBody);
         return;
       }
-      // 403 duro: sesión invalidada por el server → apagar FGS + sync flag.
+      // 403 duro CONFIRMADO por body con code explícito → sesión inválida.
+      // Apagar FGS + envenenar flag intencionalmente para que el watchdog
+      // Kotlin NO reviva un servicio terminado autoritariamente por el server.
       await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
       // NO limpiar LAST_KEY/FIRST_STATIC_KEY — causa gap en el mapa.
       await AsyncStorage.removeItem(ACCURACY_KEY);
@@ -908,10 +966,29 @@ let _netInfoUnsub: (() => void) | null = null;
 let _wasOnline = true; // asumimos online al inicio (evita flush espurio al montar)
 let _flushDebounceTimer: any = null;
 let _flushInProgress = false;
+// SIX SIGMA FQ-4 — timestamp del último inicio de flush para timeout guard.
+// Si `_flushInProgress` queda locked (network hang), este timestamp permite
+// forzar la liberación tras `FLUSH_LOCK_TIMEOUT_MS` y evitar deadlock perpetuo.
+let _flushStartedAt = 0;
+const FLUSH_LOCK_TIMEOUT_MS = 60_000;
 
 async function _flushOnRecovery(reason: string): Promise<void> {
-  if (_flushInProgress) return;
+  // SIX SIGMA FQ-4 — Timeout guard sobre el lock global.
+  // Si el lock lleva > 60s activo, asumimos que la operación previa colgó
+  // (network hang sin timeout interno) y forzamos la liberación antes de
+  // reintentar. Sin este guard, un solo cuelgue del módem dejaría el
+  // flush event-driven MUERTO para el resto de la vida del proceso.
+  if (_flushInProgress) {
+    const heldFor = Date.now() - _flushStartedAt;
+    if (heldFor < FLUSH_LOCK_TIMEOUT_MS) {
+      return; // lock legítimo, otro flush en curso
+    }
+    // Lock stale → forzar liberación y continuar
+    logEvent("FLUSH_LOCK_TIMEOUT", { held_for_ms: heldFor, reason }).catch(() => {});
+    _flushInProgress = false;
+  }
   _flushInProgress = true;
+  _flushStartedAt = Date.now();
   try {
     const [token, baseUrl] = await Promise.all([
       AsyncStorage.getItem(TOKEN_KEY),
@@ -929,6 +1006,7 @@ async function _flushOnRecovery(reason: string): Promise<void> {
     // silencioso — el ciclo normal reintentará en el próximo ping
   } finally {
     _flushInProgress = false;
+    _flushStartedAt = 0;
   }
 }
 
@@ -974,6 +1052,15 @@ function unsubscribeNetInfoForFlush(): void {
       _netInfoUnsub();
       _netInfoUnsub = null;
     }
+    // SIX SIGMA FQ-5 — Reset del state global al detener el FGS.
+    // Sin este reset, si `startBackgroundGps` se llama 2x sin `stop`
+    // intermedio (edge case: hot-reload en dev, revive post-VoIP,
+    // retry tras crash), `_wasOnline` conservaba el valor de la sesión
+    // anterior y el rising-edge detector podía disparar (o suprimir)
+    // erróneamente. Ahora arrancamos siempre en estado limpio.
+    _wasOnline = true;
+    _flushInProgress = false;
+    _flushStartedAt = 0;
   } catch {}
 }
 
