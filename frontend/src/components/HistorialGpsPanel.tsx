@@ -908,10 +908,10 @@ SNAP_SEGS.forEach(seg => {
   const first = coordsToDraw[0];
   if (prevEnd && (prevEnd[0] !== first[0] || prevEnd[1] !== first[1])) {
     const gap = haversineM(prevEnd[0], prevEnd[1], first[0], first[1]);
-    // V3+C — puente ampliado a 800 m con color intermedio (cyan tenue)
-    // para eliminar TODO corte visible en el trazado.
+    // V3+C — puente ampliado a 800 m en cyan sólido uniforme (para
+    // el cliente todo se ve como un único trazado, sin distinciones).
     if (gap < 800) {
-      L.polyline([prevEnd, first], { color: '#00E5FF', weight: 3, opacity: 0.7 }).addTo(hybridLayer);
+      L.polyline([prevEnd, first], { color: '#00E5FF', weight: 4, opacity: 0.95 }).addTo(hybridLayer);
     }
   }
 
@@ -932,18 +932,17 @@ SNAP_SEGS.forEach(seg => {
     if (useOsrm) coordsToDraw.forEach(c => window.__pbCyanCoords.push(c));
   } else if (isRejectedVehicle) {
     // V3 — Sin rerouting: los batches vehicle rechazados por conf/ratio
-    // se pintan como rawCoords en cyan tenue (sin fetch OSRM extra).
-    // El puente ampliado (800 m) evita cualquier corte visible.
-    const rejOpts = { color: '#00E5FF', weight: 3, opacity: 0.55 };
+    // se pintan como rawCoords en el mismo cyan sólido que el resto del
+    // trayecto — el cliente NO debe ver distinción visual entre "OSRM
+    // confiable" y "batch rechazado". La auditoría está en super_admin.
+    const rejOpts = { color: '#00E5FF', weight: 4, opacity: 0.95 };
     endPt = drawPolylineSkippingGaps(coordsToDraw, rejOpts, hybridLayer);
     coordsToDraw.forEach(c => window.__pbCyanCoords.push(c));
   } else {
-    // Iter 32 (Fix A) — non-super_admin dibujando crudo NO-VEHICLE
-    // (fallback/pedestrian/static). En vez de plata que se ve blanca
-    // cerca de los stops, pintamos en cyan tenue (opacity 0.55) para
-    // mantener coherencia visual con el resto del trazado. El chunkeo
-    // sigue vigente para ocultar saltos > 500 m.
-    const nonVehOpts = { color: '#00E5FF', weight: 3, opacity: 0.55 };
+    // Iter 33 — Para non-super_admin, TODO el trazado va en cyan sólido
+    // uniforme. Los non-vehicle (pedestrian/static/heartbeat) también
+    // se pintan cyan sólido para coherencia visual del cliente.
+    const nonVehOpts = { color: '#00E5FF', weight: 4, opacity: 0.95 };
     endPt = drawPolylineSkippingGaps(coordsToDraw, nonVehOpts, hybridLayer);
     // Añadir estas coords al pool cyan para el playback (Fix 2 de Iter 31).
     coordsToDraw.forEach(c => window.__pbCyanCoords.push(c));
