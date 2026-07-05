@@ -904,14 +904,23 @@ SNAP_SEGS.forEach(seg => {
 
   // Dibujado: OSRM en una sola polyline; crudo chunkeado para no pintar
   // saltos > 500 m en non-super_admin.
+  // Iter 31 — para non-super_admin, si el seg es un batch VEHICLE
+  // rechazado (conf>=0 significa que vino de match, no fallback ni
+  // non-vehicle), NO pintamos el rawCoords blanco — lo va a rellenar
+  // el rerouting async más abajo con route/v1.
   let endPt;
+  const isRejectedVehicle = !useOsrm && seg.conf >= 0;
   if (useOsrm || _IS_SUPER_ADMIN_INIT) {
     const pl = L.polyline(coordsToDraw, { color, weight, opacity: 0.95 });
     if (useOsrm) pl.bindTooltip('OSRM ' + (seg.conf*100).toFixed(0) + '% conf', { sticky:true, direction:'top' });
     pl.addTo(hybridLayer);
     endPt = coordsToDraw[coordsToDraw.length - 1];
+  } else if (isRejectedVehicle) {
+    // No pintamos nada — pero mantenemos el prevEnd para no romper puentes.
+    endPt = seg.rawCoords[seg.rawCoords.length - 1];
   } else {
-    // non-super_admin dibujando crudo → chunkear para ocultar gaps.
+    // non-super_admin dibujando crudo NO-VEHICLE (fallback/pedestrian) →
+    // chunkear para ocultar gaps > 500 m.
     endPt = drawPolylineSkippingGaps(coordsToDraw, { color, weight, opacity: 0.95 }, hybridLayer);
   }
 
@@ -934,7 +943,24 @@ console.log('[Modo Híbrido v3 — mejor-de-dos]', hybridStats);
 // cruda para poder detectar visualmente los gaps y auditar el drop.
 const IS_SUPER_ADMIN_HDR = ${isSuperAdmin};
 const GAP_THRESHOLD_M = 300;
+
+// Coords cyan colectadas para el playback (Fix 2 — Iter 31).
+// El marker se proyectará sobre la coord cyan más cercana para que
+// el círculo recorra la curva OSRM en vez de saltar en línea recta
+// entre puntos crudos.
+window.__pbCyanCoords = [];
+hybridLayer.eachLayer(l => {
+  if (l instanceof L.Polyline) {
+    const opts = l.options || {};
+    if (opts.color === '#00E5FF') {
+      const ll = l.getLatLngs();
+      ll.forEach(x => window.__pbCyanCoords.push([x.lat, x.lng]));
+    }
+  }
+});
+
 if (!IS_SUPER_ADMIN_HDR) {
+  // ─── (A) Gaps entre pings consecutivos con d > 300 m ───
   const gaps = [];
   for (let i = 1; i < latlngs.length; i++) {
     const [la1, lo1] = latlngs[i-1];
@@ -970,12 +996,67 @@ if (!IS_SUPER_ADMIN_HDR) {
                 { sticky:true, direction:'top' }
               );
               pl.addTo(hybridLayer);
+              // Añadir al pool cyan para que el marker del playback siga la ruta
+              coords.forEach(c => window.__pbCyanCoords.push(c));
             }
           } catch(_) {}
         }
       });
       await Promise.all(workers);
       console.log('[GAP FILL] completado');
+    })();
+  }
+
+  // ─── (B) Rerouting de batches VEHICLE rechazados por conf/ratio ─────
+  // Iter 31 — En cada batch de 10 puntos vehicle rechazado (los blancos
+  // que reportaste), llamamos route/v1 con los 2 endpoints para pintar
+  // la ruta OSRM más probable en cyan encima. Así el trazado queda
+  // continuo sin líneas rectas cortas blancas.
+  const rejVehicle = SNAP_SEGS.filter(s =>
+    s.conf >= 0 &&  // 0..1 → vino de /match, es batch vehicle
+    s.rawCoords && s.rawCoords.length >= 2
+  );
+  // Filtro adicional: excluir los que YA fueron aceptados por hybrid.
+  const rejVehicleToFix = rejVehicle.filter(s => {
+    const Lo = polylineLengthM(s.coords);
+    const Lr = polylineLengthM(s.rawCoords);
+    if (Lr === 0) return false;
+    const ratio = Lo / Lr;
+    if (s.conf >= HYBRID_MIN_CONF && ratio >= HYBRID_MIN_RATIO && ratio <= HYBRID_MAX_RATIO) return false;
+    return true;
+  });
+  if (rejVehicleToFix.length) {
+    console.log('[REROUTE VEH] batches rechazados a reprocesar:', rejVehicleToFix.length);
+    (async () => {
+      const CONC = 4;
+      let ri = 0;
+      const workers = Array.from({length: CONC}, async () => {
+        while (ri < rejVehicleToFix.length) {
+          const my = ri++;
+          const s = rejVehicleToFix[my];
+          const from = s.rawCoords[0];
+          const to = s.rawCoords[s.rawCoords.length - 1];
+          const url = 'https://router.project-osrm.org/route/v1/driving/' +
+            from[1] + ',' + from[0] + ';' + to[1] + ',' + to[0] +
+            '?geometries=geojson&overview=full';
+          try {
+            const r = await fetch(url);
+            if (!r.ok) continue;
+            const j = await r.json();
+            const geo = j.routes && j.routes[0] && j.routes[0].geometry;
+            if (geo && geo.coordinates && geo.coordinates.length >= 2) {
+              const coords = geo.coordinates.map(c => [c[1], c[0]]);
+              const pl = L.polyline(coords, { color:'#00E5FF', weight:4, opacity:0.9 });
+              pl.bindTooltip('Ruta OSRM inferida (batch reprocesado)', { sticky:true, direction:'top' });
+              pl.addTo(hybridLayer);
+              // Añadir a __pbCyanCoords para el playback (Fix 2).
+              coords.forEach(c => window.__pbCyanCoords.push(c));
+            }
+          } catch(_) {}
+        }
+      });
+      await Promise.all(workers);
+      console.log('[REROUTE VEH] completado');
     })();
   }
 }
@@ -1121,12 +1202,27 @@ function regimeBadge(r) {
 
 function render(i) {
   idx = Math.max(0, Math.min(data.length - 1, i));
-  // SIX SIGMA F-B — Bug fix del Play button.
-  // Antes: se usaba pathForLine[k] que NUNCA se definia → ReferenceError
-  // silencioso en el setInterval → boton cambiaba a "Pausa" pero el marker
-  // jamas avanzaba. Ahora: usamos latlngs[idx] que es 1:1 con data[idx]
-  // y representa la posicion REAL del guardia en el timestamp data[idx].t.
-  nowMarker.setLatLng(latlngs[idx]);
+  // Iter 31 (Fix 2) — Proyectar el marker sobre la línea cyan cuando
+  // existe. Así el círculo recorre la carretera OSRM en vez de saltar
+  // en línea recta entre puntos crudos.
+  //
+  // Regla: si el punto cyan más cercano al raw está a < 200 m,
+  // usamos el punto cyan. Si no, usamos el raw (el guardia estaba
+  // fuera de carretera, ej. patrullando peatonal).
+  //
+  // super_admin: NO se proyecta — mantiene la verdad forense del raw.
+  let pos = latlngs[idx];
+  if (!_IS_SUPER_ADMIN_INIT && window.__pbCyanCoords && window.__pbCyanCoords.length) {
+    const raw = latlngs[idx];
+    let bestD = Infinity, best = null;
+    const arr = window.__pbCyanCoords;
+    for (let k = 0; k < arr.length; k++) {
+      const d = haversineM(raw[0], raw[1], arr[k][0], arr[k][1]);
+      if (d < bestD) { bestD = d; best = arr[k]; if (bestD < 5) break; }
+    }
+    if (best && bestD < 200) pos = best;
+  }
+  nowMarker.setLatLng(pos);
   scrub.value = String(idx);
   timeLabel.textContent = fmtTime(data[idx].t);
   progressInfo.textContent = (idx + 1) + ' / ' + data.length;
