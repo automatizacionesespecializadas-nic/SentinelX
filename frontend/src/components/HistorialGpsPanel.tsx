@@ -529,7 +529,7 @@ html,body{margin:0;padding:0;height:100%;background:#050505;font-family:system-u
   <div><span class="dot" style="background:#22C55E"></span>Inicio</div>
   <div><span class="dot" style="background:#EF4444"></span>Fin</div>
   <div><span class="dot" style="background:#00E5FF"></span>Posición actual</div>
-  <div style="margin-top:4px;border-top:1px solid #1f2933;padding-top:4px;font-weight:600;">Modo Auditoría</div>
+  <div style="margin-top:4px;border-top:1px solid #1f2933;padding-top:4px;">
   <div><span style="display:inline-block;width:14px;height:2px;background:#9aa6b2;margin-right:6px;vertical-align:middle;border-top:1px dashed #9aa6b2;"></span>GPS crudo</div>
   <div><span style="display:inline-block;width:14px;height:3px;background:#22C55E;margin-right:6px;vertical-align:middle;"></span>Confidence ≥ 90%</div>
   <div><span style="display:inline-block;width:14px;height:3px;background:#F1C40F;margin-right:6px;vertical-align:middle;"></span>Confidence ≥ 70%</div>
@@ -559,14 +559,60 @@ html,body{margin:0;padding:0;height:100%;background:#050505;font-family:system-u
 </div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
-const m = L.map('map').setView([${first.lat}, ${first.lng}], 14);
-const street = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',{attribution:'© OSM · CARTO',maxZoom:19});
+// SIX SIGMA — Zoom máximo cliente-side (F-D)
+// ─────────────────────────────────────────────────────
+// Los proveedores de tiles sólo tienen resolución nativa hasta z=19.
+// Sin maxNativeZoom, al pasar z=19 Leaflet muestra "Map data not yet
+// available". Con maxNativeZoom=19 + maxZoom=22, Leaflet PIDE tiles a
+// nivel 19 y los ESCALA client-side (upscaling suave) hasta z=22.
+// Coherente con el comportamiento del panel Mapa GPS (RealtimePanels).
+const TILE_OPTS_STREET = {attribution:'© OSM · CARTO', maxNativeZoom:19, maxZoom:22};
+const TILE_OPTS_SAT = {attribution:'Tiles © Esri', maxNativeZoom:19, maxZoom:22};
+const TILE_OPTS_LABELS = {attribution:'Labels © Esri', maxNativeZoom:19, maxZoom:22, opacity:0.85};
+
+// SIX SIGMA — Persistir view entre remounts del iframe (F-E)
+// ─────────────────────────────────────────────────────────
+// Al cambiar el rango de fechas o auto-refresh, el iframe se remonta
+// (key={} en el componente padre). Antes: fitBounds pisaba el zoom del
+// operador. Ahora: guardamos [lat, lng, zoom] en sessionStorage por
+// oficial y lo restauramos si existe. Fallback: fitBounds sobre trace.
+const VIEW_STATE_KEY = 'sentinelx_hist_view';
+let restoredView = null;
+try {
+  const raw = sessionStorage.getItem(VIEW_STATE_KEY);
+  if (raw) {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.lat === 'number' && typeof parsed.lng === 'number'
+        && typeof parsed.zoom === 'number' && parsed.zoom >= 1 && parsed.zoom <= 22) {
+      restoredView = parsed;
+    }
+  }
+} catch (_) { /* view state corrupt */ }
+const initialCenter = restoredView ? [restoredView.lat, restoredView.lng] : [${first.lat}, ${first.lng}];
+const initialZoom = restoredView ? restoredView.zoom : 14;
+
+const m = L.map('map').setView(initialCenter, initialZoom);
+const street = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', TILE_OPTS_STREET);
 const sat = L.layerGroup([
-  L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{attribution:'Tiles © Esri',maxZoom:19}),
-  L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',{attribution:'Labels © Esri',maxZoom:19,opacity:0.85}),
+  L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', TILE_OPTS_SAT),
+  L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}', TILE_OPTS_LABELS),
 ]);
 street.addTo(m);
 L.control.layers({'Mapa':street,'Satélite':sat}, null, {position:'topright',collapsed:true}).addTo(m);
+
+// Persistir view en cada movimiento/zoom (throttle 300ms).
+let _viewSaveTimer = null;
+m.on('moveend zoomend', () => {
+  if (_viewSaveTimer) clearTimeout(_viewSaveTimer);
+  _viewSaveTimer = setTimeout(() => {
+    try {
+      const c = m.getCenter();
+      sessionStorage.setItem(VIEW_STATE_KEY, JSON.stringify({
+        lat: c.lat, lng: c.lng, zoom: m.getZoom(),
+      }));
+    } catch (_) { /* quota/private mode */ }
+  }, 300);
+});
 
 const data = ${JSON.stringify(points)};
 const STOPS = ${JSON.stringify(stops || [])};
@@ -610,14 +656,30 @@ const rawLine = L.polyline(latlngs, {
 
 // Capa snap OSRM coloreada por confidence (cada segmento es una polyline).
 const snapLayer = L.layerGroup();
-let confSummary = { high:0, mid:0, low:0, fallback:0 };
+// SIX SIGMA F-F — Filtrar OSRM low-confidence.
+// ─────────────────────────────────────────────────────────
+// Cuando OSRM devuelve un segmento con conf < 0.5 significa que dudó
+// entre múltiples carreteras candidatas. En la práctica esos segmentos
+// son "invenciones" que trazan líneas rectas a caminos inexistentes o
+// callejones sin registrar. Al NO agregar esos segmentos, el rawLine
+// (dashed gris, ya en el mapa) queda visible como puntos crudos
+// conectados — reflejando la realidad SIN inventos. Este es el "modo
+// híbrido conservador" acordado con el usuario.
+const OSRM_MIN_CONF = 0.5;
+let confSummary = { high:0, mid:0, low:0, fallback:0, dropped:0 };
 SNAP_SEGS.forEach(seg => {
   if (!seg.coords || seg.coords.length < 2) return;
-  const color = colorForConf(seg.conf);
   if (seg.conf === -1) confSummary.fallback++;
   else if (seg.conf >= 0.9) confSummary.high++;
   else if (seg.conf >= 0.7) confSummary.mid++;
   else confSummary.low++;
+  // F-F: descartar segmentos con confidence < OSRM_MIN_CONF (probables
+  // invenciones). El rawLine dashed permanece visible en su lugar.
+  if (seg.conf !== -1 && seg.conf < OSRM_MIN_CONF) {
+    confSummary.dropped++;
+    return;
+  }
+  const color = colorForConf(seg.conf);
   const pl = L.polyline(seg.coords, { color, weight:4, opacity:0.9 });
   const tip = seg.conf === -1
     ? 'OSRM fallback /route (sin confidence)'
@@ -701,7 +763,13 @@ const nowIcon = L.divIcon({className:'',
   iconSize:[18,18], iconAnchor:[9,9]});
 const nowMarker = L.marker(latlngs[0], {icon: nowIcon}).addTo(m);
 
-m.fitBounds(fullLine.getBounds(), {padding:[40,40]});
+// F-E: sólo fitBounds si NO hay view restaurado desde sessionStorage.
+// Esto preserva el zoom del operador entre auto-refreshes/remounts.
+if (!restoredView) {
+  m.fitBounds(fullLine.getBounds(), {padding:[40,40], animate:false, noMoveStart:true});
+} else {
+  console.log('[Historial GPS] View restaurado desde sessionStorage: z=' + m.getZoom());
+}
 
 // ----- Controlador de Playback -----
 const scrub = document.getElementById('scrub');
@@ -724,11 +792,12 @@ function regimeBadge(r) {
 
 function render(i) {
   idx = Math.max(0, Math.min(data.length - 1, i));
-  // Posición proporcional sobre la ruta cyan (snap-to-road).
-  // No usamos latlngs[idx] porque podría caer fuera de la calle.
-  const ratio = data.length > 1 ? idx / (data.length - 1) : 0;
-  const k = Math.min(pathForLine.length - 1, Math.floor(ratio * (pathForLine.length - 1)));
-  nowMarker.setLatLng(pathForLine[k]);
+  // SIX SIGMA F-B — Bug fix del Play button.
+  // Antes: se usaba pathForLine[k] que NUNCA se definia → ReferenceError
+  // silencioso en el setInterval → boton cambiaba a "Pausa" pero el marker
+  // jamas avanzaba. Ahora: usamos latlngs[idx] que es 1:1 con data[idx]
+  // y representa la posicion REAL del guardia en el timestamp data[idx].t.
+  nowMarker.setLatLng(latlngs[idx]);
   scrub.value = String(idx);
   timeLabel.textContent = fmtTime(data[idx].t);
   progressInfo.textContent = (idx + 1) + ' / ' + data.length;

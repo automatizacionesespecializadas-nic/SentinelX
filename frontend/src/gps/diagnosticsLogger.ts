@@ -18,7 +18,14 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 
 const LOG_KEY = "sentinelx_gps_event_log";
 const CURSOR_KEY = "sentinelx_gps_event_log_cursor";
-const MAX_EVENTS = 200;
+// SIX SIGMA — Ring buffer del logger diagnóstico.
+// ────────────────────────────────────────────────────────────
+// Sesiones reales de turno son 8-12h. A frecuencia típica de eventos
+// (ping loop + regime changes + errors) generamos 50-150 events/hora
+// en operación normal. Con 200 se llenaba en ~2h y se auto-trimmeaba,
+// perdiendo los eventos más antiguos del turno. 2000 cubre 12-24h a
+// esa tasa sin perder eventos ni saturar AsyncStorage (~600 KB peak).
+const MAX_EVENTS = 2000;
 
 export type DiagnosticEventType =
   | "WATCHDOG_RUN"
