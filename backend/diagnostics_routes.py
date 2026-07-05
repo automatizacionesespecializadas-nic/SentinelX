@@ -249,18 +249,23 @@ async def list_sessions(
     ]
     items = [doc async for doc in db.diagnostic_logs.aggregate(pipeline)]
 
-    # Enrich con is_active leyendo el flag actual del usuario
-    empleado_ids = {i["empleado_id"] for i in items}
+    # Enrich con is_active leyendo el flag actual del usuario.
+    # SIX SIGMA BUG FIX: buscar TODAS las sesiones activas globalmente
+    # (o filtradas por empleado_id si vino), NO limitadas a los ids que
+    # ya tienen eventos flusheados. Antes el $in sobre empleado_ids
+    # excluía a los guardias que acaban de habilitar diagnósticos y
+    # aún no flushearon → B1 nunca se activaba en la práctica.
+    now = _now()
+    active_query: Dict[str, Any] = {"diagnostics_enabled_until": {"$gt": now}}
+    if empleado_id:
+        active_query["id"] = empleado_id
     active_map: Dict[str, str] = {}
-    if empleado_ids:
-        now = _now()
-        async for u in db.usuarios.find(
-            {"id": {"$in": list(empleado_ids)},
-             "diagnostics_enabled_until": {"$gt": now}},
-            {"_id": 0, "id": 1, "diagnostics_session_id": 1},
-        ):
-            if u.get("diagnostics_session_id"):
-                active_map[u["id"]] = u["diagnostics_session_id"]
+    async for u in db.usuarios.find(
+        active_query,
+        {"_id": 0, "id": 1, "diagnostics_session_id": 1},
+    ):
+        if u.get("diagnostics_session_id"):
+            active_map[u["id"]] = u["diagnostics_session_id"]
 
     for it in items:
         session_id = it["_id"]
@@ -452,11 +457,12 @@ async def delete_session(
     result = await db.diagnostic_logs.delete_many({"session_id": session_id})
 
     # Auditoría (super_admin action).
-    audit(
-        request,
-        actor=user,
-        action="diagnostics_session_delete",
-        target=session_id,
+    await audit(
+        db,
+        user,
+        "diagnostics_session_delete",
+        "diagnostics_gps",
+        session_id,
         extra={"deleted_count": result.deleted_count},
     )
 
