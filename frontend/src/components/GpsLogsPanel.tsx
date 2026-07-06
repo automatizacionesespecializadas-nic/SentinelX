@@ -78,6 +78,15 @@ const EVENT_TYPES = [
   "FGS_ZOMBIE_RESET",
   "AUTH_403",
   "APP_STATE_CHANGE",
+  // SIX SIGMA v6 — eventos nuevos de forensics (Iter 22).
+  "TASK_MANAGER_CRASH",
+  "GPS_LIMIT_REACHED_TEMP",
+  "FLUSH_LOCK_TIMEOUT",
+  "NET_RECOVERED_FLUSH",
+  "PROCESS_EXIT_REASON",
+  "REVIVE_FGS_TIMEOUT_1",
+  "REVIVE_FGS_TIMEOUT_2",
+  "FG_TICK_403_TOLERATED",
 ];
 
 function eventIcon(type: string) {
@@ -90,10 +99,21 @@ function eventIcon(type: string) {
     case "NETWORK_ERROR":
       return { Comp: Wifi, color: colors.tactical.panic };
     case "QUEUE_FLUSH":
+    case "NET_RECOVERED_FLUSH":
       return { Comp: ArrowUpCircle, color: colors.tactical.telemetry };
     case "WATCHDOG_RUN":
     case "SELF_HEAL_ATTEMPT":
       return { Comp: Activity, color: colors.tactical.telemetry };
+    // SIX SIGMA v6 — íconos para eventos forensics.
+    case "TASK_MANAGER_CRASH":
+    case "PROCESS_EXIT_REASON":
+    case "FLUSH_LOCK_TIMEOUT":
+      return { Comp: AlertTriangle, color: colors.tactical.panic };
+    case "GPS_LIMIT_REACHED_TEMP":
+    case "FG_TICK_403_TOLERATED":
+    case "REVIVE_FGS_TIMEOUT_1":
+    case "REVIVE_FGS_TIMEOUT_2":
+      return { Comp: AlertTriangle, color: colors.tactical.warning };
     default:
       return { Comp: Circle, color: colors.text.secondary };
   }
@@ -307,37 +327,57 @@ export function GpsLogsPanel() {
                     selectedSid === s.session_id && styles.sessionCardActive,
                   ]}
                 >
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                    <Circle
-                      size={8}
-                      color={s.is_active ? colors.tactical.safe : colors.text.muted}
-                      fill={s.is_active ? colors.tactical.safe : colors.text.muted}
-                    />
-                    <Text style={styles.sessionName} numberOfLines={1}>
-                      {s.empleado_nombre}
-                    </Text>
-                    {/* SIX SIGMA — Eliminar directo desde el sidebar.
-                        Solo visible en sesiones NO activas (backend valida 409 igual). */}
-                    {!s.is_active && (
-                      <TouchableOpacity
-                        onPress={(e: any) => {
-                          e?.stopPropagation?.();
-                          deleteSession(s.session_id, s.empleado_nombre || "esta sesión");
-                        }}
-                        style={styles.sidebarTrashBtn}
-                        testID={`delete-session-sidebar-${s.session_id}`}
-                        hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                  {/* Fila 1: dot + nombre + [event count] + trash */}
+                  <View style={styles.sessionRow1}>
+                    <View style={styles.sessionRow1Left}>
+                      <Circle
+                        size={8}
+                        color={s.is_active ? colors.tactical.safe : colors.text.muted}
+                        fill={s.is_active ? colors.tactical.safe : colors.text.muted}
+                      />
+                      <Text style={styles.sessionName} numberOfLines={1}>
+                        {s.empleado_nombre}
+                      </Text>
+                    </View>
+                    <View style={styles.sessionRow1Right}>
+                      <Text
+                        style={[
+                          styles.eventCountBadge,
+                          s.is_active && styles.eventCountBadgeActive,
+                        ]}
                       >
-                        <Trash2 size={12} color={colors.tactical.panic} />
-                      </TouchableOpacity>
-                    )}
+                        {s.event_count}
+                      </Text>
+                      {!s.is_active && (
+                        <TouchableOpacity
+                          onPress={(e: any) => {
+                            e?.stopPropagation?.();
+                            deleteSession(s.session_id, s.empleado_nombre || "esta sesión");
+                          }}
+                          style={styles.sidebarTrashBtn}
+                          testID={`delete-session-sidebar-${s.session_id}`}
+                          hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                        >
+                          <Trash2 size={12} color={colors.tactical.panic} />
+                        </TouchableOpacity>
+                      )}
+                    </View>
                   </View>
-                  <Text style={styles.sessionMeta} numberOfLines={1}>
-                    {s.event_count} eventos · {s.device?.model || "?"} · {
-                      s.end_ts
-                        ? formatDateTime(new Date(s.end_ts).toISOString(), tz)
-                        : (s.is_active ? "En curso, sin eventos aún" : "—")
-                    }
+
+                  {/* Fila 2: modelo del dispositivo */}
+                  <Text style={styles.sessionDeviceModel} numberOfLines={1}>
+                    {s.device?.model || "?"}
+                  </Text>
+
+                  {/* Fila 3: fechas inicio → fin en TZ del tenant */}
+                  <Text style={styles.sessionDates} numberOfLines={1}>
+                    {formatDateTime(new Date(s.start_ts).toISOString(), tz)}
+                    {" → "}
+                    {s.is_active
+                      ? "en curso"
+                      : (s.end_ts
+                          ? formatDateTime(new Date(s.end_ts).toISOString(), tz)
+                          : "—")}
                   </Text>
                 </TouchableOpacity>
               ))}
@@ -495,6 +535,58 @@ function getStyles() {
     sessionCardActive: { borderColor: colors.tactical.telemetry },
     sessionName: { ...typography.body, color: colors.text.primary, fontWeight: "600" as const, flex: 1 as const },
     sessionMeta: { ...typography.small, color: colors.text.muted, marginTop: 2 },
+    // SIX SIGMA v6 — Sidebar card rediseñado (Iter 22).
+    sessionRow1: {
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      justifyContent: "space-between" as const,
+      gap: 6,
+    },
+    sessionRow1Left: {
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      gap: 6,
+      flex: 1 as const,
+      minWidth: 0,
+    },
+    sessionRow1Right: {
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      gap: 6,
+      flexShrink: 0,
+    },
+    eventCountBadge: {
+      ...typography.small,
+      fontSize: 11,
+      color: colors.text.muted,
+      backgroundColor: colors.bg.charcoal,
+      borderWidth: 1,
+      borderColor: colors.surface.border,
+      paddingHorizontal: 6,
+      paddingVertical: 1,
+      borderRadius: radius.sm,
+      fontVariant: ["tabular-nums"] as any,
+      minWidth: 26,
+      textAlign: "center" as const,
+    },
+    eventCountBadgeActive: {
+      color: colors.tactical.safe,
+      borderColor: colors.tactical.safe,
+    },
+    sessionDeviceModel: {
+      ...typography.small,
+      fontSize: 10,
+      color: colors.text.muted,
+      marginTop: 4,
+      letterSpacing: 0.2,
+    },
+    sessionDates: {
+      ...typography.small,
+      fontSize: 10,
+      color: colors.text.muted,
+      marginTop: 2,
+      opacity: 0.85,
+    },
     sidebarTrashBtn: {
       padding: 4,
       borderRadius: radius.sm,
