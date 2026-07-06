@@ -454,6 +454,54 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
 }
 
 // ============================================================================
+// SIX SIGMA v7 (Iter 25) — Telemetría de red / contadores GLOBALES.
+// ────────────────────────────────────────────────────────────────────────────
+// CRÍTICO: estas declaraciones DEBEN ir ANTES del TaskManager.defineTask
+// porque el closure del headless task (Hermes) no puede acceder a variables
+// declaradas después en el orden del archivo cuando el task es invocado
+// por Android en background sin el flujo normal de import.
+//
+// Bug capturado en Iter 24 (build 70+): 32 TASK_MANAGER_CRASH consecutivos
+// con "ReferenceError: Property '_pingsTxFail' doesn't exist" porque las
+// declaraciones estaban en la línea 1005 y los usos en la línea 754.
+// ============================================================================
+let _lastNetType: string = "unknown";
+let _lastCellGen: string | null = null;
+let _pingsTxOk = 0;
+let _pingsTxFail = 0;
+let _pingsEnqueued = 0;
+let _pingsFlushed = 0;
+let _lastPingHealthAt = 0;
+const PING_HEALTH_INTERVAL_MS = 5 * 60_000;  // 5 min
+
+/**
+ * SIX SIGMA v7 (Iter 25) — Emite PING_HEALTH periódico cada 5 min.
+ * Debe declararse aquí (antes del defineTask) para que el closure headless
+ * pueda accederla. Reporta contadores + estado actual de red.
+ */
+async function maybeEmitPingHealth(): Promise<void> {
+  const now = Date.now();
+  if (now - _lastPingHealthAt < PING_HEALTH_INTERVAL_MS) return;
+  _lastPingHealthAt = now;
+  try {
+    const q = await readQueue();
+    logEvent("PING_HEALTH", {
+      tx_ok_since_last: _pingsTxOk,
+      tx_fail_since_last: _pingsTxFail,
+      enqueued_since_last: _pingsEnqueued,
+      flushed_since_last: _pingsFlushed,
+      queue_size_now: q.length,
+      net_type: _lastNetType,
+      cell_gen: _lastCellGen,
+    }).catch(() => {});
+    _pingsTxOk = 0;
+    _pingsTxFail = 0;
+    _pingsEnqueued = 0;
+    _pingsFlushed = 0;
+  } catch { /* silencio */ }
+}
+
+// ============================================================================
 // TASK PRINCIPAL: GPS_BG_TASK
 // ============================================================================
 
