@@ -89,6 +89,10 @@ const EVENT_TYPES = [
   "FG_TICK_403_TOLERATED",
   // SIX SIGMA v7 FASE A (Iter 23) — Native crash capture forensics.
   "NATIVE_CRASH",
+  // SIX SIGMA v7 (Iter 24) — Telemetría de red.
+  "NET_INFO_INITIAL",
+  "NET_INFO_CHANGE",
+  "PING_HEALTH",
 ];
 
 function eventIcon(type: string) {
@@ -102,6 +106,9 @@ function eventIcon(type: string) {
       return { Comp: Wifi, color: colors.tactical.panic };
     case "QUEUE_FLUSH":
     case "NET_RECOVERED_FLUSH":
+    case "NET_INFO_INITIAL":
+    case "NET_INFO_CHANGE":
+    case "PING_HEALTH":
       return { Comp: ArrowUpCircle, color: colors.tactical.telemetry };
     case "WATCHDOG_RUN":
     case "SELF_HEAL_ATTEMPT":

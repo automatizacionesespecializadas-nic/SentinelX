@@ -744,17 +744,22 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
 
     if (res.ok) {
       directOk = true;
+      _pingsTxOk++;  // SIX SIGMA v7 (Iter 24) — telemetría de red
       await AsyncStorage.setItem(
         LAST_KEY,
         JSON.stringify({ lat, lng, t: now, acc: accuracy })
       );
       await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(now));
     } else {
+      _pingsTxFail++;
       try {
         await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${now}|http-${res.status}`);
       } catch {}
     }
+    // SIX SIGMA v7 (Iter 24) — Emitir PING_HEALTH cada 5 min (side-effect no bloqueante).
+    maybeEmitPingHealth().catch(() => {});
   } catch (e: any) {
+    _pingsTxFail++;
     try {
       await AsyncStorage.setItem(
         "sentinelx_gps_bg_lastErr",
@@ -1047,24 +1052,65 @@ async function subscribeNetInfoForFlush(): Promise<void> {
     const NetInfo = (NetInfoMod as any).default ?? NetInfoMod;
     // Inicializar `_wasOnline` con el estado REAL para no disparar flush
     // espurio en el arranque si el device ya está online (caso normal).
+    let initialType = "unknown";
+    let initialIsWifi = false;
+    let initialIsCellular = false;
     try {
       const initial = await NetInfo.fetch();
       _wasOnline = !!(initial?.isConnected && initial?.isInternetReachable !== false);
+      initialType = initial?.type ?? "unknown";
+      initialIsWifi = initialType === "wifi";
+      initialIsCellular = initialType === "cellular";
     } catch {
       _wasOnline = true;
     }
+    // SIX SIGMA v7 (Iter 24) — Telemetría de red INICIAL.
+    // Reportamos el estado en el arranque para tener baseline.
+    logEvent("NET_INFO_INITIAL", {
+      is_online: _wasOnline,
+      type: initialType,
+      is_wifi: initialIsWifi,
+      is_cellular: initialIsCellular,
+    }).catch(() => {});
+
     _netInfoUnsub = NetInfo.addEventListener((state: any) => {
       const isOnline = !!(state?.isConnected && state?.isInternetReachable !== false);
+      const netType = state?.type ?? "unknown";
+      const isWifi = netType === "wifi";
+      const isCellular = netType === "cellular";
+      const cellGen = state?.details?.cellularGeneration ?? null;   // "2g"|"3g"|"4g"|"5g"|null
+      const wifiStrength = state?.details?.strength ?? null;         // 0-100 en algunos ROMs
+
+      // SIX SIGMA v7 (Iter 24) — Telemetría de CADA cambio de red.
+      // Root cause investigation: en Iter 22 detectamos que Samsung reporta
+      // 0 packets de mobile data. Necesitamos saber si es porque el device
+      // NUNCA salió de wifi, o porque los pings SÍ salen a cellular pero
+      // Samsung los cuenta mal. Este evento permite reconstruir el timeline
+      // completo de wifi↔cellular↔none del guardia.
+      logEvent("NET_INFO_CHANGE", {
+        is_online: isOnline,
+        was_online: _wasOnline,
+        type: netType,
+        is_wifi: isWifi,
+        is_cellular: isCellular,
+        cell_gen: cellGen,
+        wifi_strength: wifiStrength,
+        is_internet_reachable: state?.isInternetReachable ?? null,
+        is_connected: state?.isConnected ?? null,
+      }).catch(() => {});
+
       // Rising-edge detection: solo actuamos en OFFLINE→ONLINE.
       if (!_wasOnline && isOnline) {
         // Debounce para absorber flicker del módem post-VoIP.
         if (_flushDebounceTimer) clearTimeout(_flushDebounceTimer);
         _flushDebounceTimer = setTimeout(() => {
           _flushDebounceTimer = null;
-          _flushOnRecovery(`transport=${state?.type ?? "unknown"}`).catch(() => {});
+          _flushOnRecovery(`transport=${netType}`).catch(() => {});
         }, 800);
       }
       _wasOnline = isOnline;
+      _lastNetType = netType;
+      _lastCellGen = cellGen;
     });
   } catch (e: any) {
     // Si el módulo no está disponible (build web / SSR / tests), no rompemos.
