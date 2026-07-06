@@ -404,12 +404,23 @@ export function LivePanel({ initialTab }: { initialTab?: "bitacora" | "incidenci
                 </TouchableOpacity>
               );
             }
+            // Pre-cómputo de isLoginSelfie para permitir que el card padre
+            // reserve paddingRight y evitar solape del texto con el avatar
+            // posicionado absolutamente en la esquina superior derecha.
+            const _evAll: string[] = Array.isArray((it as any).evidencias_base64) && (it as any).evidencias_base64.length
+              ? (it as any).evidencias_base64
+              : (it.evidencia_base64 ? [it.evidencia_base64] : []);
+            const _isLoginSelfie =
+              _evAll.length === 1 &&
+              typeof it.descripcion === "string" &&
+              it.descripcion.startsWith("Inicia turno");
             return (
               <View
                 key={it.id}
                 style={[
                   styles.card,
                   isInci && { borderLeftWidth: 3, borderLeftColor: colors.tactical.warning },
+                  _isLoginSelfie && { paddingRight: 84 },
                 ]}
               >
                 <View style={styles.cardHeader}>
@@ -438,30 +449,24 @@ export function LivePanel({ initialTab }: { initialTab?: "bitacora" | "incidenci
                   {it.descripcion || it.texto || it.qr_contenido || "—"}
                 </Text>
                 {(() => {
-                  const ev: string[] = Array.isArray((it as any).evidencias_base64) && (it as any).evidencias_base64.length
-                    ? (it as any).evidencias_base64
-                    : (it.evidencia_base64 ? [it.evidencia_base64] : []);
-                  // SIX SIGMA — La foto en entradas "Inicia turno" ES la selfie
-                  // de verificación de identidad capturada al iniciar sesión
-                  // (única entrada de bitácora con evidencia_base64 generada
-                  // por el flujo automático). Label diferenciador para el
-                  // supervisor. Otras entradas usan evidencias_base64[] plural.
-                  const isLoginSelfie =
-                    ev.length === 1 &&
-                    typeof it.descripcion === "string" &&
-                    it.descripcion.startsWith("Inicia turno");
+                  const ev = _evAll;
+                  const isLoginSelfie = _isLoginSelfie;
                   if (!ev.length) return null;
                   // Render diferenciado: la selfie de login se muestra como
                   // avatar circular pequeño (48x48) para no dominar la
                   // tarjeta; el resto de evidencias como thumbnails 140x105.
                   if (isLoginSelfie) {
+                    // Selfie de verificación posicionada absolutamente en
+                    // top-right de la tarjeta, con avatar + badge apilado
+                    // vertical. El card padre reserva paddingRight para
+                    // evitar solape con el texto (ver isLoginSelfie abajo).
                     return (
-                      <View style={styles.selfieRow}>
+                      <View style={styles.selfieCorner} pointerEvents="none">
                         <Image
                           source={{ uri: `data:image/jpeg;base64,${ev[0]}` }}
                           style={styles.selfieAvatar}
                         />
-                        <Text style={styles.selfieBadge}>Selfie de verificación</Text>
+                        <Text style={styles.selfieBadge}>Selfie</Text>
                       </View>
                     );
                   }
@@ -709,21 +714,28 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
     alignItems: "center",
     gap: spacing.sm,
   },
+  selfieCorner: {
+    position: "absolute",
+    top: spacing.sm,
+    right: spacing.sm,
+    alignItems: "center",
+    gap: 4,
+  },
   selfieAvatar: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
+    width: 56,
+    height: 56,
+    borderRadius: 28,
     backgroundColor: "#000",
     borderWidth: 1,
     borderColor: colors.tactical.telemetry,
   },
   selfieBadge: {
-    fontSize: 10,
+    fontSize: 9,
     fontWeight: "700",
     color: colors.tactical.telemetry,
     textTransform: "uppercase",
     letterSpacing: 0.5,
-    marginBottom: 4,
+    textAlign: "center",
   },
   empty: { padding: spacing.xl, alignItems: "center" },
   emptyText: { color: colors.text.muted, fontSize: 13, fontStyle: "italic" },

@@ -709,6 +709,9 @@ const sat = L.layerGroup([
   L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}', TILE_OPTS_LABELS),
 ]);
 street.addTo(m);
+// SIX SIGMA v7 (Iter 26) — Default en Satélite por request del usuario.
+sat.addTo(m);
+street.remove();
 L.control.layers({'Mapa':street,'Satélite':sat}, null, {position:'topright',collapsed:true}).addTo(m);
 
 // Persistir view en cada movimiento/zoom (throttle 300ms).
@@ -1232,7 +1235,7 @@ render(0);
       key={`${points[0].t}|${points[points.length - 1].t}|${points.length}`}
       // @ts-ignore — srcDoc is the standard way to inline HTML into an iframe
       srcDoc={html}
-      style={{ width: "100%", height: 620, border: `1px solid ${colors.surface.border}`, borderRadius: 8, marginTop: spacing.md }}
+      style={{ width: "100%", height: 360, border: `1px solid ${colors.surface.border}`, borderRadius: 8, marginTop: spacing.md }}
       title="Historial GPS Map"
     />
   );
