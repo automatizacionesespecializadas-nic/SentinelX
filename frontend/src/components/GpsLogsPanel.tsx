@@ -87,6 +87,8 @@ const EVENT_TYPES = [
   "REVIVE_FGS_TIMEOUT_1",
   "REVIVE_FGS_TIMEOUT_2",
   "FG_TICK_403_TOLERATED",
+  // SIX SIGMA v7 FASE A (Iter 23) — Native crash capture forensics.
+  "NATIVE_CRASH",
 ];
 
 function eventIcon(type: string) {
@@ -108,6 +110,9 @@ function eventIcon(type: string) {
     case "TASK_MANAGER_CRASH":
     case "PROCESS_EXIT_REASON":
     case "FLUSH_LOCK_TIMEOUT":
+    // SIX SIGMA v7 FASE A — Native crash capturado por UncaughtExceptionHandler.
+    // Este es el evento MÁS CRÍTICO — el stack trace nativo del crash real.
+    case "NATIVE_CRASH":
       return { Comp: AlertTriangle, color: colors.tactical.panic };
     case "GPS_LIMIT_REACHED_TEMP":
     case "FG_TICK_403_TOLERATED":

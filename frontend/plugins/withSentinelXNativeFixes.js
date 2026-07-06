@@ -291,6 +291,12 @@ try {
 
 const KICKOFF_BLOCK = ` ${KICKOFF_MARKER}
 try {
+  // SIX SIGMA v7 FASE A — Instalar UncaughtExceptionHandler ANTES del kickoff
+  // para capturar cualquier crash residual (JVM/JNI/Kotlin) que ocurra durante
+  // la vida del proceso. Idempotent — solo instala una vez.
+  NativeCrashHandler.install(applicationContext, "main")
+} catch (_: Throwable) { /* no-op */ }
+try {
   GpsReviverWorker.scheduleImmediate(applicationContext)
 } catch (_: Throwable) { /* no-op */ }
 `;
@@ -336,6 +342,23 @@ try {
       jo.put("rss", r.rss)
       jo.put("timestamp", r.timestamp)
       jo.put("process", r.processName ?: "")
+      // SIX SIGMA v7 FASE A — Leer el stack trace nativo del exit.
+      // Android 30+ ApplicationExitInfo.getTraceInputStream() devuelve el
+      // trace guardado por el kernel/tombstone en el momento del crash.
+      // Solo disponible para reason=REASON_ANR y REASON_CRASH_NATIVE.
+      // Para reason=SIGNALED con importance=PERCEPTIBLE (patrón que vimos
+      // en build 70) el trace suele estar disponible si el kernel lo dumpeó.
+      try {
+        val traceStream = r.traceInputStream
+        if (traceStream != null) {
+          val traceBytes = traceStream.readBytes()
+          traceStream.close()
+          val traceStr = String(traceBytes, Charsets.UTF_8)
+          // Cap 6000 chars para no reventar la DB.
+          val truncated = if (traceStr.length > 6000) traceStr.substring(0, 6000) else traceStr
+          jo.put("trace", truncated)
+        }
+      } catch (_: Throwable) { /* traceInputStream may not exist for all reasons */ }
       val json = jo.toString()
       val dbFile = applicationContext.getDatabasePath("RKStorage")
       if (dbFile.exists()) {
@@ -427,6 +450,165 @@ function withNativeKotlinSources(config) {
       );
       fs.mkdirSync(targetDir, { recursive: true });
 
+      // ─── NativeCrashHandler.kt (SIX SIGMA v7 — Iter 23 FASE A) ──────────
+      // Captura crashes NATIVOS (Kotlin/JVM) que los try/catch de JS NO ven.
+      // Escribe stack trace en SharedPreferences → JS lee al próximo arranque
+      // → logEvent("NATIVE_CRASH", {...}) al server.
+      // Diagnóstico forense: sabremos el archivo/línea/thread del crash real.
+      const crashHandlerKt = `package ${packageName}
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.util.Log
+import java.io.PrintWriter
+import java.io.StringWriter
+
+/**
+ * SentinelX — NativeCrashHandler (SIX SIGMA v7 FASE A — Iter 23)
+ *
+ * Instala un Thread.UncaughtExceptionHandler que persiste el stack
+ * trace COMPLETO del crash en SharedPreferences antes de dejar que
+ * el sistema mate el proceso. Al próximo arranque, JS lee el crash
+ * pendiente y lo emite como logEvent("NATIVE_CRASH", ...).
+ *
+ * Cubre TODOS los threads del proceso (Main, WorkManager, Broadcast
+ * dispatch, JNI callbacks). Los try/catch de JS NO ven crashes de
+ * threads distintos al event loop RN.
+ *
+ * PATRÓN CHAINED: preserva el handler default (crashlytics, RN error
+ * reporter, sistema Android) y lo invoca DESPUÉS de persistir, para
+ * no romper el flujo de crash normal.
+ */
+object NativeCrashHandler {
+    private const val TAG = "SentinelXCrash"
+    private const val PREF_NAME = "sentinelx_native_prefs"
+    private const val MAX_STACK_CHARS = 4000  // cap safety
+
+    private var installed = false
+
+    /**
+     * Instala el handler globalmente. Idempotente: llamadas subsecuentes
+     * son no-op. Debe invocarse desde MainApplication.onCreate para cubrir
+     * la vida entera del proceso.
+     *
+     * @param appContext Application context (nunca Activity — evita leaks)
+     * @param source     "main" | "worker" | "phone_receiver" — para saber
+     *                   dónde estaba el thread cuando crasheó
+     */
+    @JvmStatic
+    fun install(appContext: Context, source: String) {
+        if (installed) return
+        installed = true
+        try {
+            val previous = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                try {
+                    persistCrash(appContext, source, thread, throwable)
+                } catch (persistErr: Throwable) {
+                    Log.e(TAG, "persistCrash fail: \${persistErr.message}")
+                }
+                // Delegar al handler previo (Android/RN/Crashlytics)
+                try { previous?.uncaughtException(thread, throwable) } catch (_: Throwable) {}
+            }
+            Log.d(TAG, "NativeCrashHandler installed (source=\$source)")
+        } catch (e: Throwable) {
+            Log.e(TAG, "install fail: \${e.message}")
+        }
+    }
+
+    /**
+     * Persiste el crash en el mismo SQLite que usa AsyncStorage JS
+     * (RKStorage → tabla catalystLocalStorage). Esto permite que JS lo
+     * lea directo con AsyncStorage.getItem("sentinelx_native_crash_pending")
+     * al próximo arranque, sin necesidad de bridge nativo.
+     *
+     * Fallback a SharedPreferences si SQLite está locked (raro pero posible
+     * cuando el crash ocurre justo durante una escritura de AsyncStorage).
+     */
+    private fun persistCrash(
+        ctx: Context,
+        source: String,
+        thread: Thread,
+        throwable: Throwable,
+    ) {
+        val sw = StringWriter()
+        throwable.printStackTrace(PrintWriter(sw))
+        val fullStack = sw.toString()
+        val truncStack = if (fullStack.length > MAX_STACK_CHARS)
+            fullStack.substring(0, MAX_STACK_CHARS) else fullStack
+
+        // Un solo JSON como blob — evita issues de escape en múltiples keys.
+        val jo = org.json.JSONObject()
+        jo.put("ts", System.currentTimeMillis())
+        jo.put("source", source)
+        jo.put("thread", thread.name ?: "?")
+        jo.put("thread_id", thread.id)
+        jo.put("class", throwable.javaClass.name)
+        jo.put("message", (throwable.message ?: "").take(300))
+        jo.put("stack", truncStack)
+        // Cause chain (hasta 3 niveles) — Kotlin/JNI suele anidar.
+        val causes = org.json.JSONArray()
+        var cause = throwable.cause
+        var depth = 0
+        while (cause != null && depth < 3) {
+            val co = org.json.JSONObject()
+            co.put("class", cause.javaClass.name)
+            co.put("message", (cause.message ?: "").take(200))
+            causes.put(co)
+            cause = cause.cause
+            depth++
+        }
+        jo.put("causes", causes)
+        val json = jo.toString()
+
+        // Ruta preferida: RKStorage SQLite (lo que lee AsyncStorage JS).
+        var sqliteWritten = false
+        try {
+            val dbFile = ctx.getDatabasePath("RKStorage")
+            if (dbFile.exists()) {
+                val db = android.database.sqlite.SQLiteDatabase.openDatabase(
+                    dbFile.absolutePath, null,
+                    android.database.sqlite.SQLiteDatabase.OPEN_READWRITE
+                )
+                try {
+                    db.execSQL("CREATE TABLE IF NOT EXISTS catalystLocalStorage(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                    val stmt = db.compileStatement(
+                        "INSERT OR REPLACE INTO catalystLocalStorage(key,value) VALUES(?,?)"
+                    )
+                    try {
+                        stmt.bindString(1, "sentinelx_native_crash_pending")
+                        stmt.bindString(2, json)
+                        stmt.executeInsert()
+                        sqliteWritten = true
+                    } finally { stmt.close() }
+                } finally { db.close() }
+            }
+        } catch (sqliteErr: Throwable) {
+            Log.w(TAG, "SQLite write fail (fallback to prefs): \${sqliteErr.message}")
+        }
+
+        // Fallback: SharedPreferences. JS puede leer via un bridge nativo
+        // futuro, o al menos queda para adb pull debug.
+        if (!sqliteWritten) {
+            try {
+                val prefs = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                prefs.edit()
+                    .putString("sentinelx_native_crash_pending", json)
+                    .apply()
+            } catch (prefsErr: Throwable) {
+                Log.e(TAG, "Both SQLite and prefs failed: \${prefsErr.message}")
+            }
+        }
+        Log.e(TAG, "Crash persisted (sqlite=\$sqliteWritten): source=\$source class=\${throwable.javaClass.simpleName} msg=\${throwable.message}")
+    }
+}
+`;
+      fs.writeFileSync(
+        path.join(targetDir, "NativeCrashHandler.kt"),
+        crashHandlerKt,
+        "utf8"
+      );
+
       // ─── PhoneStateReceiver.kt (CAPA 2) ─────────────────────────────
       const phoneStateKt = `package ${packageName}
 
@@ -451,6 +633,14 @@ class PhoneStateReceiver : BroadcastReceiver() {
     private val TAG = "SentinelXPhoneState"
 
     override fun onReceive(context: Context, intent: Intent) {
+        // SIX SIGMA v7 FASE A — Instalar handler local del thread.
+        // BroadcastReceivers ejecutan en el Main thread pero pueden fork
+        // sub-threads. Aseguramos que cualquier crash aquí (aunque el try
+        // outer lo capture) también quede en el handler global instalado.
+        try {
+            NativeCrashHandler.install(context.applicationContext, "phone_receiver")
+        } catch (_: Throwable) { /* no-op */ }
+
         try {
             if (intent.action != "android.intent.action.PHONE_STATE") return
             
@@ -463,23 +653,33 @@ class PhoneStateReceiver : BroadcastReceiver() {
             
             Log.d(TAG, "Phone state: \$state")
 
-            val prefs = context.getSharedPreferences(
-                "sentinelx_native_prefs", Context.MODE_PRIVATE
-            )
+            // SIX SIGMA v7 FASE B — hardening null-safety Six Sigma.
+            // context.applicationContext puede ser null en algunos ROMs Samsung
+            // cuando el receiver se dispara durante boot early stages.
+            val appCtx = context.applicationContext ?: context
+            val prefs = try {
+                appCtx.getSharedPreferences("sentinelx_native_prefs", Context.MODE_PRIVATE)
+            } catch (e: Throwable) {
+                Log.e(TAG, "getSharedPreferences fail: \${e.message}")
+                return
+            }
 
             when (state) {
                 TelephonyManager.EXTRA_STATE_OFFHOOK,
                 TelephonyManager.EXTRA_STATE_RINGING -> {
-                    prefs.edit().putBoolean("phone_was_active", true).apply()
+                    try { prefs.edit().putBoolean("phone_was_active", true).apply() }
+                    catch (e: Throwable) { Log.e(TAG, "prefs write fail: \${e.message}") }
                 }
                 TelephonyManager.EXTRA_STATE_IDLE -> {
-                    val wasActive = prefs.getBoolean("phone_was_active", false)
+                    val wasActive = try { prefs.getBoolean("phone_was_active", false) }
+                        catch (_: Throwable) { false }
                     if (!wasActive) return  // boot/refresh, ignorar
-                    prefs.edit().putBoolean("phone_was_active", false).apply()
+                    try { prefs.edit().putBoolean("phone_was_active", false).apply() }
+                    catch (e: Throwable) { Log.e(TAG, "prefs clear fail: \${e.message}") }
 
                     Log.d(TAG, "Llamada finalizada. Kickoff inmediato del watchdog.")
                     try {
-                        GpsReviverWorker.scheduleImmediate(context)
+                        GpsReviverWorker.scheduleImmediate(appCtx)
                     } catch (e: Throwable) {
                         Log.e(TAG, "Kickoff fail: \${e.message}")
                     }
@@ -620,6 +820,14 @@ class GpsReviverWorker(
 
     override fun doWork(): Result {
         val ctx = applicationContext
+
+        // SIX SIGMA v7 FASE A — Instalar handler local del thread del worker.
+        // WorkManager corre en background threads del pool. Sin este handler,
+        // un crash aquí quedaría invisible (no llega al MainApplication).
+        try {
+            NativeCrashHandler.install(ctx, "worker")
+        } catch (_: Throwable) { /* no-op */ }
+
         var actionTaken = "error"
         var fgsAlive = false
         var active = false

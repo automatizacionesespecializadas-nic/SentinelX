@@ -1123,7 +1123,13 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   // logEvent("PROCESS_EXIT_REASON", ...) sin bloquear el arranque de
   // GPS. Sólo Android >= API 30; iOS/web NO-OP.
   import("./processExitReasonProbe")
-    .then((m) => m.probeAndReportLastExitReason())
+    .then((m) => {
+      // Reportar ambas sondas en paralelo — cada una idempotente y silenciosa.
+      m.probeAndReportLastExitReason().catch(() => {});
+      // SIX SIGMA v7 FASE A (Iter 23) — Probe del crash nativo capturado por
+      // NativeCrashHandler.kt. Reporta el stack trace exacto si hubo crash.
+      m.probeAndReportNativeCrash().catch(() => {});
+    })
     .catch(() => {});
 
   const already = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
