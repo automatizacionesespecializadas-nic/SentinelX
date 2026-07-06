@@ -225,6 +225,36 @@ export default function GuardScreen() {
   // problema es persistente, el WorkManager nativo (≤90s) se encarga.
   const lastZombieResetAtRef = useRef<number>(0);
 
+  // SIX SIGMA v6 GAP-5 — Guard contra doble startBackgroundGps concurrente.
+  // ────────────────────────────────────────────────────────────────────
+  // Empíricamente observado en Build 68 (logs 05/07/2026 17:36:45):
+  // 2 FGS_START disparados en el MISMO timestamp. Root cause: al reabrir
+  // la app tras un LMK kill, el AppState listener detecta zombie Y el
+  // MainApplication kickoff (CAPA 4) también dispara scheduleImmediate
+  // en paralelo → doble startForegroundService. Android lo maneja
+  // idempotentemente, pero es ruido de log + potencial race en JS.
+  //
+  // Fix: promise-cache singleton. Si ya hay un revive en curso, las
+  // llamadas subsecuentes ESPERAN la misma promise en vez de disparar
+  // otra. Resultado: 1 sola invocación efectiva por ventana de tiempo.
+  const reviveInProgressRef = useRef<Promise<any> | null>(null);
+  const guardedReviveGps = async (
+    bg: any,
+    timeoutMs: number,
+    label: string,
+    withTimeoutFn: any,
+  ): Promise<boolean> => {
+    if (reviveInProgressRef.current) {
+      try { await reviveInProgressRef.current; return true; }
+      catch { return false; }
+    }
+    const p = withTimeoutFn(bg.startBackgroundGps(), timeoutMs, label);
+    reviveInProgressRef.current = p;
+    try { await p; return true; }
+    catch { return false; }
+    finally { reviveInProgressRef.current = null; }
+  };
+
   // SIX SIGMA -- Diagnostics session poller. Solo actua cuando super_admin
   // habilita el flag para este guardia. Cero costo si esta apagado.
   useDiagnosticsSession(true);
@@ -486,7 +516,8 @@ const loadTurno = useCallback(async () => {
             lastZombieResetAtRef.current = Date.now();
             console.log(`[GPS] Zombie detected (gap=${Math.round(gapMs/1000)}s). Reset (rate-limited 5min).`);
             await withTimeout(bg.stopBackgroundGps(), 3000, "wake-stop").catch(() => {});
-            await withTimeout(bg.startBackgroundGps(), 3000, "wake-start").catch(() => {});
+            // SIX SIGMA v6 GAP-5 — usar guardedReviveGps para deduplicar.
+            await guardedReviveGps(bg, 3000, "wake-start", withTimeout);
           } else if ((pausedByCall || (running && stale)) && !canReset) {
             console.log(`[GPS] Zombie detected but rate-limited (${Math.round(timeSinceLastReset/1000)}s < 300s).`);
           }
@@ -509,32 +540,24 @@ const loadTurno = useCallback(async () => {
             // si falla, espera 3s (handoff LTE/VoLTE) y T2 con 10s.
             // Sólo si AMBOS fallan sincronizamos UI a false.
             const t1Start = Date.now();
-            let revived = await withTimeout(bg.startBackgroundGps(), 5000, "revive-fgs-1")
-              .then(() => true)
-              .catch((e: any) => {
-                console.warn("[GPS] Revive T1 falló:", e?.message);
-                logEvent("REVIVE_FGS_TIMEOUT_1", {
-                  elapsed_ms: Date.now() - t1Start,
-                  error: String(e?.message || "").slice(0, 120),
-                }).catch(() => {});
-                return false;
-              });
+            let revived = await guardedReviveGps(bg, 5000, "revive-fgs-1", withTimeout);
+            if (!revived) {
+              logEvent("REVIVE_FGS_TIMEOUT_1", {
+                elapsed_ms: Date.now() - t1Start,
+              }).catch(() => {});
+            }
 
             if (!revived) {
               // Esperar 3s a que el módem/GPS terminen de estabilizar
               // antes del segundo intento.
               await new Promise((r) => setTimeout(r, 3000));
               const t2Start = Date.now();
-              revived = await withTimeout(bg.startBackgroundGps(), 10000, "revive-fgs-2")
-                .then(() => true)
-                .catch((e: any) => {
-                  console.warn("[GPS] Revive T2 falló:", e?.message);
-                  logEvent("REVIVE_FGS_TIMEOUT_2", {
-                    elapsed_ms: Date.now() - t2Start,
-                    error: String(e?.message || "").slice(0, 120),
-                  }).catch(() => {});
-                  return false;
-                });
+            revived = await guardedReviveGps(bg, 10000, "revive-fgs-2", withTimeout);
+            if (!revived) {
+              logEvent("REVIVE_FGS_TIMEOUT_2", {
+                elapsed_ms: Date.now() - t2Start,
+              }).catch(() => {});
+            }
             }
 
             if (!revived) {

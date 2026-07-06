@@ -22,6 +22,12 @@ const listeners = new Set<Listener>();
 let online = true;
 let flushing = false;
 let backoffMs = 2000;
+// SIX SIGMA v6 FQ-6 — timeout guard sobre el lock `flushing`.
+// Sin este guard, si `flush()` cuelga en un fetch sin timeout (VoIP mid-request),
+// el lock queda locked FOREVER y bitácora/rondines dejan de sincronizar.
+// Mismo patrón que FQ-4 en backgroundTask.ts para consistencia arquitectónica.
+let flushingStartedAt = 0;
+const FLUSHING_LOCK_TIMEOUT_MS = 60_000;
 
 async function readQueue(): Promise<QueueOp[]> {
   const raw = await storage.getItem<string>(QUEUE_KEY, "[]");
@@ -72,11 +78,26 @@ export const offlineQueue = {
   },
 
   async flush(): Promise<{ sent: number; remaining: number }> {
-    if (flushing || !online) {
+    // SIX SIGMA v6 FQ-6 — Timeout guard sobre el lock global.
+    // Si `flushing` lleva > 60s activo, la operación previa colgó
+    // (network hang sin timeout interno). Forzamos liberación para
+    // evitar deadlock perpetuo.
+    if (flushing) {
+      const heldFor = Date.now() - flushingStartedAt;
+      if (heldFor < FLUSHING_LOCK_TIMEOUT_MS) {
+        const q = await readQueue();
+        return { sent: 0, remaining: q.length };
+      }
+      // Lock stale → forzar liberación
+      console.warn(`[offlineQueue] Lock stale ${heldFor}ms — forcing release`);
+      flushing = false;
+    }
+    if (!online) {
       const q = await readQueue();
       return { sent: 0, remaining: q.length };
     }
     flushing = true;
+    flushingStartedAt = Date.now();
     try {
       let q = await readQueue();
       let sent = 0;
@@ -104,6 +125,7 @@ export const offlineQueue = {
       return { sent, remaining: kept.length };
     } finally {
       flushing = false;
+      flushingStartedAt = 0;
     }
   },
 

@@ -262,8 +262,19 @@ try {
   val prefs: SharedPreferences = applicationContext.getSharedPreferences(
     "sentinelx_native_prefs", Context.MODE_PRIVATE
   )
-  val alreadyAsked = prefs.getBoolean("battery_opt_asked", false)
-  if (!alreadyAsked) {
+  // SIX SIGMA v6 — Battery exemption RE-PROMPT cada 7 días.
+  // ────────────────────────────────────────────────────────
+  // Antes: usábamos flag boolean "battery_opt_asked" → si el usuario
+  //   decía "No permitir" al prompt inicial, NUNCA volvíamos a
+  //   preguntar. Samsung One UI mata FGS sin exención → ping muere.
+  // Ahora: guardamos el TIMESTAMP del último prompt. Si el usuario
+  //   no está exento Y han pasado ≥7 días desde el último prompt,
+  //   volvemos a pedirle. Idempotente si YA está exento (no prompt).
+  val lastAskedAt = prefs.getLong("battery_opt_asked_at", 0L)
+  val now = System.currentTimeMillis()
+  val REPROMPT_INTERVAL_MS = 7L * 24L * 60L * 60L * 1000L  // 7 días
+  val shouldPrompt = (now - lastAskedAt) >= REPROMPT_INTERVAL_MS
+  if (shouldPrompt) {
     val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
     val pkg = applicationContext.packageName
     if (!pm.isIgnoringBatteryOptimizations(pkg)) {
@@ -271,8 +282,9 @@ try {
       intent.data = Uri.parse("package:" + pkg)
       intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
       try { applicationContext.startActivity(intent) } catch (_: Throwable) { /* no-op */ }
+      // Persistir el timestamp SOLO si genuinamente disparamos el prompt.
+      prefs.edit().putLong("battery_opt_asked_at", now).apply()
     }
-    prefs.edit().putBoolean("battery_opt_asked", true).apply()
   }
 } catch (_: Throwable) { /* nunca crashear por esto */ }
 `;
@@ -538,7 +550,6 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.database.sqlite.SQLiteDatabase
-import android.os.PowerManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.work.BackoffPolicy
@@ -613,16 +624,19 @@ class GpsReviverWorker(
         var fgsAlive = false
         var active = false
 
-        // SIX SIGMA D5 — PARTIAL_WAKE_LOCK durante toda la iteración.
-        // WorkManager NO garantiza CPU wake si el device está en Doze,
-        // así que lo pedimos explícitamente. Cap 30s para que jamás
-        // se quede colgado — si algo se cuelga adentro, el OS libera.
-        val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
-        val wakeLock = pm.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK,
-            "SentinelX::GpsReviverWorkerWL"
-        )
-        try { wakeLock.acquire(30_000L) } catch (_: Throwable) { /* best-effort */ }
+        // SIX SIGMA v6 — WakeLock EXPLÍCITO ELIMINADO (Iter 22).
+        // ─────────────────────────────────────────────────────
+        // Análisis empírico comparativo con la build 50 (histórica,
+        // funcionaba OK con VoIP) reveló que el PARTIAL_WAKE_LOCK de
+        // 30s por tick era defensa DUPLICADA:
+        //   • WorkManager+JobScheduler YA garantizan CPU wake durante
+        //     doWork() vía el foreground service implícito.
+        //   • Con delays 90-180s, el WakeLock explícito mantenía CPU
+        //     forzada ~15-30% del tiempo → battery drain residual y
+        //     posible contention con el módem post-VoIP handoff.
+        // La build 50 NUNCA tuvo WakeLock explícito y era resistente a
+        // VoIP → confirma que es innecesario. Removido para regresar
+        // al comportamiento validado del histórico.
 
         val nextDelayMs: Long = try {
             active = readGpsActive(ctx)
@@ -658,8 +672,6 @@ class GpsReviverWorker(
         scheduleNext(ctx, nextDelayMs)
         // NOTA (Iter 21 rollback): armAlarm() fue REMOVIDO — la 5ª CAPA
         // AlarmManager causaba wake-lock loop recursivo + battery drain.
-
-        try { if (wakeLock.isHeld) wakeLock.release() } catch (_: Throwable) {}
 
         return Result.success()
     }

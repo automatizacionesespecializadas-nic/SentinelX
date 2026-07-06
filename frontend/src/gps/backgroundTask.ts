@@ -458,6 +458,18 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
 // ============================================================================
 
 TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
+  // SIX SIGMA v6 GAP-B — Try/catch wrapper defensivo (Iter 22).
+  // ────────────────────────────────────────────────────────────
+  // Root cause: si el body del TaskManager tira excepción no manejada
+  // (ej. AsyncStorage timeout post-VoIP, JSON.parse de flag corrupto,
+  // división por cero en cálculos de regime), expo-location DEJA DE
+  // INVOCAR EL TASK sin logs. GuardScreen sigue viendo isFgsRunning=true
+  // pero NO llegan locations → ping muere silenciosamente.
+  //
+  // Fix: wrapper defensivo con logEvent("TASK_MANAGER_CRASH", ...) que
+  // reporta al backend y devuelve control graciosamente. La próxima
+  // location del OS reinvocará el task con estado limpio.
+  try {
   if (error) {
     console.error("[SentinelX GPS Task] Error:", error);
     return;
@@ -767,6 +779,24 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   }
 
   await enqueuePing({ ...pingBody, ts: now });
+  } catch (crashErr: any) {
+    // SIX SIGMA v6 GAP-B — Silent throw defensivo.
+    // Cualquier excepción no manejada en el body del TaskManager haría
+    // que expo-location dejara de invocar el task. Aquí la capturamos,
+    // reportamos, y devolvemos control. El OS reinvocará normalmente
+    // en la próxima location.
+    try {
+      await AsyncStorage.setItem(
+        "sentinelx_gps_bg_lastErr",
+        `${Date.now()}|task-crash-${String(crashErr?.message || crashErr).slice(0, 60)}`
+      );
+    } catch {}
+    logEvent("TASK_MANAGER_CRASH", {
+      source: "bg_task_defineTask",
+      message: String(crashErr?.message || crashErr).slice(0, 200),
+      stack: String(crashErr?.stack || "").slice(0, 300),
+    }).catch(() => {});
+  }
 });
 
 // ============================================================================
