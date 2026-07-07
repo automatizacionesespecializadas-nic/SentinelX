@@ -37,28 +37,41 @@ ADMIN_ROLES = ("super_admin", "admin_empresa", "gerente", "supervisor")
 VIEW_ROLES = ADMIN_ROLES + ("jefe", "monitoreo", "cliente")
 
 
-def require_perm(resource: str, action: str):
-    """Permission guard que consulta la matriz `permisos_rol` del tenant.
-    - super_admin y admin_empresa: bypass (siempre OK)
-    - Otros roles: deben tener `permisos[resource][action] === True` en su
-      registro de la matriz; si no, 403.
-    Esto permite que RRHH/Jefe/etc. obtengan permisos granulares sin
-    necesidad de hardcodear roles en cada endpoint.
-    """
-    async def checker(request: Request, user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
-        if user.role in ("super_admin", "admin_empresa"):
-            return user
-        db = request.app.state.db
-        doc = await db.permisos_rol.find_one(
-            {"empresa_id": user.empresa_id, "role": user.role},
-            {"_id": 0, "permisos": 1},
+# ------------------------------------------------------------------------
+# SIX SIGMA — Whitelist de roles asignables (defense-in-depth contra
+# escalación de privilegios). Aunque `enforce_perm("empleados","edit")`
+# ya restringe QUIÉN puede editar empleados, un usuario con ese permiso
+# (rrhh, gerente, admin_empresa) podría intentar promoverse a
+# `super_admin` mediante `PUT /empleados/{id}` con `role="super_admin"`.
+# Esta matriz enforce: un caller solo puede asignar roles ≤ jerarquía.
+# ------------------------------------------------------------------------
+_ROLE_ASSIGN_MATRIX: Dict[str, set] = {
+    "super_admin":   {"super_admin", "admin_empresa", "gerente", "supervisor",
+                      "monitoreo", "rrhh", "jefe", "cliente", "agente_seguridad"},
+    # admin_empresa puede crear otro admin_empresa (dueño del tenant),
+    # pero NO super_admin (rol platform-wide).
+    "admin_empresa": {"admin_empresa", "gerente", "supervisor", "monitoreo",
+                      "rrhh", "jefe", "cliente", "agente_seguridad"},
+    # gerente NO puede escalar a admin_empresa ni super_admin.
+    "gerente":       {"gerente", "supervisor", "monitoreo", "rrhh",
+                      "jefe", "cliente", "agente_seguridad"},
+    # rrhh restringido a personal operativo.
+    "rrhh":          {"supervisor", "monitoreo", "rrhh", "jefe",
+                      "cliente", "agente_seguridad"},
+}
+
+
+def _assignable_roles(caller_role: str) -> set:
+    return _ROLE_ASSIGN_MATRIX.get(caller_role, set())
+
+
+def _assert_role_assignable(caller: CurrentUser, target_role: str) -> None:
+    """Bloquea escalación: caller solo puede asignar roles que su matriz permite."""
+    if target_role not in _assignable_roles(caller.role):
+        raise HTTPException(
+            status_code=403,
+            detail=f"No autorizado para asignar rol '{target_role}'.",
         )
-        permisos = (doc or {}).get("permisos") or {}
-        allowed = bool(((permisos.get(resource) or {}).get(action)))
-        if not allowed:
-            raise HTTPException(status_code=403, detail=f"Permisos insuficientes ({resource}.{action})")
-        return user
-    return checker
 
 
 # ---------------- Generic helpers ----------------
@@ -253,6 +266,11 @@ async def list_empleados(
 ):
     """List operational employees (all tenant roles except super_admin)."""
     db = request.app.state.db
+    # SIX SIGMA — Gate de matriz: PII sensible (cédula, DAEM, teléfono,
+    # email). Bloquea listados a roles con `no_access` en `empleados`
+    # (monitoreo, cliente, agente_seguridad). super_admin/admin_empresa
+    # tienen bypass automático dentro de enforce_perm.
+    await enforce_perm(db, user, "empleados", "view")
     # Show every role created from the empleados form: agente_seguridad,
     # supervisor, admin_empresa, monitoreo, jefe, gerente, cliente. We
     # exclude only super_admin (cross-tenant platform users).
@@ -508,11 +526,13 @@ async def create_empleado(
             raise HTTPException(status_code=400, detail="Correo ya registrado para otro usuario")
 
     role = payload.get("role", "agente_seguridad")
-    # Only an authenticated super_admin can mint another super_admin.
-    # Defends against a tenant admin crafting a request that bypasses
-    # the UI guard (see `superAdminOnly` filter in CrudPanel).
-    if role == "super_admin" and user.role != "super_admin":
-        raise HTTPException(status_code=403, detail="No autorizado para asignar rol super_admin")
+    # SIX SIGMA — Whitelist quirúrgica de roles asignables por caller.
+    # Reemplaza el check previo (solo super_admin→super_admin) por la
+    # matriz jerárquica _ROLE_ASSIGN_MATRIX, que bloquea también:
+    #   • rrhh promoviendo a gerente/admin_empresa
+    #   • gerente creando admin_empresa
+    # Sin regresión: super_admin conserva capacidad total.
+    _assert_role_assignable(user, role)
     # For role="cliente": cliente_id is REQUIRED and must reference an active
     # cliente in the same tenant. The user's data scope will be auto-filtered
     # to this cliente_id at runtime (via _scope / _tenant_query).
@@ -619,6 +639,38 @@ async def update_empleado(
     from auth import hash_secret  # noqa: F401  (kept for type checker)
 
     db = request.app.state.db
+
+    # SIX SIGMA — Defense-in-depth vs. escalación de privilegios:
+    # 1) El caller no puede EDITAR a un target cuyo rol actual esté FUERA
+    #    de su matriz de asignación (ej. rrhh no puede tocar a un gerente).
+    # 2) Si el payload incluye `role`, el nuevo rol también debe estar en
+    #    la matriz de asignación del caller (bloquea PUT con role=super_admin).
+    # 3) Un usuario no puede promoverse a sí mismo (self-escalation guard).
+    target_current = await db.usuarios.find_one(
+        _tenant_query(user, {"id": item_id}),
+        {"_id": 0, "role": 1, "id": 1},
+    )
+    if not target_current:
+        raise HTTPException(status_code=404, detail="No encontrado")
+    current_role = target_current.get("role") or ""
+    if current_role and current_role not in _assignable_roles(user.role):
+        raise HTTPException(
+            status_code=403,
+            detail=f"No autorizado para editar un usuario con rol '{current_role}'.",
+        )
+    if "role" in payload and payload["role"]:
+        new_role = payload["role"]
+        _assert_role_assignable(user, new_role)
+        # Bloquea self-escalation: incluso super_admin evita promoverse
+        # de forma tácita si intentara cambiar su propio rol vía este
+        # endpoint (uso permitido solo para bajar privilegios propios).
+        if target_current.get("id") == user.user_id and new_role != current_role:
+            # Permite mantener el mismo rol (idempotente) pero bloquea cambio.
+            if user.role != "super_admin":
+                raise HTTPException(
+                    status_code=403,
+                    detail="No puedes cambiar tu propio rol.",
+                )
     updates: Dict[str, Any] = {}
     for k in ("nombre", "telefono", "cargo_id", "foto_url", "is_active", "role",
               "cliente_id", "fecha_ingreso", "seguro_social",

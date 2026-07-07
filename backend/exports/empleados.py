@@ -53,6 +53,11 @@ async def export_empleados_xlsx(
     """Export all employees of the current tenant (excluding super_admin
     cross-tenant users and soft-deleted ones)."""
     db = request.app.state.db
+    # SIX SIGMA — Gate de exportación: bloquea el download del XLSX con
+    # PII completo (cédula, DAEM, teléfono, email) a roles con
+    # `empleados.export` = False según la matriz. super_admin y
+    # admin_empresa hacen bypass automático dentro de enforce_perm.
+    await enforce_perm(db, user, "empleados", "export")
     q = _scope(user, {"role": {"$ne": "super_admin"}})
     rows = [d async for d in db.usuarios.find(q, {"_id": 0}).sort("nombre", 1)]
 

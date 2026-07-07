@@ -591,6 +591,12 @@ async def trigger_panic(
 ):
     """Officer triggers panic. Creates active alert + sends push to admins."""
     db = request.app.state.db
+    # SIX SIGMA — El pánico es LIFE-SAFETY. La matriz por default da
+    # `panico.create=True` a agente_seguridad; roles como monitoreo/cliente
+    # tienen `panico.view` (leer alertas) pero NO deben poder INYECTAR
+    # falsos positivos que despertarían al equipo. Bloqueamos con matriz.
+    # NOTA: admin_empresa/super_admin conservan bypass automático.
+    await enforce_perm(db, user, "panico", "create")
     # try to get last GPS
     last_gps = await db.gps_pings.find_one(
         {"user_id": user.user_id}, {"_id": 0}, sort=[("timestamp", -1)]

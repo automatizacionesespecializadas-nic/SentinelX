@@ -12,11 +12,57 @@ from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File
 
 from auth import CurrentUser, get_current_user
 from models import _now, _uuid
+from permisos_routes import enforce_perm
 from tz_utils import tenant_tz, compute_fecha_operativa as _compute_fecha_op_tz
 
 
 guard_router = APIRouter(prefix="/api/v1")
 GUARD_ROLES = ("agente_seguridad", "supervisor", "admin_empresa", "super_admin")
+
+
+# ------------------------------------------------------------------------
+# SIX SIGMA — Hard sub-scope para role=cliente. Cada listado de guard_*
+# debe aplicar este filtro para que un usuario "cliente" NO vea datos
+# operacionales de OTROS clientes del mismo tenant. Fuera de este helper
+# (por consistencia) también existe `_tenant_query` en crud_routes y
+# `_scope` en stats/executive/exports/_common — todos aplican el mismo
+# contrato. Se centraliza aquí para evitar drift.
+# ------------------------------------------------------------------------
+def _apply_client_scope(user: CurrentUser, q: Dict[str, Any]) -> Dict[str, Any]:
+    if user.role == "cliente" and user.cliente_id:
+        q["cliente_id"] = user.cliente_id
+    return q
+
+
+async def _apply_client_scope_via_objetivos(
+    db, user: CurrentUser, q: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Para colecciones (rondines, produccion, mortandad) que NO persisten
+    cliente_id directamente sino sólo objetivo_id, resuelve los objetivos
+    del cliente y restringe `objetivo_id` a esa lista. Si no hay objetivos,
+    setea un sentinel imposible para devolver 0 registros.
+    """
+    if user.role == "cliente" and user.cliente_id:
+        obj_ids = [
+            o["id"] async for o in db.objetivos.find(
+                {
+                    "cliente_id": user.cliente_id,
+                    "empresa_id": user.empresa_id,
+                    "deleted_at": None,
+                },
+                {"_id": 0, "id": 1},
+            )
+        ]
+        # Intersect con filtro existente si el caller pasó objetivo_id.
+        current = q.get("objetivo_id")
+        if isinstance(current, str):
+            q["objetivo_id"] = current if current in obj_ids else "__none__"
+        elif isinstance(current, dict) and "$in" in current:
+            allowed = [x for x in current["$in"] if x in obj_ids]
+            q["objetivo_id"] = {"$in": allowed} if allowed else "__none__"
+        else:
+            q["objetivo_id"] = {"$in": obj_ids} if obj_ids else "__none__"
+    return q
 
 
 # ---------------- fecha_operativa helper ----------------
@@ -109,6 +155,10 @@ async def create_bitacora(
     user: CurrentUser = Depends(get_current_user),
 ):
     db = request.app.state.db
+    # SIX SIGMA — Matriz de permisos: sólo roles con `bitacora.create`=True
+    # (agente_seguridad por default, admin/gerente por bypass) pueden crear.
+    # Bloquea monitoreo/cliente/jefe que sólo tienen view.
+    await enforce_perm(db, user, "bitacora", "create")
     fecha_op = await compute_fecha_operativa(db, user.empresa_id)
     asign = await require_assignment(db, user, fecha_op)
 
@@ -163,6 +213,10 @@ async def list_bitacora(
         q["empresa_id"] = user.empresa_id
     if user.role == "agente_seguridad":
         q["oficial_id"] = user.user_id
+    # SIX SIGMA — Hard sub-scope para role=cliente: nunca ve bitácora
+    # de OTROS clientes de la misma empresa. Se aplica después de los
+    # filtros de rol para prevenir override por query params.
+    _apply_client_scope(user, q)
     if fecha:
         q["fecha_operativa"] = fecha
     elif desde or hasta:
@@ -174,6 +228,9 @@ async def list_bitacora(
         q["objetivo_id"] = objetivo_id
     if cliente_id:
         q["cliente_id"] = cliente_id
+    # Re-aplicar client scope al final: si el caller intentó pasar un
+    # cliente_id distinto, lo sobrescribimos con el vinculado al usuario.
+    _apply_client_scope(user, q)
     cursor = db.bitacora.find(q, {"_id": 0}).sort("created_at", -1).limit(500)
     return [doc async for doc in cursor]
 
@@ -191,6 +248,8 @@ async def create_incidencia(
     stays meaningful even if the underlying records change later.
     """
     db = request.app.state.db
+    # SIX SIGMA — Matriz de permisos: `incidencias.create`.
+    await enforce_perm(db, user, "incidencias", "create")
     fecha_op = await compute_fecha_operativa(db, user.empresa_id)
     asign = await require_assignment(db, user, fecha_op)
 
@@ -274,6 +333,8 @@ async def list_incidencias(
         q["empresa_id"] = user.empresa_id
     if user.role == "agente_seguridad":
         q["oficial_id"] = user.user_id
+    # SIX SIGMA — cliente sub-scope idéntico a bitacora.
+    _apply_client_scope(user, q)
     if fecha:
         q["fecha_operativa"] = fecha
     elif desde or hasta:
@@ -285,6 +346,7 @@ async def list_incidencias(
         q["objetivo_id"] = objetivo_id
     if cliente_id:
         q["cliente_id"] = cliente_id
+    _apply_client_scope(user, q)
     cursor = db.incidencias.find(q, {"_id": 0}).sort("created_at", -1).limit(500)
     return [doc async for doc in cursor]
 
@@ -511,6 +573,11 @@ async def create_rondin(
     user: CurrentUser = Depends(get_current_user),
 ):
     db = request.app.state.db
+    # SIX SIGMA — `incidencias` es el resource más cercano en matriz para
+    # rondines (mismo grupo Operaciones). Bloquea creación desde roles
+    # con no_access. NOTE: si en el futuro rondines gana su propio
+    # resource_key en RESOURCE_CATALOG, migrar aquí.
+    await enforce_perm(db, user, "incidencias", "create")
     fecha_op = await compute_fecha_operativa(db, user.empresa_id)
     asign = await require_assignment(db, user, fecha_op)
     qr = (payload.get("qr_contenido") or "").strip()
@@ -567,6 +634,10 @@ async def list_rondines(
             obj_scope["empresa_id"] = user.empresa_id
         obj_ids = [o["id"] async for o in db.objetivos.find(obj_scope, {"_id": 0, "id": 1})]
         q["objetivo_id"] = {"$in": obj_ids} if obj_ids else "__none__"
+    # SIX SIGMA — cliente sub-scope (hard). Rondines no persisten
+    # cliente_id, se resuelve vía objetivos. Se aplica AL FINAL para que
+    # sobrescriba cualquier objetivo_id/cliente_id enviado por query.
+    await _apply_client_scope_via_objetivos(db, user, q)
     cursor = db.rondines.find(q, {"_id": 0}).sort("created_at", -1).limit(500)
     return [doc async for doc in cursor]
 
@@ -579,6 +650,11 @@ async def create_produccion(
     user: CurrentUser = Depends(get_current_user),
 ):
     db = request.app.state.db
+    # SIX SIGMA — Producción y mortandad son datos operativos que el
+    # oficial registra durante su turno (equivalente en riesgo a bitacora).
+    # Usamos "bitacora.create" como resource-key hasta que existan
+    # entradas dedicadas en RESOURCE_CATALOG.
+    await enforce_perm(db, user, "bitacora", "create")
     fecha_op = await compute_fecha_operativa(db, user.empresa_id)
     asign = await require_assignment(db, user, fecha_op)
 
@@ -631,6 +707,9 @@ async def list_produccion(
         q["oficial_id"] = user.user_id
     if fecha:
         q["fecha_operativa"] = fecha
+    # SIX SIGMA — cliente sub-scope via objetivos (producción no persiste
+    # cliente_id, resuelto vía objetivo_id ∈ objetivos del cliente).
+    await _apply_client_scope_via_objetivos(db, user, q)
     cursor = db.produccion.find(q, {"_id": 0}).sort("created_at", -1).limit(200)
     return [doc async for doc in cursor]
 
@@ -643,6 +722,8 @@ async def create_mortandad(
     user: CurrentUser = Depends(get_current_user),
 ):
     db = request.app.state.db
+    # SIX SIGMA — mismo criterio que producción (bitacora.create).
+    await enforce_perm(db, user, "bitacora", "create")
     fecha_op = await compute_fecha_operativa(db, user.empresa_id)
     asign = await require_assignment(db, user, fecha_op)
 
@@ -696,6 +777,9 @@ async def list_mortandad(
         q["oficial_id"] = user.user_id
     if fecha:
         q["fecha_operativa"] = fecha
+    # SIX SIGMA — cliente sub-scope via objetivos (mortandad no persiste
+    # cliente_id, mismo criterio que producción).
+    await _apply_client_scope_via_objetivos(db, user, q)
     cursor = db.mortandad.find(q, {"_id": 0}).sort("created_at", -1).limit(200)
     return [doc async for doc in cursor]
 

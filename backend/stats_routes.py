@@ -198,9 +198,12 @@ async def dashboard_notifications(
     in_7 = (today + timedelta(days=7)).isoformat()
     in_30 = (today + timedelta(days=30)).isoformat()
 
-    scope: dict = {"deleted_at": None}
-    if user.role != "super_admin":
-        scope["empresa_id"] = user.empresa_id
+    # SIX SIGMA — Uso del helper canónico `_scope` (usado en todo el
+    # módulo) para incluir el sub-scope cliente_id. Los counts previos
+    # filtraban solo por empresa_id → un usuario cliente veía los totales
+    # del tenant completo (capacitaciones, pánico, puestos, armas, DAEM,
+    # acreditaciones). Ahora se limitan a su cliente_id cuando aplica.
+    scope: dict = _scope(user)
 
     # --- Capacitaciones ---
     cap_scope = {**scope, "habilitado": True, "fecha_vencimiento": {"$ne": None}}

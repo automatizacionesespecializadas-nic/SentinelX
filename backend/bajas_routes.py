@@ -224,6 +224,12 @@ async def list_bajas(
     user: CurrentUser = Depends(get_current_user),
 ):
     db = request.app.state.db
+    # SIX SIGMA — Bajas contienen PII sensible del empleado (motivo,
+    # descripción, fecha). Se enforcea con el recurso `empleados.view`
+    # (unidad de acceso natural: quien puede ver empleados, puede ver
+    # sus bajas). No usamos "bajas" porque no está en RESOURCE_CATALOG
+    # y enforce_perm haría bypass silencioso en resources desconocidos.
+    await enforce_perm(db, user, "empleados", "view")
     q = _tenant_query(user)
     if motivo:
         q["motivo"] = motivo.lower()
@@ -266,6 +272,7 @@ async def get_baja(
     user: CurrentUser = Depends(get_current_user),
 ):
     db = request.app.state.db
+    await enforce_perm(db, user, "empleados", "view")
     doc = await db.bajas_empleados.find_one(
         _tenant_query(user, {"id": baja_id}), {"_id": 0}
     )

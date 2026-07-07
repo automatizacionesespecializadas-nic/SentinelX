@@ -146,6 +146,7 @@ async def toggle_tipo_objetivo(
 # ============== ARMAS ==============
 @assets_router.get("/armas")
 async def list_armas(request: Request, user: CurrentUser = Depends(get_current_user)):
+    await enforce_perm(request.app.state.db, user, "armas", "view")
     return await _list(request.app.state.db, "armas", user)
 
 
@@ -213,6 +214,7 @@ async def list_asign_armas(
     arma_id: Optional[str] = None,
     user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "armas", "view")
     extra: Dict[str, Any] = {}
     if activa is not None:
         extra["activa"] = activa
@@ -314,6 +316,7 @@ async def delete_asign_arma(
 # ============== NYLON ==============
 @assets_router.get("/nylon")
 async def list_nylon(request: Request, user: CurrentUser = Depends(get_current_user)):
+    await enforce_perm(request.app.state.db, user, "nylon", "view")
     return await _list(request.app.state.db, "nylon", user)
 
 
@@ -369,6 +372,7 @@ async def list_asign_nylon(
     activa: Optional[bool] = None,
     user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "nylon", "view")
     extra = {"activa": activa} if activa is not None else None
     return await _list(request.app.state.db, "asignaciones_nylon", user, extra)
 
@@ -407,6 +411,7 @@ async def list_traslados(
     fecha: Optional[str] = None,
     user: CurrentUser = Depends(get_current_user),
 ):
+    await enforce_perm(request.app.state.db, user, "traslados", "view")
     extra: Dict[str, Any] = {}
     if estado:
         extra["estado"] = estado

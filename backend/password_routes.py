@@ -21,6 +21,7 @@ from auth import (
     require_roles,
     verify_secret,
 )
+from permisos_routes import enforce_perm
 
 password_router = APIRouter(prefix="/api/v1/auth", tags=["auth-password"])
 
