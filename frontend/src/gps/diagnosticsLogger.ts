@@ -45,7 +45,16 @@ export type DiagnosticEventType =
   | "GPS_LIMIT_REACHED_TEMP"      // Fase 403 background: mismo criterio en bg_task_ping.
   | "NET_RECOVERED_FLUSH"         // Fase C: NetInfo rising-edge disparó flush.
   // SIX SIGMA D1 — Sonda de causa de muerte del proceso.
-  | "PROCESS_EXIT_REASON";        // D1: reason code del último exit del proceso Java.
+  | "PROCESS_EXIT_REASON"        // D1: reason code del último exit del proceso Java.
+  // SIX SIGMA Iter 27 — Telemetría del prompt de Battery Optimization
+  // Exemption. Sin exención, Android mata el proceso en Doze Deep Sleep
+  // (~3h con pantalla apagada). Este track nos deja medir adopción del
+  // prompt y correlacionar kills con la ausencia de exención.
+  | "BATTERY_OPT_PROMPT_SHOWN"
+  | "BATTERY_OPT_PROMPT_DISMISSED"
+  | "BATTERY_OPT_PROMPT_SKIPPED"
+  | "BATTERY_OPT_SETTINGS_OPENED"
+  | "BATTERY_OPT_PROMPT_ERROR";
 
 export type DiagnosticEvent = {
   seq: number;              // monotonically increasing local id

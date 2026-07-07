@@ -1375,21 +1375,66 @@ if (shouldSend) {
 
                     const shouldPrompt = Date.now() - last > 12 * 60 * 60 * 1000;
 
-                    if (shouldPrompt) {
+                    // SIX SIGMA Iter 27 — Override del throttle si detectamos un kill del OS
+                    // (SIGNALED / LOW_MEMORY / EXCESSIVE_RESOURCE_USAGE) en las últimas 48h.
+                    // Este es el patrón EXACTO del incidente de Pepe Aguilar (jul-2026):
+                    // el proceso murió por Doze y el prompt estaba en throttle. Al detectar
+                    // la evidencia, forzamos el prompt aunque el user haya dismissado antes.
+                    let forcedByKill = false;
+                    if (!shouldPrompt) {
+                      try {
+                        const raw = await AsyncStorage.getItem("sentinelx_gps_event_log");
+                        if (raw) {
+                          const parsed = JSON.parse(raw);
+                          const cutoff = Date.now() - 48 * 60 * 60 * 1000;
+                          const events = Array.isArray(parsed?.events) ? parsed.events : [];
+                          const kill = events.find((e: any) =>
+                            e?.event_type === "PROCESS_EXIT_REASON" &&
+                            typeof e?.event_ts === "number" &&
+                            e.event_ts > cutoff &&
+                            (
+                              e?.event_data?.reason_name === "SIGNALED" ||
+                              e?.event_data?.reason_name === "LOW_MEMORY" ||
+                              e?.event_data?.reason_name === "EXCESSIVE_RESOURCE_USAGE"
+                            )
+                          );
+                          if (kill) {
+                            forcedByKill = true;
+                            logEvent("BATTERY_OPT_PROMPT_SHOWN", {
+                              reason: "forced_by_recent_kill",
+                              kill_reason: kill.event_data?.reason_name,
+                              kill_age_ms: Date.now() - kill.event_ts,
+                            }).catch(() => {});
+                          }
+                        }
+                      } catch { /* silent — fallback al throttle normal */ }
+                    }
 
-                      await AsyncStorage.setItem(BATT_ASKED_KEY, String(Date.now()));
+                    const promptNow = shouldPrompt || forcedByKill;
 
-                      setTimeout(() => {
+                    if (promptNow) {
+
+                      await AsyncStorage.setItem(BATT_ASKED_KEY, String(Date.now()));
+
+                      if (!forcedByKill) {
+                        logEvent("BATTERY_OPT_PROMPT_SHOWN", { reason: "throttle_elapsed" }).catch(() => {});
+                      }
+
+                      setTimeout(() => {
 
                         Alert.alert(
 
-                          "Optimización de batería",
+                          "Configuración obligatoria para turnos largos",
 
-                          "Para que SentinelX rastree con la pantalla bloqueada, debes excluir esta app de la optimización de batería. Sin esto, Android detiene el rastreo a los 5–10 minutos.",
+                          "Para que SentinelX rastree tu ubicación durante TODO el turno (12-24 h) con la pantalla apagada, Android exige marcar la app como \"No optimizada\".\n\nSin esta configuración, Android puede cerrar la app tras 2-3 h de inactividad — perdiendo el registro de tu ronda nocturna.\n\nToca \"Abrir ajustes\" y selecciona \"No optimizada\" para SentinelX.",
 
                           [
 
-                            { text: "Más tarde", style: "cancel" },
+                            {
+                            text: "Más tarde",
+                            style: "cancel",
+                            onPress: () => { logEvent("BATTERY_OPT_PROMPT_DISMISSED").catch(() => {}); },
+                          },
 
                             {
 
@@ -1455,9 +1500,11 @@ if (shouldSend) {
 
                                 if (!opened) {
 
-                                  try { Linking.openSettings(); } catch {}
+                                  try { Linking.openSettings(); opened = true; } catch {}
 
                                 }
+
+                                logEvent("BATTERY_OPT_SETTINGS_OPENED", { opened }).catch(() => {});
 
                               },
 
@@ -1469,6 +1516,8 @@ if (shouldSend) {
 
                       }, 1500);
 
+                    } else {
+                      logEvent("BATTERY_OPT_PROMPT_SKIPPED", { last_prompt_age_ms: Date.now() - last }).catch(() => {});
                     }
 
                   }
