@@ -148,9 +148,23 @@ function withGpsServiceHardening(config) {
 
     const desiredAttrs = {
       "android:name": LOCATION_SERVICE_NAME,
-      // Android 14+: declarar AMBOS tipos. `location|connectedDevice` da
-      // prioridad sobre VoIP en la arbitración del SO para FGS.
-      "android:foregroundServiceType": "location|connectedDevice",
+      // ─────────────────────────────────────────────────────────────
+      // SIX SIGMA Iter 30 — FIX CRÍTICO: type ÚNICO "location".
+      // ─────────────────────────────────────────────────────────────
+      // Android 15 (targetSDK=36) enforce estrictamente los permisos
+      // requeridos por CADA type declarado en foregroundServiceType.
+      // El type "connectedDevice" exige "any of":
+      //   BLUETOOTH_ADVERTISE / BLUETOOTH_CONNECT / BLUETOOTH_SCAN /
+      //   CHANGE_NETWORK_STATE / CHANGE_WIFI_STATE / NFC / TRANSMIT_IR /
+      //   UWB_RANGING / USB Device / USB Accessory
+      // SentinelX NO usa ninguno de esos → SecurityException al arrancar
+      // el FGS y crash instantáneo del proceso en Samsung/Xiaomi.
+      //
+      // Solución quirúrgica: declarar SOLO "location" (que sí honramos
+      // con ACCESS_FINE_LOCATION + ACCESS_BACKGROUND_LOCATION). El
+      // permiso FOREGROUND_SERVICE_CONNECTED_DEVICE queda huérfano
+      // (no requerido) y se elimina de app.json.
+      "android:foregroundServiceType": "location",
       "android:exported": "false",
       "android:stopWithTask": "false",
     };
@@ -197,9 +211,14 @@ function withRequiredPermissions(config) {
 
     // Redundancia intencional con app.json — defensa contra plugins que
     // filtren la sección android.permissions durante el prebuild.
+    //
+    // SIX SIGMA Iter 30 — FOREGROUND_SERVICE_CONNECTED_DEVICE removido
+    // porque el service ya no declara type "connectedDevice" (era la
+    // raíz del SecurityException en Android 15). El único type usado
+    // ahora es "location", ya cubierto por FOREGROUND_SERVICE_LOCATION
+    // que se declara en app.json.
     const requiredPerms = [
       "android.permission.READ_PHONE_STATE",
-      "android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE",
       "android.permission.RECEIVE_BOOT_COMPLETED",
       // SIX SIGMA D5 — WakeLock durante doWork() del watchdog.
       "android.permission.WAKE_LOCK",
