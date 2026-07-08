@@ -503,19 +503,23 @@ function MobilePinForm({
     // Native: capture identity selfie BEFORE PIN. Web: skip (no camera flow,
     // web guard login is a dev/QA affordance only).
     // ─────────────────────────────────────────────────────────────────
-    // SIX SIGMA Iter 29 — Selfie one-shot per (tenant, código).
-    // Persistimos un flag en AsyncStorage cuando el guardia captura
-    // la selfie por primera vez. Logins subsecuentes desde el mismo
-    // dispositivo saltan directamente al PIN, eliminando la fricción
-    // (especialmente crítica en Samsung One UI, donde el permiso puede
-    // haber quedado bloqueado y forzaría re-configuración cada vez).
-    // El flag se limpia sólo si se desinstala la app.
+    // SIX SIGMA Iter 29+ — Selfie DIARIA: se solicita en el PRIMER login
+    // del día calendario local del dispositivo. Persistimos la fecha
+    // (YYYY-MM-DD) de la última captura por (tenant, código). Si coincide
+    // con hoy → skip directo al PIN. Si es un día distinto (o primer
+    // login histórico) → mostrar selfie.
+    //
+    // Ventaja UX: en Samsung One UI con `canAskAgain=false`, el permiso
+    // solo se pide 1 vez por día (no en cada login) — reduce fricción
+    // sin comprometer la verificación de identidad diaria.
     // ─────────────────────────────────────────────────────────────────
     if (Platform.OS !== "web") {
       try {
         const selfieKey = `sentinelx_selfie_done_${empresa.dominio_empresa}_${codigo.trim()}`;
-        const done = await AsyncStorage.getItem(selfieKey);
-        if (done) {
+        const lastDate = await AsyncStorage.getItem(selfieKey);
+        const today = new Date();
+        const todayISO = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+        if (lastDate === todayISO) {
           setStep("pin");
           return;
         }
@@ -531,14 +535,16 @@ function MobilePinForm({
   // Called by SelfieCapture when the guard confirms the photo.
   const onSelfieConfirmed = (base64: string) => {
     setSelfieBase64(base64);
-    // SIX SIGMA Iter 29 — Persistir el flag one-shot. La captura exitosa
-    // implica que el usuario dio permiso de cámara y tomó la selfie ya al
-    // menos una vez. Futuros logins del mismo (tenant, código) saltarán
-    // directamente al PIN sin volver a solicitar cámara.
+    // SIX SIGMA Iter 29+ — Persistir la FECHA (YYYY-MM-DD local) de la
+    // captura exitosa. Logins posteriores en el mismo día calendario
+    // saltarán directo al PIN. Al cruzar medianoche, el flag no matchea
+    // → se re-pide la selfie en el primer login del nuevo día.
     (async () => {
       try {
         const selfieKey = `sentinelx_selfie_done_${empresa.dominio_empresa}_${codigo.trim()}`;
-        await AsyncStorage.setItem(selfieKey, String(Date.now()));
+        const today = new Date();
+        const todayISO = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+        await AsyncStorage.setItem(selfieKey, todayISO);
       } catch { /* silent — no bloquea el login */ }
     })();
     setStep("pin");
