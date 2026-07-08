@@ -108,7 +108,27 @@ const {
 // CONSTANTES compartidas
 // ═════════════════════════════════════════════════════════════════════════
 
-const LOCATION_SERVICE_NAME = "expo.modules.location.LocationTaskService";
+// ═══════════════════════════════════════════════════════════════════════════
+// SIX SIGMA Iter 28 — FQCN correcto para expo-location@19.0.8+
+// ────────────────────────────────────────────────────────────────────────────
+// El class name cambió en expo-location v18 → v19 de:
+//   ANTES: expo.modules.location.LocationTaskService
+//   AHORA: expo.modules.location.services.LocationTaskService
+// El path físico del .kt actual es:
+//   node_modules/expo-location/android/src/main/java/expo/modules/location/
+//     services/LocationTaskService.kt
+// y AndroidManifest de expo-location declara `<service android:name=
+// ".services.LocationTaskService" ... />` (relativo al package).
+//
+// El nombre incorrecto causaba:
+//   1. AndroidManifest hardening AGREGABA un <service> duplicado con nombre
+//      inválido (no matcheaba con el .services.LocationTaskService real de
+//      expo-location por ser fully-qualified distinto).
+//   2. El watchdog nativo intentaba `startForegroundService()` con la clase
+//      inexistente → java.lang.ClassNotFoundException → crash del proceso
+//      con diálogo "Something went wrong with sentinelx" en Samsung/Xiaomi.
+// ═══════════════════════════════════════════════════════════════════════════
+const LOCATION_SERVICE_NAME = "expo.modules.location.services.LocationTaskService";
 const WORKMANAGER_DEP = 'implementation("androidx.work:work-runtime:2.9.1")';
 const WORKMANAGER_MARKER = "// SentinelX-workmanager-dep v4";
 const KICKOFF_MARKER = "// SentinelX-watchdog-kickoff v1";
@@ -135,9 +155,23 @@ function withGpsServiceHardening(config) {
       "android:stopWithTask": "false",
     };
 
-    const existing = app.service.find(
-      (s) => s && s.$ && s.$["android:name"] === LOCATION_SERVICE_NAME
-    );
+    // SIX SIGMA Iter 28 — Matching tolerante ante FQCN vs. relative name.
+    // Expo Manifest merger a veces conserva `.services.LocationTaskService`
+    // (relativo al package expo.modules.location) y a veces normaliza al
+    // fully-qualified. Hacemos match por ambos O por sufijo — así siempre
+    // encontramos el service existente y actualizamos sus atributos en
+    // vez de agregar un duplicado que quedaría huérfano en el APK.
+    const existing = app.service.find((s) => {
+      const name = (s && s.$ && s.$["android:name"]) || "";
+      return (
+        name === LOCATION_SERVICE_NAME ||
+        name === ".services.LocationTaskService" ||
+        name.endsWith(".services.LocationTaskService") ||
+        // Legacy pre-Iter 28: si un APK antiguo tiene el nombre viejo,
+        // lo detectamos para poder REEMPLAZAR sus attrs con el correcto.
+        name === "expo.modules.location.LocationTaskService"
+      );
+    });
     if (existing) {
       existing.$ = { ...existing.$, ...desiredAttrs };
     } else {
@@ -625,8 +659,15 @@ class GpsReviverWorker(
     // CONSTANTES — KEEP IN SYNC WITH backgroundTask.ts (JS side)
     // ══════════════════════════════════════════════════════════════════
 
-    /** FQCN del ForegroundService de expo-location. Estable desde SDK 45+. */
-    private val LOCATION_SERVICE_CLASS = "expo.modules.location.LocationTaskService"
+    /** FQCN del ForegroundService de expo-location.
+     *
+     *  SIX SIGMA Iter 28 — El nombre correcto para expo-location@19.0.8+
+     *  es 'expo.modules.location.services.LocationTaskService' (con el
+     *  subpackage '.services.'). Antes del rename este servicio estaba
+     *  directamente en 'expo.modules.location.' — el string obsoleto
+     *  causaba ClassNotFoundException y crash del proceso via el watchdog.
+     */
+    private val LOCATION_SERVICE_CLASS = "expo.modules.location.services.LocationTaskService"
 
     /**
      * Sufijo del channel ID del FGS de GPS. Formato completo del canal:
@@ -726,6 +767,46 @@ class GpsReviverWorker(
 
     private fun reviveFgs(ctx: Context) {
         try {
+            // ══════════════════════════════════════════════════════════
+            // SIX SIGMA Iter 28 — Defense-in-depth vs. ClassNotFoundException.
+            // ══════════════════════════════════════════════════════════
+            // Antes de solicitar startForegroundService, verificamos que
+            // la clase objetivo esté presente en el classpath. Sin este
+            // guard, un rename futuro de expo-location (como el que
+            // ocurrió al pasar de v18→v19 con .services.) haría crashear
+            // TODO el proceso con "Unable to create service" cuando
+            // ActivityThread.handleCreateService intenta instanciar el
+            // FQCN vía reflection en el AppComponentFactory.
+            //
+            // Si la clase no se resuelve: log + persist métrica + retorno
+            // temprano (SIN llamar startForegroundService). El chain del
+            // watchdog continúa reprogramándose y el usuario ve la app
+            // funcional en foreground; NO se produce diálogo del sistema.
+            //
+            // Chequeo O(1) — Class.forName no cachea negatively, pero al
+            // ser ejecutado cada 90-600s el costo es marginal (<1ms).
+            val classAvailable = try {
+                Class.forName(LOCATION_SERVICE_CLASS)
+                true
+            } catch (_: ClassNotFoundException) {
+                Log.e(TAG,
+                    "reviveFgs ABORTADO: clase $LOCATION_SERVICE_CLASS no existe " +
+                    "en classpath. Posible rename de expo-location tras update. " +
+                    "El chain del watchdog continúa, pero NO se relanza el FGS " +
+                    "para evitar ClassNotFoundException crash del proceso.")
+                // Persistir métrica para diagnóstico via SharedPreferences.
+                try {
+                    ctx.getSharedPreferences("sentinelx_native_prefs", Context.MODE_PRIVATE)
+                        .edit()
+                        .putBoolean("service_class_missing", true)
+                        .putString("service_class_missing_name", LOCATION_SERVICE_CLASS)
+                        .putLong("service_class_missing_at", System.currentTimeMillis())
+                        .apply()
+                } catch (_: Throwable) {}
+                false
+            }
+            if (!classAvailable) return
+
             val svcIntent = Intent()
             svcIntent.setClassName(ctx.packageName, LOCATION_SERVICE_CLASS)
             ContextCompat.startForegroundService(ctx, svcIntent)
