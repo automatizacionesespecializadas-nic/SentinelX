@@ -17,12 +17,16 @@ import {
   Platform,
   ScrollView,
   Linking,
+  Alert,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter, Redirect } from "expo-router";
 import { ShieldCheck, Lock, Mail, User, Delete, ArrowLeft, ChevronRight, Camera as CameraIcon, RefreshCcw, Check } from "lucide-react-native";
 import * as Device from "expo-device";
 import Constants from "expo-constants";
+import * as Application from "expo-application";
+import * as IntentLauncher from "expo-intent-launcher";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import * as ImageManipulator from "expo-image-manipulator";
 import { api } from "@/src/api/client";
@@ -498,7 +502,26 @@ function MobilePinForm({
     setGuardName(res.data.nombre || "");
     // Native: capture identity selfie BEFORE PIN. Web: skip (no camera flow,
     // web guard login is a dev/QA affordance only).
+    // ─────────────────────────────────────────────────────────────────
+    // SIX SIGMA Iter 29 — Selfie one-shot per (tenant, código).
+    // Persistimos un flag en AsyncStorage cuando el guardia captura
+    // la selfie por primera vez. Logins subsecuentes desde el mismo
+    // dispositivo saltan directamente al PIN, eliminando la fricción
+    // (especialmente crítica en Samsung One UI, donde el permiso puede
+    // haber quedado bloqueado y forzaría re-configuración cada vez).
+    // El flag se limpia sólo si se desinstala la app.
+    // ─────────────────────────────────────────────────────────────────
     if (Platform.OS !== "web") {
+      try {
+        const selfieKey = `sentinelx_selfie_done_${empresa.dominio_empresa}_${codigo.trim()}`;
+        const done = await AsyncStorage.getItem(selfieKey);
+        if (done) {
+          setStep("pin");
+          return;
+        }
+      } catch {
+        // Fail-open: si AsyncStorage falla, seguimos con el flow selfie normal.
+      }
       setStep("selfie");
     } else {
       setStep("pin");
@@ -508,6 +531,16 @@ function MobilePinForm({
   // Called by SelfieCapture when the guard confirms the photo.
   const onSelfieConfirmed = (base64: string) => {
     setSelfieBase64(base64);
+    // SIX SIGMA Iter 29 — Persistir el flag one-shot. La captura exitosa
+    // implica que el usuario dio permiso de cámara y tomó la selfie ya al
+    // menos una vez. Futuros logins del mismo (tenant, código) saltarán
+    // directamente al PIN sin volver a solicitar cámara.
+    (async () => {
+      try {
+        const selfieKey = `sentinelx_selfie_done_${empresa.dominio_empresa}_${codigo.trim()}`;
+        await AsyncStorage.setItem(selfieKey, String(Date.now()));
+      } catch { /* silent — no bloquea el login */ }
+    })();
     setStep("pin");
   };
 
@@ -796,7 +829,49 @@ function SelfieCapture({
             <TouchableOpacity
               style={styles.primaryBtn}
               onPress={() => {
-                Linking.openSettings?.();
+                // SIX SIGMA Iter 29 — Fix 2: Instrucciones ultra-claras
+                // + intent robusto de 2 niveles. En Samsung One UI 6+
+                // después de 2 negaciones Android marca canAskAgain=false
+                // permanentemente y el prompt runtime YA no aparece. El
+                // único camino es Settings → Permisos → Cámara → Permitir.
+                // Este Alert entrena al usuario ANTES de abrir Settings
+                // para que sepa exactamente qué buscar (evita el "ruta
+                // manual" que reportó el usuario).
+                Alert.alert(
+                  "Activa la cámara en Ajustes",
+                  "En la pantalla que se abre, sigue estos pasos:\n\n" +
+                  "1️⃣  Toca \"Permisos\"\n" +
+                  "2️⃣  Toca \"Cámara\"\n" +
+                  "3️⃣  Selecciona \"Permitir\"\n\n" +
+                  "Luego regresa a SentinelX y podrás tomar la selfie.",
+                  [
+                    { text: "Cancelar", style: "cancel" },
+                    {
+                      text: "Abrir ajustes",
+                      onPress: async () => {
+                        // Estrategia 2 niveles:
+                        // 1) IntentLauncher → APPLICATION_DETAILS_SETTINGS
+                        //    con package (path preferido, más directo).
+                        // 2) Linking.openSettings() fallback si el intent
+                        //    específico falla (device sin Google APIs).
+                        const pkg = Application.applicationId;
+                        let opened = false;
+                        try {
+                          if (Platform.OS === "android" && pkg) {
+                            await IntentLauncher.startActivityAsync(
+                              "android.settings.APPLICATION_DETAILS_SETTINGS",
+                              { data: "package:" + pkg },
+                            );
+                            opened = true;
+                          }
+                        } catch { /* fallback */ }
+                        if (!opened) {
+                          try { Linking.openSettings?.(); } catch {}
+                        }
+                      },
+                    },
+                  ],
+                );
               }}
               testID="selfie-open-settings"
               activeOpacity={0.85}
