@@ -370,6 +370,17 @@ const loadTurno = useCallback(async () => {
             console.log("[GPS] Hydrating UI: service alive → restoring green state.");
             setGpsActive(true);
             gpsActiveRef.current = true; // SIX SIGMA v6 — sync inmediata
+          } else {
+            // SIX SIGMA Iter 31 — Servicio huérfano al arrancar: FGS vivo
+            // pero flag=false (sesión previa no limpió). Detener limpiamente
+            // para NO mostrar la notificación "Compartiendo ubicación" sin
+            // consentimiento explícito del guardia en esta sesión.
+            console.log("[GPS] Mount: FGS orphan (flag=false) → stopping.");
+            try {
+              await bg.stopBackgroundGps();
+            } catch (e: any) {
+              console.warn("[GPS] Mount orphan stop failed:", e?.message);
+            }
           }
         } catch (e: any) {
           console.warn("[GPS] Hydration skipped:", e?.message);
@@ -522,6 +533,46 @@ const loadTurno = useCallback(async () => {
             console.log(`[GPS] Zombie detected but rate-limited (${Math.round(timeSinceLastReset/1000)}s < 300s).`);
           }
 
+
+          // ══════════════════════════════════════════════════════════
+          // SIX SIGMA Iter 31 — BRANCH SIMÉTRICO: UI perdió estado
+          // ══════════════════════════════════════════════════════════
+          // Bug reportado: al hacer slide-up y regresar a SentinelX tras
+          // un rato, el botón "Compartir ubicación" volvía a gris aunque
+          // el FGS SEGUÍA vivo (pings continuaban llegando al backend).
+          // Root cause: cuando Android pausa el JS runtime en background
+          // por tiempo prolongado, la instancia de React se hidrata con
+          // el default `useState(false)` PERO AsyncStorage sigue con
+          // `sentinelx_gps_active=true` y el FGS nativo sigue corriendo.
+          // El AppState listener sólo tenía branch para "JS cree que
+          // corre pero servicio murió" (revive). Faltaba el simétrico:
+          // "servicio corre pero JS-UI cree que no" → sincronizar UI.
+          //
+          // Fix: si el servicio nativo está vivo Y el flag persistido
+          // dice active=true, promover UI a gpsActive=true en lugar de
+          // dejarla en gris. NUNCA baja el estado — sólo lo restaura.
+          // El único camino a false sigue siendo el toggleGps() explícito
+          // (o el fallback si el revive falla, más abajo).
+          if (!gpsActiveRef.current && running) {
+            try {
+              const rawFlag = await AsyncStorage.getItem("sentinelx_gps_active");
+              const persistedActive = rawFlag === JSON.stringify(true) || rawFlag === "true";
+              if (persistedActive) {
+                console.log("[GPS] AppState: FGS alive + flag=true → hydrating UI to green.");
+                setGpsActive(true);
+                gpsActiveRef.current = true;
+              } else {
+                // Caso zombie: FGS corriendo sin que el user haya iniciado
+                // (flag=false). Sesión previa dejó el servicio huérfano.
+                // Detener limpiamente para no mostrar la notificación
+                // "Compartiendo ubicación" sin consentimiento del guardia.
+                console.log("[GPS] AppState: FGS zombie (flag=false) → stopping.");
+                await withTimeout(bg.stopBackgroundGps(), 3000, "orphan-stop").catch(() => {});
+              }
+            } catch (e: any) {
+              console.warn("[GPS] AppState symmetric branch failed:", e?.message);
+            }
+          }
 
           // ── FGS MURIÓ silenciosamente (Samsung One UI post-VoIP WhatsApp) ──
           // Escenario: JS-land tiene gpsActive=true, pero Location.hasStartedLocationUpdatesAsync
