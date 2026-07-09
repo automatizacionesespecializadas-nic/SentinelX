@@ -50,6 +50,15 @@ async def startup_event():
     app.state.db = app.state.mongo[DB_NAME]
     await ensure_seed(app.state.db)
     await _ensure_indexes(app.state.db)
+    # SIX SIGMA Iter 33 — seed idempotente de roles del sistema.
+    # Garantiza que los 9 roles-sistema existan en cada tenant (nuevo o
+    # legacy) al arrancar. Nunca sobreescribe ediciones del usuario.
+    try:
+        from roles_routes import seed_system_roles as _seed_roles
+        metrics = await _seed_roles(app.state.db)
+        print(f"[seed_system_roles] seeded={metrics['seeded']} empresas={metrics['empresas']}")
+    except Exception as e:
+        print(f"[seed_system_roles] failed: {e}")
     logging.info("Sentinel X API started. Seed completed.")
 
 
@@ -416,6 +425,10 @@ app.include_router(camaras_router, prefix="/api/v1")
 
 from diagnostics_routes import diagnostics_router  # noqa: E402
 app.include_router(diagnostics_router)
+
+# SIX SIGMA Iter 33 — Dynamic Role CRUD
+from roles_routes import router as roles_router, seed_system_roles  # noqa: E402
+app.include_router(roles_router, prefix="/api/v1")
 
 app.add_middleware(
     CORSMiddleware,

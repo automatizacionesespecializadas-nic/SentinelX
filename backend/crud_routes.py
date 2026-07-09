@@ -65,9 +65,49 @@ def _assignable_roles(caller_role: str) -> set:
     return _ROLE_ASSIGN_MATRIX.get(caller_role, set())
 
 
+async def _assignable_roles_dynamic(db, caller: CurrentUser) -> set:
+    """SIX SIGMA Iter 33 — Amplía _ROLE_ASSIGN_MATRIX con roles dinámicos
+    (los creados vía POST /roles).
+
+    Contrato:
+    - Todos los roles-sistema siguen la matriz jerárquica original.
+    - Los roles dinámicos (es_sistema=False) del tenant SIEMPRE son
+      asignables por cualquiera cuyo rol pueda editar empleados —
+      la matriz de permisos ya los restringe a rrhh/gerente/admin_empresa.
+    - Los roles dinámicos NUNCA permiten escalar a un rol-sistema
+      privilegiado (super_admin/admin_empresa) — la whitelist estática
+      lo bloquea.
+    """
+    base = _assignable_roles(caller.role)
+    try:
+        dyn = [
+            r["key"] async for r in db.roles.find(
+                {
+                    "empresa_id": caller.empresa_id,
+                    "es_sistema": False,
+                    "deleted_at": None,
+                },
+                {"_id": 0, "key": 1},
+            )
+        ]
+    except Exception:
+        dyn = []
+    return base | set(dyn)
+
+
 def _assert_role_assignable(caller: CurrentUser, target_role: str) -> None:
     """Bloquea escalación: caller solo puede asignar roles que su matriz permite."""
     if target_role not in _assignable_roles(caller.role):
+        raise HTTPException(
+            status_code=403,
+            detail=f"No autorizado para asignar rol '{target_role}'.",
+        )
+
+
+async def _assert_role_assignable_dynamic(db, caller: CurrentUser, target_role: str) -> None:
+    """Variante async que consulta también roles dinámicos del tenant."""
+    allowed = await _assignable_roles_dynamic(db, caller)
+    if target_role not in allowed:
         raise HTTPException(
             status_code=403,
             detail=f"No autorizado para asignar rol '{target_role}'.",
@@ -532,7 +572,9 @@ async def create_empleado(
     #   • rrhh promoviendo a gerente/admin_empresa
     #   • gerente creando admin_empresa
     # Sin regresión: super_admin conserva capacidad total.
-    _assert_role_assignable(user, role)
+    # SIX SIGMA Iter 33 — Se usa la variante dinámica que también acepta
+    # roles creados vía POST /roles (es_sistema=False) del mismo tenant.
+    await _assert_role_assignable_dynamic(request.app.state.db, user, role)
     # For role="cliente": cliente_id is REQUIRED and must reference an active
     # cliente in the same tenant. The user's data scope will be auto-filtered
     # to this cliente_id at runtime (via _scope / _tenant_query).
@@ -653,14 +695,16 @@ async def update_empleado(
     if not target_current:
         raise HTTPException(status_code=404, detail="No encontrado")
     current_role = target_current.get("role") or ""
-    if current_role and current_role not in _assignable_roles(user.role):
+    # SIX SIGMA Iter 33 — Aceptar roles dinámicos del tenant además de los canónicos.
+    allowed_roles = await _assignable_roles_dynamic(db, user)
+    if current_role and current_role not in allowed_roles:
         raise HTTPException(
             status_code=403,
             detail=f"No autorizado para editar un usuario con rol '{current_role}'.",
         )
     if "role" in payload and payload["role"]:
         new_role = payload["role"]
-        _assert_role_assignable(user, new_role)
+        await _assert_role_assignable_dynamic(db, user, new_role)
         # Bloquea self-escalation: incluso super_admin evita promoverse
         # de forma tácita si intentara cambiar su propio rol vía este
         # endpoint (uso permitido solo para bajar privilegios propios).

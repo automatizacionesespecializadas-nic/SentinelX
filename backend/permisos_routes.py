@@ -86,6 +86,8 @@ RESOURCE_CATALOG: List[Dict[str, Any]] = [
     {"group": "Reportes",    "key": "ejecutivo",         "label": "Ejecutivo"},
     {"group": "Reportes",    "key": "horas-trabajadas",  "label": "Horas Trabajadas"},
     {"group": "Reportes",    "key": "auditoria",         "label": "Auditoría"},
+    # Configuración
+    {"group": "Configuración", "key": "roles",           "label": "Roles"},
 ]
 
 ACTIONS = ("view", "create", "edit", "delete", "export")
@@ -166,8 +168,19 @@ def _default_matrix() -> Dict[str, Dict[str, Dict[str, bool]]]:
 
 def _normalize(payload: Dict[str, Any]) -> Dict[str, Dict[str, Dict[str, bool]]]:
     """Defensively normalize payload so unknown keys are dropped and missing
-    cells are filled with `no_access`."""
-    valid_roles = {r["key"] for r in EDITABLE_ROLES}
+    cells are filled with `no_access`.
+
+    SIX SIGMA Iter 33 — Ahora tolera roles dinámicos (any role present in
+    the payload is preserved), pero SIEMPRE bloquea keys de sistema
+    (super_admin/admin_empresa) que nunca deben aparecer en la matriz
+    porque ya tienen bypass en `enforce_perm`.
+    """
+    static_keys = {r["key"] for r in EDITABLE_ROLES}
+    hidden_keys = {"super_admin", "admin_empresa"}
+    # Aceptar: (a) los roles editables canónicos, (b) cualquier rol dinámico
+    # del payload que NO sea uno de los hidden (super_admin/admin_empresa).
+    incoming_keys = set(payload.keys())
+    valid_roles = (static_keys | incoming_keys) - hidden_keys
     valid_res = {r["key"] for r in RESOURCE_CATALOG}
     out: Dict[str, Dict[str, Dict[str, bool]]] = {}
     for role in valid_roles:
@@ -180,7 +193,6 @@ def _normalize(payload: Dict[str, Any]) -> Dict[str, Dict[str, Dict[str, bool]]]
             # be true — write implies read. Keeps the UI sane.
             if any(out[role][res_key][a] for a in ("create", "edit", "delete")):
                 out[role][res_key]["view"] = True
-        # Make sure no leftover dict references
     return out
 
 
@@ -214,6 +226,12 @@ async def get_permisos(
 ):
     """Returns the editable matrix for the current tenant + catalogs.
 
+    SIX SIGMA Iter 33 — Roles editables leídos DINÁMICAMENTE de la DB.
+    Combina los EDITABLE_ROLES estáticos (los históricos, mantenidos por
+    retrocompatibilidad) con cualquier rol dinámico creado vía
+    `POST /api/v1/roles`. Los roles del sistema `super_admin` y
+    `admin_empresa` NUNCA aparecen en la matriz (siempre bypass).
+
     Response::
 
         {
@@ -226,11 +244,31 @@ async def get_permisos(
     """
     db = request.app.state.db
     doc = await _load_or_create(db, user.empresa_id)
+    # Merge EDITABLE_ROLES (canónicos) con roles dinámicos del tenant.
+    static_keys = {r["key"] for r in EDITABLE_ROLES}
+    hidden_keys = {"super_admin", "admin_empresa"}
+    dynamic_rows = [
+        r async for r in db.roles.find(
+            {
+                "empresa_id": user.empresa_id,
+                "deleted_at": None,
+                "key": {"$nin": list(hidden_keys | static_keys)},
+            },
+            {"_id": 0, "key": 1, "nombre": 1},
+        )
+    ]
+    roles_out = list(EDITABLE_ROLES) + [
+        {"key": r["key"], "label": r["nombre"]} for r in dynamic_rows
+    ]
+    # Backfill matrix cells vacías para roles dinámicos (defense in depth).
+    perms = doc["permisos"]
+    for r in dynamic_rows:
+        perms.setdefault(r["key"], {res["key"]: {a: False for a in ACTIONS} for res in RESOURCE_CATALOG})
     return {
-        "roles": EDITABLE_ROLES,
+        "roles": roles_out,
         "resources": RESOURCE_CATALOG,
         "actions": list(ACTIONS),
-        "permisos": doc["permisos"],
+        "permisos": perms,
         "updated_at": doc.get("updated_at"),
     }
 
