@@ -827,43 +827,37 @@ class GpsReviverWorker(
             if (!classAvailable) return
 
             // ══════════════════════════════════════════════════════════
-            // SIX SIGMA Iter 31 — Guard adicional vs. SecurityException
+            // SIX SIGMA Iter 32 — ELIMINACIÓN del startForegroundService.
             // ══════════════════════════════════════════════════════════
-            // ADB logs (07/08 08:55) revelaron un crash del reviver con
-            // ForegroundServiceDidNotStartInTimeException porque el
-            // service crashea internamente por manifest malformado
-            // (foregroundServiceType=connectedDevice sin permisos anyOf
-            // requeridos). El código base tiene Iter 30 aplicado
-            // ("location" únicamente), pero si un APK antiguo o un
-            // update futuro reintroduce un type inválido, este guard
-            // captura el SecurityException resultante SIN crashear el
-            // proceso del watchdog. Persistimos la razón del fallo
-            // en SharedPreferences para diagnóstico post-mortem.
-            val svcIntent = Intent()
-            svcIntent.setClassName(ctx.packageName, LOCATION_SERVICE_CLASS)
+            // ADB reveló ForegroundServiceDidNotStartInTimeException con
+            // stack en GpsReviverWorker.reviveFgs. Causa raíz: el
+            // LocationTaskService de expo-location NO puede promocionarse
+            // a foreground si NO fue iniciado a través del
+            // LocationTaskConsumer (que le pasa notification config +
+            // task ID). Llamarlo con setClassName + startForegroundService
+            // crea el service, pero NO llama a startForeground() dentro
+            // del timeout de 5s exigido por Android → RemoteServiceException
+            // ASÍNCRONA (fuera del try/catch de doWork) → crash del proceso.
+            //
+            // El revive REAL ya está cubierto por el JS AppState listener
+            // en GuardScreen.tsx (guardedReviveGps → Location.startLocation
+            // UpdatesAsync). Ese path SÍ usa el flow correcto de expo-location.
+            //
+            // Este watchdog nativo pasa a modo OBSERVACIÓN PURA:
+            //   • Detecta si el FGS murió (isFgsAlive)
+            //   • Persiste métricas (SharedPreferences + telemetry en next JS run)
+            //   • NUNCA intenta arrancar el service directamente
+            //
+            // El chain del watchdog sigue reprogramándose y cuando el user
+            // regresa a la app (foreground), el JS AppState → active detecta
+            // el estado y ejecuta el revive por el path oficial.
             try {
-                ContextCompat.startForegroundService(ctx, svcIntent)
-                Log.d(TAG, "LocationTaskService relanzado desde Worker (BAL bypass)")
-            } catch (se: SecurityException) {
-                Log.e(TAG,
-                    "reviveFgs SecurityException: \${se.message}. " +
-                    "Probable manifest FGS type mismatch. Chain del watchdog " +
-                    "continúa pero NO se relanza el FGS.")
-                try {
-                    ctx.getSharedPreferences("sentinelx_native_prefs", Context.MODE_PRIVATE)
-                        .edit()
-                        .putBoolean("fgs_start_security_exception", true)
-                        .putString("fgs_start_security_msg",
-                                   (se.message ?: "SecurityException").take(300))
-                        .putLong("fgs_start_security_at", System.currentTimeMillis())
-                        .apply()
-                } catch (_: Throwable) {}
-            } catch (re: RuntimeException) {
-                // Catch-all para ForegroundServiceStartNotAllowedException,
-                // IllegalStateException, etc. — NUNCA propagar al Worker
-                // porque WorkManager crashea el proceso si el Worker lanza.
-                Log.e(TAG, "reviveFgs RuntimeException: \${re.message}")
-            }
+                ctx.getSharedPreferences("sentinelx_native_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putLong("fgs_observed_dead_at", System.currentTimeMillis())
+                    .apply()
+            } catch (_: Throwable) {}
+            Log.d(TAG, "reviveFgs: FGS observado como muerto. Delegando revive al JS AppState listener (path oficial expo-location). Native watchdog en modo observación.")
         } catch (e: Throwable) {
             Log.e(TAG, "reviveFgs fail: \${e.message}")
         }
