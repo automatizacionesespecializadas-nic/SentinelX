@@ -77,6 +77,10 @@ RESOURCE_CATALOG: List[Dict[str, Any]] = [
     {"group": "Catálogos",   "key": "turnos",          "label": "Turnos"},
     {"group": "Catálogos",   "key": "capacitaciones",  "label": "Capacitaciones"},
     {"group": "Catálogos",   "key": "cap-empleado",    "label": "Capac. por Empleado"},
+    # Roles vive DENTRO del catálogo de Cargos (misma pantalla, dos pestañas).
+    # Por eso lo agrupamos aquí en la matriz para que el admin lo encuentre
+    # junto a "Cargos" al asignar permisos de RRHH/Supervisor.
+    {"group": "Catálogos",   "key": "roles",           "label": "Roles del Sistema"},
     # Activos
     {"group": "Activos",     "key": "armas",           "label": "Armas"},
     {"group": "Activos",     "key": "nylon",           "label": "Nylon"},
@@ -86,8 +90,6 @@ RESOURCE_CATALOG: List[Dict[str, Any]] = [
     {"group": "Reportes",    "key": "ejecutivo",         "label": "Ejecutivo"},
     {"group": "Reportes",    "key": "horas-trabajadas",  "label": "Horas Trabajadas"},
     {"group": "Reportes",    "key": "auditoria",         "label": "Auditoría"},
-    # Configuración
-    {"group": "Configuración", "key": "roles",           "label": "Roles"},
 ]
 
 ACTIONS = ("view", "create", "edit", "delete", "export")
@@ -140,6 +142,9 @@ def _default_matrix() -> Dict[str, Dict[str, Dict[str, bool]]]:
     for res in ("empleados", "cargos", "capacitaciones", "cap-empleado",
                 "turnos", "vendedores"):
         setp("rrhh", res, full)
+    # RRHH puede ver el catálogo de roles del sistema (pero no editarlo por
+    # defecto — sólo super_admin/admin_empresa/gerente pueden crearlos).
+    setp("rrhh", "roles", view_only)
 
     # Jefe: vista global de operaciones + reportes
     for res in ("live", "bitacora", "incidencias", "asignaciones", "gps-map",

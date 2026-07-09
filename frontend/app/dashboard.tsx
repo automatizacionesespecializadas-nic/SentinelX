@@ -79,6 +79,7 @@ import { LivePanel } from "@/src/components/LivePanel";
 import { CapacitacionesPorEmpleado } from "@/src/components/CapacitacionesPorEmpleado";
 import EmpleadosPanel from "@/src/components/EmpleadosPanel";
 import PermisosPanel from "@/src/components/PermisosPanel";
+import CargosPanel from "@/src/components/CargosPanel";
 import DashboardNotifications from "@/src/components/DashboardNotifications";
 import PanicNotifier, { isPanicNotifMuted, setPanicNotifMuted } from "@/src/components/PanicNotifier";
 
@@ -659,6 +660,8 @@ function AdminTabsView({ role }: { role: string }) {
           <CapacitacionesPorEmpleado />
         ) : tab === "empleados" ? (
           <EmpleadosPanel presetFilter={presetFilter} />
+        ) : tab === "cargos" ? (
+          <CargosPanel presetFilter={presetFilter} />
         ) : tab === "permisos" ? (
           <PermisosPanel />
         ) : RESOURCES[tab] ? (
