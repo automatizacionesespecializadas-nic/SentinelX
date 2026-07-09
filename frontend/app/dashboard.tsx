@@ -79,7 +79,7 @@ import { LivePanel } from "@/src/components/LivePanel";
 import { CapacitacionesPorEmpleado } from "@/src/components/CapacitacionesPorEmpleado";
 import EmpleadosPanel from "@/src/components/EmpleadosPanel";
 import PermisosPanel from "@/src/components/PermisosPanel";
-import CargosPanel from "@/src/components/CargosPanel";
+import RolesManager from "@/src/components/RolesManager";
 import DashboardNotifications from "@/src/components/DashboardNotifications";
 import PanicNotifier, { isPanicNotifMuted, setPanicNotifMuted } from "@/src/components/PanicNotifier";
 
@@ -414,6 +414,7 @@ const ADMIN_TABS: TabDef[] = [
   { key: "objetivos", label: "Objetivos", icon: MapPin, group: "catalogos", roles: _FULL_ADMIN },
   { key: "empleados", label: "Empleados", icon: UserCircle2, group: "catalogos", roles: _FULL_ADMIN },
   { key: "cargos", label: "Cargos", icon: Briefcase, group: "catalogos", roles: _FULL_ADMIN },
+  { key: "roles", label: "Roles", icon: ShieldCheck, group: "catalogos", roles: _FULL_ADMIN },
   { key: "vendedores", label: "Vendedores", icon: Users, group: "catalogos", roles: _FULL_ADMIN },
   { key: "turnos", label: "Turnos", icon: Calendar, group: "catalogos", roles: _FULL_ADMIN },
   { key: "puestos", label: "Puestos", icon: MapPin, group: "operaciones", roles: _FULL_ADMIN },
@@ -661,7 +662,9 @@ function AdminTabsView({ role }: { role: string }) {
         ) : tab === "empleados" ? (
           <EmpleadosPanel presetFilter={presetFilter} />
         ) : tab === "cargos" ? (
-          <CargosPanel presetFilter={presetFilter} />
+          <CrudPanel resource={RESOURCES.cargos} presetFilter={presetFilter} />
+        ) : tab === "roles" ? (
+          <RolesManager />
         ) : tab === "permisos" ? (
           <PermisosPanel />
         ) : RESOURCES[tab] ? (

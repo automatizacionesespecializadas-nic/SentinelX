@@ -41,49 +41,96 @@ router = APIRouter(prefix="/roles", tags=["roles"])
 # Every empresa gets these seeded at startup. Their `key` is IMMUTABLE and
 # matches the historical hardcoded strings so ALL existing users/matrices
 # keep working without data migration.
+#
+# SIX SIGMA Iter 34.2 — Split into two tiers:
+#   * TRUE_SYSTEM_ROLES  (es_sistema=True, hidden from tenants, IMMUTABLE):
+#       super_admin, admin_empresa
+#   * DEFAULT_ROLES      (es_sistema=False, es_predeterminado=True,
+#                        editable & deletable but seeded for convenience):
+#       gerente, supervisor, monitoreo, rrhh, jefe, cliente, agente_seguridad
 # ============================================================================
-SYSTEM_ROLES: List[Dict[str, str]] = [
-    {"key": "super_admin",       "nombre": "Super Admin",     "descripcion": "Administrador de plataforma con acceso cross-tenant."},
-    {"key": "admin_empresa",     "nombre": "Admin Empresa",   "descripcion": "Dueño del tenant con acceso completo a la empresa."},
-    {"key": "gerente",           "nombre": "Gerente",         "descripcion": "Acceso completo a nivel operativo del tenant."},
-    {"key": "supervisor",        "nombre": "Supervisor",      "descripcion": "Gestión operativa: bitácora, incidencias, asignaciones."},
-    {"key": "monitoreo",         "nombre": "Monitoreo",       "descripcion": "Vista de operaciones en vivo y GPS."},
-    {"key": "rrhh",              "nombre": "RRHH",            "descripcion": "Gestión de empleados, turnos y capacitaciones."},
-    {"key": "jefe",              "nombre": "Jefe",            "descripcion": "Vista ejecutiva de operaciones."},
-    {"key": "cliente",           "nombre": "Cliente",         "descripcion": "Vista scoped al propio cliente."},
-    {"key": "agente_seguridad",  "nombre": "Oficial",         "descripcion": "Guardia operativo: bitácora, incidencias, pánico."},
+TRUE_SYSTEM_ROLES: List[Dict[str, str]] = [
+    {"key": "super_admin",   "nombre": "Super Admin",   "descripcion": "Administrador de plataforma con acceso cross-tenant."},
+    {"key": "admin_empresa", "nombre": "Admin Empresa", "descripcion": "Dueño del tenant con acceso completo a la empresa."},
 ]
 
+DEFAULT_ROLES: List[Dict[str, str]] = [
+    {"key": "gerente",           "nombre": "Gerente",     "descripcion": "Acceso completo a nivel operativo del tenant."},
+    {"key": "supervisor",        "nombre": "Supervisor",  "descripcion": "Gestión operativa: bitácora, incidencias, asignaciones."},
+    {"key": "monitoreo",         "nombre": "Monitoreo",   "descripcion": "Vista de operaciones en vivo y GPS."},
+    {"key": "rrhh",              "nombre": "RRHH",        "descripcion": "Gestión de empleados, turnos y capacitaciones."},
+    {"key": "jefe",              "nombre": "Jefe",        "descripcion": "Vista ejecutiva de operaciones."},
+    {"key": "cliente",           "nombre": "Cliente",     "descripcion": "Vista scoped al propio cliente."},
+    {"key": "agente_seguridad",  "nombre": "Oficial",     "descripcion": "Guardia operativo: bitácora, incidencias, pánico."},
+]
+
+# Kept for retro-compat with existing imports (equivalent to union).
+SYSTEM_ROLES: List[Dict[str, str]] = TRUE_SYSTEM_ROLES + DEFAULT_ROLES
+
+# Keys reserved by the seeder — no user can create a NEW role using any of
+# these keys even if the corresponding default role was soft-deleted, because
+# the next boot would re-seed and collide. These are also the keys whose
+# hardcoded references live throughout the codebase (crud_routes assign
+# matrix, dashboard nav gating, permisos defaults, etc.).
+RESERVED_KEYS: set = {r["key"] for r in SYSTEM_ROLES}
+
 # Roles HIDDEN for anyone except super_admin.
-HIDDEN_FROM_TENANT: set = {"super_admin", "admin_empresa"}
+HIDDEN_FROM_TENANT: set = {r["key"] for r in TRUE_SYSTEM_ROLES}
 
 
 # ============================================================================
 # SEED — Idempotent bootstrap at backend startup.
 # ============================================================================
 async def seed_system_roles(db) -> Dict[str, int]:
-    """Ensures the 9 system roles exist for every existing tenant.
+    """Ensures the 9 canonical roles exist for every tenant AND migrates
+    old documents from the (pre Iter 34.2) shape where every seeded role was
+    marked as `es_sistema=True` — now only super_admin/admin_empresa keep
+    that flag; the other 7 become `es_predeterminado=True` (editable).
 
-    Idempotent: safe to call every boot. Never overwrites user edits on
-    `nombre`/`descripcion` (only inserts missing ones).
+    Idempotent: safe to call every boot.
 
-    Returns metrics {"seeded": N, "empresas": M}.
+    Returns metrics {"seeded": N, "migrated": M, "empresas": E}.
     """
     empresas_ids = [
         e["id"] async for e in db.empresas.find({"deleted_at": None}, {"_id": 0, "id": 1})
     ]
     if not empresas_ids:
-        return {"seeded": 0, "empresas": 0}
+        return {"seeded": 0, "migrated": 0, "empresas": 0}
 
     seeded = 0
+    migrated = 0
     for eid in empresas_ids:
-        existing = {
-            r["key"] async for r in db.roles.find(
-                {"empresa_id": eid, "deleted_at": None}, {"_id": 0, "key": 1}
+        # Query ALL roles (incl. soft-deleted) so we can decide if this is a
+        # brand-new empresa vs an existing one where admins may have
+        # explicitly deleted default roles.
+        all_roles = [
+            r async for r in db.roles.find(
+                {"empresa_id": eid},
+                {"_id": 0, "key": 1, "es_sistema": 1, "es_predeterminado": 1, "deleted_at": 1},
             )
-        }
-        for spec in SYSTEM_ROLES:
-            if spec["key"] in existing:
+        ]
+        existing_any = {r["key"]: r for r in all_roles}
+        active_keys = {r["key"] for r in all_roles if r.get("deleted_at") is None}
+        # Brand-new empresa = no active roles at all yet.
+        is_brand_new = len(active_keys) == 0
+
+        # ---- Insert TRUE_SYSTEM_ROLES ALWAYS (mandatory infra) ----
+        for spec in TRUE_SYSTEM_ROLES:
+            if spec["key"] in active_keys:
+                continue
+            # If soft-deleted somehow, resurrect it — these two roles are
+            # infrastructure and cannot be permanently removed.
+            if spec["key"] in existing_any:
+                await db.roles.update_one(
+                    {"empresa_id": eid, "key": spec["key"]},
+                    {"$set": {
+                        "es_sistema": True,
+                        "es_predeterminado": False,
+                        "deleted_at": None,
+                        "updated_at": _now(),
+                    }},
+                )
+                migrated += 1
                 continue
             await db.roles.insert_one({
                 "id": _uuid(),
@@ -92,12 +139,76 @@ async def seed_system_roles(db) -> Dict[str, int]:
                 "nombre": spec["nombre"],
                 "descripcion": spec["descripcion"],
                 "es_sistema": True,
+                "es_predeterminado": False,
                 "created_at": _now(),
                 "updated_at": _now(),
                 "deleted_at": None,
             })
             seeded += 1
-    return {"seeded": seeded, "empresas": len(empresas_ids)}
+
+        # ---- Insert DEFAULT_ROLES only for brand-new empresas ----
+        # If the empresa already exists and an admin deleted a default role,
+        # respect that decision — do NOT resurrect it on next boot.
+        if is_brand_new:
+            for spec in DEFAULT_ROLES:
+                if spec["key"] in active_keys:
+                    continue
+                await db.roles.insert_one({
+                    "id": _uuid(),
+                    "empresa_id": eid,
+                    "key": spec["key"],
+                    "nombre": spec["nombre"],
+                    "descripcion": spec["descripcion"],
+                    "es_sistema": False,
+                    "es_predeterminado": True,
+                    "created_at": _now(),
+                    "updated_at": _now(),
+                    "deleted_at": None,
+                })
+                seeded += 1
+        else:
+            # Existing empresa — insert any missing DEFAULT role that was
+            # never seeded (pre-Iter 33 tenants) but skip those actively
+            # soft-deleted by the admin.
+            for spec in DEFAULT_ROLES:
+                if spec["key"] in existing_any:
+                    continue  # respect deletion or already present
+                await db.roles.insert_one({
+                    "id": _uuid(),
+                    "empresa_id": eid,
+                    "key": spec["key"],
+                    "nombre": spec["nombre"],
+                    "descripcion": spec["descripcion"],
+                    "es_sistema": False,
+                    "es_predeterminado": True,
+                    "created_at": _now(),
+                    "updated_at": _now(),
+                    "deleted_at": None,
+                })
+                seeded += 1
+
+        # ---- Migrate flags for documents from pre-34.2 (idempotent) ----
+        default_keys = {r["key"] for r in DEFAULT_ROLES}
+        for k in default_keys:
+            doc = existing_any.get(k)
+            if not doc or doc.get("deleted_at") is not None:
+                continue
+            needs_update = (
+                doc.get("es_sistema") is not False
+                or doc.get("es_predeterminado") is not True
+            )
+            if needs_update:
+                await db.roles.update_one(
+                    {"empresa_id": eid, "key": k},
+                    {"$set": {
+                        "es_sistema": False,
+                        "es_predeterminado": True,
+                        "updated_at": _now(),
+                    }},
+                )
+                migrated += 1
+
+    return {"seeded": seeded, "migrated": migrated, "empresas": len(empresas_ids)}
 
 
 # ============================================================================
@@ -183,12 +294,13 @@ async def create_role(
             status_code=403,
             detail=f"Solo super_admin puede crear el rol '{key}'.",
         )
-    # System role keys are reserved even for super_admin (would break seed).
-    reserved_keys = {s["key"] for s in SYSTEM_ROLES}
-    if key in reserved_keys:
+    # Seeded role keys are reserved even for super_admin — they are always
+    # re-created on next boot by the seeder, so allowing user creates with
+    # these keys would cause insert conflicts / silent overwrites.
+    if key in RESERVED_KEYS:
         raise HTTPException(
             status_code=400,
-            detail=f"'{key}' es un rol del sistema reservado.",
+            detail=f"'{key}' es un rol predeterminado del sistema reservado.",
         )
 
     # Prevent duplicates per tenant.
@@ -206,6 +318,7 @@ async def create_role(
         "nombre": payload.nombre.strip(),
         "descripcion": (payload.descripcion or "").strip(),
         "es_sistema": False,
+        "es_predeterminado": False,
         "created_at": _now(),
         "updated_at": _now(),
         "deleted_at": None,

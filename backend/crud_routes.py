@@ -85,6 +85,12 @@ async def _assignable_roles_dynamic(db, caller: CurrentUser) -> set:
                 {
                     "empresa_id": caller.empresa_id,
                     "es_sistema": False,
+                    # SIX SIGMA Iter 34.2 — Excluir explícitamente los roles
+                    # PREDETERMINADOS (gerente/supervisor/etc.). Aunque ahora
+                    # también tienen es_sistema=False, la jerarquía estática
+                    # de _ROLE_ASSIGN_MATRIX ya rige su asignabilidad. Sin
+                    # este filtro, un `rrhh` podría promover a `gerente`.
+                    "es_predeterminado": {"$ne": True},
                     "deleted_at": None,
                 },
                 {"_id": 0, "key": 1},

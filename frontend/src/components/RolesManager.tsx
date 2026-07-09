@@ -37,6 +37,7 @@ type Role = {
   nombre: string;
   descripcion?: string;
   es_sistema?: boolean;
+  es_predeterminado?: boolean;
   created_at?: string;
   updated_at?: string;
 };
@@ -163,8 +164,7 @@ export default function RolesManager() {
       <View style={styles.hintRow}>
         <Info size={13} color={colors.text.muted} />
         <Text style={styles.hintText}>
-          Los roles del sistema no se pueden editar ni eliminar. Los roles personalizados heredan los permisos que
-          configures en la matriz de <Text style={{ fontWeight: "700" }}>Permisos</Text>.
+          Sólo <Text style={{ fontWeight: "700" }}>Super Admin</Text> y <Text style={{ fontWeight: "700" }}>Admin Empresa</Text> son roles del sistema (no editables). El resto — incluidos los predeterminados — puede modificarse o eliminarse. Los permisos se ajustan luego en la matriz de <Text style={{ fontWeight: "700" }}>Permisos</Text>.
         </Text>
       </View>
 
@@ -192,19 +192,35 @@ export default function RolesManager() {
         >
           {filtered.map((r) => {
             const isSystem = !!r.es_sistema;
+            const isDefault = !!r.es_predeterminado && !isSystem;
+            const badgeStyle = isSystem
+              ? styles.badgeSystem
+              : isDefault
+                ? styles.badgeDefault
+                : styles.badgeCustom;
+            const badgeLabel = isSystem
+              ? "Sistema"
+              : isDefault
+                ? "Predeterminado"
+                : "Personalizado";
+            const iconTint = isSystem
+              ? colors.tactical.warning
+              : isDefault
+                ? colors.tactical.telemetry
+                : colors.tactical.safe;
             return (
               <View key={r.id} style={styles.rowCard} testID={`role-row-${r.key}`}>
                 <View style={styles.rowMain}>
                   <View style={styles.rowIcon}>
-                    <ShieldCheck size={18} color={isSystem ? colors.tactical.warning : colors.tactical.telemetry} />
+                    <ShieldCheck size={18} color={iconTint} />
                   </View>
                   <View style={{ flex: 1, minWidth: 0 }}>
                     <View style={styles.titleRow}>
                       <Text style={styles.title} numberOfLines={1}>
                         {r.nombre}
                       </Text>
-                      <View style={[styles.badge, isSystem ? styles.badgeSystem : styles.badgeCustom]}>
-                        <Text style={styles.badgeText}>{isSystem ? "Sistema" : "Personalizado"}</Text>
+                      <View style={[styles.badge, badgeStyle]}>
+                        <Text style={styles.badgeText}>{badgeLabel}</Text>
                       </View>
                     </View>
                     <Text style={styles.subtle} numberOfLines={1}>
@@ -473,7 +489,8 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   badgeSystem: { backgroundColor: "rgba(255,159,10,0.14)", borderColor: colors.tactical.warning },
-  badgeCustom: { backgroundColor: "rgba(0,229,255,0.14)", borderColor: colors.tactical.telemetry },
+  badgeDefault: { backgroundColor: "rgba(0,229,255,0.14)", borderColor: colors.tactical.telemetry },
+  badgeCustom: { backgroundColor: "rgba(52,199,89,0.14)", borderColor: colors.tactical.safe },
   badgeText: { ...typography.small, color: colors.text.primary, fontSize: 11, fontWeight: "700" },
   actions: { flexDirection: "row", gap: spacing.xs },
   iconBtn: {

@@ -77,10 +77,10 @@ RESOURCE_CATALOG: List[Dict[str, Any]] = [
     {"group": "Catálogos",   "key": "turnos",          "label": "Turnos"},
     {"group": "Catálogos",   "key": "capacitaciones",  "label": "Capacitaciones"},
     {"group": "Catálogos",   "key": "cap-empleado",    "label": "Capac. por Empleado"},
-    # Roles vive DENTRO del catálogo de Cargos (misma pantalla, dos pestañas).
-    # Por eso lo agrupamos aquí en la matriz para que el admin lo encuentre
-    # junto a "Cargos" al asignar permisos de RRHH/Supervisor.
-    {"group": "Catálogos",   "key": "roles",           "label": "Roles del Sistema"},
+    # Roles del tenant — vive como pestaña propia bajo Catálogos (entre
+    # Cargos y Vendedores). Se agrupa aquí en la matriz para que el admin
+    # asigne el permiso junto al resto del catálogo maestro.
+    {"group": "Catálogos",   "key": "roles",           "label": "Roles"},
     # Activos
     {"group": "Activos",     "key": "armas",           "label": "Armas"},
     {"group": "Activos",     "key": "nylon",           "label": "Nylon"},
