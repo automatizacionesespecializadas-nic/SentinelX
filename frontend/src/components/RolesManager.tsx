@@ -33,7 +33,8 @@ import { colors, spacing, radius, typography } from "@/src/theme";
 type Role = {
   id: string;
   empresa_id: string;
-  key: string;
+  numero?: number;
+  key: string;                    // opaco — no se muestra al usuario
   nombre: string;
   descripcion?: string;
   es_sistema?: boolean;
@@ -80,7 +81,7 @@ export default function RolesManager() {
     return items.filter(
       (r) =>
         r.nombre.toLowerCase().includes(q) ||
-        r.key.toLowerCase().includes(q) ||
+        String(r.numero ?? "").includes(q) ||
         (r.descripcion || "").toLowerCase().includes(q),
     );
   }, [items, search]);
@@ -142,7 +143,7 @@ export default function RolesManager() {
           <TextInput
             value={search}
             onChangeText={setSearch}
-            placeholder="Buscar rol por nombre, key o descripción…"
+            placeholder="Buscar rol por nombre, Nº o descripción…"
             placeholderTextColor={colors.text.muted}
             style={styles.searchInput}
           />
@@ -209,13 +210,16 @@ export default function RolesManager() {
                 ? colors.tactical.telemetry
                 : colors.tactical.safe;
             return (
-              <View key={r.id} style={styles.rowCard} testID={`role-row-${r.key}`}>
+              <View key={r.id} style={styles.rowCard} testID={`role-row-${r.numero ?? r.key}`}>
                 <View style={styles.rowMain}>
                   <View style={styles.rowIcon}>
                     <ShieldCheck size={18} color={iconTint} />
                   </View>
                   <View style={{ flex: 1, minWidth: 0 }}>
                     <View style={styles.titleRow}>
+                      <View style={styles.numeroPill}>
+                        <Text style={styles.numeroPillText}>Nº {r.numero ?? "—"}</Text>
+                      </View>
                       <Text style={styles.title} numberOfLines={1}>
                         {r.nombre}
                       </Text>
@@ -223,10 +227,11 @@ export default function RolesManager() {
                         <Text style={styles.badgeText}>{badgeLabel}</Text>
                       </View>
                     </View>
-                    <Text style={styles.subtle} numberOfLines={1}>
-                      <Text style={styles.mono}>{r.key}</Text>
-                      {r.descripcion ? `  ·  ${r.descripcion}` : ""}
-                    </Text>
+                    {r.descripcion ? (
+                      <Text style={styles.subtle} numberOfLines={2}>
+                        {r.descripcion}
+                      </Text>
+                    ) : null}
                   </View>
                 </View>
                 <View style={styles.actions}>
@@ -234,7 +239,7 @@ export default function RolesManager() {
                     disabled={isSystem || !(isAdminBypass || canEdit)}
                     onPress={() => setEditing({ mode: "edit", role: r })}
                     style={[styles.iconBtn, (isSystem || !(isAdminBypass || canEdit)) && styles.iconBtnDisabled]}
-                    testID={`role-edit-${r.key}`}
+                    testID={`role-edit-${r.numero ?? r.key}`}
                   >
                     <Edit3 size={16} color={colors.text.primary} />
                   </TouchableOpacity>
@@ -242,7 +247,7 @@ export default function RolesManager() {
                     disabled={isSystem || !(isAdminBypass || canDelete)}
                     onPress={() => setConfirmDelete(r)}
                     style={[styles.iconBtn, (isSystem || !(isAdminBypass || canDelete)) && styles.iconBtnDisabled]}
-                    testID={`role-delete-${r.key}`}
+                    testID={`role-delete-${r.numero ?? r.key}`}
                   >
                     <Trash2 size={16} color={colors.tactical.panic} />
                   </TouchableOpacity>
@@ -307,38 +312,20 @@ function RoleFormModal({
   state: EditingState;
   busy: boolean;
   onClose: () => void;
-  onSubmit: (p: { nombre: string; descripcion: string; key?: string }) => Promise<void>;
+  onSubmit: (p: { nombre: string; descripcion: string }) => Promise<void>;
 }) {
   const isEdit = state?.mode === "edit";
   const initial = state?.mode === "edit" ? state.role : null;
   const [nombre, setNombre] = useState(initial?.nombre || "");
   const [descripcion, setDescripcion] = useState(initial?.descripcion || "");
-  const [keyValue, setKeyValue] = useState(initial?.key || "");
-  const [keyTouched, setKeyTouched] = useState(false);
 
-  // Slugify helper — sincroniza key con nombre hasta que el usuario edite el key.
-  const slug = (s: string) =>
-    s
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9_\s-]/g, "")
-      .replace(/[\s-]+/g, "_")
-      .replace(/^_+|_+$/g, "")
-      .slice(0, 40);
-
-  const onNombreChange = (v: string) => {
-    setNombre(v);
-    if (!isEdit && !keyTouched) setKeyValue(slug(v));
-  };
-
-  const canSave = nombre.trim().length >= 2 && (isEdit || keyValue.trim().length >= 2);
+  const canSave = nombre.trim().length >= 2;
 
   const submit = async () => {
     if (!canSave || busy) return;
     await onSubmit({
       nombre: nombre.trim(),
       descripcion: descripcion.trim(),
-      ...(isEdit ? {} : { key: keyValue.trim() }),
     });
   };
 
@@ -347,7 +334,14 @@ function RoleFormModal({
       <View style={styles.modalOverlay}>
         <View style={[styles.modalCard, { maxWidth: 480 }]}>
           <View style={styles.modalHeader}>
-            <Text style={styles.modalTitle}>{isEdit ? "Editar rol" : "Nuevo rol"}</Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm }}>
+              <Text style={styles.modalTitle}>{isEdit ? "Editar rol" : "Nuevo rol"}</Text>
+              {isEdit && initial?.numero != null && (
+                <View style={styles.numeroPill}>
+                  <Text style={styles.numeroPillText}>Nº {initial.numero}</Text>
+                </View>
+              )}
+            </View>
             <TouchableOpacity onPress={onClose} style={styles.iconBtn} disabled={busy}>
               <X size={18} color={colors.text.primary} />
             </TouchableOpacity>
@@ -357,29 +351,18 @@ function RoleFormModal({
             <Text style={styles.label}>Nombre *</Text>
             <TextInput
               value={nombre}
-              onChangeText={onNombreChange}
+              onChangeText={setNombre}
               placeholder="Ej. Coordinador de Turno"
               placeholderTextColor={colors.text.muted}
               style={styles.input}
               autoFocus
               testID="role-form-nombre"
             />
-
-            <Text style={styles.label}>Key técnico {isEdit && <Text style={styles.subtle}>  (inmutable)</Text>}</Text>
-            <TextInput
-              value={keyValue}
-              onChangeText={(v) => {
-                setKeyTouched(true);
-                setKeyValue(slug(v));
-              }}
-              placeholder="coord_turno"
-              placeholderTextColor={colors.text.muted}
-              style={[styles.input, styles.mono, isEdit && { opacity: 0.6 }]}
-              editable={!isEdit}
-              autoCapitalize="none"
-              testID="role-form-key"
-            />
-            <Text style={styles.hintSmall}>Identificador único, en minúsculas y con guiones bajos. Solo se puede definir al crear.</Text>
+            {!isEdit && (
+              <Text style={styles.hintSmall}>
+                El identificador se asignará automáticamente como un número correlativo del tenant.
+              </Text>
+            )}
 
             <Text style={styles.label}>Descripción</Text>
             <TextInput
@@ -482,6 +465,24 @@ const styles = StyleSheet.create({
   title: { ...typography.h3, color: colors.text.primary, flexShrink: 1 },
   subtle: { ...typography.small, color: colors.text.secondary },
   mono: { fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace", fontSize: 12 },
+  numeroPill: {
+    minWidth: 42,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 2,
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    backgroundColor: colors.bg.obsidian,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  numeroPillText: {
+    color: colors.text.primary,
+    fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
+    fontSize: 12,
+    fontWeight: "700",
+    letterSpacing: 0.3,
+  },
   badge: {
     borderRadius: radius.pill,
     paddingHorizontal: spacing.sm,
