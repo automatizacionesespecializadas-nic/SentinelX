@@ -219,67 +219,73 @@ export function HistorialGpsPanel() {
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={{ paddingBottom: 32 }}>
-      <View style={styles.headerRow}>
-        <MapPin size={20} color={colors.tactical.telemetry} />
-        <Text style={styles.title}>Historial GPS</Text>
-      </View>
-      <Text style={styles.subtitle}>
-        Recorrido auditado por empleado.
-      </Text>
+      {/* ══════════════════════════════════════════════════════════════
+          SIX SIGMA Iter 32 — Header UNIFICADO
+          Combina título + subtítulo + filtros + acciones en una sola
+          fila compacta (row en desktop, wrap en móvil) para maximizar
+          el espacio del mapa. Reducción neta: ~180 px de alto → ~90 px.
+          ══════════════════════════════════════════════════════════════ */}
+      <View style={styles.headerBar}>
+        <View style={styles.headerTitleBlock}>
+          <View style={styles.headerRow}>
+            <MapPin size={18} color={colors.tactical.telemetry} />
+            <Text style={styles.title}>Historial GPS</Text>
+          </View>
+          <Text style={styles.subtitle}>Recorrido auditado por empleado</Text>
+        </View>
 
-      {/* Filters */}
-      <View style={styles.filters}>
-        <View style={styles.field}>
-          <Text style={styles.label}>Empleado</Text>
-          {isWeb ? (
-            // @ts-ignore — native <select> works perfectly on web and avoids
-            // hauling a 3rd-party picker into the bundle for one screen.
-            <select
-              value={empleadoId}
-              onChange={(e: any) => setEmpleadoId(e.target.value)}
-              style={selectStyle}
-            >
-              {empleados.map((e) => (
-                <option key={e.id} value={e.id}>
-                  {e.nombre}{e.codigo_empleado ? ` · #${e.codigo_empleado}` : ""}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <Text style={styles.warn}>Disponible solo en versión web.</Text>
-          )}
-        </View>
-        <View style={styles.field}>
-          <Text style={styles.label}>Desde</Text>
-          {isWeb ? (
-            // @ts-ignore
-            <input type="datetime-local" value={desde} onChange={(e: any) => setDesde(e.target.value)} style={inputStyle} />
-          ) : null}
-        </View>
-        <View style={styles.field}>
-          <Text style={styles.label}>Hasta</Text>
-          {isWeb ? (
-            // @ts-ignore
-            <input type="datetime-local" value={hasta} onChange={(e: any) => setHasta(e.target.value)} style={inputStyle} />
-          ) : null}
-        </View>
-        <TouchableOpacity style={styles.primaryBtn} onPress={consultar} disabled={busy}>
-          {busy ? (
-            <ActivityIndicator size="small" color={colors.bg.obsidian} />
-          ) : (
-            <Search size={16} color={colors.bg.obsidian} />
-          )}
-          <Text style={styles.primaryText}>{busy ? "Consultando…" : "Consultar"}</Text>
-        </TouchableOpacity>
-        {data && data.items.length > 0 ? (
-          <TouchableOpacity style={styles.secondaryBtn} onPress={exportCsv}>
-            <Download size={16} color={colors.text.primary} />
-            <Text style={styles.secondaryText}>Exportar CSV</Text>
+        <View style={styles.filtersInline}>
+          <View style={styles.field}>
+            <Text style={styles.label}>Empleado</Text>
+            {isWeb ? (
+              // @ts-ignore
+              <select
+                value={empleadoId}
+                onChange={(e: any) => setEmpleadoId(e.target.value)}
+                style={selectStyle}
+              >
+                {empleados.map((e) => (
+                  <option key={e.id} value={e.id}>
+                    {e.nombre}{e.codigo_empleado ? ` · #${e.codigo_empleado}` : ""}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <Text style={styles.warn}>Disponible solo en versión web.</Text>
+            )}
+          </View>
+          <View style={styles.field}>
+            <Text style={styles.label}>Desde</Text>
+            {isWeb ? (
+              // @ts-ignore
+              <input type="datetime-local" value={desde} onChange={(e: any) => setDesde(e.target.value)} style={inputStyle} />
+            ) : null}
+          </View>
+          <View style={styles.field}>
+            <Text style={styles.label}>Hasta</Text>
+            {isWeb ? (
+              // @ts-ignore
+              <input type="datetime-local" value={hasta} onChange={(e: any) => setHasta(e.target.value)} style={inputStyle} />
+            ) : null}
+          </View>
+          <TouchableOpacity style={styles.primaryBtn} onPress={consultar} disabled={busy}>
+            {busy ? (
+              <ActivityIndicator size="small" color={colors.bg.obsidian} />
+            ) : (
+              <Search size={14} color={colors.bg.obsidian} />
+            )}
+            <Text style={styles.primaryText}>{busy ? "Consultando…" : "Consultar"}</Text>
           </TouchableOpacity>
-        ) : null}
+          {data && data.items.length > 0 ? (
+            <TouchableOpacity style={styles.secondaryBtn} onPress={exportCsv}>
+              <Download size={14} color={colors.text.primary} />
+              <Text style={styles.secondaryText}>CSV</Text>
+            </TouchableOpacity>
+          ) : null}
+        </View>
       </View>
 
-      {/* Summary */}
+      {/* Summary — compacto (chips en línea, ~30% del alto anterior) */}
       {data ? (
         <View style={styles.summary}>
           <View style={styles.summaryItem}>
@@ -287,13 +293,13 @@ export function HistorialGpsPanel() {
             <Text style={styles.summaryLabel}>Puntos</Text>
           </View>
           <View style={styles.summaryItem}>
-            <Text style={styles.summaryNum}>{data.nombre || "—"}</Text>
+            <Text style={styles.summaryNumName} numberOfLines={1}>{data.nombre || "—"}</Text>
             <Text style={styles.summaryLabel}>Empleado</Text>
           </View>
           {data.truncated ? (
             <View style={[styles.summaryItem, { backgroundColor: "rgba(241,196,15,0.18)" }]}>
-              <Text style={[styles.summaryNum, { color: "#F1C40F", fontSize: 14 }]}>Truncado</Text>
-              <Text style={styles.summaryLabel}>Reduzca el rango</Text>
+              <Text style={[styles.summaryNum, { color: "#F1C40F", fontSize: 12 }]}>Truncado</Text>
+              <Text style={styles.summaryLabel}>Reduzca rango</Text>
             </View>
           ) : null}
         </View>
@@ -1242,58 +1248,93 @@ render(0);
 }
 
 // ---------------- Styles ----------------
+// SIX SIGMA Iter 32 — Inputs compactos para caber en el header-bar.
 const inputStyle: any = {
   background: "#0f1418",
   color: "#e6edf3",
   border: "1px solid #1f2933",
-  padding: "8px 10px",
+  padding: "6px 8px",
   borderRadius: 6,
-  fontSize: 13,
+  fontSize: 12,
   fontFamily: "system-ui,-apple-system,sans-serif",
-  minWidth: 180,
+  minWidth: 155,
+  height: 34,
+  boxSizing: "border-box",
 };
-const selectStyle: any = { ...inputStyle, minWidth: 240 };
+const selectStyle: any = { ...inputStyle, minWidth: 200 };
 
 const styles = StyleSheet.create({
   container: { flex: 1, padding: spacing.md },
-  headerRow: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginBottom: spacing.xs },
-  title: { ...typography.h2, color: colors.text.primary },
-  subtitle: { color: colors.text.muted, fontSize: 12, marginBottom: spacing.md, lineHeight: 18 },
-  filters: {
-    flexDirection: "row", flexWrap: "wrap", alignItems: "flex-end",
-    gap: spacing.md, marginBottom: spacing.md,
+
+  // ══════════════════════════════════════════════════════════════
+  // SIX SIGMA Iter 32 — Header UNIFICADO (título + filtros en una fila)
+  // Diseño responsivo: en pantallas anchas, título a la izquierda y
+  // filtros a la derecha en la misma fila. En pantallas angostas
+  // (< 900 px por flexWrap) los filtros bajan debajo del título.
+  // ══════════════════════════════════════════════════════════════
+  headerBar: {
+    flexDirection: "row",
+    alignItems: "flex-end",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: spacing.md,
+    marginBottom: spacing.sm,
     backgroundColor: colors.surface.elevated,
-    borderWidth: 1, borderColor: colors.surface.border,
-    borderRadius: radius.md, padding: spacing.md,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
   },
-  field: { gap: 4 },
-  label: { ...typography.label, color: colors.text.secondary, fontSize: 12, textTransform: "uppercase", letterSpacing: 1 },
+  headerTitleBlock: {
+    flexShrink: 0,
+    gap: 2,
+    paddingBottom: 2,
+  },
+  headerRow: { flexDirection: "row", alignItems: "center", gap: 6 },
+  title: { ...typography.h2, color: colors.text.primary, fontSize: 18 },
+  subtitle: { color: colors.text.muted, fontSize: 11, lineHeight: 15 },
+  filtersInline: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "flex-end",
+    gap: spacing.sm,
+    flexGrow: 1,
+    justifyContent: "flex-end",
+  },
+  field: { gap: 3 },
+  label: { ...typography.label, color: colors.text.secondary, fontSize: 10, textTransform: "uppercase", letterSpacing: 0.8 },
   primaryBtn: {
-    flexDirection: "row", alignItems: "center", gap: 6,
+    flexDirection: "row", alignItems: "center", gap: 5,
     backgroundColor: colors.tactical.telemetry,
-    paddingHorizontal: spacing.md, paddingVertical: spacing.sm,
+    paddingHorizontal: spacing.sm + 2, paddingVertical: 8,
     borderRadius: radius.md, alignSelf: "flex-end",
+    height: 34,
   },
-  primaryText: { color: colors.bg.obsidian, fontWeight: "700", fontSize: 14 },
+  primaryText: { color: colors.bg.obsidian, fontWeight: "700", fontSize: 12 },
   secondaryBtn: {
-    flexDirection: "row", alignItems: "center", gap: 6,
+    flexDirection: "row", alignItems: "center", gap: 5,
     backgroundColor: colors.surface.elevated,
     borderWidth: 1, borderColor: colors.surface.border,
-    paddingHorizontal: spacing.md, paddingVertical: spacing.sm,
+    paddingHorizontal: spacing.sm + 2, paddingVertical: 8,
     borderRadius: radius.md, alignSelf: "flex-end",
+    height: 34,
   },
-  secondaryText: { color: colors.text.primary, fontWeight: "600", fontSize: 13 },
+  secondaryText: { color: colors.text.primary, fontWeight: "600", fontSize: 11 },
+
+  // Summary chips — reducidos ~40% en altura para más espacio al mapa.
   summary: {
-    flexDirection: "row", gap: spacing.md, marginBottom: spacing.md,
+    flexDirection: "row", gap: spacing.sm, marginBottom: spacing.sm,
   },
   summaryItem: {
-    flex: 1, alignItems: "center", paddingVertical: spacing.md,
+    flex: 1, alignItems: "center", paddingVertical: spacing.sm - 2,
     backgroundColor: colors.surface.elevated,
     borderWidth: 1, borderColor: colors.surface.border,
     borderRadius: radius.md,
   },
-  summaryNum: { ...typography.h2, color: colors.text.primary },
-  summaryLabel: { color: colors.text.muted, fontSize: 12, textTransform: "uppercase", letterSpacing: 1, marginTop: 2 },
+  summaryNum: { ...typography.h2, color: colors.text.primary, fontSize: 18 },
+  summaryNumName: { ...typography.h2, color: colors.text.primary, fontSize: 14, paddingHorizontal: 8 },
+  summaryLabel: { color: colors.text.muted, fontSize: 10, textTransform: "uppercase", letterSpacing: 0.8, marginTop: 1 },
   empty: {
     padding: spacing.lg, alignItems: "center", borderRadius: radius.md,
     backgroundColor: colors.surface.elevated, borderWidth: 1, borderColor: colors.surface.border,
