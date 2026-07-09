@@ -826,10 +826,44 @@ class GpsReviverWorker(
             }
             if (!classAvailable) return
 
+            // ══════════════════════════════════════════════════════════
+            // SIX SIGMA Iter 31 — Guard adicional vs. SecurityException
+            // ══════════════════════════════════════════════════════════
+            // ADB logs (07/08 08:55) revelaron un crash del reviver con
+            // ForegroundServiceDidNotStartInTimeException porque el
+            // service crashea internamente por manifest malformado
+            // (foregroundServiceType=connectedDevice sin permisos anyOf
+            // requeridos). El código base tiene Iter 30 aplicado
+            // ("location" únicamente), pero si un APK antiguo o un
+            // update futuro reintroduce un type inválido, este guard
+            // captura el SecurityException resultante SIN crashear el
+            // proceso del watchdog. Persistimos la razón del fallo
+            // en SharedPreferences para diagnóstico post-mortem.
             val svcIntent = Intent()
             svcIntent.setClassName(ctx.packageName, LOCATION_SERVICE_CLASS)
-            ContextCompat.startForegroundService(ctx, svcIntent)
-            Log.d(TAG, "LocationTaskService relanzado desde Worker (BAL bypass)")
+            try {
+                ContextCompat.startForegroundService(ctx, svcIntent)
+                Log.d(TAG, "LocationTaskService relanzado desde Worker (BAL bypass)")
+            } catch (se: SecurityException) {
+                Log.e(TAG,
+                    "reviveFgs SecurityException: \${se.message}. " +
+                    "Probable manifest FGS type mismatch. Chain del watchdog " +
+                    "continúa pero NO se relanza el FGS.")
+                try {
+                    ctx.getSharedPreferences("sentinelx_native_prefs", Context.MODE_PRIVATE)
+                        .edit()
+                        .putBoolean("fgs_start_security_exception", true)
+                        .putString("fgs_start_security_msg",
+                                   (se.message ?: "SecurityException").take(300))
+                        .putLong("fgs_start_security_at", System.currentTimeMillis())
+                        .apply()
+                } catch (_: Throwable) {}
+            } catch (re: RuntimeException) {
+                // Catch-all para ForegroundServiceStartNotAllowedException,
+                // IllegalStateException, etc. — NUNCA propagar al Worker
+                // porque WorkManager crashea el proceso si el Worker lanza.
+                Log.e(TAG, "reviveFgs RuntimeException: \${re.message}")
+            }
         } catch (e: Throwable) {
             Log.e(TAG, "reviveFgs fail: \${e.message}")
         }
