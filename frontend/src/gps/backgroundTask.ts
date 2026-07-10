@@ -1271,14 +1271,17 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
     try {
       const alreadyOpt = await AsyncStorage.getItem("sentinelx_battery_opt_ok");
       if (!alreadyOpt) {
-        const IntentLauncher = await import("expo-intent-launcher");
-        const Application = await import("expo-application");
-        const appId = (Application as any).applicationId ?? "com.sentinelx.app";
-        await IntentLauncher.startActivityAsync(
-          "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
-          { data: `package:${appId}` }
-        );
-        await AsyncStorage.setItem("sentinelx_battery_opt_ok", "1");
+        // SIX SIGMA Iter 35 (Fase 1) — Usar helper OEM en vez del intent
+        // genérico Android. En Samsung/Xiaomi/Huawei/OPPO/Vivo abre el
+        // panel específico de primer nivel (Device Care, PowerKeeper,
+        // Protected Apps, ColorOS...) con fallback progresivo. En marcas
+        // no reconocidas cae al `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`
+        // clásico.
+        const oem = await import("@/src/gps/oemBatteryHelper");
+        const ok = await oem.openBatteryOptimizationSettings();
+        if (ok) {
+          await AsyncStorage.setItem("sentinelx_battery_opt_ok", "1");
+        }
       }
     } catch {}
   }

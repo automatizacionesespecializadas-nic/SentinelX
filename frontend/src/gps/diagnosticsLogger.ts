@@ -54,7 +54,21 @@ export type DiagnosticEventType =
   | "BATTERY_OPT_PROMPT_DISMISSED"
   | "BATTERY_OPT_PROMPT_SKIPPED"
   | "BATTERY_OPT_SETTINGS_OPENED"
-  | "BATTERY_OPT_PROMPT_ERROR";
+  | "BATTERY_OPT_PROMPT_ERROR"
+  // SIX SIGMA Iter 35 (Fase 1) — Deep-link OEM-específico a paneles
+  // de batería / autostart. Cada intento (SmartManager, MIUI PowerKeeper,
+  // MIUI Autostart, ColorOS, EMUI...) emite un evento con el componente
+  // que efectivamente se abrió para poder auditar tasa de éxito por OEM.
+  | "BATTERY_OPT_OEM_DEEPLINK_OPENED"
+  | "BATTERY_OPT_OEM_DEEPLINK_FAILED"
+  // SIX SIGMA Iter 35 (Fase 2) — Gate pre-turno del oficial de campo:
+  // verifica isIgnoringBatteryOptimizations() ANTES de habilitar
+  // "Iniciar turno". Reduce la ventana donde el OS mata el FGS antes
+  // de que el usuario haya concedido la exención.
+  | "BATTERY_OPT_GATE_PASS"       // exención ya concedida — no bloqueo.
+  | "BATTERY_OPT_GATE_BLOCKED"    // modal mostrado; usuario debe actuar.
+  | "BATTERY_OPT_GATE_BYPASSED"   // usuario eligió "Continuar de todos modos".
+  | "BATTERY_OPT_GATE_RESOLVED";  // usuario volvió con exención concedida.
 
 export type DiagnosticEvent = {
   seq: number;              // monotonically increasing local id

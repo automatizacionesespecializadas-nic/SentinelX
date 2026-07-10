@@ -206,6 +206,11 @@ export default function GuardScreen() {
 
   const [gpsActive, setGpsActive] = useState(false);
 
+  // SIX SIGMA Iter 35 (Fase 2) — Banner amarillo persistente cuando
+  // el usuario eligió 'Continuar sin configurar' en el gate. Expira
+  // a las 24 h y el gate vuelve a bloquear en el próximo intento.
+  const [gateBypassed, setGateBypassed] = useState(false);
+
   // Espejo sincronizado de `gpsActive` para lecturas dentro de
   // callbacks de larga vida (AppState listener) que se montan UNA
   // sola vez y por tanto cierran sobre el valor inicial del state
@@ -1374,6 +1379,149 @@ if (shouldSend) {
 
                   }
 
+                  // SIX SIGMA Iter 35 (Fase 2) — Gate BLOQUEANTE de exención de batería.
+
+                  // Antes de arrancar el FGS, si el usuario nunca declaró haber
+
+                  // configurado (o la confirmación expiró a los 30 días), le pedimos
+
+                  // hacerlo AHORA. Sin este paso Android/OEMs matan el FGS en los
+
+                  // primeros 30-90 s. El usuario puede optar por "Continuar sin
+
+                  // configurar" (banner amarillo persistente por 24 h).
+
+                  if (Platform.OS === "android") {
+
+                    const gate = await import("@/src/gps/batteryOptGate");
+
+                    const oem = await import("@/src/gps/oemBatteryHelper");
+
+                    const status = await gate.readGateStatus();
+
+                    if (status.kind === "block") {
+
+                      // Bloquear el flow — modal con 3 salidas.
+
+                      const shouldContinue = await new Promise<boolean>((resolve) => {
+
+                        logEvent("BATTERY_OPT_GATE_BLOCKED", { reason: status.reason, brand: oem.getOemBrand() }).catch(() => {});
+
+                        Alert.alert(
+
+                          "Configuración obligatoria antes de iniciar turno",
+
+                          "Android puede matar la app durante llamadas de WhatsApp o con la pantalla apagada, perdiendo el registro GPS de tu turno.\n\nAntes de continuar necesitamos que marques SentinelX como \"No optimizada\" en batería" + (oem.needsAutostartFlow() ? " y también habilites el Autostart" : "") + ".",
+
+                          [
+
+                            {
+
+                              text: "Continuar sin configurar",
+
+                              style: "destructive",
+
+                              onPress: async () => {
+
+                                await gate.markGateBypassed();
+
+                                logEvent("BATTERY_OPT_GATE_BYPASSED", { reason: status.reason, brand: oem.getOemBrand() }).catch(() => {});
+
+                                resolve(true);
+
+                              },
+
+                            },
+
+                            {
+
+                              text: "Ya lo configuré",
+
+                              onPress: async () => {
+
+                                await gate.markGateConfirmed();
+
+                                logEvent("BATTERY_OPT_GATE_RESOLVED", { via: "self_declared", brand: oem.getOemBrand() }).catch(() => {});
+
+                                resolve(true);
+
+                              },
+
+                            },
+
+                            {
+
+                              text: "Configurar ahora",
+
+                              onPress: async () => {
+
+                                const opened = await oem.openBatteryOptimizationSettings();
+
+                                logEvent("BATTERY_OPT_SETTINGS_OPENED", { opened, brand: oem.getOemBrand(), from: "gate" }).catch(() => {});
+
+                                if (opened && oem.needsAutostartFlow()) {
+
+                                  setTimeout(() => {
+
+                                    Alert.alert(
+
+                                      "Un paso más",
+
+                                      "Tu dispositivo también necesita habilitar el inicio automático (Autostart). Sin esto el sistema puede cerrar la app aunque hayas concedido la exención de batería.",
+
+                                      [
+
+                                        { text: "Ahora no", style: "cancel" },
+
+                                        { text: "Configurar", onPress: async () => { await oem.openAutostartSettings(); } },
+
+                                      ],
+
+                                    );
+
+                                  }, 2500);
+
+                                }
+
+                                // Marcamos como confirmado ya que el usuario abrió Settings.
+
+                                // Si en 30 días vemos kills recurrentes, el override por
+
+                                // kill (forced_by_recent_kill) volverá a mostrar el prompt.
+
+                                await gate.markGateConfirmed();
+
+                                logEvent("BATTERY_OPT_GATE_RESOLVED", { via: "deeplink_opened", brand: oem.getOemBrand() }).catch(() => {});
+
+                                resolve(true);
+
+                              },
+
+                            },
+
+                          ],
+
+                          { cancelable: false },
+
+                        );
+
+                      });
+
+                      if (!shouldContinue) return;
+
+                    } else if (status.kind === "pass") {
+
+                      logEvent("BATTERY_OPT_GATE_PASS", { confirmed_age_ms: status.confirmed_age_ms, brand: oem.getOemBrand() }).catch(() => {});
+
+                    }
+
+                    // status.kind === "bypassed": dejamos pasar sin log adicional; el
+
+                    // banner amarillo persistente se muestra desde el UI hasta que expire.
+
+                  }
+
+
                   // 2) Encender la TaskManager-task con foreground-service.
 
                   //    `startBackgroundGps()` ahora resuelve token (SecureStore)
@@ -1493,69 +1641,53 @@ if (shouldSend) {
 
                               onPress: async () => {
 
-                                // Estrategia robusta de 3 niveles:
+                                                                // SIX SIGMA Iter 35 (Fase 1) — Deep-link OEM-específico.
 
-                                // 1) Intent directo a "ignorar batería" para
+                                // `openBatteryOptimizationSettings()` detecta la marca (Samsung/
 
-                                //    NUESTRO package (Application.applicationId
+                                // Xiaomi/MIUI/Huawei/OPPO/Vivo) y abre el panel exacto; hace
 
-                                //    es el package real del build, no hardcoded).
+                                // cadena de fallback progresivo hasta el intent genérico Android
 
-                                // 2) Si el SO bloquea (Google Play restringe
+                                // y por último Linking.openSettings(). Todos los intentos se
 
-                                //    REQUEST_IGNORE_BATTERY_OPTIMIZATIONS):
+                                // loguean como BATTERY_OPT_OEM_DEEPLINK_{OPENED|FAILED} para
 
-                                //    abrir la lista general donde el usuario
+                                // auditar tasa de éxito por OEM.
 
-                                //    elige la app.
+                                const oem = await import("@/src/gps/oemBatteryHelper");
 
-                                // 3) Fallback final: ajustes de la app.
+                                const opened = await oem.openBatteryOptimizationSettings();
 
-                                const pkg = Application.applicationId;
+                                logEvent("BATTERY_OPT_SETTINGS_OPENED", { opened, brand: oem.getOemBrand() }).catch(() => {});
 
-                                let opened = false;
+                                // MIUI/EMUI/ColorOS/FuntouchOS también requieren habilitar
 
-                                try {
+                                // Autostart. Encadenamos un segundo prompt si el OEM lo demanda.
 
-                                  if (pkg) {
+                                if (opened && oem.needsAutostartFlow()) {
 
-                                    await IntentLauncher.startActivityAsync(
+                                  setTimeout(() => {
 
-                                      "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+                                    Alert.alert(
 
-                                      { data: "package:" + pkg },
+                                      "Un paso más",
 
-                                    );
+                                      "Tu dispositivo también necesita habilitar el inicio automático (Autostart) para SentinelX. Sin esto, el sistema puede cerrar la app aunque hayas concedido la exención de batería.",
 
-                                    opened = true;
+                                      [
 
-                                  }
+                                        { text: "Ahora no", style: "cancel" },
 
-                                } catch {}
+                                        { text: "Configurar", onPress: async () => { await oem.openAutostartSettings(); } },
 
-                                if (!opened) {
+                                      ],
 
-                                  try {
+                                    );
 
-                                    await IntentLauncher.startActivityAsync(
-
-                                      "android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS",
-
-                                    );
-
-                                    opened = true;
-
-                                  } catch {}
+                                  }, 2500);
 
                                 }
-
-                                if (!opened) {
-
-                                  try { Linking.openSettings(); opened = true; } catch {}
-
-                                }
-
-                                logEvent("BATTERY_OPT_SETTINGS_OPENED", { opened }).catch(() => {});
 
                               },
 
@@ -1611,11 +1743,48 @@ if (shouldSend) {
 
   const showRondinQr = !!puesto?.realiza_rondin;
 
+  // Poll gate status: mount + cada 60 s. Refleja tanto el bypass
+  // como la expiración natural sin necesidad de recarga manual.
+  useEffect(() => {
+    let alive = true;
+    const refresh = async () => {
+      try {
+        const gate = await import("@/src/gps/batteryOptGate");
+        const st = await gate.readGateStatus();
+        if (alive) setGateBypassed(st.kind === "bypassed");
+      } catch {}
+    };
+    refresh();
+    const id = setInterval(refresh, 60_000);
+    return () => { alive = false; clearInterval(id); };
+  }, []);
+  
   return (
 
     <View style={styles.container} testID="guard-screen">
 
       <NetStatusBar pending={pending} online={online} />
+      
+      {gateBypassed && (
+        <TouchableOpacity
+          testID="gate-bypass-banner"
+          activeOpacity={0.85}
+          style={{ backgroundColor: '#4A3810', borderBottomWidth: 1, borderBottomColor: '#B58900', paddingVertical: 8, paddingHorizontal: 16, flexDirection: 'row', alignItems: 'center', gap: 10 }}
+          onPress={async () => {
+            const oem = await import("@/src/gps/oemBatteryHelper");
+            const gate = await import("@/src/gps/batteryOptGate");
+            const opened = await oem.openBatteryOptimizationSettings();
+            if (opened) {
+              await gate.markGateConfirmed();
+              setGateBypassed(false);
+              logEvent("BATTERY_OPT_GATE_RESOLVED", { via: "banner_deeplink", brand: oem.getOemBrand() }).catch(() => {});
+            }
+          }}
+        >
+          <AlertTriangle size={14} color="#FFD700" />
+          <Text style={{ color: '#FFD700', fontSize: 13, fontWeight: '600', flex: 1 }}>Batería sin configurar — Android puede matar la app. Toca para arreglar.</Text>
+        </TouchableOpacity>
+      )}
 
       {gpsActive && (
 
