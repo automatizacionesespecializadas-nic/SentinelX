@@ -206,10 +206,6 @@ export default function GuardScreen() {
 
   const [gpsActive, setGpsActive] = useState(false);
 
-  // SIX SIGMA Iter 35 (Fase 2) — Banner amarillo persistente cuando
-  // el usuario eligió 'Continuar sin configurar' en el gate. Expira
-  // a las 24 h y el gate vuelve a bloquear en el próximo intento.
-  const [gateBypassed, setGateBypassed] = useState(false);
 
   // Espejo sincronizado de `gpsActive` para lecturas dentro de
   // callbacks de larga vida (AppState listener) que se montan UNA
@@ -366,19 +362,29 @@ const loadTurno = useCallback(async () => {
       (async () => {
         try {
           const bg = await import("@/src/gps/backgroundTask");
-          const running = await bg.isBackgroundGpsRunning().catch(() => false);
-          if (!running) return;
           const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
           const flag = await AsyncStorage.getItem("sentinelx_gps_active");
-          const active = flag === JSON.stringify(true) || flag === "true";
-          if (active) {
-            console.log("[GPS] Hydrating UI: service alive → restoring green state.");
+          const flagActive = flag === JSON.stringify(true) || flag === "true";
+          const running = await bg.isBackgroundGpsRunning().catch(() => false);
+
+          // SIX SIGMA Iter 36 — Regla robusta de hidratación:
+          //   flag=true  → UI verde SIEMPRE (aunque hasStartedLocationUpdates
+          //                aún no reporte true por race post-boot). Si el
+          //                FGS está muerto, el AppState listener + watchdog
+          //                nativo lo reviven en <5s. UX no sufre.
+          //   flag=false + running=true → FGS huérfano (sesión previa no
+          //                limpió) → apagar limpiamente.
+          //   flag=false + running=false → estado limpio, sin cambio.
+          if (flagActive) {
+            console.log("[GPS] Hydration Iter36: flag=true → UI green (running=" + running + ")");
             setGpsActive(true);
-            gpsActiveRef.current = true; // SIX SIGMA v6 — sync inmediata
-          } else {
-            // SIX SIGMA Iter 31 — Servicio huérfano al arrancar: FGS vivo
-            // pero flag=false (sesión previa no limpió). Detener limpiamente
-            // para NO mostrar la notificación "Compartiendo ubicación" sin
+            gpsActiveRef.current = true;
+            // Si el flag dice activo pero FGS está muerto, el AppState
+            // listener detectará el zombie y lo revivirá. No forzamos
+            // aquí para respetar la política de "un lugar para revivir".
+          } else if (running) {
+            // SIX SIGMA Iter 31 — FGS huérfano al arrancar (sesión previa
+            // no limpió). Detener para no mostrar la notificación sin
             // consentimiento explícito del guardia en esta sesión.
             console.log("[GPS] Mount: FGS orphan (flag=false) → stopping.");
             try {
@@ -1379,149 +1385,6 @@ if (shouldSend) {
 
                   }
 
-                  // SIX SIGMA Iter 35 (Fase 2) — Gate BLOQUEANTE de exención de batería.
-
-                  // Antes de arrancar el FGS, si el usuario nunca declaró haber
-
-                  // configurado (o la confirmación expiró a los 30 días), le pedimos
-
-                  // hacerlo AHORA. Sin este paso Android/OEMs matan el FGS en los
-
-                  // primeros 30-90 s. El usuario puede optar por "Continuar sin
-
-                  // configurar" (banner amarillo persistente por 24 h).
-
-                  if (Platform.OS === "android") {
-
-                    const gate = await import("@/src/gps/batteryOptGate");
-
-                    const oem = await import("@/src/gps/oemBatteryHelper");
-
-                    const status = await gate.readGateStatus();
-
-                    if (status.kind === "block") {
-
-                      // Bloquear el flow — modal con 3 salidas.
-
-                      const shouldContinue = await new Promise<boolean>((resolve) => {
-
-                        logEvent("BATTERY_OPT_GATE_BLOCKED", { reason: status.reason, brand: oem.getOemBrand() }).catch(() => {});
-
-                        Alert.alert(
-
-                          "Configuración obligatoria antes de iniciar turno",
-
-                          "Android puede matar la app durante llamadas de WhatsApp o con la pantalla apagada, perdiendo el registro GPS de tu turno.\n\nAntes de continuar necesitamos que marques SentinelX como \"No optimizada\" en batería" + (oem.needsAutostartFlow() ? " y también habilites el Autostart" : "") + ".",
-
-                          [
-
-                            {
-
-                              text: "Continuar sin configurar",
-
-                              style: "destructive",
-
-                              onPress: async () => {
-
-                                await gate.markGateBypassed();
-
-                                logEvent("BATTERY_OPT_GATE_BYPASSED", { reason: status.reason, brand: oem.getOemBrand() }).catch(() => {});
-
-                                resolve(true);
-
-                              },
-
-                            },
-
-                            {
-
-                              text: "Ya lo configuré",
-
-                              onPress: async () => {
-
-                                await gate.markGateConfirmed();
-
-                                logEvent("BATTERY_OPT_GATE_RESOLVED", { via: "self_declared", brand: oem.getOemBrand() }).catch(() => {});
-
-                                resolve(true);
-
-                              },
-
-                            },
-
-                            {
-
-                              text: "Configurar ahora",
-
-                              onPress: async () => {
-
-                                const opened = await oem.openBatteryOptimizationSettings();
-
-                                logEvent("BATTERY_OPT_SETTINGS_OPENED", { opened, brand: oem.getOemBrand(), from: "gate" }).catch(() => {});
-
-                                if (opened && oem.needsAutostartFlow()) {
-
-                                  setTimeout(() => {
-
-                                    Alert.alert(
-
-                                      "Un paso más",
-
-                                      "Tu dispositivo también necesita habilitar el inicio automático (Autostart). Sin esto el sistema puede cerrar la app aunque hayas concedido la exención de batería.",
-
-                                      [
-
-                                        { text: "Ahora no", style: "cancel" },
-
-                                        { text: "Configurar", onPress: async () => { await oem.openAutostartSettings(); } },
-
-                                      ],
-
-                                    );
-
-                                  }, 2500);
-
-                                }
-
-                                // Marcamos como confirmado ya que el usuario abrió Settings.
-
-                                // Si en 30 días vemos kills recurrentes, el override por
-
-                                // kill (forced_by_recent_kill) volverá a mostrar el prompt.
-
-                                await gate.markGateConfirmed();
-
-                                logEvent("BATTERY_OPT_GATE_RESOLVED", { via: "deeplink_opened", brand: oem.getOemBrand() }).catch(() => {});
-
-                                resolve(true);
-
-                              },
-
-                            },
-
-                          ],
-
-                          { cancelable: false },
-
-                        );
-
-                      });
-
-                      if (!shouldContinue) return;
-
-                    } else if (status.kind === "pass") {
-
-                      logEvent("BATTERY_OPT_GATE_PASS", { confirmed_age_ms: status.confirmed_age_ms, brand: oem.getOemBrand() }).catch(() => {});
-
-                    }
-
-                    // status.kind === "bypassed": dejamos pasar sin log adicional; el
-
-                    // banner amarillo persistente se muestra desde el UI hasta que expire.
-
-                  }
-
-
                   // 2) Encender la TaskManager-task con foreground-service.
 
                   //    `startBackgroundGps()` ahora resuelve token (SecureStore)
@@ -1743,21 +1606,6 @@ if (shouldSend) {
 
   const showRondinQr = !!puesto?.realiza_rondin;
 
-  // Poll gate status: mount + cada 60 s. Refleja tanto el bypass
-  // como la expiración natural sin necesidad de recarga manual.
-  useEffect(() => {
-    let alive = true;
-    const refresh = async () => {
-      try {
-        const gate = await import("@/src/gps/batteryOptGate");
-        const st = await gate.readGateStatus();
-        if (alive) setGateBypassed(st.kind === "bypassed");
-      } catch {}
-    };
-    refresh();
-    const id = setInterval(refresh, 60_000);
-    return () => { alive = false; clearInterval(id); };
-  }, []);
   
   return (
 
@@ -1765,26 +1613,6 @@ if (shouldSend) {
 
       <NetStatusBar pending={pending} online={online} />
       
-      {gateBypassed && (
-        <TouchableOpacity
-          testID="gate-bypass-banner"
-          activeOpacity={0.85}
-          style={{ backgroundColor: '#4A3810', borderBottomWidth: 1, borderBottomColor: '#B58900', paddingVertical: 8, paddingHorizontal: 16, flexDirection: 'row', alignItems: 'center', gap: 10 }}
-          onPress={async () => {
-            const oem = await import("@/src/gps/oemBatteryHelper");
-            const gate = await import("@/src/gps/batteryOptGate");
-            const opened = await oem.openBatteryOptimizationSettings();
-            if (opened) {
-              await gate.markGateConfirmed();
-              setGateBypassed(false);
-              logEvent("BATTERY_OPT_GATE_RESOLVED", { via: "banner_deeplink", brand: oem.getOemBrand() }).catch(() => {});
-            }
-          }}
-        >
-          <AlertTriangle size={14} color="#FFD700" />
-          <Text style={{ color: '#FFD700', fontSize: 13, fontWeight: '600', flex: 1 }}>Batería sin configurar — Android puede matar la app. Toca para arreglar.</Text>
-        </TouchableOpacity>
-      )}
 
       {gpsActive && (
 

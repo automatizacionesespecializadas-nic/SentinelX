@@ -1189,6 +1189,23 @@ function unsubscribeNetInfoForFlush(): void {
 }
 
 export async function startBackgroundGps(opts?: { baseUrl?: string; token?: string }) {
+  // SIX SIGMA Iter 36 — Debounce 2s contra double-start races.
+  // ─────────────────────────────────────────────────────────
+  // En los logs de Xiaomi/Samsung observamos FGS_START duplicados en
+  // ≤550 ms causados por múltiples triggers (JS callback + native
+  // watchdog re-kickoff post-VoIP). Cada startLocationUpdatesAsync
+  // duplicado provoca un ciclo innecesario de stop/start del FGS y
+  // aumenta la ventana de kill del OS.
+  const now = Date.now();
+  const lastStart = (globalThis as any).__sentinelx_last_start_gps_ms || 0;
+  if (now - lastStart < 2_000) {
+    // Ignorar silenciosamente el arranque duplicado. Devolvemos el
+    // resultado del arranque previo (asumimos éxito) para no romper
+    // el contrato de la función.
+    return;
+  }
+  (globalThis as any).__sentinelx_last_start_gps_ms = now;
+
   let token = opts?.token;
   if (!token) {
     try {
@@ -1269,18 +1286,24 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
 
   if (Platform.OS === "android") {
     try {
-      const alreadyOpt = await AsyncStorage.getItem("sentinelx_battery_opt_ok");
-      if (!alreadyOpt) {
-        // SIX SIGMA Iter 35 (Fase 1) — Usar helper OEM en vez del intent
-        // genérico Android. En Samsung/Xiaomi/Huawei/OPPO/Vivo abre el
-        // panel específico de primer nivel (Device Care, PowerKeeper,
-        // Protected Apps, ColorOS...) con fallback progresivo. En marcas
-        // no reconocidas cae al `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`
-        // clásico.
-        const oem = await import("@/src/gps/oemBatteryHelper");
-        const ok = await oem.openBatteryOptimizationSettings();
-        if (ok) {
-          await AsyncStorage.setItem("sentinelx_battery_opt_ok", "1");
+      // SIX SIGMA Iter 36 — Verificar estado REAL antes de preguntar:
+      // si el bridge nativo dice que ya estamos exempt, ni siquiera
+      // pedimos el prompt (evita nagging al usuario que ya configuró).
+      const oem = await import("@/src/gps/oemBatteryHelper");
+      const alreadyIgnoring = await oem.isIgnoringBatteryOptimizations();
+      if (alreadyIgnoring === true) {
+        // Persist compat flag for legacy code paths.
+        await AsyncStorage.setItem("sentinelx_battery_opt_ok", "1");
+      } else {
+        const alreadyOpt = await AsyncStorage.getItem("sentinelx_battery_opt_ok");
+        if (!alreadyOpt) {
+          // OEM-specific deep-link con fallback progresivo. Solo se
+          // ejecuta si el estado REAL no es "already ignoring" o si el
+          // bridge no está disponible aún (fail-open).
+          const ok = await oem.openBatteryOptimizationSettings();
+          if (ok) {
+            await AsyncStorage.setItem("sentinelx_battery_opt_ok", "1");
+          }
         }
       }
     } catch {}

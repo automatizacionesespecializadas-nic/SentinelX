@@ -25,6 +25,7 @@ import { Platform, Linking } from "react-native";
 import * as Device from "expo-device";
 import * as Application from "expo-application";
 import * as IntentLauncher from "expo-intent-launcher";
+import { File, Paths } from "expo-file-system";
 import { logEvent } from "@/src/gps/diagnosticsLogger";
 
 /** Marcas Xiaomi (todas usan MIUI/HyperOS). */
@@ -77,13 +78,22 @@ function _configFor(brand: string): OEMConfig {
       return {
         brand,
         needsAutostart: true,
-        // MIUI PowerKeeper > SecurityCenter PowerCenter (genérico Android como fallback global).
+        // MIUI/HyperOS: usar actions IMPLÍCITAS que sobreviven a los
+        // renombrados de Activities entre versiones. HyperOS (Android 15)
+        // rompió los ClassNames explícitos que funcionaban en MIUI 14.
+        // Genérico Android como fallback global.
         batteryIntents: [
           {
+            // MIUI PowerKeeper — target directo sobre nuestra app.
             packageName: "com.miui.powerkeeper",
             className: "com.miui.powerkeeper.ui.HiddenAppsConfigActivity",
             extra: { package_name: pkg, package_label: "Sentinel X" },
             label: "MIUI PowerKeeper (HiddenAppsConfig)",
+          },
+          {
+            // HyperOS action implícita para configurar apps sin restricciones.
+            action: "miui.intent.action.POWER_HIDE_MODE_APP_LIST",
+            label: "MIUI/HyperOS POWER_HIDE_MODE_APP_LIST (implicit)",
           },
           {
             packageName: "com.miui.securitycenter",
@@ -93,9 +103,14 @@ function _configFor(brand: string): OEMConfig {
         ],
         autostartIntents: [
           {
+            // Action MIUI implícita — más resiliente que ClassName.
+            action: "miui.intent.action.OP_AUTO_START",
+            label: "MIUI/HyperOS OP_AUTO_START (implicit)",
+          },
+          {
             packageName: "com.miui.securitycenter",
             className: "com.miui.permcenter.autostart.AutoStartManagementActivity",
-            label: "MIUI Autostart Management",
+            label: "MIUI Autostart Management (explicit)",
           },
         ],
       };
@@ -106,16 +121,25 @@ function _configFor(brand: string): OEMConfig {
         needsAutostart: false,  // Samsung no tiene autostart panel separado; Battery Care basta.
         batteryIntents: [
           {
-            // Device Care (Android 9+ / One UI moderno)
-            packageName: "com.samsung.android.lool",
-            className: "com.samsung.android.sm.ui.battery.BatteryActivity",
-            label: "Samsung Device Care — Battery",
+            // SIX SIGMA Iter 36 — Samsung One UI 6+/Android 14+ bloquea
+            // intents con `packageName+className` hacia Device Care por
+            // package-visibility. Usamos action IMPLÍCITA que Samsung
+            // publica: Google la routea automáticamente al panel adecuado.
+            action: "com.samsung.android.sm.ACTION_BATTERY",
+            label: "Samsung — ACTION_BATTERY (implicit)",
           },
           {
-            // SmartManager (One UI legacy)
+            // Fallback: componente explícito (funciona en tablets antiguas
+            // y ROMs Samsung custom donde la action implicit no está
+            // resuelta).
+            packageName: "com.samsung.android.lool",
+            className: "com.samsung.android.sm.ui.battery.BatteryActivity",
+            label: "Samsung Device Care — Battery (explicit)",
+          },
+          {
             packageName: "com.samsung.android.sm",
             className: "com.samsung.android.sm.ui.battery.BatteryActivity",
-            label: "Samsung SmartManager Battery",
+            label: "Samsung SmartManager Battery (legacy)",
           },
         ],
         autostartIntents: [],
@@ -224,6 +248,37 @@ async function _tryIntent(intent: OEMIntent, purpose: "battery" | "autostart", b
 /** Retorna la marca canónica detectada (para UI: elegir textos, iconos). */
 export function getOemBrand(): string {
   return _canonicalBrand();
+}
+
+/**
+ * SIX SIGMA Iter 36 — Bridge nativo→JS del estado REAL de la exención.
+ *
+ * El plugin nativo (`withSentinelXNativeFixes.js`) escribe en cada onCreate()
+ * de MainApplication + en cada tick del GpsReviverWorker un JSON a
+ * `filesDir/battery_opt_state.txt`. Este archivo es el mismo directorio que
+ * `Paths.document` en expo-file-system SDK 54, así que podemos leer el
+ * estado real de `PowerManager.isIgnoringBatteryOptimizations()` sin
+ * necesitar un módulo nativo full-blown.
+ *
+ * Semántica de retorno:
+ *   - `true`  → confirmado exento (no molestar al usuario).
+ *   - `false` → confirmado NO exento (podemos preguntar).
+ *   - `null`  → estado desconocido (archivo aún no escrito por nativo, o
+ *               plataforma web/iOS). Fail-open: caller decide qué hacer.
+ */
+export async function isIgnoringBatteryOptimizations(): Promise<boolean | null> {
+  if (Platform.OS !== "android") return null;
+  try {
+    const file = new File(Paths.document, "battery_opt_state.txt");
+    if (!file.exists) return null;
+    const raw = file.text();
+    const parsed = JSON.parse(raw);
+    const v = parsed?.is_ignoring;
+    if (typeof v === "boolean") return v;
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 /** Retorna true si el OEM detectado tiene un panel de autostart separado

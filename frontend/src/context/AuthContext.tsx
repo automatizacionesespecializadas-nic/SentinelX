@@ -78,12 +78,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setEmpresa(res.data.empresa);
           setPermisos((res.data as any).permisos || {});
           await storage.setItem(TENANT_KEY, JSON.stringify(res.data.empresa));
-        } else {
-          // Token invalid/expired or its tenant was deleted — clear
-          // everything and force fresh start so the next screen renders
-          // with clean state instead of a stale cached tenant.
+        } else if (res.status === 401 || res.status === 403) {
+          // SIX SIGMA Iter 36 (P0) — Discriminar entre token INVALIDADO
+          // (401/403 servidor rechaza) y error TRANSITORIO (status=0 red
+          // caída, timeout OkHttp zombie, doze mode post-relaunch).
+          //
+          // ANTES: cualquier `!res.ok` borraba el token, causando forced
+          // re-login cuando el device relanzaba la app con red flaky
+          // (WiFi handshake, cellular attach). El usuario reportaba
+          // "cerró sesión sola" 3-4h después del login.
+          //
+          // AHORA: solo borramos si el servidor RESPONDIÓ y dijo "no auth".
+          // En cualquier otro caso (network error, timeout, 5xx transitorio)
+          // preservamos el token + tenant cache y dejamos que refreshUser()
+          // reintente en foreground events. La UI hidrata con el cache
+          // optimista ya pintado, y el usuario NO ve login.
           await storage.secureRemove(TOKEN_KEY);
+          try { await AsyncStorage.removeItem(TOKEN_KEY); } catch {}
           await storage.removeItem(TENANT_KEY);
+          setEmpresa(null);
+        } else {
+          // status === 0 (network / timeout) o 5xx transitorio → hidratar
+          // sesión desde /me caché local (user/empresa/permisos previos)
+          // para NO botar al usuario al login. La sig. llamada real a
+          // cualquier endpoint reintentará y devolverá datos frescos.
+          try {
+            const cachedUserRaw = await storage.getItem("sentinelx_me_cache");
+            if (cachedUserRaw) {
+              const cachedMe = JSON.parse(cachedUserRaw);
+              if (cachedMe?.user) setUser(cachedMe.user);
+              if (cachedMe?.empresa) setEmpresa(cachedMe.empresa);
+              if (cachedMe?.permisos) setPermisos(cachedMe.permisos);
+            }
+          } catch { /* si el cache está corrupto, seguimos con sólo tenant */ }
         }
       } else {
         // CRITICAL multi-tenant safety: with NO active session, never load the
@@ -165,6 +192,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // hay un botón explícito "Cambiar empresa" que llama a clearTenant().
     await storage.secureRemove(TOKEN_KEY);
     try { await AsyncStorage.removeItem(TOKEN_KEY); } catch {}
+    try { await storage.removeItem("sentinelx_me_cache"); } catch {}
     setUser(null);
     setPermisos({});
     // Conservamos `empresa` y `TENANT_KEY` intactos.
@@ -184,6 +212,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setUser(res.data.user);
       setEmpresa(res.data.empresa);
       setPermisos((res.data as any).permisos || {});
+      // SIX SIGMA Iter 36 (P0) — Actualiza cache offline de /me.
+      try {
+        await storage.setItem("sentinelx_me_cache", JSON.stringify({
+          user: res.data.user,
+          empresa: res.data.empresa,
+          permisos: (res.data as any).permisos || {},
+        }));
+      } catch {}
     }
   };
 

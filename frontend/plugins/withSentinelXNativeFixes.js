@@ -326,18 +326,29 @@ try {
   val lastAskedAt = prefs.getLong("battery_opt_asked_at", 0L)
   val now = System.currentTimeMillis()
   val REPROMPT_INTERVAL_MS = 7L * 24L * 60L * 60L * 1000L  // 7 días
+  val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+  val pkg = applicationContext.packageName
+  val isIgnoring = pm.isIgnoringBatteryOptimizations(pkg)
+
+  // SIX SIGMA Iter 36 — Bridge nativo→JS del estado REAL de la exención.
+  // Escribimos el estado a un archivo plano en filesDir (equivalente a
+  // FileSystem.documentDirectory desde expo-file-system). JS lo lee sin
+  // necesitar un módulo nativo full-blown ReactContextBaseJavaModule.
+  // Se refresca en cada onCreate() de la app y cada tick del watchdog.
+  try {
+    val stateFile = java.io.File(applicationContext.filesDir, "battery_opt_state.txt")
+    val payload = "{\\\"is_ignoring\\\":" + isIgnoring + ",\\\"checked_at\\\":" + now + "}"
+    stateFile.writeText(payload)
+  } catch (_: Throwable) { /* best-effort */ }
+
   val shouldPrompt = (now - lastAskedAt) >= REPROMPT_INTERVAL_MS
-  if (shouldPrompt) {
-    val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
-    val pkg = applicationContext.packageName
-    if (!pm.isIgnoringBatteryOptimizations(pkg)) {
-      val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
-      intent.data = Uri.parse("package:" + pkg)
-      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      try { applicationContext.startActivity(intent) } catch (_: Throwable) { /* no-op */ }
-      // Persistir el timestamp SOLO si genuinamente disparamos el prompt.
-      prefs.edit().putLong("battery_opt_asked_at", now).apply()
-    }
+  if (shouldPrompt && !isIgnoring) {
+    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+    intent.data = Uri.parse("package:" + pkg)
+    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    try { applicationContext.startActivity(intent) } catch (_: Throwable) { /* no-op */ }
+    // Persistir el timestamp SOLO si genuinamente disparamos el prompt.
+    prefs.edit().putLong("battery_opt_asked_at", now).apply()
   }
 } catch (_: Throwable) { /* nunca crashear por esto */ }
 `;
@@ -747,6 +758,19 @@ class GpsReviverWorker(
 
         // Observabilidad — no-throw, best-effort
         persistMetrics(ctx, actionTaken, fgsAlive, active)
+
+        // SIX SIGMA Iter 36 — refresh del estado real de exención de batería
+        // en cada tick del watchdog (90-600s). JS lo lee vía expo-file-system
+        // sin bridge nativo full-blown.
+        try {
+            val pm = ctx.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+            if (pm != null) {
+                val isIgnoring = pm.isIgnoringBatteryOptimizations(ctx.packageName)
+                val stateFile = java.io.File(ctx.filesDir, "battery_opt_state.txt")
+                val payload = "{\\\"is_ignoring\\\":" + isIgnoring + ",\\\"checked_at\\\":" + System.currentTimeMillis() + "}"
+                stateFile.writeText(payload)
+            }
+        } catch (_: Throwable) { /* nunca crashear por esto */ }
 
         // El chain SIEMPRE debe continuar, incluso si doWork() tuvo error interno
         scheduleNext(ctx, nextDelayMs)
