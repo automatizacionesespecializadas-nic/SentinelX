@@ -325,7 +325,16 @@ try {
   //   volvemos a pedirle. Idempotente si YA está exento (no prompt).
   val lastAskedAt = prefs.getLong("battery_opt_asked_at", 0L)
   val now = System.currentTimeMillis()
-  val REPROMPT_INTERVAL_MS = 7L * 24L * 60L * 60L * 1000L  // 7 días
+  // SIX SIGMA Iter 36.3 — Re-prompt AGRESIVO cada 6 h (antes 7 días).
+  // Si el usuario dijo "No" o cerró el prompt sin conceder, volvemos a
+  // preguntarle en el próximo arranque de la app tras 6 h. Además, si
+  // detectamos un kill reciente del proceso (PROCESS_EXIT_REASON con
+  // importance=230 en las últimas 4 h), forzamos el prompt SIN respetar
+  // el throttle — señal fuerte de que la exención NO está concedida.
+  val REPROMPT_INTERVAL_MS = 6L * 60L * 60L * 1000L  // 6 h
+  val RECENT_KILL_WINDOW_MS = 4L * 60L * 60L * 1000L  // 4 h
+  val lastKillAt = prefs.getLong("last_fgs_kill_at", 0L)
+  val recentKill = (now - lastKillAt) < RECENT_KILL_WINDOW_MS
   val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
   val pkg = applicationContext.packageName
   val isIgnoring = pm.isIgnoringBatteryOptimizations(pkg)
@@ -341,8 +350,8 @@ try {
     stateFile.writeText(payload)
   } catch (_: Throwable) { /* best-effort */ }
 
-  val shouldPrompt = (now - lastAskedAt) >= REPROMPT_INTERVAL_MS
-  if (shouldPrompt && !isIgnoring) {
+  val shouldPrompt = !isIgnoring && (recentKill || (now - lastAskedAt) >= REPROMPT_INTERVAL_MS)
+  if (shouldPrompt) {
     val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
     intent.data = Uri.parse("package:" + pkg)
     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -418,6 +427,16 @@ try {
           } finally { stmt.close() }
         } finally { db.close() }
       }
+      // SIX SIGMA Iter 36.3 — Persistir timestamp del último kill del OS
+      // en SharedPreferences para que BATT_OPT_BLOCK detecte kills recientes
+      // y fuerce re-prompt de exención sin respetar el throttle de 6h.
+      // Solo contamos SIGNALED con importance <= 230 (kill del FGS activo).
+      if (r.reason == android.app.ApplicationExitInfo.REASON_SIGNALED && r.importance <= 230) {
+        try {
+          val killPrefs = applicationContext.getSharedPreferences("sentinelx_native_prefs", Context.MODE_PRIVATE)
+          killPrefs.edit().putLong("last_fgs_kill_at", System.currentTimeMillis()).apply()
+        } catch (_: Throwable) { /* best-effort */ }
+      }
     }
   }
 } catch (_: Throwable) { /* nunca crashear por esto */ }
@@ -447,8 +466,12 @@ function withMainApplicationHooks(config) {
     
     const before = src;
     let injection = "";
-    if (needsBattery) injection += BATT_OPT_BLOCK;
+    // SIX SIGMA Iter 36.3 — EXIT_REASON_BLOCK PRIMERO. Persiste el timestamp
+    // de kills recientes en SharedPreferences ANTES de que BATT_OPT_BLOCK lo
+    // consulte. Sin este orden, el override de "recent kill → force prompt"
+    // solo aplicaba dos boots después del kill.
     if (needsExitReason) injection += EXIT_REASON_BLOCK;
+    if (needsBattery) injection += BATT_OPT_BLOCK;
     if (needsKickoff) injection += KICKOFF_BLOCK;
     src = src.replace(onCreateRegex, `$1${injection}\n`);
     

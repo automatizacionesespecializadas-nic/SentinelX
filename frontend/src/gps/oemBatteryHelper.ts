@@ -366,10 +366,21 @@ export function needsAutostartFlow(): boolean {
 }
 
 /**
- * Abre el panel de exención de batería más específico posible al OEM
- * detectado, con cadena de fallback:
- *   OEM-específico #1 → OEM-específico #2 → REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
- *   → IGNORE_BATTERY_OPTIMIZATION_SETTINGS → Linking.openSettings().
+ * Abre el panel de exención de batería.
+ *
+ * SIX SIGMA Iter 36.3 — ORDEN INVERTIDO respecto a Iter 35:
+ * El prompt NATIVO estándar de Google (`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`
+ * con `data=package:xxx`) es el ÚNICO que muestra el diálogo nativo Android
+ * "¿Permitir a SentinelX ignorar la optimización de batería? [Denegar] [Permitir]".
+ * Los deep-links OEM abren un full-panel en Settings donde el usuario tiene
+ * que scrollear y encontrar la app en una lista — UX significativamente peor.
+ *
+ * Prioridad correcta:
+ *   1) Google native dialog (single-tap "Permitir" concede la exención)
+ *   2) Google IGNORE_BATTERY_OPTIMIZATION_SETTINGS (lista general)
+ *   3) OEM-específicos (para casos donde Google no llega o para el
+ *      "second layer" de OEMs como Samsung Sleeping Apps / MIUI Autostart)
+ *   4) Linking.openSettings()
  *
  * Retorna `true` si algún intent tuvo éxito, `false` si TODOS fallaron.
  */
@@ -377,27 +388,28 @@ export async function openBatteryOptimizationSettings(): Promise<boolean> {
   if (Platform.OS !== "android") return false;
   const brand = _canonicalBrand();
   const config = _configFor(brand);
-
-  // 1) Intents OEM-específicos (si aplica).
-  for (const intent of config.batteryIntents) {
-    if (await _tryIntent(intent, "battery", brand)) return true;
-  }
-
-  // 2) Fallback genérico Android: pedir exención para NUESTRO package.
   const pkg = _pkg();
+
+  // 1) PRIMERO: Google native single-tap dialog.
   const genericScoped: OEMIntent = {
     action: "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
     data: "package:" + pkg,
-    label: "Android Generic — REQUEST_IGNORE_BATTERY_OPTIMIZATIONS (scoped)",
+    label: "Android Native Dialog — REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
   };
   if (await _tryIntent(genericScoped, "battery", brand)) return true;
 
-  // 3) Fallback genérico Android: lista general (usuario elige la app).
+  // 2) Google lista general (algunos OEMs bloquean el dialog scoped).
   const genericList: OEMIntent = {
     action: "android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS",
-    label: "Android Generic — IGNORE_BATTERY_OPTIMIZATION_SETTINGS (list)",
+    label: "Android Settings — IGNORE_BATTERY_OPTIMIZATION_SETTINGS (list)",
   };
   if (await _tryIntent(genericList, "battery", brand)) return true;
+
+  // 3) OEM-específicos (fallback para "second layer" en Samsung Sleeping
+  //    Apps / MIUI Autostart donde el genérico Google no alcanza).
+  for (const intent of config.batteryIntents) {
+    if (await _tryIntent(intent, "battery", brand)) return true;
+  }
 
   // 4) Último recurso: ajustes de la app.
   try {

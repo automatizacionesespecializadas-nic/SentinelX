@@ -745,6 +745,14 @@ function SelfieCapture({
   const previewBase64Ref = React.useRef<string | null>(null);
 
   React.useEffect(() => {
+    // SIX SIGMA Iter 36.3 — Auto-solicitar el permiso de cámara al montar
+    // el componente. Antes se requería un tap manual en "Habilitar cámara"
+    // → volvía a mostrar prompts adicionales. Ahora el diálogo nativo
+    // Android aparece inmediatamente al llegar al step de selfie, igual
+    // que en la versión Jul 1 que el usuario recordaba estable.
+    if (permission && !permission.granted && permission.canAskAgain) {
+      requestPermission().catch(() => { /* usuario canceló — ok */ });
+    }
     return () => {
       // Cleanup any pending auto-advance timer if the component unmounts
       // mid-preview (guard hits back button, orientation change, etc.).
@@ -753,7 +761,7 @@ function SelfieCapture({
         previewTimerRef.current = null;
       }
     };
-  }, []);
+  }, [permission, requestPermission]);
 
   const capture = React.useCallback(async () => {
     if (capturing || !cameraRef.current) return;
