@@ -756,34 +756,20 @@ class GpsReviverWorker(
             active = readGpsActive(ctx)
             fgsAlive = isFgsAlive(ctx)
 
-            // SIX SIGMA Iter 37 — Detección de JS thread suspendido.
-            // ─────────────────────────────────────────────────────
-            // Escenario documentado: WhatsApp/Meet/Zoom toma audio focus
-            // → Android suspende el JS thread del proceso RN → el FGS
-            // nativo (expo-location) queda vivo → la notificación queda
-            // visible → PERO el TaskManager callback JS no ejecuta →
-            // cero pings hasta que el usuario abre la app manualmente.
-            //
-            // Solución: leer 'sentinelx_last_ping_at' que JS actualiza en
-            // cada ping/flush exitoso. Si (now - lastPing > 180s) con FGS
-            // vivo, el JS está zombi. Forzamos respawn (stop+start del
-            // FGS vía revive) que garantiza re-invocación del TaskManager.
-            val lastPingAtMs = readLastPingAt(ctx)
-            val ageMs = if (lastPingAtMs > 0L) System.currentTimeMillis() - lastPingAtMs else -1L
-            val JS_STALE_THRESHOLD_MS = 180_000L
-            val jsStale = active && fgsAlive && lastPingAtMs > 0L && ageMs > JS_STALE_THRESHOLD_MS
+            // SIX SIGMA Iter 37.1 — REVERT del respawn_js.
+            // ─────────────────────────────────────────────
+            // Iter 37 introdujo un gate 'JS zombie' que hacía stop+start
+            // del FGS cuando lastPing > 180s. En la práctica rompía la
+            // reconexión del TaskManager JS post-VoIP: notificación queda,
+            // pings no. La versión estable (Jul 1) solo revive cuando el
+            // FGS está MUERTO. Volvemos a esa lógica minimalista.
+
 
             when {
                 active && !fgsAlive -> {
                     Log.w(TAG, "FGS muerto con GPS activo. Revive vía startForegroundService...")
                     reviveFgs(ctx)
                     actionTaken = "revive"
-                    90_000L
-                }
-                jsStale -> {
-                    Log.w(TAG, "FGS vivo pero JS zombi (last_ping hace \${ageMs/1000}s). Respawn del task...")
-                    reviveFgs(ctx)
-                    actionTaken = "respawn_js"
                     90_000L
                 }
                 active && fgsAlive -> {
@@ -1040,36 +1026,6 @@ class GpsReviverWorker(
         }
     }
 
-    /**
-     * SIX SIGMA Iter 37 — Heartbeat del JS thread.
-     *
-     * Lee 'sentinelx_last_ping_at' (Long en ms) escrito por
-     * backgroundTask.ts en cada ping/flush exitoso. Retorna 0L si no
-     * existe o no se puede parsear — el caller interpreta 0L como
-     * "sin datos" y salta el gate (fail-open) para no matar el flujo
-     * en el primer tick post-boot.
-     */
-    private fun readLastPingAt(ctx: Context): Long {
-        return try {
-            val dbFile = ctx.getDatabasePath("RKStorage")
-            if (!dbFile.exists()) return 0L
-            val db = SQLiteDatabase.openDatabase(
-                dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY
-            )
-            val cursor = db.rawQuery(
-                "SELECT value FROM catalystLocalStorage WHERE key = ? LIMIT 1",
-                arrayOf("sentinelx_last_ping_at")
-            )
-            val value = if (cursor.moveToFirst()) cursor.getString(0) else null
-            cursor.close()
-            db.close()
-            val cleaned = value?.trim()?.trim('"') ?: return 0L
-            cleaned.toLongOrNull() ?: 0L
-        } catch (e: Throwable) {
-            Log.w(TAG, "readLastPingAt fail: \${e.message}")
-            0L
-        }
-    }
 
     companion object {
         private const val TAG = "SentinelXGpsReviver"

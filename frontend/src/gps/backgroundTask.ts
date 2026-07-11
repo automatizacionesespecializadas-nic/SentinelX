@@ -443,14 +443,6 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
 
   // ESTADO REAL: allSuccess sólo si NO quedan pendientes y la red no se cortó.
   const allSuccess = !networkBroken && remaining.length === 0;
-  if (q.length - remaining.length > 0) {
-    // SIX SIGMA Iter 37 — Cualquier envío exitoso (aunque hayan quedado
-    // pendientes) es señal de vida del JS thread. Actualiza el heartbeat
-    // que el watchdog Kotlin monitorea para detectar JS-suspendido post-VoIP.
-    try {
-      await AsyncStorage.setItem("sentinelx_last_ping_at", String(Date.now()));
-    } catch {}
-  }
   logEvent("QUEUE_FLUSH", {
     strategy: "singular",
     sent: q.length - remaining.length,
@@ -830,15 +822,6 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   }
 
   if (directOk) {
-    // SIX SIGMA Iter 37 — Persistir timestamp del último ping exitoso.
-    // El watchdog Kotlin (GpsReviverWorker) lee esta clave. Si `now -
-    // last_ping_at > 180 s` con FGS vivo, detecta que el JS engine quedó
-    // suspendido post-VoIP (WhatsApp/Meet/Zoom) y fuerza un respawn del
-    // TaskManager vía stop+start del FGS — cerrando el gap documentado
-    // "notificación queda, pings dormidos".
-    try {
-      await AsyncStorage.setItem("sentinelx_last_ping_at", String(Date.now()));
-    } catch {}
     try {
       const q = await readQueue();
       if (q.length > 0) {
@@ -1206,23 +1189,6 @@ function unsubscribeNetInfoForFlush(): void {
 }
 
 export async function startBackgroundGps(opts?: { baseUrl?: string; token?: string }) {
-  // SIX SIGMA Iter 36 — Debounce 2s contra double-start races.
-  // ─────────────────────────────────────────────────────────
-  // En los logs de Xiaomi/Samsung observamos FGS_START duplicados en
-  // ≤550 ms causados por múltiples triggers (JS callback + native
-  // watchdog re-kickoff post-VoIP). Cada startLocationUpdatesAsync
-  // duplicado provoca un ciclo innecesario de stop/start del FGS y
-  // aumenta la ventana de kill del OS.
-  const now = Date.now();
-  const lastStart = (globalThis as any).__sentinelx_last_start_gps_ms || 0;
-  if (now - lastStart < 2_000) {
-    // Ignorar silenciosamente el arranque duplicado. Devolvemos el
-    // resultado del arranque previo (asumimos éxito) para no romper
-    // el contrato de la función.
-    return;
-  }
-  (globalThis as any).__sentinelx_last_start_gps_ms = now;
-
   let token = opts?.token;
   if (!token) {
     try {

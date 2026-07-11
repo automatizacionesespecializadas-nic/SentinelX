@@ -362,30 +362,20 @@ const loadTurno = useCallback(async () => {
       (async () => {
         try {
           const bg = await import("@/src/gps/backgroundTask");
+          const running = await bg.isBackgroundGpsRunning().catch(() => false);
+          if (!running) return;
           const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
           const flag = await AsyncStorage.getItem("sentinelx_gps_active");
-          const flagActive = flag === JSON.stringify(true) || flag === "true";
-          const running = await bg.isBackgroundGpsRunning().catch(() => false);
-
-          // SIX SIGMA Iter 36 — Regla robusta de hidratación:
-          //   flag=true  → UI verde SIEMPRE (aunque hasStartedLocationUpdates
-          //                aún no reporte true por race post-boot). Si el
-          //                FGS está muerto, el AppState listener + watchdog
-          //                nativo lo reviven en <5s. UX no sufre.
-          //   flag=false + running=true → FGS huérfano (sesión previa no
-          //                limpió) → apagar limpiamente.
-          //   flag=false + running=false → estado limpio, sin cambio.
-          if (flagActive) {
-            console.log("[GPS] Hydration Iter36: flag=true → UI green (running=" + running + ")");
+          const active = flag === JSON.stringify(true) || flag === "true";
+          if (active) {
+            console.log("[GPS] Hydrating UI: service alive → restoring green state.");
             setGpsActive(true);
             gpsActiveRef.current = true;
-            // Si el flag dice activo pero FGS está muerto, el AppState
-            // listener detectará el zombie y lo revivirá. No forzamos
-            // aquí para respetar la política de "un lugar para revivir".
-          } else if (running) {
-            // SIX SIGMA Iter 31 — FGS huérfano al arrancar (sesión previa
-            // no limpió). Detener para no mostrar la notificación sin
-            // consentimiento explícito del guardia en esta sesión.
+          } else {
+            // SIX SIGMA — Servicio huérfano: FGS vivo pero flag=false (sesión
+            // previa no limpió). Detener limpiamente para NO mostrar la
+            // notificación "Compartiendo ubicación" sin consentimiento
+            // explícito del guardia en esta sesión.
             console.log("[GPS] Mount: FGS orphan (flag=false) → stopping.");
             try {
               await bg.stopBackgroundGps();
