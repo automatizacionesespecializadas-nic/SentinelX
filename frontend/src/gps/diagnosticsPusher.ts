@@ -44,28 +44,76 @@ let cachedDevice: DeviceInfo | null = null;
 
 async function collectDeviceInfo(): Promise<DeviceInfo> {
   if (cachedDevice) return cachedDevice;
+
+  // SIX SIGMA Iter 36.1 — Detección de upgrade del APK.
+  // ────────────────────────────────────────────────────
+  // Antes: el cache device se guardaba una sola vez y nunca se refrescaba,
+  // aunque el usuario actualizara el APK. Consecuencia: el backend recibía
+  // `build_number` y `app_version` viejos, y el user veía "residuos de
+  // otros builds" en la telemetría.
+  //
+  // Ahora: leemos el `nativeApplicationVersion` y `nativeBuildVersion`
+  // REALES antes de decidir si el cache es válido. Si difieren, invalidamos
+  // el cache y loguemos un evento observable de la migración.
+  let realAppVersion: string | undefined;
+  let realBuildNumber: number | undefined;
+  try {
+    const Application = await import("expo-application");
+    realAppVersion = (Application as any).nativeApplicationVersion || undefined;
+    const bnRaw = (Application as any).nativeBuildVersion;
+    const bn = bnRaw ? parseInt(String(bnRaw), 10) : NaN;
+    if (Number.isFinite(bn)) realBuildNumber = bn;
+  } catch {}
+
   // Cache por sesión — 1 read Application/Device en 30s no lastima nada,
   // pero al cachear evitamos overhead innecesario en cada push.
   try {
     const cached = await AsyncStorage.getItem(DEVICE_CACHE_KEY);
     if (cached) {
-      cachedDevice = JSON.parse(cached);
-      return cachedDevice!;
+      const parsed = JSON.parse(cached) as DeviceInfo;
+      const cachedMatchesReal =
+        parsed.app_version === realAppVersion &&
+        parsed.build_number === realBuildNumber;
+      if (cachedMatchesReal) {
+        cachedDevice = parsed;
+        return cachedDevice!;
+      }
+      // Upgrade / downgrade detectado → invalidar y loguear.
+      try {
+        const dl = await import("@/src/gps/diagnosticsLogger");
+        (dl as any).logEvent?.("DEVICE_INFO_INVALIDATED", {
+          reason: "apk_upgrade_or_downgrade",
+          prev_app_version: parsed.app_version || null,
+          prev_build_number: parsed.build_number || null,
+          new_app_version: realAppVersion || null,
+          new_build_number: realBuildNumber || null,
+        })?.catch?.(() => {});
+      } catch {}
+      // Limpieza defensiva de OTROS residuos que pueden quedar stale entre
+      // builds (ej. selfie diaria dominio+codigo, cache de /me obsoleto).
+      // Solo borramos flags de comportamiento — nunca token ni queue GPS
+      // (esos ya se validan por su cuenta con el server).
+      try {
+        const keys = await AsyncStorage.getAllKeys();
+        const stale = keys.filter((k) =>
+          k.startsWith("sentinelx_selfie_done_") ||
+          k === "sentinelx_battery_opt_ok" ||
+          k === "sentinelx_batt_gate_confirmed_at" ||
+          k === "sentinelx_batt_gate_bypassed_at"
+        );
+        if (stale.length > 0) await AsyncStorage.multiRemove(stale);
+      } catch {}
     }
   } catch {}
+
   const info: DeviceInfo = {};
   try {
     const Device = await import("expo-device");
     info.model = (Device as any).modelName || (Device as any).deviceName || undefined;
     info.os_version = `${Platform.OS} ${(Device as any).osVersion || "?"}`;
   } catch {}
-  try {
-    const Application = await import("expo-application");
-    info.app_version = (Application as any).nativeApplicationVersion || undefined;
-    const bnRaw = (Application as any).nativeBuildVersion;
-    const bn = bnRaw ? parseInt(String(bnRaw), 10) : NaN;
-    if (Number.isFinite(bn)) info.build_number = bn;
-  } catch {}
+  info.app_version = realAppVersion;
+  info.build_number = realBuildNumber;
   cachedDevice = info;
   try {
     await AsyncStorage.setItem(DEVICE_CACHE_KEY, JSON.stringify(info));

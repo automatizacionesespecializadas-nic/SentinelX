@@ -68,7 +68,12 @@ export type DiagnosticEventType =
   | "BATTERY_OPT_GATE_PASS"       // exención ya concedida — no bloqueo.
   | "BATTERY_OPT_GATE_BLOCKED"    // modal mostrado; usuario debe actuar.
   | "BATTERY_OPT_GATE_BYPASSED"   // usuario eligió "Continuar de todos modos".
-  | "BATTERY_OPT_GATE_RESOLVED";  // usuario volvió con exención concedida.
+  | "BATTERY_OPT_GATE_RESOLVED"   // usuario volvió con exención concedida.
+  // SIX SIGMA Iter 36.1 — Detección de upgrade/downgrade del APK: el
+  // cache device en AsyncStorage no coincidía con el binario en runtime.
+  // Se emite una sola vez al detectar el cambio; útil para diagnosticar
+  // "residuos" de builds previos en la telemetría.
+  | "DEVICE_INFO_INVALIDATED";
 
 export type DiagnosticEvent = {
   seq: number;              // monotonically increasing local id
