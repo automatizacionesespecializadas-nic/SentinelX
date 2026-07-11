@@ -30,8 +30,12 @@ import { logEvent } from "@/src/gps/diagnosticsLogger";
 
 /** Marcas Xiaomi (todas usan MIUI/HyperOS). */
 const XIAOMI_BRANDS = ["xiaomi", "redmi", "poco"];
-/** Marcas Huawei (usan EMUI/HarmonyOS). */
-const HUAWEI_BRANDS = ["huawei", "honor"];
+/** Marcas Huawei (usan EMUI/HarmonyOS con packages `com.huawei.*`). */
+const HUAWEI_BRANDS = ["huawei"];
+/** Marcas Honor post-split (2020+, usan MagicOS con packages `com.hihonor.*`).
+ *  Honor pre-split (2019 e inferior) usaba EMUI y packages `com.huawei.*`;
+ *  el fallback progresivo cubre ambos casos. */
+const HONOR_BRANDS = ["honor", "hihonor"];
 /** Marcas BBK (OPPO, Realme, OnePlus, Vivo, iQOO) — ColorOS/FuntouchOS. */
 const OPPO_BRANDS = ["oppo", "realme", "oneplus"];
 const VIVO_BRANDS = ["vivo", "iqoo"];
@@ -61,6 +65,11 @@ function _canonicalBrand(): string {
   if (!raw) return "generic";
   if (XIAOMI_BRANDS.some((x) => raw.includes(x))) return "xiaomi";
   if (raw.includes("samsung")) return "samsung";
+  // ORDEN IMPORTA: Honor debe evaluarse ANTES que Huawei porque un dispositivo
+  // Honor moderno puede reportar "HUAWEI/HONOR" en algunas ROMs — el match
+  // más específico gana. Sin este orden, Honor caería a la config Huawei y
+  // usaríamos `com.huawei.*` que no existe en MagicOS 7+.
+  if (HONOR_BRANDS.some((x) => raw.includes(x))) return "honor";
   if (HUAWEI_BRANDS.some((x) => raw.includes(x))) return "huawei";
   if (OPPO_BRANDS.some((x) => raw.includes(x))) return "oppo";
   if (VIVO_BRANDS.some((x) => raw.includes(x))) return "vivo";
@@ -148,12 +157,22 @@ function _configFor(brand: string): OEMConfig {
     case "huawei":
       return {
         brand,
-        needsAutostart: true,  // EMUI Protected Apps
+        needsAutostart: true,  // EMUI/HarmonyOS Protected Apps
+        // SIX SIGMA Iter 36.2 — Huawei EMUI (v10-11) y HarmonyOS 2-4.
+        // Todos los packages usan `com.huawei.*`. Estos componentes están
+        // documentados como estables desde 2018; HarmonyOS 4 mantuvo compat
+        // (a diferencia de Honor MagicOS post-split que renombró todo a
+        // `com.hihonor.*`).
         batteryIntents: [
           {
             packageName: "com.huawei.systemmanager",
             className: "com.huawei.systemmanager.power.ui.HwPowerManagerActivity",
-            label: "Huawei PowerManager",
+            label: "Huawei PowerManager (EMUI)",
+          },
+          {
+            packageName: "com.huawei.systemmanager",
+            className: "com.huawei.systemmanager.optimize.bootstart.BootStartActivity",
+            label: "Huawei BootStart Manager",
           },
         ],
         autostartIntents: [
@@ -166,6 +185,65 @@ function _configFor(brand: string): OEMConfig {
             packageName: "com.huawei.systemmanager",
             className: "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
             label: "Huawei Startup Manager (HarmonyOS)",
+          },
+          {
+            packageName: "com.huawei.systemmanager",
+            className: "com.huawei.systemmanager.appcontrol.activity.StartupAppControlActivity",
+            label: "Huawei Startup App Control (EMUI legacy)",
+          },
+        ],
+      };
+
+    case "honor":
+      return {
+        brand,
+        needsAutostart: true,  // MagicOS Protected Apps
+        // SIX SIGMA Iter 36.2 — Honor post-split (2020+) con MagicOS 5-8.
+        // Packages migraron de `com.huawei.*` a `com.hihonor.*` cuando
+        // Honor se separó de Huawei. Estrategia de fallback:
+        //   1) Componentes `com.hihonor.*` (MagicOS 5+, Honor Magic4/5/6/90/100/200)
+        //   2) Componentes `com.huawei.*` legacy (Honor Magic UI 4.x pre-split
+        //      y algunos modelos entry-level 2020-2021 que heredaron el binario)
+        //   3) Genérico Google
+        batteryIntents: [
+          {
+            packageName: "com.hihonor.systemmanager",
+            className: "com.hihonor.systemmanager.power.ui.HwPowerManagerActivity",
+            label: "Honor PowerManager (MagicOS)",
+          },
+          {
+            packageName: "com.hihonor.systemmanager",
+            className: "com.hihonor.systemmanager.optimize.bootstart.BootStartActivity",
+            label: "Honor BootStart Manager",
+          },
+          // Legacy Huawei fallback — Honor pre-split y modelos entry-level.
+          {
+            packageName: "com.huawei.systemmanager",
+            className: "com.huawei.systemmanager.power.ui.HwPowerManagerActivity",
+            label: "Honor PowerManager (legacy Huawei EMUI)",
+          },
+        ],
+        autostartIntents: [
+          {
+            packageName: "com.hihonor.systemmanager",
+            className: "com.hihonor.systemmanager.optimize.process.ProtectActivity",
+            label: "Honor Protected Apps (MagicOS)",
+          },
+          {
+            packageName: "com.hihonor.systemmanager",
+            className: "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+            label: "Honor Startup Manager (MagicOS)",
+          },
+          // Legacy Huawei fallback.
+          {
+            packageName: "com.huawei.systemmanager",
+            className: "com.huawei.systemmanager.optimize.process.ProtectActivity",
+            label: "Honor Protected Apps (legacy Huawei EMUI)",
+          },
+          {
+            packageName: "com.huawei.systemmanager",
+            className: "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+            label: "Honor Startup Manager (legacy Huawei HarmonyOS)",
           },
         ],
       };
