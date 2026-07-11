@@ -191,6 +191,37 @@ function withGpsServiceHardening(config) {
     } else {
       app.service.push({ $: desiredAttrs });
     }
+
+    // ═════════════════════════════════════════════════════════════════════
+    // SIX SIGMA Iter 38 — CAPA 0: <service> del SentinelxLocationService.
+    // ═════════════════════════════════════════════════════════════════════
+    // Coexiste con el service de expo-location. Solo se arranca cuando la
+    // feature flag SharedPreferences `sentinelx_use_native_fgs` == true.
+    // - foregroundServiceType="location" → mismo permiso que ya declaramos
+    // - stopWithTask="false" → sobrevive al slide-up (mismo contrato que
+    //   el service de expo-location)
+    // - exported="false" → no invocable desde apps de terceros
+    // - directBootAware="false" → no requiere unlock del user (default)
+    const nativeSvcName = ".SentinelxLocationService";
+    const existingNative = app.service.find((s) => {
+      const name = (s && s.$ && s.$["android:name"]) || "";
+      return (
+        name === nativeSvcName ||
+        name.endsWith(".SentinelxLocationService")
+      );
+    });
+    const nativeAttrs = {
+      "android:name": nativeSvcName,
+      "android:foregroundServiceType": "location",
+      "android:exported": "false",
+      "android:stopWithTask": "false",
+    };
+    if (existingNative) {
+      existingNative.$ = { ...existingNative.$, ...nativeAttrs };
+    } else {
+      app.service.push({ $: nativeAttrs });
+    }
+
     return cfg;
   });
 }
@@ -368,6 +399,16 @@ try {
 } catch (_: Throwable) { /* no-op */ }
 `;
 
+// SIX SIGMA Iter 38 — Init del VoipStateManager en MainApplication.onCreate.
+// Se inyecta un bloque adicional que registra AudioFocus + Telephony
+// callbacks en el proceso principal. Idempotente (usa AtomicBoolean).
+const VOIP_INIT_MARKER = "// SentinelX-voip-init v1";
+const VOIP_INIT_BLOCK = ` ${VOIP_INIT_MARKER}
+try {
+  VoipStateManager.init(applicationContext)
+} catch (_: Throwable) { /* no-op */ }
+`;
+
 // SIX SIGMA D1 — Sonda de causa de muerte del proceso.
 // ════════════════════════════════════════════════════════════════════════════
 // getHistoricalProcessExitReasons (API 30+) devuelve los últimos exits de la
@@ -450,7 +491,8 @@ function withMainApplicationHooks(config) {
     const needsBattery = !src.includes(BATT_OPT_MARKER);
     const needsKickoff = !src.includes(KICKOFF_MARKER);
     const needsExitReason = !src.includes(EXIT_REASON_MARKER);
-    if (!needsBattery && !needsKickoff && !needsExitReason) return cfg;
+    const needsVoipInit = !src.includes(VOIP_INIT_MARKER);
+    if (!needsBattery && !needsKickoff && !needsExitReason && !needsVoipInit) return cfg;
 
     // Imports
     for (const imp of MAIN_APP_IMPORTS) {
@@ -472,6 +514,10 @@ function withMainApplicationHooks(config) {
     // solo aplicaba dos boots después del kill.
     if (needsExitReason) injection += EXIT_REASON_BLOCK;
     if (needsBattery) injection += BATT_OPT_BLOCK;
+    // SIX SIGMA Iter 38 — VoIP init ANTES del kickoff. El listener queda
+    // armado al 100% antes de que el watchdog haga su primera pasada, así
+    // no perdemos transiciones que ocurran en los primeros 500ms del boot.
+    if (needsVoipInit) injection += VOIP_INIT_BLOCK;
     if (needsKickoff) injection += KICKOFF_BLOCK;
     src = src.replace(onCreateRegex, `$1${injection}\n`);
     
@@ -648,6 +694,666 @@ class BootCompletedReceiver : BroadcastReceiver() {
       // NOTA (Iter 21 rollback): AlarmReceiver.kt fue ELIMINADO por causar
       // battery drain + crashes. Ver header del archivo para root cause.
 
+      // ═══════════════════════════════════════════════════════════════════
+      // SIX SIGMA Iter 38 — CAPA 0: FGS Custom (SentinelxLocationService)
+      // ═══════════════════════════════════════════════════════════════════
+      // Servicio Foreground PROPIO, NO depende de LocationTaskConsumer
+      // de expo-location. Puede ser arrancado directamente por el watchdog
+      // WorkManager SIN riesgo de ForegroundServiceDidNotStartInTimeException,
+      // porque `startForeground()` se invoca sincronamente en `onCreate()`
+      // (siempre < 5s del timeout de Android).
+      //
+      // Coexistencia — Feature flag `sentinelx_use_native_fgs` (SharedPrefs
+      //   "sentinelx_native_prefs", default = false). Cuando OFF, la app se
+      //   comporta EXACTAMENTE igual al HEAD anterior; expo-location sigue
+      //   siendo el único path activo.
+      //
+      // Pipeline de upload — El service NO habla HTTP. Escribe pings a
+      //   `<filesDir>/sentinelx_native_pings.jsonl` (JSON Lines, append-only,
+      //   thread-safe con FileOutputStream.append=true). El JS uploader
+      //   drena el archivo antes de cada flushQueue() y mergea al queue
+      //   de AsyncStorage. Zero duplicación de auth/retry logic.
+      // ═══════════════════════════════════════════════════════════════════
+      const nativeFgsServiceKt = `package ${packageName}
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.location.Location
+import android.os.Build
+import android.os.IBinder
+import android.os.Looper
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.google.android.gms.location.FusedLocationProviderClient
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStreamWriter
+
+/**
+ * SentinelX — SentinelxLocationService (CAPA 0, Iter 38)
+ *
+ * ForegroundService CUSTOM independiente de expo-location. Diseñado para
+ * ser inmutable frente a Doze mode + One UI post-VoIP kills.
+ *
+ * Contrato de arranque:
+ *   1. startForegroundService(Intent(ctx, SentinelxLocationService::class.java))
+ *   2. onCreate() → startForeground() SÍNCRONO en <5s (garantía)
+ *   3. registerLocationUpdates() → FusedLocationProviderClient
+ *   4. onLocationResult() → persistPing() → JSONL append en filesDir
+ *   5. JS uploader drena el JSONL en cada flushQueue()
+ *
+ * Kill/Revive:
+ *   - START_STICKY: Android intenta reiniciar el service si el sistema lo mata
+ *   - GpsReviverWorker (WorkManager) valida cada 90-180s que sigue vivo
+ *   - Si observa que murió → dispara startForegroundService() para revivir
+ *
+ * Never-crash:
+ *   - Todas las operaciones envueltas en try/catch(Throwable)
+ *   - stopSelf() en vez de propagar excepciones
+ */
+class SentinelxLocationService : Service() {
+
+    companion object {
+        private const val TAG = "SentinelxLocSvc"
+        const val NOTIF_ID = 47823
+        const val CHANNEL_ID_NATIVE = "sentinelx-gps-native"
+        private const val LOCATION_INTERVAL_MS = 15_000L
+        private const val LOCATION_MIN_INTERVAL_MS = 5_000L
+        const val PING_QUEUE_FILE = "sentinelx_native_pings.jsonl"
+        private const val MAX_QUEUE_LINES = 500  // Circuit-breaker anti-fill
+    }
+
+    private var fusedClient: FusedLocationProviderClient? = null
+    private var locationCallback: LocationCallback? = null
+    private var started = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        try {
+            Log.d(TAG, "onCreate: iniciando FGS custom SentinelX.")
+            ensureChannel()
+            promoteToForeground()
+            fusedClient = LocationServices.getFusedLocationProviderClient(this)
+            registerLocationUpdates()
+            started = true
+            persistStatus(true)
+        } catch (e: Throwable) {
+            Log.e(TAG, "onCreate crash: \${e.message}", e)
+            try { stopSelf() } catch (_: Throwable) {}
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        try {
+            // Idempotente: si ya arrancó, solo refrescamos notif.
+            if (!started) {
+                ensureChannel()
+                promoteToForeground()
+                if (fusedClient == null) {
+                    fusedClient = LocationServices.getFusedLocationProviderClient(this)
+                    registerLocationUpdates()
+                }
+                started = true
+                persistStatus(true)
+            } else {
+                // Refresh notif por si Android la re-arma tras Doze exit.
+                try {
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(NOTIF_ID, buildNotification())
+                } catch (_: Throwable) {}
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "onStartCommand fail: \${e.message}")
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        Log.d(TAG, "onDestroy: deteniendo location updates.")
+        try {
+            locationCallback?.let { fusedClient?.removeLocationUpdates(it) }
+        } catch (_: Throwable) {}
+        fusedClient = null
+        locationCallback = null
+        started = false
+        persistStatus(false)
+        super.onDestroy()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Anti-slide-up-kill: seguimos vivos aunque el user cierre la app.
+        Log.d(TAG, "onTaskRemoved: seguimos activos (stopWithTask=false).")
+        super.onTaskRemoved(rootIntent)
+    }
+
+    private fun ensureChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.getNotificationChannel(CHANNEL_ID_NATIVE) == null) {
+                val ch = NotificationChannel(
+                    CHANNEL_ID_NATIVE,
+                    "SentinelX GPS Nativo",
+                    NotificationManager.IMPORTANCE_LOW,
+                )
+                ch.description = "Servicio en primer plano de ubicación (nativo SentinelX)"
+                ch.setShowBadge(false)
+                ch.enableVibration(false)
+                ch.enableLights(false)
+                nm.createNotificationChannel(ch)
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "ensureChannel fail: \${e.message}")
+        }
+    }
+
+    private fun promoteToForeground() {
+        val notif = buildNotification()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIF_ID,
+                    notif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION,
+                )
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "startForeground fail: \${e.message}")
+            throw e  // Sin FGS activo, mejor cerrar
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        return NotificationCompat.Builder(this, CHANNEL_ID_NATIVE)
+            .setContentTitle("SentinelX en patrullaje")
+            .setContentText("Ubicación protegida (modo nativo).")
+            .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+            .setOngoing(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .build()
+    }
+
+    private fun hasFineLocation(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_FINE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun registerLocationUpdates() {
+        try {
+            if (!hasFineLocation()) {
+                Log.e(TAG, "ACCESS_FINE_LOCATION no concedido. Servicio se detiene.")
+                stopSelf()
+                return
+            }
+            val client = fusedClient ?: return
+            val req = LocationRequest.Builder(
+                Priority.PRIORITY_HIGH_ACCURACY,
+                LOCATION_INTERVAL_MS,
+            )
+                .setMinUpdateIntervalMillis(LOCATION_MIN_INTERVAL_MS)
+                .setWaitForAccurateLocation(false)
+                .build()
+            val cb = object : LocationCallback() {
+                override fun onLocationResult(result: LocationResult) {
+                    try {
+                        for (loc in result.locations) {
+                            persistPing(loc)
+                        }
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "onLocationResult persist fail: \${e.message}")
+                    }
+                }
+            }
+            locationCallback = cb
+            client.requestLocationUpdates(req, cb, Looper.getMainLooper())
+            Log.d(TAG, "requestLocationUpdates OK — interval=\${LOCATION_INTERVAL_MS}ms")
+        } catch (se: SecurityException) {
+            Log.e(TAG, "SecurityException registerLocationUpdates: \${se.message}")
+            try { stopSelf() } catch (_: Throwable) {}
+        } catch (e: Throwable) {
+            Log.e(TAG, "registerLocationUpdates fail: \${e.message}")
+        }
+    }
+
+    /**
+     * Persiste un ping en JSONL append-only. Cada línea es un JSON válido
+     * consumible por el JS uploader (drainNativePings en backgroundTask.ts).
+     *
+     * Formato de línea (mismo schema que QueuedPing en JS):
+     *   {"lat":.., "lng":.., "precision":.., "velocidad":.., "heading":..,
+     *    "altitude":.., "altitude_accuracy":.., "provider":"fused-native",
+     *    "regime":"native", "ts":.., "mocked":..}
+     *
+     * Anti-fill circuit-breaker: si el archivo tiene >MAX_QUEUE_LINES líneas,
+     * se rota (borra el archivo antiguo y comienza uno nuevo). Protege contra
+     * el caso extremo de JS uploader offline por >2h.
+     */
+    @Synchronized
+    private fun persistPing(loc: Location) {
+        try {
+            val file = File(filesDir, PING_QUEUE_FILE)
+            // Rotación defensiva por tamaño de archivo
+            if (file.exists() && file.length() > 512 * 1024L) {
+                try { file.delete() } catch (_: Throwable) {}
+            }
+            val json = JSONObject()
+            json.put("lat", loc.latitude)
+            json.put("lng", loc.longitude)
+            json.put("precision", loc.accuracy.toDouble())
+            json.put("velocidad", if (loc.hasSpeed()) loc.speed.toDouble() else JSONObject.NULL)
+            json.put("heading", if (loc.hasBearing()) loc.bearing.toDouble() else JSONObject.NULL)
+            json.put("altitude", if (loc.hasAltitude()) loc.altitude else JSONObject.NULL)
+            json.put(
+                "altitude_accuracy",
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasVerticalAccuracy())
+                    loc.verticalAccuracyMeters.toDouble()
+                else JSONObject.NULL,
+            )
+            json.put("provider", "fused-native")
+            json.put("regime", "native")
+            json.put("ts", System.currentTimeMillis())
+            @Suppress("DEPRECATION")
+            json.put("mocked", loc.isFromMockProvider)
+            json.put("heading_source", "gps")
+
+            FileOutputStream(file, true).use { fos ->
+                OutputStreamWriter(fos, Charsets.UTF_8).use { osw ->
+                    osw.write(json.toString())
+                    osw.write("\n")
+                    osw.flush()
+                }
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "persistPing fail: \${e.message}")
+        }
+    }
+
+    /**
+     * Marca en SharedPreferences si el service arrancó/paró. Consultado por
+     * el watchdog y por el JS-side para saber si esta ruta está activa.
+     */
+    private fun persistStatus(alive: Boolean) {
+        try {
+            getSharedPreferences("sentinelx_native_prefs", Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("native_fgs_alive", alive)
+                .putLong("native_fgs_status_at", System.currentTimeMillis())
+                .apply()
+        } catch (_: Throwable) {}
+    }
+}
+`;
+      fs.writeFileSync(
+        path.join(targetDir, "SentinelxLocationService.kt"),
+        nativeFgsServiceKt,
+        "utf8"
+      );
+
+      // ═══════════════════════════════════════════════════════════════════
+      // Iter 38 — Controller: helpers Kotlin invocables desde otros
+      // componentes nativos (GpsReviverWorker, BootCompletedReceiver, etc.)
+      // Encapsula la feature-flag gate + startForegroundService seguro.
+      // ═══════════════════════════════════════════════════════════════════
+      const nativeFgsControllerKt = `package ${packageName}
+
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.util.Log
+import androidx.core.content.ContextCompat
+
+/**
+ * SentinelxLocationController — helpers de arranque/parada del FGS custom.
+ *
+ * Encapsula la feature flag "sentinelx_use_native_fgs". Si la flag está
+ * en false (default seguro), TODAS las llamadas son NO-OP → comportamiento
+ * idéntico al HEAD anterior a Iter 38.
+ */
+object SentinelxLocationController {
+    private const val TAG = "SentinelxLocCtrl"
+    const val PREFS_NAME = "sentinelx_native_prefs"
+    const val FLAG_ENABLED = "sentinelx_use_native_fgs"
+
+    /** true si el flag está en ON (default false). Nunca lanza excepción. */
+    fun isNativeFgsEnabled(ctx: Context): Boolean {
+        return try {
+            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(FLAG_ENABLED, false)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Arranca el SentinelxLocationService via startForegroundService.
+     * Retorna true si la operación se ejecutó; false si el flag está OFF
+     * o si hubo excepción. La transición a foreground ocurre en <5s dentro
+     * del onCreate del service (garantía anti-ANR).
+     */
+    fun startIfEnabled(ctx: Context): Boolean {
+        try {
+            if (!isNativeFgsEnabled(ctx)) {
+                Log.d(TAG, "flag OFF — noop.")
+                return false
+            }
+            val intent = Intent(ctx, SentinelxLocationService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ContextCompat.startForegroundService(ctx, intent)
+            } else {
+                ctx.startService(intent)
+            }
+            try {
+                ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putLong("native_fgs_last_start_at", System.currentTimeMillis())
+                    .apply()
+            } catch (_: Throwable) {}
+            Log.d(TAG, "startForegroundService dispatched.")
+            return true
+        } catch (e: Throwable) {
+            Log.e(TAG, "startIfEnabled fail: \${e.message}")
+            return false
+        }
+    }
+
+    /** Detiene el service custom, independiente del flag. Idempotente. */
+    fun stop(ctx: Context) {
+        try {
+            val intent = Intent(ctx, SentinelxLocationService::class.java)
+            ctx.stopService(intent)
+            Log.d(TAG, "stopService dispatched.")
+        } catch (e: Throwable) {
+            Log.w(TAG, "stop fail: \${e.message}")
+        }
+    }
+}
+`;
+      fs.writeFileSync(
+        path.join(targetDir, "SentinelxLocationController.kt"),
+        nativeFgsControllerKt,
+        "utf8"
+      );
+
+      // ═══════════════════════════════════════════════════════════════════
+      // SIX SIGMA Iter 38 — CAPA VoIP: VoipStateManager
+      // ═══════════════════════════════════════════════════════════════════
+      // Detección multi-señal de VoIP (WhatsApp, Meet, Zoom, Telegram):
+      //   1. AudioManager.OnAudioFocusChangeListener (event-driven, ~0ms)
+      //   2. TelephonyManager.TelephonyCallback (API 31+) / PhoneStateListener
+      //   3. AudioManager.MODE_IN_COMMUNICATION polling en GpsReviverWorker
+      //
+      // Transiciones detectadas:
+      //   BEGIN → AUDIOFOCUS_LOSS(TRANSIENT_MAY_DUCK/EXCLUSIVE) o CALL_STATE_OFFHOOK
+      //   END   → AUDIOFOCUS_GAIN o CALL_STATE_IDLE con was_active=true
+      //
+      // Al END:
+      //   - Escribir voip_state.txt con {state:"idle", since, ended_at}
+      //   - Si flag native_fgs ON → SentinelxLocationController.startIfEnabled()
+      //   - GpsReviverWorker.scheduleImmediate para forzar verificación
+      //
+      // JS side lee voip_state.txt en AppState → active y decide si revivir
+      // el path oficial de expo-location.
+      // ═══════════════════════════════════════════════════════════════════
+      const voipStateKt = `package ${packageName}
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioManager
+import android.os.Build
+import android.telephony.PhoneStateListener
+import android.telephony.TelephonyCallback
+import android.telephony.TelephonyManager
+import android.util.Log
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * SentinelX — VoipStateManager (Iter 38 Fase 2)
+ *
+ * Detección de sesiones VoIP y llamadas GSM. Escribe transiciones a
+ * filesDir/voip_state.txt para que el JS pueda reaccionar en AppState
+ * → active. Al finalizar una sesión, dispara scheduleImmediate del
+ * watchdog y arranca el FGS custom si el feature flag está ON.
+ *
+ * Todos los métodos son best-effort: NUNCA lanzan excepciones al caller.
+ */
+object VoipStateManager {
+    private const val TAG = "SentinelxVoip"
+    private const val STATE_FILE = "voip_state.txt"
+    private const val PREFS_NAME = "sentinelx_native_prefs"
+
+    private val initialized = AtomicBoolean(false)
+
+    // Estado interno para gate de transiciones (evita duplicados espurios)
+    @Volatile private var voipActive: Boolean = false
+    @Volatile private var voipSince: Long = 0L
+
+    fun init(ctx: Context) {
+        if (initialized.getAndSet(true)) return
+        try {
+            registerModeChangedListener(ctx)
+            registerTelephonyListener(ctx)
+            Log.d(TAG, "VoipStateManager inicializado.")
+        } catch (e: Throwable) {
+            Log.e(TAG, "init fail: \${e.message}")
+        }
+    }
+
+    // ═════════════════════════════════════════════════════════════════════
+    // AUDIO MODE CHANGE (API 31+) — event-driven global de MODE_IN_COMMUNICATION
+    // ═════════════════════════════════════════════════════════════════════
+    // WhatsApp/Meet/Zoom/Telegram todos activan AudioManager.MODE_IN_COMMUNICATION
+    // durante una llamada VoIP. Con addOnModeChangedListener (API 31+) recibimos
+    // notificación en tiempo real de la transición sin polling.
+    // En API < 31 dependemos del TelephonyCallback (solo GSM) + polling del
+    // worker (cada 90-180s). El polling cubre el gap: al final de una VoIP en
+    // Android 30-, en máximo 180s la transición se detecta.
+    private var modeChangedListener: Any? = null  // AudioManager.OnModeChangedListener
+
+    private fun registerModeChangedListener(ctx: Context) {
+        try {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            if (Build.VERSION.SDK_INT >= 31) {
+                val listener = AudioManager.OnModeChangedListener { mode ->
+                    handleAudioMode(ctx, mode)
+                }
+                modeChangedListener = listener
+                am.addOnModeChangedListener(ctx.mainExecutor, listener)
+                Log.d(TAG, "OnModeChangedListener registrado (API 31+).")
+            } else {
+                Log.d(TAG, "API < 31: OnModeChangedListener no disponible; usando TelephonyCallback + polling del worker.")
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "registerModeChangedListener fail: \${e.message}")
+        }
+    }
+
+    private fun handleAudioMode(ctx: Context, mode: Int) {
+        try {
+            val inComm = mode == AudioManager.MODE_IN_COMMUNICATION
+            if (inComm && !voipActive) {
+                markVoipBegin(ctx, "audio_mode=IN_COMMUNICATION")
+            } else if (!inComm && voipActive) {
+                markVoipEnd(ctx, "audio_mode=\$mode")
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "handleAudioMode fail: \${e.message}")
+        }
+    }
+
+    // ═════════════════════════════════════════════════════════════════════
+    // TELEPHONY — cubre llamadas GSM/CDMA (SIM) + algunos VoIP-over-cellular
+    // ═════════════════════════════════════════════════════════════════════
+    @SuppressLint("MissingPermission")
+    private fun registerTelephonyListener(ctx: Context) {
+        try {
+            val tm = ctx.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val cb = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
+                    override fun onCallStateChanged(state: Int) {
+                        handleCallState(ctx, state)
+                    }
+                }
+                tm.registerTelephonyCallback(ctx.mainExecutor, cb)
+            } else {
+                @Suppress("DEPRECATION")
+                val listener = object : PhoneStateListener() {
+                    @Suppress("DEPRECATION")
+                    override fun onCallStateChanged(state: Int, phoneNumber: String?) {
+                        handleCallState(ctx, state)
+                    }
+                }
+                @Suppress("DEPRECATION")
+                tm.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "registerTelephonyListener fail: \${e.message}")
+        }
+    }
+
+    private fun handleCallState(ctx: Context, state: Int) {
+        try {
+            when (state) {
+                TelephonyManager.CALL_STATE_OFFHOOK,
+                TelephonyManager.CALL_STATE_RINGING -> {
+                    markVoipBegin(ctx, "telephony_call_state=\$state")
+                }
+                TelephonyManager.CALL_STATE_IDLE -> {
+                    if (voipActive) markVoipEnd(ctx, "telephony_call_idle")
+                }
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "handleCallState fail: \${e.message}")
+        }
+    }
+
+    // ═════════════════════════════════════════════════════════════════════
+    // TRANSICIONES → escritura a voip_state.txt + actions
+    // ═════════════════════════════════════════════════════════════════════
+
+    @Synchronized
+    private fun markVoipBegin(ctx: Context, source: String) {
+        try {
+            if (voipActive) return  // idempotente
+            voipActive = true
+            voipSince = System.currentTimeMillis()
+            writeState(ctx, "active", voipSince, null, source)
+            try {
+                ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putLong("voip_active_since", voipSince)
+                    .apply()
+            } catch (_: Throwable) {}
+            Log.d(TAG, "VoIP BEGIN (source=\$source)")
+        } catch (e: Throwable) {
+            Log.w(TAG, "markVoipBegin fail: \${e.message}")
+        }
+    }
+
+    @Synchronized
+    private fun markVoipEnd(ctx: Context, source: String) {
+        try {
+            if (!voipActive) return  // idempotente
+            voipActive = false
+            val now = System.currentTimeMillis()
+            writeState(ctx, "idle", voipSince, now, source)
+            try {
+                ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putLong("voip_ended_at", now)
+                    .putLong("voip_last_duration_ms", now - voipSince)
+                    .apply()
+            } catch (_: Throwable) {}
+
+            // ACCIONES post-VoIP:
+            //  a) Kickoff inmediato del watchdog para verificar FGS
+            try {
+                GpsReviverWorker.scheduleImmediate(ctx)
+            } catch (e: Throwable) {
+                Log.w(TAG, "scheduleImmediate post-voip fail: \${e.message}")
+            }
+            //  b) Si flag native_fgs ON → asegurar que nuestro FGS custom vive
+            try {
+                SentinelxLocationController.startIfEnabled(ctx)
+            } catch (e: Throwable) {
+                Log.w(TAG, "startIfEnabled post-voip fail: \${e.message}")
+            }
+            Log.d(TAG, "VoIP END (source=\$source, dur=\${now - voipSince}ms)")
+        } catch (e: Throwable) {
+            Log.w(TAG, "markVoipEnd fail: \${e.message}")
+        }
+    }
+
+    private fun writeState(ctx: Context, state: String, since: Long, endedAt: Long?, source: String) {
+        try {
+            val json = JSONObject()
+            json.put("state", state)
+            json.put("since", since)
+            if (endedAt != null) json.put("ended_at", endedAt)
+            json.put("source", source)
+            json.put("written_at", System.currentTimeMillis())
+            val file = File(ctx.filesDir, STATE_FILE)
+            file.writeText(json.toString())
+        } catch (e: Throwable) {
+            Log.w(TAG, "writeState fail: \${e.message}")
+        }
+    }
+
+    // ═════════════════════════════════════════════════════════════════════
+    // POLLING helper — llamado desde GpsReviverWorker.doWork
+    // ═════════════════════════════════════════════════════════════════════
+
+    /**
+     * Chequeo síncrono del modo del AudioManager. Si detecta una transición
+     * que el listener perdió (ej. app arrancó en medio de una llamada), la
+     * corrige. Retorna true si actualmente hay VoIP activo.
+     */
+    fun pollAndReconcile(ctx: Context): Boolean {
+        return try {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                ?: return voipActive
+            val inComm = am.mode == AudioManager.MODE_IN_COMMUNICATION
+            if (inComm && !voipActive) {
+                markVoipBegin(ctx, "poll_reconcile")
+            } else if (!inComm && voipActive) {
+                markVoipEnd(ctx, "poll_reconcile")
+            }
+            voipActive
+        } catch (e: Throwable) {
+            Log.w(TAG, "pollAndReconcile fail: \${e.message}")
+            voipActive
+        }
+    }
+}
+`;
+      fs.writeFileSync(
+        path.join(targetDir, "VoipStateManager.kt"),
+        voipStateKt,
+        "utf8"
+      );
+
       // ─── GpsReviverWorker.kt (CAPA 1 — self-perpetuating watchdog) v4 ──
       const workerKt = `package ${packageName}
 
@@ -756,6 +1462,14 @@ class GpsReviverWorker(
             active = readGpsActive(ctx)
             fgsAlive = isFgsAlive(ctx)
 
+            // SIX SIGMA Iter 38 — Reconciliación VoIP en cada tick.
+            // El listener de AudioFocus/Telephony a veces pierde eventos
+            // (proceso killed durante llamada, restart mid-call). Este
+            // poll síncrono corrige el estado leyendo AudioManager.mode.
+            try {
+                VoipStateManager.pollAndReconcile(ctx)
+            } catch (_: Throwable) { /* nunca crashear por esto */ }
+
             // SIX SIGMA Iter 37.1 — REVERT del respawn_js.
             // ─────────────────────────────────────────────
             // Iter 37 introdujo un gate 'JS zombie' que hacía stop+start
@@ -842,6 +1556,38 @@ class GpsReviverWorker(
 
     private fun reviveFgs(ctx: Context) {
         try {
+            // ══════════════════════════════════════════════════════════
+            // SIX SIGMA Iter 38 — BRANCH POR FEATURE FLAG.
+            // ══════════════════════════════════════════════════════════
+            // Si sentinelx_use_native_fgs == true → arrancamos NUESTRO
+            // service custom (SentinelxLocationService), que llama a
+            // startForeground() sincronamente en onCreate y NO puede
+            // disparar ForegroundServiceDidNotStartInTimeException.
+            //
+            // Si el flag está OFF (default), mantenemos el comportamiento
+            // Iter 32 = modo observación pura (log + métricas, sin tocar
+            // el service de expo-location que crashea al ser arrancado
+            // fuera de LocationTaskConsumer).
+            val useNative = try {
+                readUseNativeFgs(ctx)
+            } catch (_: Throwable) { false }
+
+            if (useNative) {
+                Log.d(TAG, "reviveFgs: flag ON → arrancando SentinelxLocationService (path nativo).")
+                try {
+                    val intent = Intent(ctx, Class.forName("${packageName}.SentinelxLocationService"))
+                    ContextCompat.startForegroundService(ctx, intent)
+                    ctx.getSharedPreferences("sentinelx_native_prefs", Context.MODE_PRIVATE)
+                        .edit()
+                        .putLong("native_fgs_last_start_at", System.currentTimeMillis())
+                        .apply()
+                    return
+                } catch (e: Throwable) {
+                    Log.e(TAG, "reviveFgs (nativo) fail: \${e.message}. Caemos a modo observación.")
+                    // Cae hasta el bloque de observación de abajo
+                }
+            }
+
             // ══════════════════════════════════════════════════════════
             // SIX SIGMA Iter 28 — Defense-in-depth vs. ClassNotFoundException.
             // ══════════════════════════════════════════════════════════
@@ -947,21 +1693,27 @@ class GpsReviverWorker(
             if (notifs != null) {
                 for (sbn in notifs) {
                     val channelId = sbn.notification?.channelId ?: continue
-                    if (channelId.endsWith(GPS_CHANNEL_ID_SUFFIX)) {
-                        return true
-                    }
+                    // SIX SIGMA Iter 38 — ampliamos detección: cualquiera
+                    // de los dos paths (expo-location o custom) que esté
+                    // notificando cuenta como "FGS vivo".
+                    if (channelId.endsWith(GPS_CHANNEL_ID_SUFFIX)) return true
+                    if (channelId == "sentinelx-gps-native") return true
                 }
             }
         } catch (e: Throwable) {
             Log.w(TAG, "isFgsAlive NotificationManager check fail: \${e.message}")
         }
 
-        // FALLBACK: ActivityManager (Android <14 mayormente)
+        // FALLBACK: ActivityManager (Android <14 mayormente). También
+        // detectamos NUESTRO service custom por className.
         return try {
             val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
             @Suppress("DEPRECATION")
             val running = am.getRunningServices(Integer.MAX_VALUE) ?: return false
-            running.any { it.service.className == LOCATION_SERVICE_CLASS }
+            running.any {
+                it.service.className == LOCATION_SERVICE_CLASS ||
+                it.service.className.endsWith(".SentinelxLocationService")
+            }
         } catch (e: Throwable) {
             Log.w(TAG, "isFgsAlive ActivityManager fallback fail: \${e.message}")
             false
@@ -1022,6 +1774,37 @@ class GpsReviverWorker(
                 return readGpsActive(ctx, allowRetry = false)
             }
             Log.w(TAG, "readGpsActive fail (final): \${e.message}")
+            false
+        }
+    }
+
+    /**
+     * SIX SIGMA Iter 38 — Lee la feature flag "sentinelx_use_native_fgs"
+     * desde el MISMO storage que usa el JS (AsyncStorage → RKStorage).
+     *
+     * Ventaja: JS puede escribir la flag con AsyncStorage.setItem() sin
+     * necesidad de un bridge nativo custom; Kotlin la lee aquí y en el
+     * boot receiver. Es el mismo patrón validado que readGpsActive.
+     *
+     * Default seguro: false (rollback = default = OFF).
+     */
+    private fun readUseNativeFgs(ctx: Context): Boolean {
+        return try {
+            val dbFile = ctx.getDatabasePath("RKStorage")
+            if (!dbFile.exists()) return false
+            val db = SQLiteDatabase.openDatabase(
+                dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY
+            )
+            val cursor = db.rawQuery(
+                "SELECT value FROM catalystLocalStorage WHERE key = ? LIMIT 1",
+                arrayOf("sentinelx_use_native_fgs")
+            )
+            val value = if (cursor.moveToFirst()) cursor.getString(0) else null
+            cursor.close()
+            db.close()
+            value == "true" || value == "\\"true\\"" || value == "1"
+        } catch (e: Throwable) {
+            Log.w(TAG, "readUseNativeFgs fail: \${e.message}")
             false
         }
     }

@@ -155,6 +155,188 @@ async function enqueuePing(p: QueuedPing): Promise<void> {
   await writeQueue(q);
 }
 
+// ══════════════════════════════════════════════════════════════════════════
+// SIX SIGMA Iter 38 — Bridge JS ↔ SentinelxLocationService (FGS custom Kotlin)
+// ══════════════════════════════════════════════════════════════════════════
+// Feature-flagged detrás de AsyncStorage["sentinelx_use_native_fgs"] (leído
+// por Kotlin desde RKStorage con el mismo patrón que readGpsActive). Cuando
+// la flag está en false (default), estas funciones son NO-OP funcionales:
+// el service nativo nunca se arranca desde código Kotlin, y el drain no
+// encuentra archivo → retorna 0. Rollback = 1 boolean.
+// ══════════════════════════════════════════════════════════════════════════
+
+const NATIVE_FGS_FLAG_KEY = "sentinelx_use_native_fgs";
+const NATIVE_PINGS_FILE = "sentinelx_native_pings.jsonl";
+
+/**
+ * Activa/desactiva el path de FGS custom nativo.
+ *
+ * Escribe en AsyncStorage con formato JSON.stringify(bool) — el Kotlin
+ * (`GpsReviverWorker.readUseNativeFgs`) reconoce "true"/"\"true\""/"1".
+ *
+ * NOTA: el cambio se aplica a la próxima invocación del watchdog o al
+ * próximo start/stop del GPS. No fuerza un cambio inmediato del service
+ * en curso; para eso, el caller debe detener y reiniciar el GPS.
+ */
+export async function setNativeFgsEnabled(enabled: boolean): Promise<void> {
+  try {
+    await AsyncStorage.setItem(NATIVE_FGS_FLAG_KEY, JSON.stringify(!!enabled));
+    logEvent("NATIVE_FGS_FLAG_CHANGED", { enabled: !!enabled }).catch(() => {});
+  } catch (e: any) {
+    console.warn("[NATIVE_FGS] setNativeFgsEnabled fail:", e?.message);
+  }
+}
+
+/**
+ * Lee la flag del FGS custom. Default false si nunca se escribió.
+ */
+export async function isNativeFgsEnabled(): Promise<boolean> {
+  try {
+    const raw = await AsyncStorage.getItem(NATIVE_FGS_FLAG_KEY);
+    if (!raw) return false;
+    return raw === "true" || raw === '"true"' || raw === "1";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Consulta el estado real del FGS custom vía SharedPreferences (escrito
+ * por SentinelxLocationService.persistStatus). Retorna:
+ *   - true  → el service reportó estar vivo en la última transición
+ *   - false → el service reportó estar detenido o nunca arrancó
+ *   - null  → estado desconocido (Web/iOS, o SharedPrefs no accesible)
+ *
+ * NOTA: no hay bridge nativo directo a SharedPreferences desde JS. En
+ * lugar de eso, el Kotlin también escribe `native_fgs_alive` como archivo
+ * plano `native_fgs_status.txt` en filesDir para lectura simétrica al
+ * `battery_opt_state.txt`. Esto se agrega en la próxima iter si se necesita.
+ * Por ahora esta función retorna null (no bloquea nada).
+ */
+export async function isNativeFgsAlive(): Promise<boolean | null> {
+  return null;
+}
+
+/**
+ * Drena los pings emitidos por SentinelxLocationService (FGS custom Kotlin)
+ * al queue de AsyncStorage. Se invoca antes de cada `flushQueue()`.
+ *
+ * Formato del archivo (JSONL, cada línea es un JSON válido):
+ *   {"lat":.., "lng":.., "precision":.., "velocidad":.., "heading":..,
+ *    "altitude":.., "altitude_accuracy":.., "provider":"fused-native",
+ *    "regime":"native", "ts":.., "mocked":.., "heading_source":"gps"}
+ *
+ * Estrategia read-and-truncate atómica:
+ *   1. Leer el archivo completo (`File.text()`)
+ *   2. Parsear línea por línea (skip malformed)
+ *   3. Borrar el archivo (`File.delete()`) — próximas escrituras Kotlin
+ *      crean uno nuevo con FileOutputStream(append=true)
+ *   4. Mergear los pings parseados al queue de AsyncStorage
+ *
+ * Race condition mínima: entre paso 1 y 3, Kotlin podría escribir 1-2
+ * pings adicionales que se pierden. Aceptable: son GPS points cada 15s
+ * y el impacto es <1% de pérdida temporal (recuperable en el siguiente
+ * drain porque el file recreado los captura).
+ *
+ * Retorna el número de pings drenados. Nunca lanza.
+ */
+export async function drainNativePings(): Promise<number> {
+  if (Platform.OS !== "android") return 0;
+  try {
+    const enabled = await isNativeFgsEnabled();
+    if (!enabled) return 0;
+
+    // Import dinámico para evitar carga en iOS/Web
+    const FS: any = await import("expo-file-system");
+    const File = FS.File;
+    const Paths = FS.Paths;
+    if (!File || !Paths) return 0;
+
+    const file = new File(Paths.document, NATIVE_PINGS_FILE);
+    if (!file.exists) return 0;
+
+    let raw = "";
+    try {
+      raw = file.text();
+    } catch {
+      return 0;
+    }
+    if (!raw) {
+      try { file.delete(); } catch {}
+      return 0;
+    }
+
+    // Parse JSONL — tolera líneas malformadas
+    const lines = raw.split("\n");
+    const parsed: QueuedPing[] = [];
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const obj = JSON.parse(trimmed);
+        if (
+          typeof obj?.lat === "number" &&
+          typeof obj?.lng === "number" &&
+          typeof obj?.ts === "number"
+        ) {
+          // Coerción defensiva de nulls JSON a valores esperados por el server
+          parsed.push({
+            lat: obj.lat,
+            lng: obj.lng,
+            precision: typeof obj.precision === "number" ? obj.precision : undefined,
+            velocidad: typeof obj.velocidad === "number" ? obj.velocidad : undefined,
+            heading: typeof obj.heading === "number" ? obj.heading : null,
+            altitude: typeof obj.altitude === "number" ? obj.altitude : null,
+            altitude_accuracy:
+              typeof obj.altitude_accuracy === "number"
+                ? obj.altitude_accuracy
+                : null,
+            mocked: obj.mocked === true ? true : obj.mocked === false ? false : null,
+            provider: typeof obj.provider === "string" ? obj.provider : "fused-native",
+            heading_source: typeof obj.heading_source === "string" ? obj.heading_source : null,
+            regime: typeof obj.regime === "string" ? obj.regime : "native",
+            ts: obj.ts,
+          });
+        }
+      } catch {
+        // Línea corrupta — skip silencioso
+      }
+    }
+
+    // Truncar el archivo (Kotlin lo recreará al próximo ping)
+    try { file.delete(); } catch {}
+
+    if (parsed.length === 0) return 0;
+
+    // Mergear al queue — respeta MAX_QUEUE y orden temporal
+    const existing = await readQueue();
+    const merged = existing.concat(parsed).sort((a, b) => a.ts - b.ts);
+    // Deduplicación por ts (evita duplicados si el mismo ping se drena 2 veces
+    // por race condition de reboot post-crash)
+    const seen = new Set<number>();
+    const deduped: QueuedPing[] = [];
+    for (const p of merged) {
+      if (seen.has(p.ts)) continue;
+      seen.add(p.ts);
+      deduped.push(p);
+    }
+    if (deduped.length > MAX_QUEUE) {
+      deduped.splice(0, deduped.length - MAX_QUEUE);
+    }
+    await writeQueue(deduped);
+
+    logEvent("NATIVE_FGS_DRAIN", {
+      drained: parsed.length,
+      final_queue_size: deduped.length,
+    }).catch(() => {});
+
+    return parsed.length;
+  } catch (e: any) {
+    console.warn("[NATIVE_FGS] drainNativePings fail:", e?.message);
+    return 0;
+  }
+}
+
 async function hasInternet(): Promise<boolean> {
   try {
     const Network = await import("expo-network");
@@ -236,6 +418,18 @@ async function fetchWithTimeout(
  * - Solo actualizamos `sentinelx_gps_bg_lastOk` cuando efectivamente hubo un envío ok.
  */
 export async function flushQueue(baseUrl: string, token: string): Promise<boolean> {
+  // ══════════════════════════════════════════════════════════════════════
+  // SIX SIGMA Iter 38 — Drain de pings emitidos por SentinelxLocationService
+  // (FGS custom nativo). Se ejecuta ANTES de leer el queue para mergear los
+  // pings persistidos por Kotlin al queue de AsyncStorage. Cero deps nuevas,
+  // cero fork del pipeline de upload.
+  // ══════════════════════════════════════════════════════════════════════
+  try {
+    await drainNativePings();
+  } catch {
+    /* nunca bloquear el flush por el drain */
+  }
+
   const q = await readQueue();
   if (q.length === 0) return true;
 

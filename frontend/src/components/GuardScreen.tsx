@@ -514,6 +514,35 @@ const loadTurno = useCallback(async () => {
 
           const gapMs = Date.now() - lastOk;
 
+          // ══════════════════════════════════════════════════════════════
+          // SIX SIGMA Iter 38 Fase 2 — Señal precisa post-VoIP.
+          // ══════════════════════════════════════════════════════════════
+          // El VoipStateManager nativo (AudioMode + Telephony callback)
+          // escribe voip_state.txt en la transición IN_COMMUNICATION →
+          // NORMAL. Aquí leemos ese archivo: si terminó en los últimos
+          // 30s Y el GPS está activo Y el FGS no está reportando pings
+          // recientes, disparamos guardedReviveGps INMEDIATO en vez de
+          // esperar el gate de 90s del bloque zombie. Latencia de
+          // recuperación: 500ms en el mejor caso.
+          try {
+            const voip = await import("@/src/gps/voipStateReader");
+            const endedRecently = await voip.voipEndedRecently(30_000);
+            if (endedRecently && gpsActiveRef.current && running && gapMs > 15_000) {
+              const rlTime = Date.now() - lastZombieResetAtRef.current;
+              if (rlTime >= ZOMBIE_RESET_COOLDOWN_MS) {
+                lastZombieResetAtRef.current = Date.now();
+                console.log(`[GPS] VoIP end detected (gap=${Math.round(gapMs/1000)}s). Force revive.`);
+                await withTimeout(bg.stopBackgroundGps(), 3000, "voip-end-stop").catch(() => {});
+                await guardedReviveGps(bg, 3000, "voip-end-start", withTimeout);
+              } else {
+                console.log(`[GPS] VoIP end detected but rate-limited (${Math.round(rlTime/1000)}s < 300s).`);
+              }
+            }
+          } catch (e: any) {
+            console.warn("[GPS] voip check failed:", e?.message);
+          }
+
+
           // SIX SIGMA REFINADO: threshold 45s→90s (alineado con ciclo WorkManager
           // nativo v5) + rate-limit 5min para evitar loops de reset si el problema
           // es persistente. Preservamos la detección zombie (running=true pero FGS
