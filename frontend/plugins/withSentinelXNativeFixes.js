@@ -774,12 +774,19 @@ class SentinelxLocationService : Service() {
         private const val LOCATION_INTERVAL_MS = 15_000L
         private const val LOCATION_MIN_INTERVAL_MS = 5_000L
         const val PING_QUEUE_FILE = "sentinelx_native_pings.jsonl"
+        const val STATUS_FILE = "native_fgs_alive.txt"
+        const val STATUS_TMP_FILE = "native_fgs_alive.tmp"
         private const val MAX_QUEUE_LINES = 500  // Circuit-breaker anti-fill
     }
 
     private var fusedClient: FusedLocationProviderClient? = null
     private var locationCallback: LocationCallback? = null
     private var started = false
+
+    // SIX SIGMA Iter 39 R3 — Timestamp del último ping emitido. Se pasa al
+    // status file para que el JS pueda calcular staleness (>120s ⇒ zombie).
+    @Volatile private var lastPingAt: Long = 0L
+    @Volatile private var startedAt: Long = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -792,7 +799,8 @@ class SentinelxLocationService : Service() {
             fusedClient = LocationServices.getFusedLocationProviderClient(this)
             registerLocationUpdates()
             started = true
-            persistStatus(true)
+            startedAt = System.currentTimeMillis()
+            writeStatusAtomic(alive = true, endedAt = null)
         } catch (e: Throwable) {
             Log.e(TAG, "onCreate crash: \${e.message}", e)
             try { stopSelf() } catch (_: Throwable) {}
@@ -810,7 +818,8 @@ class SentinelxLocationService : Service() {
                     registerLocationUpdates()
                 }
                 started = true
-                persistStatus(true)
+                startedAt = System.currentTimeMillis()
+                writeStatusAtomic(alive = true, endedAt = null)
             } else {
                 // Refresh notif por si Android la re-arma tras Doze exit.
                 try {
@@ -832,7 +841,7 @@ class SentinelxLocationService : Service() {
         fusedClient = null
         locationCallback = null
         started = false
-        persistStatus(false)
+        writeStatusAtomic(alive = false, endedAt = System.currentTimeMillis())
         super.onDestroy()
     }
 
@@ -984,14 +993,68 @@ class SentinelxLocationService : Service() {
                     osw.flush()
                 }
             }
+
+            // SIX SIGMA Iter 39 R3 — Update status file para el JS bridge.
+            // Escribimos en CADA ping para máxima frescura del staleness gate.
+            // Costo: 1 rename por 15s. Insignificante vs FileOutputStream.append.
+            lastPingAt = System.currentTimeMillis()
+            writeStatusAtomic(alive = true, endedAt = null)
         } catch (e: Throwable) {
             Log.w(TAG, "persistPing fail: \${e.message}")
         }
     }
 
     /**
-     * Marca en SharedPreferences si el service arrancó/paró. Consultado por
-     * el watchdog y por el JS-side para saber si esta ruta está activa.
+     * SIX SIGMA Iter 39 R3 — Escritura ATÓMICA del status file usando
+     * tmp+rename. Contrato:
+     *   1. Escribir JSON completo en native_fgs_alive.tmp
+     *   2. Rename tmp → native_fgs_alive.txt (op atómica en ext4/f2fs)
+     *
+     * Si el proceso muere en (1): el .txt anterior sigue intacto (aunque
+     * stale, el gate JS de 120s lo detecta). Si muere entre (1) y (2):
+     * el .tmp queda huérfano pero NADIE lo lee. Si muere en (2): op
+     * atómica → o el rename se completó o no ocurrió; nunca un archivo
+     * .txt corrupto que el JS parsee.
+     *
+     * IMPORTANTE: File.renameTo() en Android NO garantiza atomicidad
+     * absoluta si tmp y target están en volúmenes distintos. Como ambos
+     * están en filesDir (mismo volumen interno de la app), la op es
+     * atómica en la práctica en Android 5+.
+     */
+    @Synchronized
+    private fun writeStatusAtomic(alive: Boolean, endedAt: Long?) {
+        try {
+            val json = JSONObject()
+            json.put("alive", alive)
+            json.put("since", if (startedAt > 0) startedAt else System.currentTimeMillis())
+            json.put("last_ping_at", lastPingAt)
+            if (endedAt != null) json.put("ended_at", endedAt)
+            json.put("written_at", System.currentTimeMillis())
+
+            val tmp = File(filesDir, STATUS_TMP_FILE)
+            val target = File(filesDir, STATUS_FILE)
+
+            // 1) Escribir a tmp
+            tmp.writeText(json.toString())
+
+            // 2) Rename atómico
+            if (!tmp.renameTo(target)) {
+                // Fallback: si rename falla (raro), copiar + delete
+                try {
+                    target.writeText(tmp.readText())
+                    tmp.delete()
+                } catch (e: Throwable) {
+                    Log.w(TAG, "writeStatusAtomic fallback copy fail: \${e.message}")
+                }
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "writeStatusAtomic fail: \${e.message}")
+        }
+    }
+
+    /**
+     * @deprecated Iter 38 legacy. Reemplazado por writeStatusAtomic (Iter 39 R3).
+     * Se mantiene solo por compatibilidad con SharedPreferences readers.
      */
     private fun persistStatus(alive: Boolean) {
         try {

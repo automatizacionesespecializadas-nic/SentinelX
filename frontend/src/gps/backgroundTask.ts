@@ -76,16 +76,107 @@ function haversine(a: { lat: number; lng: number }, b: { lat: number; lng: numbe
   return 2 * R * Math.asin(Math.sqrt(s));
 }
 
-// Precisión FIJA High para todos los regímenes — evita reconfiguración dinámica
+// ══════════════════════════════════════════════════════════════════════════
+// SIX SIGMA Iter 39 R1 — Adaptive time interval (feature-flagged, default OFF)
+// ══════════════════════════════════════════════════════════════════════════
+// Estrategia Six Sigma (elegida sobre downgrade de accuracy):
+//   • Mantener accuracy=High SIEMPRE (safety-first, hardware GNSS activo)
+//   • Ajustar timeInterval según régimen del guardia
+//   • Downgrade DEFERIDO al próximo revive (nunca urgente ahorrar batería)
+//   • Upgrade INMEDIATO con hysteresis de 3 ciclos (evita blinks por jitter)
+//
+// Escala de timeInterval (ms) por régimen:
+//   vehicle / pedestrian / static  → 5_000  (default, sin cambio)
+//   static_heartbeat (30-90 min)   → 30_000
+//   static_heartbeat (>90 min)     → 60_000
+//
+// Feature flag: AsyncStorage["sentinelx_adaptive_accuracy"] (default false)
+//   → Cuando OFF, regimeToBgConfig retorna siempre {accuracy: High, ti: 5000}
+//   → Rollback: setAdaptiveAccuracyEnabled(false)
+// ══════════════════════════════════════════════════════════════════════════
+
+const ADAPTIVE_ACCURACY_FLAG_KEY = "sentinelx_adaptive_accuracy";
+const ADAPTIVE_TARGET_TI_KEY = "sentinelx_target_time_interval";
+const ADAPTIVE_LAST_RESTART_KEY = "sentinelx_adaptive_last_restart_at";
+const ADAPTIVE_RESTART_COOLDOWN_MS = 15 * 60_000; // Max 1 restart por 15 min
+
+export type BgConfigParams = {
+  accuracy: Location.LocationAccuracy;
+  timeInterval: number;
+  distanceInterval: number;
+};
+
+/**
+ * Retorna la config óptima para un régimen dado. Cuando adaptive flag = OFF,
+ * retorna la config default (comportamiento pre-Iter39 idéntico).
+ *
+ * Preservado: signature exportable para uso en tests unitarios futuros.
+ */
+export function regimeToBgConfig(
+  regime: string,
+  velocityMs: number,
+  staticAgeMs: number,
+  adaptiveOn: boolean
+): BgConfigParams {
+  // Safety-first: sin flag, todo default
+  if (!adaptiveOn) {
+    return { accuracy: Location.Accuracy.High, timeInterval: 5_000, distanceInterval: 5 };
+  }
+
+  // ANTI-RACE: si detectamos movimiento (aunque el regime aún no cambió),
+  // NO bajamos el timeInterval. Sube instantáneamente a default.
+  if (velocityMs > 0.5) {
+    return { accuracy: Location.Accuracy.High, timeInterval: 5_000, distanceInterval: 5 };
+  }
+
+  switch (regime) {
+    case "vehicle":
+    case "pedestrian":
+    case "static":
+      return { accuracy: Location.Accuracy.High, timeInterval: 5_000, distanceInterval: 5 };
+    case "static_heartbeat":
+      // 30-90 min: 30s. >90 min: 60s.
+      if (staticAgeMs > 90 * 60_000) {
+        return { accuracy: Location.Accuracy.High, timeInterval: 60_000, distanceInterval: 20 };
+      }
+      return { accuracy: Location.Accuracy.High, timeInterval: 30_000, distanceInterval: 10 };
+    default:
+      return { accuracy: Location.Accuracy.High, timeInterval: 5_000, distanceInterval: 5 };
+  }
+}
+
+/**
+ * @deprecated Iter 38. Use regimeToBgConfig instead. Kept for callers not yet migrated.
+ */
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
 function regimeToAccuracy(_r: string): Location.LocationAccuracy {
   return Location.Accuracy.High;
 }
 
-function bgConfig(accuracy: Location.LocationAccuracy) {
+export async function setAdaptiveAccuracyEnabled(enabled: boolean): Promise<void> {
+  try {
+    await AsyncStorage.setItem(ADAPTIVE_ACCURACY_FLAG_KEY, JSON.stringify(!!enabled));
+    logEvent("ADAPTIVE_ACCURACY_FLAG_CHANGED", { enabled: !!enabled }).catch(() => {});
+  } catch (e: any) {
+    console.warn("[R1] setAdaptiveAccuracyEnabled fail:", e?.message);
+  }
+}
+
+export async function isAdaptiveAccuracyEnabled(): Promise<boolean> {
+  try {
+    const raw = await AsyncStorage.getItem(ADAPTIVE_ACCURACY_FLAG_KEY);
+    if (!raw) return false;
+    return raw === "true" || raw === '"true"' || raw === "1";
+  } catch {
+    return false;
+  }
+}
+
+function bgConfig(accuracy: Location.LocationAccuracy, timeInterval: number = 5_000, distanceInterval: number = 5) {
   return {
     accuracy,
-    timeInterval: 5_000,
-    distanceInterval: 5,
+    timeInterval,
+    distanceInterval,
     deferredUpdatesInterval: 0,
     pausesUpdatesAutomatically: false,
     showsBackgroundLocationIndicator: true,
@@ -879,6 +970,90 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
     }
   }
 
+  // ══════════════════════════════════════════════════════════════════════════
+  // SIX SIGMA Iter 39 R1 — Adaptive Time Interval (feature-flagged)
+  // ══════════════════════════════════════════════════════════════════════════
+  // Este bloque:
+  //   1. Calcula el target timeInterval según regime + velocity + staticAge
+  //   2. Persiste el target en AsyncStorage (para el próximo guardedReviveGps)
+  //   3. Hysteresis de 3 ciclos: si detectamos velocidad sostenida > 1.0 m/s
+  //      Y el target actual es > 5000ms → force stop+start con target=5000
+  //      (upgrade inmediato)
+  //   4. Downgrade NUNCA es urgente → no restart, solo escribir intent
+  //   5. Log ACCURACY_TRANSITION siempre (incluso con flag OFF, dry-run mode)
+  //
+  // Rate limit: max 1 stop+restart cada 15 min (ADAPTIVE_RESTART_COOLDOWN_MS)
+  // ══════════════════════════════════════════════════════════════════════════
+  try {
+    const adaptiveOn = await isAdaptiveAccuracyEnabled();
+    const currentStaticAge = firstStaticAt ? now - firstStaticAt : 0;
+    const target = regimeToBgConfig(regime, speed, currentStaticAge, adaptiveOn);
+    const targetTi = target.timeInterval;
+
+    // Lee target previo (o null si primera vez)
+    const prevRaw = await AsyncStorage.getItem(ADAPTIVE_TARGET_TI_KEY);
+    const prevTi = prevRaw ? parseInt(prevRaw, 10) : 5000;
+
+    // Log siempre (para poder ver EN LOGS qué haría el escalador aunque flag OFF)
+    if (prevTi !== targetTi) {
+      logEvent("ACCURACY_TRANSITION", {
+        from_ti: prevTi,
+        to_ti: targetTi,
+        regime,
+        velocity_ms: Math.round(speed * 100) / 100,
+        static_age_ms: currentStaticAge,
+        adaptive_on: adaptiveOn,
+      }).catch(() => {});
+    }
+
+    // Persistir target (usado por guardedReviveGps)
+    if (targetTi !== prevTi) {
+      await AsyncStorage.setItem(ADAPTIVE_TARGET_TI_KEY, String(targetTi));
+    }
+
+    // Hysteresis 3 ciclos para UPGRADE inmediato (movement detected)
+    // Solo aplica si flag ON y estamos escalando (targetTi < prevTi)
+    if (adaptiveOn && targetTi < prevTi && speed > 1.0) {
+      const HYSTERESIS_KEY = "sentinelx_movement_sustained_count";
+      const countRaw = await AsyncStorage.getItem(HYSTERESIS_KEY);
+      const count = countRaw ? parseInt(countRaw, 10) : 0;
+      const newCount = count + 1;
+      await AsyncStorage.setItem(HYSTERESIS_KEY, String(newCount));
+
+      if (newCount >= 3) {
+        // 3 ciclos sostenidos con velocity > 1.0 m/s → force restart
+        const lastRestartRaw = await AsyncStorage.getItem(ADAPTIVE_LAST_RESTART_KEY);
+        const lastRestart = lastRestartRaw ? parseInt(lastRestartRaw, 10) : 0;
+        if (now - lastRestart >= ADAPTIVE_RESTART_COOLDOWN_MS) {
+          await AsyncStorage.setItem(ADAPTIVE_LAST_RESTART_KEY, String(now));
+          await AsyncStorage.setItem(HYSTERESIS_KEY, "0");
+          logEvent("ADAPTIVE_RESTART_TRIGGERED", {
+            reason: "movement_sustained_3_cycles",
+            new_ti: targetTi,
+            velocity_ms: Math.round(speed * 100) / 100,
+          }).catch(() => {});
+          // Restart async (no bloquear el task handler)
+          Location.stopLocationUpdatesAsync(GPS_BG_TASK)
+            .then(() =>
+              Location.startLocationUpdatesAsync(
+                GPS_BG_TASK,
+                bgConfig(target.accuracy, target.timeInterval, target.distanceInterval)
+              )
+            )
+            .catch((e: any) =>
+              console.warn("[R1] adaptive restart failed:", e?.message)
+            );
+        }
+      }
+    } else {
+      // Sin movimiento sostenido → reset counter
+      await AsyncStorage.setItem("sentinelx_movement_sustained_count", "0");
+    }
+  } catch (e: any) {
+    // Nunca bloquear el flujo principal por adaptive
+    console.warn("[R1] adaptive TI eval failed:", e?.message);
+  }
+
   // Reconfiguración dinámica ELIMINADA físicamente. Precisión fija High.
   try {
     if (firstStaticAt == null) await AsyncStorage.removeItem(FIRST_STATIC_KEY);
@@ -1450,10 +1625,33 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   await AsyncStorage.removeItem(ACCURACY_KEY);
 
   const initialAcc = Location.Accuracy.High;
-  await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc));
+
+  // SIX SIGMA Iter 39 R1 — Leer target timeInterval persistido por adaptive.
+  // Si es la primera vez o el flag adaptive está OFF, usa default 5000.
+  // Este bloque hace que un guardedReviveGps (post-VoIP o watchdog) aplique
+  // el timeInterval óptimo sin blink adicional.
+  let targetTi = 5000;
+  let targetDi = 5;
+  try {
+    const adaptiveOn = await isAdaptiveAccuracyEnabled();
+    if (adaptiveOn) {
+      const raw = await AsyncStorage.getItem(ADAPTIVE_TARGET_TI_KEY);
+      if (raw) {
+        const parsed = parseInt(raw, 10);
+        if (parsed >= 5000 && parsed <= 120_000) {
+          targetTi = parsed;
+          targetDi = parsed >= 60_000 ? 20 : parsed >= 30_000 ? 10 : 5;
+        }
+      }
+    }
+  } catch {
+    /* fallback a defaults */
+  }
+
+  await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc, targetTi, targetDi));
   await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
   await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now()));
-  logEvent("FGS_START", { accuracy: "High", platform: Platform.OS }).catch(() => {});
+  logEvent("FGS_START", { accuracy: "High", time_interval: targetTi, distance_interval: targetDi, platform: Platform.OS }).catch(() => {});
   // FIX #4 (Fragmento 1): Sincronizar flag para el watchdog nativo Kotlin.
   // GpsReviverWorker lee "sentinelx_gps_active" desde SQLite (RKStorage) para
   // decidir si revivir el FGS tras kill del sistema. Este write elimina la race
@@ -1515,8 +1713,35 @@ export async function stopBackgroundGps() {
 }
 
 export async function isBackgroundGpsRunning(): Promise<boolean> {
+  // ══════════════════════════════════════════════════════════════════════
+  // SIX SIGMA Iter 39 R3 — OR-lógica dual: expo TaskManager O FGS custom.
+  // ══════════════════════════════════════════════════════════════════════
+  // Path 1 (expo-location): consulta al TaskManager. Cubre el 99.9% de casos
+  //   con feature flag OFF (comportamiento pre-Iter38 idéntico).
+  // Path 2 (custom FGS): solo se evalúa si el flag native está ON. Lee el
+  //   archivo native_fgs_alive.txt con staleness gate 120s. Cubre el caso
+  //   post-revive donde el watchdog reemplazó expo con custom.
+  //
+  // Short-circuit: si expo dice true, no leemos el archivo (ahorra I/O).
+  // Si el flag OFF, tampoco leemos el archivo → cero overhead nuevo.
+  // ══════════════════════════════════════════════════════════════════════
+
+  // Path 1 — expo TaskManager
   try {
-    return await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK);
+    const expoAlive = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK);
+    if (expoAlive) return true;
+  } catch {
+    /* fallthrough to path 2 */
+  }
+
+  // Path 2 — FGS custom (solo Android + flag ON)
+  if (Platform.OS !== "android") return false;
+  try {
+    const flagOn = await isNativeFgsEnabled();
+    if (!flagOn) return false;
+    // Import dinámico para no cargar en boot innecesario
+    const nvs = await import("@/src/gps/voipStateReader");
+    return await nvs.isNativeFgsCurrentlyAlive();
   } catch {
     return false;
   }

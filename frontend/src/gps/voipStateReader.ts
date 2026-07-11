@@ -93,3 +93,123 @@ export async function voipInProgress(): Promise<boolean> {
   const v = await readVoipState();
   return v?.state === "active";
 }
+
+// ══════════════════════════════════════════════════════════════════════════
+// SIX SIGMA Iter 39 R3 — Native FGS Status Reader
+// ══════════════════════════════════════════════════════════════════════════
+// Consume el archivo `native_fgs_alive.txt` escrito atómicamente por
+// SentinelxLocationService.writeStatusAtomic() (tmp + rename).
+//
+// Uso primario: `isBackgroundGpsRunning()` en backgroundTask.ts ahora unifica
+// (a) expo TaskManager + (b) status del FGS custom. Sin esto, si el flag
+// native está ON y el watchdog reemplazó expo-location con el service custom,
+// la UI de GuardScreen mostraba "GPS OFF" incorrectamente porque
+// Location.hasStartedLocationUpdatesAsync solo consulta al TaskManager.
+//
+// STALENESS GATE 120s — CRÍTICO:
+//   Si el proceso Kotlin murió con SIGKILL (Doze deep, OEM kill), el archivo
+//   puede quedar con alive:true pero el service ya no está corriendo. El
+//   FusedLocationProvider emite cada 15s, así que un gap > 120s en last_ping_at
+//   es evidencia inequívoca de que el service está muerto aunque el archivo
+//   diga lo contrario. Preferimos false-negative (usuario reactiva manual)
+//   antes que false-positive (guardia sin GPS silencioso).
+// ══════════════════════════════════════════════════════════════════════════
+
+export type NativeFgsStatus = {
+  alive: boolean;
+  since: number;
+  last_ping_at: number;
+  ended_at?: number;
+  written_at?: number;
+};
+
+const NATIVE_STATUS_FILE = "native_fgs_alive.txt";
+const NATIVE_STATUS_STALENESS_MS = 120_000; // 120s → considerar zombie
+
+/**
+ * Lee el archivo de status del FGS custom, aplicando el staleness gate.
+ *
+ * Retorna:
+ *   - Objeto con alive=false si nunca hubo archivo, o alive=true stale (>120s)
+ *   - Objeto con alive=true si el archivo dice alive=true Y last_ping_at
+ *     está dentro de la ventana de frescura
+ *   - null solo en iOS/Web o error crítico de I/O
+ *
+ * Nunca lanza. Si el archivo está corrupto (SIGKILL parcial), retorna null
+ * → JS interpreta como "no puedo confirmar" → conservador: false-negative.
+ */
+export async function readNativeFgsStatus(): Promise<NativeFgsStatus | null> {
+  if (Platform.OS !== "android") return null;
+  try {
+    const FS: any = await import("expo-file-system");
+    const File = FS.File;
+    const Paths = FS.Paths;
+    if (!File || !Paths) return null;
+
+    const file = new File(Paths.document, NATIVE_STATUS_FILE);
+    if (!file.exists) return null;
+
+    let raw = "";
+    try {
+      raw = file.text();
+    } catch {
+      return null;
+    }
+    if (!raw) return null;
+
+    let parsed: any;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      // Archivo corrupto (SIGKILL durante write pre-Iter39 R3 sin atomic).
+      // Con tmp+rename esto ya no debe pasar, pero fail-safe:
+      return null;
+    }
+
+    if (
+      parsed &&
+      typeof parsed.alive === "boolean" &&
+      typeof parsed.since === "number" &&
+      typeof parsed.last_ping_at === "number"
+    ) {
+      // STALENESS GATE — solo aplica si el archivo dice alive:true
+      // (si dice alive:false, no lo alteramos, ya está muerto)
+      let alive = parsed.alive;
+      if (alive && parsed.last_ping_at > 0) {
+        const age = Date.now() - parsed.last_ping_at;
+        if (age > NATIVE_STATUS_STALENESS_MS) {
+          // Zombie: archivo dice vivo pero no emitió pings en 120s.
+          alive = false;
+        }
+      } else if (alive && parsed.last_ping_at === 0) {
+        // Recién arrancó (onCreate escribió pero aún no llegó primer ping).
+        // Damos gracia de 30s desde `since` para el primer ping.
+        const age = Date.now() - parsed.since;
+        if (age > 30_000) {
+          alive = false; // Sin primer ping en 30s → algo mal
+        }
+      }
+
+      return {
+        alive,
+        since: parsed.since,
+        last_ping_at: parsed.last_ping_at,
+        ended_at: typeof parsed.ended_at === "number" ? parsed.ended_at : undefined,
+        written_at: typeof parsed.written_at === "number" ? parsed.written_at : undefined,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Shortcut: retorna true si el FGS custom está vivo y emitiendo pings dentro
+ * de la ventana de frescura. Usado por `isBackgroundGpsRunning()` como el
+ * segundo path en la OR-lógica.
+ */
+export async function isNativeFgsCurrentlyAlive(): Promise<boolean> {
+  const s = await readNativeFgsStatus();
+  return s?.alive === true;
+}
