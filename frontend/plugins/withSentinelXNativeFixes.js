@@ -980,7 +980,7 @@ class SentinelxLocationService : Service() {
             FileOutputStream(file, true).use { fos ->
                 OutputStreamWriter(fos, Charsets.UTF_8).use { osw ->
                     osw.write(json.toString())
-                    osw.write("\n")
+                    osw.write("\\n")
                     osw.flush()
                 }
             }
