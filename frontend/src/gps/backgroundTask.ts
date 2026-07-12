@@ -449,7 +449,13 @@ async function hasInternet(): Promise<boolean> {
 async function fetchWithTimeout(
   url: string,
   options: RequestInit,
-  timeoutMs = 5000
+  // SIX SIGMA Iter 41 — subimos default 5000→8000ms.
+  // Evidencia empírica (logs Miguel S24 Ultra, 09-Jul): 9 NETWORK_ERROR
+  // en cluster de 4.5s post-VoIP. Root cause: Samsung One UI + Xiaomi HyperOS
+  // congelan sockets TCP 3-6s tras finalizar llamada VoIP (WhatsApp),
+  // haciendo que OkHttp devuelva zombie hasta que el kernel libera el socket.
+  // 8000ms cubre el peor caso observado + margen de seguridad de 2s.
+  timeoutMs = 8000
 ): Promise<Response> {
   const controller = new AbortController();
   let abortTimeoutId: any = null;
@@ -809,6 +815,40 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   }
   const locations: Location.LocationObject[] = data?.locations || [];
   if (!locations.length) return;
+
+  // ══════════════════════════════════════════════════════════════════════
+  // SIX SIGMA Iter 41 — REINTENTO URGENTE POST-VoIP
+  // ══════════════════════════════════════════════════════════════════════
+  // Cuando el fetch principal falla por congelamiento de sockets (One UI /
+  // HyperOS post-llamada), el catch escribe el flag `sentinelx_gps_retry_urgent`
+  // con el timestamp del fallo. En el próximo tick del task, si ese flag es
+  // reciente (<90s), disparamos flushQueue INMEDIATAMENTE antes de encolar el
+  // ping nuevo — cerrando el gap de hasta 15 min que había antes del watchdog.
+  //
+  // Idempotente: leemos, ejecutamos, borramos el flag. Si el flush vuelve a
+  // fallar, el catch del ping reescribirá el flag y el próximo tick reintenta.
+  // ══════════════════════════════════════════════════════════════════════
+  try {
+    const urgentTs = parseInt(
+      (await AsyncStorage.getItem("sentinelx_gps_retry_urgent")) ?? "0",
+      10
+    );
+    if (urgentTs > 0 && Date.now() - urgentTs < 90_000) {
+      const [urgToken, urgBaseUrl] = await Promise.all([
+        AsyncStorage.getItem(TOKEN_KEY),
+        AsyncStorage.getItem(BASE_URL_KEY),
+      ]);
+      if (urgToken && urgBaseUrl) {
+        logEvent("URGENT_RETRY_FLUSH", {
+          age_ms: Date.now() - urgentTs,
+        }).catch(() => {});
+        await flushQueue(urgBaseUrl, urgToken).catch(() => {});
+      }
+      await AsyncStorage.removeItem("sentinelx_gps_retry_urgent").catch(() => {});
+    }
+  } catch {
+    // Nunca bloqueamos el flujo principal por el reintento urgente
+  }
 
   const loc = locations[locations.length - 1];
   const accuracy = loc.coords.accuracy ?? 9999;
@@ -1183,6 +1223,13 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
         `${now}|net-${String(e?.message || e).slice(0, 50)}`
       );
     } catch {}
+    // SIX SIGMA Iter 41 — flag retry_urgent para el próximo tick del task.
+    // Marca este momento para que la próxima invocación del GPS_BG_TASK
+    // dispare un flushQueue inmediato antes de encolar el ping nuevo,
+    // cerrando el gap hasta el watchdog. Se auto-limpia tras flush ok.
+    try {
+      await AsyncStorage.setItem("sentinelx_gps_retry_urgent", String(now));
+    } catch {}
     logEvent("NETWORK_ERROR", {
       source: "bg_task_ping",
       message: String(e?.message || e).slice(0, 100),
@@ -1272,7 +1319,17 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
         (await AsyncStorage.getItem("sentinelx_gps_bg_lastOk")) || "0",
         10
       );
-      const stale = now - lastOk > 6 * 60_000; // 2x heartbeat de 3 min
+      const stale = now - lastOk > 20 * 60_000;
+      // SIX SIGMA Iter 41 — threshold 6min → 20min.
+      // Root cause: WorkManager (BackgroundTask Expo) tiene intervalo mínimo
+      // de 15 min. Con threshold 6 min, PRÁCTICAMENTE cada tick disparaba
+      // self-heal aunque el FGS estuviera sano → stopLocationUpdatesAsync +
+      // startLocationUpdatesAsync cada 15 min → HyperOS/One UI clasifican
+      // esto como "actividad anormal de background" y penalizan la app
+      // subiéndola a la lista de "restringidas". Tras ~8-13 restarts la
+      // matan sin apelación (culpable #1 sospechoso del kill a 00:30 AM).
+      // Con 20 min: el self-heal solo dispara si hay problema REAL (JS
+      // dormido >20 min = zombi real), no como rutina periódica.
 
       logEvent("WATCHDOG_RUN", {
         action: stale ? "self_heal" : "noop",

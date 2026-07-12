@@ -218,7 +218,14 @@ export default function GuardScreen() {
   // viejo entre el setState y el flush del efecto (crítico al colgar
   // VoIP). Ahora .current se actualiza en el MISMO tick sincrónicamente
   // en las 4 sedes que llaman setGpsActive(true|false).
-  const gpsActiveRef = useRef(gpsActive);
+  //
+  // SIX SIGMA Iter 41 — useRef(false) explícito (NO useRef(gpsActive)).
+  // React solo evalúa el initialValue de useRef en el PRIMER RENDER; después
+  // .current no se re-sincroniza con el state. `useRef(gpsActive)` es una
+  // trampa semántica que da falsa impresión de auto-sync. `useRef(false)`
+  // es honesto por construcción y previene bugs futuros si alguien agrega
+  // una nueva ruta setGpsActive(true) sin recordar el sync manual del ref.
+  const gpsActiveRef = useRef(false);
 
   // SIX SIGMA rate-limit: previene loops de stop/start cuando el zombie
   // state es persistente (ej: FGS repetidamente killed por Doze). Solo
@@ -548,7 +555,14 @@ const loadTurno = useCallback(async () => {
           // es persistente. Preservamos la detección zombie (running=true pero FGS
           // muerto) porque es EL bug histórico post-VoIP. NO downgradear a "!running".
           // ✅ CORREGIDO — Threshold 90s + rate-limit 5min (usa refs del scope del componente)
-          const pausedByCall = gpsActiveRef.current && running && gapMs > 90_000;
+          // SIX SIGMA Iter 41 — threshold 90s → 45s.
+          // El rate-limit de 5 min (ZOMBIE_RESET_COOLDOWN_MS) ya presente
+          // en el bloque de canReset previene loops de reset. Con 90s las
+          // llamadas WhatsApp cortas (30-60s) no disparaban recuperación
+          // → guardias quedaban con FGS zombie tras llamada corta. Con 45s
+          // cubrimos ese caso sin aumentar falsos positivos (rate-limit
+          // sigue siendo el gatekeeper real).
+          const pausedByCall = gpsActiveRef.current && running && gapMs > 45_000;
           const stale = gapMs > 2 * 60_000;
           const timeSinceLastReset = Date.now() - lastZombieResetAtRef.current;
           const canReset = timeSinceLastReset >= ZOMBIE_RESET_COOLDOWN_MS;
