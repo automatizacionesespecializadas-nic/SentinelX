@@ -12,12 +12,13 @@ Endpoints (todos bajo /api/v1/db-admin/*):
   POST   /delete              → delete_many CON backup + audit
   GET    /audit               → historial de operaciones de admin
 
-Salvaguardas:
-  - `require_roles("super_admin")` en TODOS los endpoints
-  - Whitelist hardcoded de collections "borrables" (advanced_mode expone otras)
+Salvaguardas (Iter 40.2 — super_admin sin restricciones de collection):
+  - `require_roles("super_admin")` en TODOS los endpoints (única barrera de auth)
+  - SIN blacklist de collections: super_admin puede borrar en CUALQUIERA
+  - Whitelist es puramente cosmética (filtra la vista simplificada); no bloquea
   - Filter JSON validado — rechaza filter vacío ({}) o solo con operadores nulos
   - Max depth de operadores anidados (protección de $where injection)
-  - Max delete count 5000 por operación
+  - Max delete count 5000 por operación (safety net anti-catástrofe accidental)
   - Confirmación exacta "DELETE {collection_name}" case-sensitive
   - Backup COMPLETO de docs eliminados en el audit log (recoverable)
   - Tenant scope por default (super_admin puede activar global explícitamente)
@@ -39,13 +40,10 @@ from auth import CurrentUser, require_roles
 # Constantes y whitelist
 # ══════════════════════════════════════════════════════════════════════════
 
-# Whitelist de collections que se pueden operar en modo NORMAL. Estas son
-# collections "seguras" que contienen datos operacionales (pings GPS, logs,
-# bitácora, etc.) donde borrar es una operación de housekeeping legítima.
-#
-# Collections FUERA de esta lista solo se pueden operar con advanced_mode=true,
-# lo cual expone toda la DB. Uso previsto: super_admin experto para cleanup
-# manual excepcional (ej. tras migración).
+# Whitelist COSMÉTICA de collections "operacionales" (pings GPS, logs, bitácora,
+# etc.) que se muestran en la vista simplificada. Con advanced_mode=true se
+# muestran TODAS las collections del DB. La whitelist NO bloquea deletes — es
+# puramente un filtro de UI para reducir ruido en la lista principal.
 COLLECTIONS_WHITELIST = frozenset({
     "gps_pings",
     "historial_gps",
@@ -69,16 +67,8 @@ COLLECTIONS_WHITELIST = frozenset({
     "panic_events",
 })
 
-# Collections que NUNCA se pueden borrar, ni siquiera con advanced_mode.
-# Estas son la infraestructura de auth/tenancy — su borrado es catastrófico.
-# Doble guard: incluso con advanced_mode ON, el endpoint /delete rechaza estas.
-COLLECTIONS_BLACKLIST = frozenset({
-    "usuarios",  # borrar users = kick everyone out
-    "tenants",   # borrar tenants = ruina total
-    "empresas",  # idem
-    "roles",     # borrar roles = todos pierden permisos
-    "db_admin_audit",  # el propio audit — nadie borra su rastro
-})
+# Iter 40.2: NO existe blacklist. super_admin puede borrar en cualquier
+# collection sin excepción. La única barrera es role check + confirmation text.
 
 # Límite hard de docs a borrar en una sola operación. Superior a este,
 # obligamos a partir en batches (protección anti-catástrofe).
@@ -121,7 +111,6 @@ class DeleteRequest(CountRequest):
 class CollectionInfo(BaseModel):
     name: str
     is_whitelisted: bool
-    is_blacklisted: bool = False
     document_count: Optional[int] = None
 
 
@@ -222,33 +211,25 @@ def parse_and_validate_filter(filter_json: str) -> dict:
     return filt
 
 
-def _validate_collection(name: str, advanced_mode: bool, allow_blacklist_read: bool = False) -> None:
+def _validate_collection(name: str, advanced_mode: bool) -> None:
     """
-    Valida que la collection es operable.
+    Valida que la collection sea operable.
 
-    - Debe cumplir [a-zA-Z0-9_] (no permite `.`, `$`, whitespace — antibash injection)
-    - Si `allow_blacklist_read=False` (default para /delete): blacklist rechazada
-    - Si `allow_blacklist_read=True` (usado en /count, /preview): blacklist permitida
-      (lectura no destructiva; el usuario puede inspeccionar sin poder borrar)
-    - Sin advanced_mode, debe estar en WHITELIST (excepto si es blacklist en modo read)
+    Iter 40.2 — SIN blacklist. super_admin tiene autoridad total sobre
+    cualquier collection. Este método solo protege contra injection en el
+    nombre (regex whitelist de caracteres seguros).
+
+    - Debe cumplir [a-zA-Z0-9_] (no permite `.`, `$`, whitespace, `system.`)
+    - `advanced_mode` es puramente cosmético (no bloquea ninguna operación
+      en el backend); el frontend lo usa para filtrar la vista de la lista.
     """
     if not re.match(r"^[a-zA-Z0-9_]+$", name):
         raise HTTPException(status_code=400, detail=f"Nombre de collection inválido: '{name}'")
-    if name in COLLECTIONS_BLACKLIST:
-        if not allow_blacklist_read:
-            raise HTTPException(
-                status_code=403,
-                detail=f"Collection '{name}' está en la blacklist crítica. Operación de escritura/delete NO permitida bajo ninguna circunstancia.",
-            )
-        # Blacklist en modo read-only → permitida (count/preview OK)
-        return
-    if not advanced_mode and name not in COLLECTIONS_WHITELIST:
+    # Protección extra: rechazar collections internas de MongoDB (system.*)
+    if name.startswith("system"):
         raise HTTPException(
-            status_code=403,
-            detail=(
-                f"Collection '{name}' no está en la whitelist. "
-                "Activa 'Advanced mode' para operar sobre ella (bajo tu propio riesgo)."
-            ),
+            status_code=400,
+            detail=f"Collection '{name}' es interna de MongoDB. No operable desde este panel.",
         )
 
 
@@ -327,25 +308,26 @@ async def list_collections(
     """
     Lista collections disponibles.
 
-    Comportamiento (Iter 40.1 — visibilidad total):
-      - advanced_mode=false (default): whitelist + blacklist (marcadas como protegidas)
-      - advanced_mode=true: TODAS las collections del DB, con flags is_whitelisted /
-        is_blacklisted para que el frontend renderice badges correctos.
+    Iter 40.2 — visibilidad total sin restricciones:
+      - advanced_mode=false (default): solo whitelist (vista simplificada)
+      - advanced_mode=true: TODAS las collections del DB
 
-    Las collections en BLACKLIST son SIEMPRE visibles (para inspección count/preview)
-    pero el endpoint /delete las rechaza con 403 sin excepción.
+    super_admin puede operar (count/preview/delete) sobre CUALQUIER collection
+    devuelta. La whitelist es puramente un filtro visual.
     """
     db = request.app.state.db
     all_names = await db.list_collection_names()
 
     result: List[CollectionInfo] = []
     for name in sorted(all_names):
+        # Ignorar collections internas de MongoDB
+        if name.startswith("system"):
+            continue
         is_wl = name in COLLECTIONS_WHITELIST
-        is_bl = name in COLLECTIONS_BLACKLIST
         # Filtro de visibilidad:
-        # - Sin advanced_mode: mostrar whitelist + blacklist (nunca colecciones "otras")
-        # - Con advanced_mode: mostrar TODO
-        if not body.advanced_mode and not is_wl and not is_bl:
+        # - Sin advanced_mode: solo whitelist
+        # - Con advanced_mode: TODO (excepto system.*)
+        if not body.advanced_mode and not is_wl:
             continue
         # count aproximado (estimated) para no bloquear en collections grandes
         try:
@@ -356,7 +338,6 @@ async def list_collections(
             CollectionInfo(
                 name=name,
                 is_whitelisted=is_wl,
-                is_blacklisted=is_bl,
                 document_count=cnt,
             )
         )
@@ -373,11 +354,9 @@ async def count_docs(
     Retorna el número exacto de docs que matchea el filter.
     Sirve como preview antes de un delete_many.
 
-    Iter 40.1: Se permite operar en collections blacklisted (allow_blacklist_read=True)
-    porque count es una operación read-only no destructiva. El delete sigue bloqueado.
+    Iter 40.2: super_admin puede operar en cualquier collection.
     """
-    # Read-only: aceptamos incluso collections blacklisted (inspección permitida).
-    _validate_collection(body.collection, advanced_mode=True, allow_blacklist_read=True)
+    _validate_collection(body.collection, advanced_mode=True)
 
     filt = parse_and_validate_filter(body.filter_json)
     filt = _apply_tenant_scope(filt, body.global_scope, body.tenant_empresa_id, user)
@@ -392,7 +371,6 @@ async def count_docs(
         "filter_effective": _serialize_doc(filt),
         "count": cnt,
         "global_scope": body.global_scope,
-        "is_blacklisted": body.collection in COLLECTIONS_BLACKLIST,
     }
 
 
@@ -406,9 +384,9 @@ async def preview_docs(
     Retorna hasta 10 docs que matchean el filter (read-only sample).
     NO ejecuta delete.
 
-    Iter 40.1: Se permite operar en collections blacklisted (read-only).
+    Iter 40.2: super_admin puede operar en cualquier collection.
     """
-    _validate_collection(body.collection, advanced_mode=True, allow_blacklist_read=True)
+    _validate_collection(body.collection, advanced_mode=True)
     filt = parse_and_validate_filter(body.filter_json)
     filt = _apply_tenant_scope(filt, body.global_scope, body.tenant_empresa_id, user)
 
@@ -424,7 +402,6 @@ async def preview_docs(
         "filter_effective": _serialize_doc(filt),
         "sample": [_serialize_doc(d) for d in docs],
         "sample_size": len(docs),
-        "is_blacklisted": body.collection in COLLECTIONS_BLACKLIST,
         "note": f"Máximo {MAX_PREVIEW_SAMPLE} docs. Usa /count para el total exacto.",
     }
 
@@ -436,23 +413,20 @@ async def delete_docs(
     user: CurrentUser = Depends(require_roles("super_admin")),
 ) -> Dict[str, Any]:
     """
-    Ejecuta delete_many con TODAS las salvaguardas:
-      1. Validación de filter (parse + operators + depth + not-empty)
-      2. Whitelist/blacklist check (blacklist nunca borra)
+    Ejecuta delete_many con salvaguardas (SIN restricción de collection):
+      1. Validación de nombre de collection (regex antibash + no system.*)
+      2. Validación de filter (parse + operators + depth + not-empty)
       3. Confirmation text exacto "DELETE {collection}"
       4. Count previo — si > MAX_DELETE_PER_OP, rechazamos
       5. Backup COMPLETO de los docs en el audit log (recoverable)
       6. delete_many
       7. Persistir audit log
-    """
-    # Validación de collection — para delete, NO permitimos blacklist
-    _validate_collection(body.collection, advanced_mode=False)
 
-    # Si el user pide una collection no-whitelisted, obligamos advanced_mode
-    if body.collection not in COLLECTIONS_WHITELIST:
-        # Pasamos por _validate_collection con advanced_mode=True para confirmar
-        # que no está en blacklist
-        _validate_collection(body.collection, advanced_mode=True)
+    Iter 40.2: super_admin puede borrar en CUALQUIER collection (incluyendo
+    usuarios, tenants, roles, empresas, db_admin_audit). Autoridad absoluta.
+    """
+    # Validación única de nombre (regex + no system.*). No hay blacklist.
+    _validate_collection(body.collection, advanced_mode=True)
 
     filt = parse_and_validate_filter(body.filter_json)
     filt = _apply_tenant_scope(filt, body.global_scope, body.tenant_empresa_id, user)
