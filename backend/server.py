@@ -423,6 +423,10 @@ app.include_router(permisos_router, prefix="/api/v1")
 from camaras_routes import router as camaras_router, count_camaras_danadas  # noqa: E402
 app.include_router(camaras_router, prefix="/api/v1")
 
+# SIX SIGMA Iter 40 — DB Admin dashboard (super_admin only)
+from db_admin_routes import db_admin_router  # noqa: E402
+app.include_router(db_admin_router)
+
 from diagnostics_routes import diagnostics_router  # noqa: E402
 app.include_router(diagnostics_router)
 

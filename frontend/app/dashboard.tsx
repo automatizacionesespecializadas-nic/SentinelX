@@ -55,6 +55,7 @@ import {
   Moon,
   Monitor,
   Database,
+  HardDrive,
   GraduationCap,
   RefreshCw,
   Lock,
@@ -80,6 +81,7 @@ import { CapacitacionesPorEmpleado } from "@/src/components/CapacitacionesPorEmp
 import EmpleadosPanel from "@/src/components/EmpleadosPanel";
 import PermisosPanel from "@/src/components/PermisosPanel";
 import RolesManager from "@/src/components/RolesManager";
+import DbAdminPanel from "@/src/components/DbAdminPanel";
 import DashboardNotifications from "@/src/components/DashboardNotifications";
 import PanicNotifier, { isPanicNotifMuted, setPanicNotifMuted } from "@/src/components/PanicNotifier";
 
@@ -436,6 +438,8 @@ const ADMIN_TABS: TabDef[] = [
   { key: "logs-gps", label: "Logs GPS", icon: Activity, group: "reportes", roles: ["super_admin"] },
   // Permisos — matriz de accesos (solo super_admin y admin_empresa)
   { key: "permisos", label: "Permisos", icon: Lock, group: "permisos", roles: ["super_admin", "admin_empresa"] },
+  // SIX SIGMA Iter 40 — DB Admin dashboard (super_admin only)
+  { key: "db-admin", label: "DB Admin", icon: HardDrive, group: "permisos", roles: ["super_admin"] },
 ];
 
 function AdminTabsView({ role }: { role: string }) {
@@ -667,6 +671,8 @@ function AdminTabsView({ role }: { role: string }) {
           <RolesManager />
         ) : tab === "permisos" ? (
           <PermisosPanel />
+        ) : tab === "db-admin" ? (
+          <DbAdminPanel />
         ) : RESOURCES[tab] ? (
           <CrudPanel resource={RESOURCES[tab]} presetFilter={presetFilter} />
         ) : (
