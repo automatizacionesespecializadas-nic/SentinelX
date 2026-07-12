@@ -121,6 +121,7 @@ class DeleteRequest(CountRequest):
 class CollectionInfo(BaseModel):
     name: str
     is_whitelisted: bool
+    is_blacklisted: bool = False
     document_count: Optional[int] = None
 
 
@@ -221,21 +222,26 @@ def parse_and_validate_filter(filter_json: str) -> dict:
     return filt
 
 
-def _validate_collection(name: str, advanced_mode: bool) -> None:
+def _validate_collection(name: str, advanced_mode: bool, allow_blacklist_read: bool = False) -> None:
     """
     Valida que la collection es operable.
 
     - Debe cumplir [a-zA-Z0-9_] (no permite `.`, `$`, whitespace — antibash injection)
-    - Nunca puede estar en BLACKLIST
-    - Sin advanced_mode, debe estar en WHITELIST
+    - Si `allow_blacklist_read=False` (default para /delete): blacklist rechazada
+    - Si `allow_blacklist_read=True` (usado en /count, /preview): blacklist permitida
+      (lectura no destructiva; el usuario puede inspeccionar sin poder borrar)
+    - Sin advanced_mode, debe estar en WHITELIST (excepto si es blacklist en modo read)
     """
     if not re.match(r"^[a-zA-Z0-9_]+$", name):
         raise HTTPException(status_code=400, detail=f"Nombre de collection inválido: '{name}'")
     if name in COLLECTIONS_BLACKLIST:
-        raise HTTPException(
-            status_code=403,
-            detail=f"Collection '{name}' está en la blacklist crítica. Operación NO permitida bajo ninguna circunstancia.",
-        )
+        if not allow_blacklist_read:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Collection '{name}' está en la blacklist crítica. Operación de escritura/delete NO permitida bajo ninguna circunstancia.",
+            )
+        # Blacklist en modo read-only → permitida (count/preview OK)
+        return
     if not advanced_mode and name not in COLLECTIONS_WHITELIST:
         raise HTTPException(
             status_code=403,
@@ -321,25 +327,39 @@ async def list_collections(
     """
     Lista collections disponibles.
 
-    - advanced_mode=false (default): solo whitelist
-    - advanced_mode=true: todas las collections del DB (excepto blacklist)
+    Comportamiento (Iter 40.1 — visibilidad total):
+      - advanced_mode=false (default): whitelist + blacklist (marcadas como protegidas)
+      - advanced_mode=true: TODAS las collections del DB, con flags is_whitelisted /
+        is_blacklisted para que el frontend renderice badges correctos.
+
+    Las collections en BLACKLIST son SIEMPRE visibles (para inspección count/preview)
+    pero el endpoint /delete las rechaza con 403 sin excepción.
     """
     db = request.app.state.db
     all_names = await db.list_collection_names()
 
     result: List[CollectionInfo] = []
     for name in sorted(all_names):
-        if name in COLLECTIONS_BLACKLIST:
-            continue
         is_wl = name in COLLECTIONS_WHITELIST
-        if not body.advanced_mode and not is_wl:
+        is_bl = name in COLLECTIONS_BLACKLIST
+        # Filtro de visibilidad:
+        # - Sin advanced_mode: mostrar whitelist + blacklist (nunca colecciones "otras")
+        # - Con advanced_mode: mostrar TODO
+        if not body.advanced_mode and not is_wl and not is_bl:
             continue
         # count aproximado (estimated) para no bloquear en collections grandes
         try:
             cnt = await db[name].estimated_document_count()
         except Exception:
             cnt = None
-        result.append(CollectionInfo(name=name, is_whitelisted=is_wl, document_count=cnt))
+        result.append(
+            CollectionInfo(
+                name=name,
+                is_whitelisted=is_wl,
+                is_blacklisted=is_bl,
+                document_count=cnt,
+            )
+        )
     return result
 
 
@@ -352,14 +372,12 @@ async def count_docs(
     """
     Retorna el número exacto de docs que matchea el filter.
     Sirve como preview antes de un delete_many.
+
+    Iter 40.1: Se permite operar en collections blacklisted (allow_blacklist_read=True)
+    porque count es una operación read-only no destructiva. El delete sigue bloqueado.
     """
-    _validate_collection(body.collection, advanced_mode=True)  # ya validamos por lista abajo
-    # Redoble: si no está en whitelist Y no explicitó advanced, rechazar
-    if body.collection not in COLLECTIONS_WHITELIST and body.collection not in COLLECTIONS_BLACKLIST:
-        # Es una collection no-whitelisted; requiere que el user acepte advanced_mode
-        # explícito. Por diseño de este endpoint, aceptamos count en advanced-implícito
-        # porque count es read-only y no destructivo.
-        pass
+    # Read-only: aceptamos incluso collections blacklisted (inspección permitida).
+    _validate_collection(body.collection, advanced_mode=True, allow_blacklist_read=True)
 
     filt = parse_and_validate_filter(body.filter_json)
     filt = _apply_tenant_scope(filt, body.global_scope, body.tenant_empresa_id, user)
@@ -374,6 +392,7 @@ async def count_docs(
         "filter_effective": _serialize_doc(filt),
         "count": cnt,
         "global_scope": body.global_scope,
+        "is_blacklisted": body.collection in COLLECTIONS_BLACKLIST,
     }
 
 
@@ -386,8 +405,10 @@ async def preview_docs(
     """
     Retorna hasta 10 docs que matchean el filter (read-only sample).
     NO ejecuta delete.
+
+    Iter 40.1: Se permite operar en collections blacklisted (read-only).
     """
-    _validate_collection(body.collection, advanced_mode=True)
+    _validate_collection(body.collection, advanced_mode=True, allow_blacklist_read=True)
     filt = parse_and_validate_filter(body.filter_json)
     filt = _apply_tenant_scope(filt, body.global_scope, body.tenant_empresa_id, user)
 
@@ -403,6 +424,7 @@ async def preview_docs(
         "filter_effective": _serialize_doc(filt),
         "sample": [_serialize_doc(d) for d in docs],
         "sample_size": len(docs),
+        "is_blacklisted": body.collection in COLLECTIONS_BLACKLIST,
         "note": f"Máximo {MAX_PREVIEW_SAMPLE} docs. Usa /count para el total exacto.",
     }
 

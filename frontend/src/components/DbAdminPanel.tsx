@@ -32,6 +32,7 @@ import { colors as themeColors } from "@/src/theme";
 type CollectionInfo = {
   name: string;
   is_whitelisted: boolean;
+  is_blacklisted: boolean;
   document_count: number | null;
 };
 
@@ -57,7 +58,9 @@ export default function DbAdminPanel() {
   const s = styles(isDark);
 
   // Estado principal (TODOS los hooks ANTES de cualquier early return — rules-of-hooks)
-  const [advancedMode, setAdvancedMode] = useState(false);
+  // Iter 40.1: advancedMode default true → user ve TODAS las collections desde el arranque.
+  // Toggle OFF filtra a solo whitelist + blacklist (vista simplificada).
+  const [advancedMode, setAdvancedMode] = useState(true);
   const [collections, setCollections] = useState<CollectionInfo[]>([]);
   const [selectedColl, setSelectedColl] = useState<string>("");
   const [filterJson, setFilterJson] = useState<string>('{\n  "empresa_id": "..."\n}');
@@ -79,6 +82,11 @@ export default function DbAdminPanel() {
   const [audit, setAudit] = useState<AuditEntry[]>([]);
   const [auditTotal, setAuditTotal] = useState(0);
   const [expandedAudit, setExpandedAudit] = useState<string | null>(null);
+
+  const selectedIsBlacklisted = useMemo(
+    () => collections.find((c) => c.name === selectedColl)?.is_blacklisted === true,
+    [collections, selectedColl],
+  );
 
   const expectedConfirmation = useMemo(
     () => (selectedColl ? `DELETE ${selectedColl}` : ""),
@@ -266,7 +274,7 @@ export default function DbAdminPanel() {
       {/* MODE TOGGLES */}
       <View style={s.card}>
         <View style={s.row}>
-          <Text style={s.label}>Advanced mode (mostrar TODAS las collections)</Text>
+          <Text style={s.label}>Advanced mode (mostrar TODAS las collections, incluidas raras)</Text>
           <Switch value={advancedMode} onValueChange={setAdvancedMode} />
         </View>
         <View style={s.row}>
@@ -296,18 +304,39 @@ export default function DbAdminPanel() {
             <Pressable
               key={c.name}
               onPress={() => setSelectedColl(c.name)}
-              style={[s.collChip, selectedColl === c.name && s.collChipActive, !c.is_whitelisted && s.collChipAdvanced]}
+              style={[
+                s.collChip,
+                selectedColl === c.name && s.collChipActive,
+                c.is_blacklisted && s.collChipBlacklisted,
+                !c.is_whitelisted && !c.is_blacklisted && s.collChipAdvanced,
+              ]}
             >
-              <Text style={[s.collChipText, selectedColl === c.name && s.collChipTextActive]}>
+              <Text
+                style={[
+                  s.collChipText,
+                  selectedColl === c.name && s.collChipTextActive,
+                  c.is_blacklisted && s.collChipTextBlacklisted,
+                ]}
+              >
+                {c.is_blacklisted && "🔒 "}
                 {c.name}
               </Text>
               <Text style={s.collChipCount}>{c.document_count ?? "?"}</Text>
-              {!c.is_whitelisted && <Text style={s.collChipTag}>advanced</Text>}
+              {c.is_blacklisted && <Text style={s.collChipTagProtected}>protected</Text>}
+              {!c.is_whitelisted && !c.is_blacklisted && <Text style={s.collChipTag}>advanced</Text>}
             </Pressable>
           ))}
         </View>
         {selectedColl && (
           <Text style={s.selectedInfo}>Seleccionada: {selectedColl}</Text>
+        )}
+        {selectedColl && collections.find((c) => c.name === selectedColl)?.is_blacklisted && (
+          <View style={s.protectedNotice}>
+            <AlertTriangle size={14} color="#dc2626" />
+            <Text style={s.protectedNoticeText}>
+              Collection PROTEGIDA — puedes hacer Count y Preview (lectura), pero NO se permite Delete.
+            </Text>
+          </View>
         )}
       </View>
 
@@ -365,16 +394,25 @@ export default function DbAdminPanel() {
       {/* DELETE ACTION */}
       <View style={[s.card, s.dangerCard]}>
         <Text style={s.sectionTitle}>4) Delete</Text>
-        <Pressable
-          onPress={openDeleteConfirm}
-          disabled={busy || countResult === null || countResult === 0}
-          style={[s.btnDanger, (countResult === null || countResult === 0) && s.btnDisabled]}
-        >
-          <Trash2 size={16} color="#fff" />
-          <Text style={s.btnText}>
-            Delete {countResult ?? "?"} documentos
-          </Text>
-        </Pressable>
+        {selectedIsBlacklisted ? (
+          <View style={s.protectedNotice}>
+            <AlertTriangle size={16} color="#dc2626" />
+            <Text style={s.protectedNoticeText}>
+              Delete DESHABILITADO — {selectedColl} es una collection protegida (auth/tenancy). Elige otra collection para borrar.
+            </Text>
+          </View>
+        ) : (
+          <Pressable
+            onPress={openDeleteConfirm}
+            disabled={busy || countResult === null || countResult === 0}
+            style={[s.btnDanger, (countResult === null || countResult === 0) && s.btnDisabled]}
+          >
+            <Trash2 size={16} color="#fff" />
+            <Text style={s.btnText}>
+              Delete {countResult ?? "?"} documentos
+            </Text>
+          </Pressable>
+        )}
       </View>
 
       {/* ERROR */}
@@ -525,11 +563,26 @@ const styles = (isDark: boolean) =>
     },
     collChipActive: { borderColor: "#3b82f6", backgroundColor: "#3b82f620" },
     collChipAdvanced: { borderColor: "#f97316" },
+    collChipBlacklisted: { borderColor: "#dc2626", backgroundColor: "#dc262615" },
     collChipText: { color: isDark ? "#e2e8f0" : "#334155", fontSize: 12, fontWeight: "600" },
     collChipTextActive: { color: "#3b82f6" },
+    collChipTextBlacklisted: { color: "#dc2626" },
     collChipCount: { color: "#94a3b8", fontSize: 10 },
     collChipTag: { color: "#f97316", fontSize: 9, fontStyle: "italic" },
+    collChipTagProtected: { color: "#dc2626", fontSize: 9, fontStyle: "italic", fontWeight: "700" },
     selectedInfo: { color: "#3b82f6", fontSize: 12, marginTop: 4 },
+    protectedNotice: {
+      flexDirection: "row",
+      alignItems: "flex-start",
+      gap: 8,
+      backgroundColor: "#dc262620",
+      padding: 10,
+      borderRadius: 6,
+      marginTop: 8,
+      borderWidth: 1,
+      borderColor: "#dc2626",
+    },
+    protectedNoticeText: { color: "#dc2626", flex: 1, fontSize: 12, fontWeight: "600" },
     jsonBox: {
       borderWidth: 1,
       borderColor: isDark ? "#475569" : "#cbd5e1",
