@@ -174,6 +174,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       try { await AsyncStorage.setItem(TOKEN_KEY, token); } catch {}
     }
     await storage.setItem(TENANT_KEY, JSON.stringify(e));
+    // SIX SIGMA Iter 41 — Al re-autenticarse, limpiar el flag de sesión
+    // expirada (escrito por el GPS pipeline en `backgroundTask.ts` cuando
+    // detecta HTTP 401). Sin esto, el banner de "Sesión expirada" persistiría
+    // en la UI aunque el user ya haya vuelto a iniciar sesión.
+    try { await AsyncStorage.removeItem("sentinelx_auth_expired"); } catch {}
     setUser(u);
     setEmpresa(e);
     setPermisos(p || {});

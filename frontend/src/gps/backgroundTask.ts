@@ -34,6 +34,43 @@ const BASE_URL_KEY = "sentinelx_base_url";
 const QUEUE_KEY = "sentinelx_gps_queue";
 const MAX_QUEUE = 50;
 
+// SIX SIGMA Iter 41 — Detección de sesión expirada (HTTP 401).
+// ══════════════════════════════════════════════════════════════════════
+// Root cause del "corte a las 12h" en logs GPS de guardias: JWT expiraba
+// silenciosamente durante turnos largos y todos los pings subsiguientes
+// eran rechazados con HTTP 401. El pipeline actual trataba 401 como
+// error genérico (retry indefinido), sin notificar al usuario.
+//
+// Iter 41 aplica dos capas:
+//   1. Backend: JWT extendido de 720 → 2880 min (12h → 48h). Cubre turnos
+//      extremos con margen (`/app/backend/auth.py` + `.env`).
+//   2. Frontend: al detectar 401 en cualquier POST del GPS pipeline (batch
+//      o singular), escribimos `sentinelx_auth_expired` con timestamp,
+//      emitimos AUTH_EXPIRED, y preservamos la cola. Un banner en la UI
+//      lee el flag y ofrece re-login. Tras re-auth, `AuthContext.setSession`
+//      limpia el flag.
+//
+// El flag es idempotente: múltiples 401 no re-emiten el evento en <60s.
+export const AUTH_EXPIRED_KEY = "sentinelx_auth_expired";
+const AUTH_EXPIRED_LOG_THROTTLE_MS = 60_000;
+
+async function markAuthExpired(source: string): Promise<void> {
+  try {
+    const now = Date.now();
+    const prev = await AsyncStorage.getItem(AUTH_EXPIRED_KEY);
+    const prevTs = prev ? parseInt(prev, 10) : 0;
+    // Persistimos el flag SIEMPRE (para que la UI lo vea inmediatamente),
+    // pero solo emitimos el evento AUTH_EXPIRED una vez cada 60s para
+    // evitar spam de logs si el pipeline sigue disparando 401 en cadena.
+    await AsyncStorage.setItem(AUTH_EXPIRED_KEY, String(now));
+    if (now - prevTs >= AUTH_EXPIRED_LOG_THROTTLE_MS) {
+      logEvent("AUTH_EXPIRED", { source }).catch(() => {});
+    }
+  } catch {
+    // Nunca bloqueamos el flujo por logging
+  }
+}
+
 type QueuedPing = {
   lat: number;
   lng: number;
@@ -556,6 +593,25 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
       }).catch(() => {});
       return true;
     }
+    // SIX SIGMA Iter 41 — Detección explícita de HTTP 401 (sesión expirada).
+    // ─────────────────────────────────────────────────────────────────────
+    // Antes de este fix, un 401 caía a la lógica genérica de "not ok" y
+    // continuaba reintentando indefinidamente sin notificar al usuario.
+    // Ahora: marcamos el flag AUTH_EXPIRED, preservamos la cola (por si
+    // el user re-autentica en breve — sus pings recientes NO se pierden),
+    // y salimos del ciclo sin caer al fallback singular (que recibiría
+    // el mismo 401 en cadena inútil).
+    if (res.status === 401) {
+      await markAuthExpired("flush_batch_401");
+      logEvent("QUEUE_FLUSH", {
+        strategy: "batch",
+        sent: 0,
+        remaining: q.length,
+        all_success: false,
+        reason: "auth_expired_401",
+      }).catch(() => {});
+      return false;
+    }
     // SIX SIGMA FQ-2 — Fase 403 replicada en el BATCH.
     // ────────────────────────────────────────────────
     // Si el server responde 403 con code="GPS_LIMIT_REACHED" al BATCH
@@ -653,6 +709,33 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
         5000
       );
 
+      if (r.status === 401) {
+        // SIX SIGMA Iter 41 — Sesión expirada en singular. Preservamos
+        // toda la cola restante (ping actual + pendientes) porque no
+        // sabemos si el user re-autenticará en breve; si lo hace, sus
+        // pings recientes se envían intactos. Cortamos el loop — pedir
+        // singular con el mismo token expirado a N pings más produce N
+        // 401s idénticos, gasto sin beneficio.
+        await markAuthExpired("flush_singular_401");
+        remaining.push(p);
+        for (let j = i + 1; j < q.length; j++) {
+          remaining.push(q[j]);
+        }
+        await writeQueue(remaining);
+        if (anySent) {
+          try {
+            await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now()));
+          } catch {}
+        }
+        logEvent("QUEUE_FLUSH", {
+          strategy: "singular",
+          sent: anySent ? i : 0,
+          remaining: remaining.length,
+          all_success: false,
+          reason: "auth_expired_401",
+        }).catch(() => {});
+        return false;
+      }
       if (r.status === 403) {
         // SIX SIGMA FQ-3 — Default CONSERVADOR ante body no parseable.
         // ─────────────────────────────────────────────────────────────
@@ -1212,6 +1295,12 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
       try {
         await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${now}|http-${res.status}`);
       } catch {}
+      // SIX SIGMA Iter 41 — Detección de 401 en el ping singular directo.
+      // Complementa la detección en flushQueue (batch/singular). Cubre el
+      // path donde el POST directo del ping actual (no la cola) recibe 401.
+      if (res.status === 401) {
+        await markAuthExpired("bg_task_ping_401");
+      }
     }
     // SIX SIGMA v7 (Iter 24) — Emitir PING_HEALTH cada 5 min (side-effect no bloqueante).
     maybeEmitPingHealth().catch(() => {});

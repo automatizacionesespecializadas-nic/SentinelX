@@ -12,7 +12,15 @@ from fastapi.security import OAuth2PasswordBearer
 
 JWT_SECRET = os.environ["JWT_SECRET_KEY"]
 JWT_ALG = os.environ.get("JWT_ALGORITHM", "HS256")
-TOKEN_EXP_MIN = int(os.environ.get("ACCESS_TOKEN_EXPIRE_MINUTES", "720"))
+# Iter 41 (13-Jul-2026) — extended 720 → 2880 min (12h → 48h).
+# Root cause de "corte a las 12h" en logs GPS de guardias: JWT expiraba
+# durante turnos largos y todos los pings subsiguientes eran rechazados con
+# HTTP 401. Turnos de contingencia (24h) o cobertura de doble turno (24h+)
+# quedaban sin tracking desde el minuto 720. Con 2880 min (48h) cubrimos
+# turnos extremos con margen de seguridad. Se acompaña de:
+#   - Frontend: detección explícita de 401 en el GPS pipeline (evento
+#     AUTH_EXPIRED + banner UI para re-login manual).
+TOKEN_EXP_MIN = int(os.environ.get("ACCESS_TOKEN_EXPIRE_MINUTES", "2880"))
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/admin-login", auto_error=False)
 

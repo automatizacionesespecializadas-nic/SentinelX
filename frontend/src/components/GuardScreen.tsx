@@ -126,6 +126,8 @@ import { logEvent } from "@/src/gps/diagnosticsLogger";
 
 import { useDiagnosticsSession } from "@/src/gps/useDiagnosticsSession";
 
+import { AuthExpiredBanner } from "@/src/components/AuthExpiredBanner";
+
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
 import * as IntentLauncher from "expo-intent-launcher";
@@ -1645,6 +1647,8 @@ if (shouldSend) {
     <View style={styles.container} testID="guard-screen">
 
       <NetStatusBar pending={pending} online={online} />
+
+     <AuthExpiredBanner />
       
 
       {gpsActive && (
