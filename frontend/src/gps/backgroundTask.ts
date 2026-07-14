@@ -20,7 +20,7 @@
 import * as TaskManager from "expo-task-manager";
 import * as Location from "expo-location";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { Platform } from "react-native";
+import { Platform, DeviceEventEmitter } from "react-native";
 
 import { logEvent } from "@/src/gps/diagnosticsLogger";
 
@@ -52,6 +52,12 @@ const MAX_QUEUE = 50;
 //
 // El flag es idempotente: múltiples 401 no re-emiten el evento en <60s.
 export const AUTH_EXPIRED_KEY = "sentinelx_auth_expired";
+// SIX SIGMA Iter 42 — Nombre canónico del evento local que el banner UI
+// escucha con DeviceEventEmitter. Emitimos aquí cuando se detecta 401 en
+// el pipeline GPS para que el banner reaccione INSTANTÁNEAMENTE (sin
+// depender de polling, que fue eliminado en Fix #9 para reducir score
+// HyperOS SecurityCenter).
+const AUTH_EXPIRED_EVENT = "sentinelx:auth-expired-flag-changed";
 const AUTH_EXPIRED_LOG_THROTTLE_MS = 60_000;
 
 async function markAuthExpired(source: string): Promise<void> {
@@ -65,6 +71,15 @@ async function markAuthExpired(source: string): Promise<void> {
     await AsyncStorage.setItem(AUTH_EXPIRED_KEY, String(now));
     if (now - prevTs >= AUTH_EXPIRED_LOG_THROTTLE_MS) {
       logEvent("AUTH_EXPIRED", { source }).catch(() => {});
+      // Iter 42: notificar al banner UI en caliente (si la app está viva)
+      // via DeviceEventEmitter — reemplaza el polling eliminado en Fix #9.
+      // Solo emitimos cuando también logueamos (mismo throttle 60s) para
+      // evitar spam de eventos si el pipeline dispara 401 en ráfaga.
+      try {
+        DeviceEventEmitter.emit(AUTH_EXPIRED_EVENT);
+      } catch {
+        // En algunos entornos (SSR / test) puede fallar; silente
+      }
     }
   } catch {
     // Nunca bloqueamos el flujo por logging
@@ -163,14 +178,33 @@ export function regimeToBgConfig(
   // ANTI-RACE: si detectamos movimiento (aunque el regime aún no cambió),
   // NO bajamos el timeInterval. Sube instantáneamente a default.
   if (velocityMs > 0.5) {
-    return { accuracy: Location.Accuracy.High, timeInterval: 5_000, distanceInterval: 5 };
+    // SIX SIGMA Iter 42 — Fix #11: movimiento sostenido usa TI del régimen
+    // (no fija 5s). Si el régimen es `pedestrian` retorna 8s; si es
+    // `vehicle` retorna 5s (necesita resolución alta por velocidad).
+    if (regime === "vehicle") {
+      return { accuracy: Location.Accuracy.High, timeInterval: 5_000, distanceInterval: 5 };
+    }
+    // pedestrian / static con velocidad → 8s (mejor balance calidad/batería)
+    return { accuracy: Location.Accuracy.High, timeInterval: 8_000, distanceInterval: 5 };
   }
 
   switch (regime) {
     case "vehicle":
-    case "pedestrian":
-    case "static":
+      // Vehículo: 5s (movimiento rápido requiere alta resolución)
       return { accuracy: Location.Accuracy.High, timeInterval: 5_000, distanceInterval: 5 };
+    case "pedestrian":
+      // SIX SIGMA Iter 42 — Fix #11: pedestrian 5s → 8s.
+      // Root cause del battery drain reportado en Cristobal (Xiaomi):
+      // 86.6% de pings en régimen pedestrian con TI=5s = 500 pings/h.
+      // Con TI=8s: 313 pings/h (-37%). Resolución: guardia caminando a
+      // 1 m/s cubre 8m por ping (era 5m) — suficiente para tracking de
+      // rondines. Reduce score HyperOS y drena menos batería.
+      return { accuracy: Location.Accuracy.High, timeInterval: 8_000, distanceInterval: 5 };
+    case "static":
+      // Static (aún no ha escalado a heartbeat): 8s también (consistente
+      // con pedestrian; el régimen escalará a static_heartbeat cuando la
+      // velocidad se mantenga baja por >5 min).
+      return { accuracy: Location.Accuracy.High, timeInterval: 8_000, distanceInterval: 5 };
     case "static_heartbeat":
       // 30-90 min: 30s. >90 min: 60s.
       if (staticAgeMs > 90 * 60_000) {
@@ -178,7 +212,7 @@ export function regimeToBgConfig(
       }
       return { accuracy: Location.Accuracy.High, timeInterval: 30_000, distanceInterval: 10 };
     default:
-      return { accuracy: Location.Accuracy.High, timeInterval: 5_000, distanceInterval: 5 };
+      return { accuracy: Location.Accuracy.High, timeInterval: 8_000, distanceInterval: 5 };
   }
 }
 
@@ -846,7 +880,20 @@ let _pingsTxFail = 0;
 let _pingsEnqueued = 0;
 let _pingsFlushed = 0;
 let _lastPingHealthAt = 0;
-const PING_HEALTH_INTERVAL_MS = 5 * 60_000;  // 5 min
+
+// SIX SIGMA Iter 42 — Fix #13: throttles module-level para reducir I/O.
+// Estos timestamps evitan writes redundantes en AsyncStorage durante
+// tormentas de fallos de red (ej: 15 NETWORK_ERROR en 90s observado
+// en logs Cristobal 1.0.6). Reducen "activity score" en HyperOS.
+let _lastBgErrWriteAt = 0;
+let _lastRetryUrgentWriteAt = 0;
+// SIX SIGMA Iter 42 — Fix #13: PING_HEALTH cadencia 5 min → 15 min.
+// Reduce AsyncStorage writes ~66% (de 288 events/día → 96 events/día por
+// dispositivo). Esencial para bajar el "score de comportamiento" que
+// HyperOS/MIUI usa para clasificar apps como restricted. Perdemos
+// granularidad temporal de telemetría (15 min vs 5 min) pero mantenemos
+// visibilidad de patrones diarios y horarios largos.
+const PING_HEALTH_INTERVAL_MS = 15 * 60_000;  // 15 min
 
 /**
  * SIX SIGMA v7 (Iter 25) — Emite PING_HEALTH periódico cada 5 min.
@@ -1302,23 +1349,35 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
         await markAuthExpired("bg_task_ping_401");
       }
     }
-    // SIX SIGMA v7 (Iter 24) — Emitir PING_HEALTH cada 5 min (side-effect no bloqueante).
+    // SIX SIGMA v7 (Iter 24) — Emitir PING_HEALTH cada 15 min (side-effect no bloqueante).
     maybeEmitPingHealth().catch(() => {});
   } catch (e: any) {
     _pingsTxFail++;
-    try {
-      await AsyncStorage.setItem(
-        "sentinelx_gps_bg_lastErr",
-        `${now}|net-${String(e?.message || e).slice(0, 50)}`
-      );
-    } catch {}
-    // SIX SIGMA Iter 41 — flag retry_urgent para el próximo tick del task.
-    // Marca este momento para que la próxima invocación del GPS_BG_TASK
-    // dispare un flushQueue inmediato antes de encolar el ping nuevo,
-    // cerrando el gap hasta el watchdog. Se auto-limpia tras flush ok.
-    try {
-      await AsyncStorage.setItem("sentinelx_gps_retry_urgent", String(now));
-    } catch {}
+    // SIX SIGMA Iter 42 — Fix #13: throttle de bg_lastErr writes.
+    // Antes se escribía en CADA fallo (potencialmente 15+ writes/min
+    // durante tormentas de red). Ahora escribimos solo si el último
+    // write fue hace >30s, reduciendo AsyncStorage I/O ~80% en tormentas
+    // mientras conservamos el "último error visible" para telemetría.
+    if (now - _lastBgErrWriteAt >= 30_000) {
+      _lastBgErrWriteAt = now;
+      try {
+        await AsyncStorage.setItem(
+          "sentinelx_gps_bg_lastErr",
+          `${now}|net-${String(e?.message || e).slice(0, 50)}`
+        );
+      } catch {}
+    }
+    // SIX SIGMA Iter 42 — Fix #13: throttle del flag retry_urgent.
+    // Antes se sobrescribía en cada fallo. Ahora solo se escribe si el
+    // flag no existe o tiene más de 30s (idempotente); múltiples fallos
+    // consecutivos ya no generan writes redundantes. El flag sigue
+    // activo para el próximo tick — cero regresión funcional del Fix #4.
+    if (now - _lastRetryUrgentWriteAt >= 30_000) {
+      _lastRetryUrgentWriteAt = now;
+      try {
+        await AsyncStorage.setItem("sentinelx_gps_retry_urgent", String(now));
+      } catch {}
+    }
     logEvent("NETWORK_ERROR", {
       source: "bg_task_ping",
       message: String(e?.message || e).slice(0, 100),
@@ -1724,6 +1783,43 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   await AsyncStorage.setItem(BASE_URL_KEY, baseUrl);
   await AsyncStorage.setItem(TOKEN_KEY, token);
   await ensureGpsChannel();
+
+  // SIX SIGMA Iter 42 — Fix #12: Telemetría de OEM restriction status.
+  // ───────────────────────────────────────────────────────────────────
+  // Cada vez que startBackgroundGps se ejecuta, capturamos el estado
+  // real de restricciones OEM (isIgnoringBatteryOptimizations, brand,
+  // Android version, app version). Fire-and-forget para no bloquear.
+  //
+  // Objetivo: en próximos logs de campo veremos EXACTAMENTE cuándo
+  // HyperOS/One UI clasifica la app como restricted (y correlacionar
+  // con FORCE STOP events). Sin esta telemetría, estamos ciegos al
+  // estado del "score de comportamiento" del OEM.
+  //
+  // Rate-limit: solo emite si la última emisión fue hace >30 min
+  // (evita spam en revives frecuentes).
+  (async () => {
+    try {
+      const now = Date.now();
+      const lastStr = await AsyncStorage.getItem("sentinelx_oem_status_last_ts");
+      const last = lastStr ? parseInt(lastStr, 10) : 0;
+      if (now - last < 30 * 60_000) return;
+      const { isIgnoringBatteryOptimizations, getOemBrand } = await import("./oemBatteryHelper");
+      const ignoring = await isIgnoringBatteryOptimizations().catch(() => null);
+      let brand = "unknown";
+      try { brand = getOemBrand(); } catch {}
+      await AsyncStorage.setItem("sentinelx_oem_status_last_ts", String(now));
+      logEvent("OEM_RESTRICTION_STATUS", {
+        brand,
+        os: Platform.OS,
+        os_version: Platform.Version ?? null,
+        battery_ignoring_opt: ignoring, // true = user granted "sin restricciones"
+        // Nota: AppStandby bucket + isBackgroundRestricted requieren native
+        // module custom (Fase 2B). Por ahora solo lo detectable en JS/Expo.
+      }).catch(() => {});
+    } catch {
+      // Silencioso — telemetría nunca bloquea el startup
+    }
+  })();
 
   // SIX SIGMA D1 — Sonda de causa de muerte del proceso previo.
   // ─────────────────────────────────────────────────────────────

@@ -1,34 +1,50 @@
 /**
- * AuthExpiredBanner (SIX SIGMA Iter 41)
+ * AuthExpiredBanner (SIX SIGMA Iter 41 → Iter 42)
  * ═══════════════════════════════════════════════════════════════════════
  * Banner persistente que se muestra cuando el GPS pipeline detecta HTTP 401
  * durante un turno de guardia. Root cause: JWT expiraba silenciosamente
- * durante turnos largos (>12h) y todos los pings subsiguientes eran
- * rechazados sin notificar al usuario.
+ * durante turnos largos y todos los pings subsiguientes eran rechazados
+ * sin notificar al usuario.
  *
  * COMPORTAMIENTO:
- *   • Polling de `sentinelx_auth_expired` (AsyncStorage) cada 15s + al montar.
+ *   • Lectura de `sentinelx_auth_expired` (AsyncStorage) en 3 momentos:
+ *       1. Al montar (una sola vez)
+ *       2. Cuando la app pasa de background/inactive → active (AppState)
+ *       3. Cuando otro código emite el evento local `auth-expired-flag-changed`
  *   • Si el flag existe y su timestamp es reciente (<24h), muestra banner rojo.
  *   • Tap → invoca `logout()` del AuthContext y redirige a `/login`.
  *   • Tras re-auth exitosa, `setSession` en AuthContext limpia el flag.
  *
+ * DIFERENCIA vs. Iter 41 (ELIMINACIÓN de setInterval):
+ *   • Iter 41 usaba `setInterval(15_000)` → 5,760 wakes JS/día
+ *   • Iter 42: cero timers periódicos. Solo reacciona a eventos.
+ *   • Motivación: reducir "activity score" en HyperOS SecurityCenter que
+ *     estaba clasificando la app como restricted y ejecutando FORCE STOP.
+ *   • Riesgo: el banner podría tardar en aparecer si el user tiene la app
+ *     abierta en foreground y ocurre un 401 durante ese uso. Mitigación:
+ *     el `markAuthExpired()` en backgroundTask puede emitir un DeviceEventEmitter
+ *     event si el pipeline detecta 401 mientras la app está viva → captura
+ *     instantánea; ver `useAuthExpiredEventListener` abajo.
+ *
  * DISEÑO:
  *   • Zero-cost cuando no hay flag: no renderiza (return null).
- *   • Bajo consumo: polling cada 15s (no un intervalo agresivo).
+ *   • Sin timers periódicos → cero footprint idle.
  *   • Idempotente: el flag se refresca cada vez que el pipeline detecta 401,
  *     pero el evento AUTH_EXPIRED en logs está throttled a 60s en el pipeline.
  *   • Sin dependencias externas: solo React Native + AsyncStorage + expo-router.
  */
 
 import React, { useCallback, useEffect, useState } from "react";
-import { View, Text, TouchableOpacity, StyleSheet, Platform } from "react-native";
+import { View, Text, TouchableOpacity, StyleSheet, Platform, AppState, DeviceEventEmitter } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { AlertCircle, LogIn } from "lucide-react-native";
 import { useRouter } from "expo-router";
 import { useAuth } from "@/src/context/AuthContext";
 
 const AUTH_EXPIRED_KEY = "sentinelx_auth_expired";
-const POLL_INTERVAL_MS = 15_000;
+// Iter 42: nombre del evento local que el pipeline GPS puede emitir para
+// notificar al banner sin depender del polling.
+const AUTH_EXPIRED_EVENT = "sentinelx:auth-expired-flag-changed";
 // Flag "vencido" tras 24h para evitar mostrar banners fantasma después
 // de una reinstalación o migración de storage.
 const FLAG_STALE_MS = 24 * 60 * 60_000;
@@ -66,11 +82,28 @@ export function AuthExpiredBanner() {
   }, []);
 
   useEffect(() => {
-    // Lectura inicial al montar
+    // 1. Lectura inicial al montar
     readFlag();
-    // Polling ligero cada 15s
-    const iv = setInterval(readFlag, POLL_INTERVAL_MS);
-    return () => clearInterval(iv);
+
+    // 2. Escuchar cambios de AppState: cuando la app pasa a foreground,
+    // releer el flag por si cambió mientras estábamos en background.
+    const subAppState = AppState.addEventListener("change", (state) => {
+      if (state === "active") {
+        readFlag();
+      }
+    });
+
+    // 3. Escuchar eventos locales del pipeline GPS: cuando markAuthExpired()
+    // se ejecuta desde el background task, emite este evento; el banner lo
+    // capta y actualiza sin necesidad de polling.
+    const subEvent = DeviceEventEmitter.addListener(AUTH_EXPIRED_EVENT, () => {
+      readFlag();
+    });
+
+    return () => {
+      subAppState.remove();
+      subEvent.remove();
+    };
   }, [readFlag]);
 
   const handleReauth = useCallback(async () => {

@@ -303,7 +303,21 @@ async function _tryIntent(intent: OEMIntent, purpose: "battery" | "autostart", b
     if (intent.className) params.className = intent.className;
     if (intent.data) params.data = intent.data;
     if (intent.extra) params.extra = intent.extra;
-    await IntentLauncher.startActivityAsync(intent.action ?? "", params);
+    // SIX SIGMA Iter 42 — Fix #10 (Item G del análisis forense):
+    // ExpoIntentLauncher.startActivityAsync exige que `activityAction`
+    // sea un string NO VACÍO. El fallback `?? ""` producía la excepción
+    // "Argument 'activityAction' must be a non-empty string!" observada
+    // en logs de Xiaomi (2x) y Samsung (2x) al abrir el prompt OEM.
+    //
+    // Solución: cuando el intent solo especifica packageName+className
+    // (sin action), usar `Intent.ACTION_MAIN` que es el action estándar
+    // para lanzar una activity específica de otra app. Esto es lo que
+    // Android espera cuando quieres apuntar a una activity by-component
+    // sin una acción semántica específica.
+    const resolvedAction = intent.action && intent.action.length > 0
+      ? intent.action
+      : "android.intent.action.MAIN";
+    await IntentLauncher.startActivityAsync(resolvedAction, params);
     logEvent("BATTERY_OPT_OEM_DEEPLINK_OPENED", {
       brand,
       target: purpose,
