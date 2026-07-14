@@ -20,32 +20,15 @@
 import * as TaskManager from "expo-task-manager";
 import * as Location from "expo-location";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { Platform, DeviceEventEmitter } from "react-native";
+import { Platform } from "react-native";
 
 import { logEvent } from "@/src/gps/diagnosticsLogger";
 
 export const GPS_BG_TASK = "sentinelx-gps-bg-task";
 
 const LAST_KEY = "sentinelx_gps_bg_last";
-// SIX SIGMA Iter 42 — Fix #14: BUG CRÍTICO del gate static.
-// ═══════════════════════════════════════════════════════════════════════
-// El semántico previo de LAST_KEY.t es "timestamp del último POST exitoso".
-// Se usaba para el gate `now - last.t >= staticGap`. Pero cuando la red
-// falla, LAST_KEY NO se actualiza (solo se actualiza en res.ok) mientras
-// el ping va a enqueuePing(). En la próxima iteración, `last.t` sigue
-// congelado, el gate se cumple trivialmente, y el task dispara pings
-// cada 5s (TI base) durante toda la tormenta de red.
-//
-// Evidencia empírica en CSV Cristobal 07-13: 50 pings en 10 min de
-// régimen static (esperado 15). Ratio 3.3x, consistente con TI=5s
-// disparando bypass del gate durante fallos de red.
-//
-// FIX: agregar LAST_ATTEMPT_KEY que refleja el timestamp del último
-// INTENTO de send (exitoso O encolado), independiente del éxito HTTP.
-// El gate ahora usa LAST_ATTEMPT_KEY (garantiza espaciado real de
-// pings ANTES de intentar postearlos). LAST_KEY preserva su semántica
-// original (último éxito) para el resto del código.
-const LAST_ATTEMPT_KEY = "sentinelx_gps_bg_last_attempt";
+// ROLLBACK Iter 43 — Fix #14 (LAST_ATTEMPT_KEY) removido como sospechoso
+// principal de la regresión post-VoIP en 1.0.7.
 const FIRST_STATIC_KEY = "sentinelx_gps_bg_first_static";
 const ACCURACY_KEY = "sentinelx_gps_bg_accuracy";
 const TOKEN_KEY = "sentinelx_token";
@@ -71,12 +54,7 @@ const MAX_QUEUE = 50;
 //
 // El flag es idempotente: múltiples 401 no re-emiten el evento en <60s.
 export const AUTH_EXPIRED_KEY = "sentinelx_auth_expired";
-// SIX SIGMA Iter 42 — Nombre canónico del evento local que el banner UI
-// escucha con DeviceEventEmitter. Emitimos aquí cuando se detecta 401 en
-// el pipeline GPS para que el banner reaccione INSTANTÁNEAMENTE (sin
-// depender de polling, que fue eliminado en Fix #9 para reducir score
-// HyperOS SecurityCenter).
-const AUTH_EXPIRED_EVENT = "sentinelx:auth-expired-flag-changed";
+// ROLLBACK Iter 43 — AUTH_EXPIRED_EVENT const removido junto al Fix #9 emit.
 const AUTH_EXPIRED_LOG_THROTTLE_MS = 60_000;
 
 async function markAuthExpired(source: string): Promise<void> {
@@ -90,15 +68,7 @@ async function markAuthExpired(source: string): Promise<void> {
     await AsyncStorage.setItem(AUTH_EXPIRED_KEY, String(now));
     if (now - prevTs >= AUTH_EXPIRED_LOG_THROTTLE_MS) {
       logEvent("AUTH_EXPIRED", { source }).catch(() => {});
-      // Iter 42: notificar al banner UI en caliente (si la app está viva)
-      // via DeviceEventEmitter — reemplaza el polling eliminado en Fix #9.
-      // Solo emitimos cuando también logueamos (mismo throttle 60s) para
-      // evitar spam de eventos si el pipeline dispara 401 en ráfaga.
-      try {
-        DeviceEventEmitter.emit(AUTH_EXPIRED_EVENT);
-      } catch {
-        // En algunos entornos (SSR / test) puede fallar; silente
-      }
+// ROLLBACK Iter 43 — DeviceEventEmitter emit removido (Fix #9 revert)
     }
   } catch {
     // Nunca bloqueamos el flujo por logging
@@ -197,33 +167,17 @@ export function regimeToBgConfig(
   // ANTI-RACE: si detectamos movimiento (aunque el regime aún no cambió),
   // NO bajamos el timeInterval. Sube instantáneamente a default.
   if (velocityMs > 0.5) {
-    // SIX SIGMA Iter 42 — Fix #11: movimiento sostenido usa TI del régimen
-    // (no fija 5s). Si el régimen es `pedestrian` retorna 8s; si es
-    // `vehicle` retorna 5s (necesita resolución alta por velocidad).
-    if (regime === "vehicle") {
-      return { accuracy: Location.Accuracy.High, timeInterval: 5_000, distanceInterval: 5 };
-    }
-    // pedestrian / static con velocidad → 8s (mejor balance calidad/batería)
-    return { accuracy: Location.Accuracy.High, timeInterval: 8_000, distanceInterval: 5 };
+    // ROLLBACK Iter 43 — restaurar 5s (comportamiento 1.0.4). Fix #11 (8s)
+    // se removió como parte del rollback estratégico tras regresión en 1.0.7.
+    return { accuracy: Location.Accuracy.High, timeInterval: 5_000, distanceInterval: 5 };
   }
 
   switch (regime) {
     case "vehicle":
-      // Vehículo: 5s (movimiento rápido requiere alta resolución)
-      return { accuracy: Location.Accuracy.High, timeInterval: 5_000, distanceInterval: 5 };
     case "pedestrian":
-      // SIX SIGMA Iter 42 — Fix #11: pedestrian 5s → 8s.
-      // Root cause del battery drain reportado en Cristobal (Xiaomi):
-      // 86.6% de pings en régimen pedestrian con TI=5s = 500 pings/h.
-      // Con TI=8s: 313 pings/h (-37%). Resolución: guardia caminando a
-      // 1 m/s cubre 8m por ping (era 5m) — suficiente para tracking de
-      // rondines. Reduce score HyperOS y drena menos batería.
-      return { accuracy: Location.Accuracy.High, timeInterval: 8_000, distanceInterval: 5 };
     case "static":
-      // Static (aún no ha escalado a heartbeat): 8s también (consistente
-      // con pedestrian; el régimen escalará a static_heartbeat cuando la
-      // velocidad se mantenga baja por >5 min).
-      return { accuracy: Location.Accuracy.High, timeInterval: 8_000, distanceInterval: 5 };
+      // ROLLBACK Iter 43 — restaurar 5s (comportamiento 1.0.4).
+      return { accuracy: Location.Accuracy.High, timeInterval: 5_000, distanceInterval: 5 };
     case "static_heartbeat":
       // 30-90 min: 30s. >90 min: 60s.
       if (staticAgeMs > 90 * 60_000) {
@@ -231,7 +185,7 @@ export function regimeToBgConfig(
       }
       return { accuracy: Location.Accuracy.High, timeInterval: 30_000, distanceInterval: 10 };
     default:
-      return { accuracy: Location.Accuracy.High, timeInterval: 8_000, distanceInterval: 5 };
+      return { accuracy: Location.Accuracy.High, timeInterval: 5_000, distanceInterval: 5 };
   }
 }
 
@@ -539,13 +493,10 @@ async function hasInternet(): Promise<boolean> {
 async function fetchWithTimeout(
   url: string,
   options: RequestInit,
-  // SIX SIGMA Iter 41 — subimos default 5000→8000ms.
-  // Evidencia empírica (logs Miguel S24 Ultra, 09-Jul): 9 NETWORK_ERROR
-  // en cluster de 4.5s post-VoIP. Root cause: Samsung One UI + Xiaomi HyperOS
-  // congelan sockets TCP 3-6s tras finalizar llamada VoIP (WhatsApp),
-  // haciendo que OkHttp devuelva zombie hasta que el kernel libera el socket.
-  // 8000ms cubre el peor caso observado + margen de seguridad de 2s.
-  timeoutMs = 8000
+  // ROLLBACK Iter 43 — restaurar 5000ms (comportamiento estable 1.0.4).
+  // El 8000ms del Fix #1 se removió como parte del rollback estratégico
+  // tras evidencia de regresión en 1.0.7 vs. 1.0.4.
+  timeoutMs = 5000
 ): Promise<Response> {
   const controller = new AbortController();
   let abortTimeoutId: any = null;
@@ -900,12 +851,7 @@ let _pingsEnqueued = 0;
 let _pingsFlushed = 0;
 let _lastPingHealthAt = 0;
 
-// SIX SIGMA Iter 42 — Fix #13: throttles module-level para reducir I/O.
-// Estos timestamps evitan writes redundantes en AsyncStorage durante
-// tormentas de fallos de red (ej: 15 NETWORK_ERROR en 90s observado
-// en logs Cristobal 1.0.6). Reducen "activity score" en HyperOS.
-let _lastBgErrWriteAt = 0;
-let _lastRetryUrgentWriteAt = 0;
+// ROLLBACK Iter 43 — Fix #13 throttles vars removidas
 // SIX SIGMA Iter 42 — Fix #13: PING_HEALTH cadencia 5 min → 15 min.
 // Reduce AsyncStorage writes ~66% (de 288 events/día → 96 events/día por
 // dispositivo). Esencial para bajar el "score de comportamiento" que
@@ -965,41 +911,11 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   const locations: Location.LocationObject[] = data?.locations || [];
   if (!locations.length) return;
 
-  // ══════════════════════════════════════════════════════════════════════
-  // SIX SIGMA Iter 41 — REINTENTO URGENTE POST-VoIP
-  // ══════════════════════════════════════════════════════════════════════
-  // Cuando el fetch principal falla por congelamiento de sockets (One UI /
-  // HyperOS post-llamada), el catch escribe el flag `sentinelx_gps_retry_urgent`
-  // con el timestamp del fallo. En el próximo tick del task, si ese flag es
-  // reciente (<90s), disparamos flushQueue INMEDIATAMENTE antes de encolar el
-  // ping nuevo — cerrando el gap de hasta 15 min que había antes del watchdog.
-  //
-  // Idempotente: leemos, ejecutamos, borramos el flag. Si el flush vuelve a
-  // fallar, el catch del ping reescribirá el flag y el próximo tick reintenta.
-  // ══════════════════════════════════════════════════════════════════════
-  try {
-    const urgentTs = parseInt(
-      (await AsyncStorage.getItem("sentinelx_gps_retry_urgent")) ?? "0",
-      10
-    );
-    if (urgentTs > 0 && Date.now() - urgentTs < 90_000) {
-      const [urgToken, urgBaseUrl] = await Promise.all([
-        AsyncStorage.getItem(TOKEN_KEY),
-        AsyncStorage.getItem(BASE_URL_KEY),
-      ]);
-      if (urgToken && urgBaseUrl) {
-        logEvent("URGENT_RETRY_FLUSH", {
-          age_ms: Date.now() - urgentTs,
-        }).catch(() => {});
-        await flushQueue(urgBaseUrl, urgToken).catch(() => {});
-      }
-      await AsyncStorage.removeItem("sentinelx_gps_retry_urgent").catch(() => {});
-    }
-  } catch {
-    // Nunca bloqueamos el flujo principal por el reintento urgente
-  }
+  // ROLLBACK Iter 43 — bloque de reintento urgente removido como parte del
+  // rollback estratégico. Restaura comportamiento 1.0.4.
+  // (Fix #3+#4 originales removidos)
 
-  const loc = locations[locations.length - 1];
+const loc = locations[locations.length - 1];
   const accuracy = loc.coords.accuracy ?? 9999;
   if (accuracy > MAX_ACCURACY_M) return;
 
@@ -1021,17 +937,6 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
     if (raw) last = JSON.parse(raw);
   } catch {}
 
-  // SIX SIGMA Iter 42 — Fix #14: Cargar `lastAttemptT` (nuevo).
-  // Independiente de last.t (que es "último éxito"). lastAttemptT es
-  // "último intento" — se actualiza en cualquier send (POST o enqueue).
-  // El gate del régimen static usa este valor, garantizando espaciado
-  // real ANTES de intentar postearlo (evita el bypass durante network
-  // storms que causaba 50 pings en 10 min).
-  let lastAttemptT: number = 0;
-  try {
-    const rawA = await AsyncStorage.getItem(LAST_ATTEMPT_KEY);
-    if (rawA) lastAttemptT = parseInt(rawA, 10) || 0;
-  } catch {}
 
   const dist = last ? haversine(last, { lat, lng }) : Infinity;
 
@@ -1160,19 +1065,16 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
         ? STATIC_MID_MS
         : STATIC_HB_MS;
 
-    // SIX SIGMA Iter 42 — Fix #14: gate ahora usa lastAttemptT (nuevo)
-    // en vez de last.t. Esto previene el bypass del gate durante fallos
-    // de red que congelaban last.t (solo se actualizaba en éxito HTTP),
-    // haciendo que el gate se cumpliera trivialmente y dispararan pings
-    // cada 5s durante network storms (50 pings/10min observados en CSV
-    // Cristobal 07-13 vs. 15 esperados).
-    //
-    // lastAttemptT se actualiza más abajo cuando shouldSend=true,
-    // ANTES del intento de POST/enqueue. Fallback a last.t si el flag
-    // no existe todavía (primera invocación tras deploy 1.0.7).
-    const gateAnchor = lastAttemptT > 0 ? lastAttemptT : (last ? last.t : 0);
-    if (now - gateAnchor >= staticGap) {
+    // ROLLBACK Iter 43 — restaurar gate original `now - last.t >= staticGap`.
+    // Fix #14 (LAST_ATTEMPT_KEY) fue removido como sospechoso principal de
+    // la regresión post-VoIP en 1.0.7 (notificación FGS desaparecía al
+    // colgar la primera llamada). Comportamiento restaurado al de 1.0.4.
+    if (last && (now - last.t >= staticGap)) {
       regime = staticAge >= STATIC_ESCALATE_2_MS ? "static_heartbeat" : "static";
+      shouldSend = true;
+    } else if (!last) {
+      // Primera vez: send inmediato
+      regime = "static";
       shouldSend = true;
     } else {
       try {
@@ -1274,11 +1176,6 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
 
   if (!shouldSend) return;
 
-  // SIX SIGMA Iter 42 — Fix #14: persistir lastAttemptT INMEDIATAMENTE
-  // antes de intentar POST/enqueue. Cierra el bug del gate static que
-  // permitía disparar 5-10x más pings de lo diseñado durante fallos de
-  // red. El write es fire-and-forget porque no bloquea el ping actual.
-  AsyncStorage.setItem(LAST_ATTEMPT_KEY, String(now)).catch(() => {});
 
   let token = await AsyncStorage.getItem(TOKEN_KEY);
   if (!token || token.length < 20) {
@@ -1401,31 +1298,14 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
     maybeEmitPingHealth().catch(() => {});
   } catch (e: any) {
     _pingsTxFail++;
-    // SIX SIGMA Iter 42 — Fix #13: throttle de bg_lastErr writes.
-    // Antes se escribía en CADA fallo (potencialmente 15+ writes/min
-    // durante tormentas de red). Ahora escribimos solo si el último
-    // write fue hace >30s, reduciendo AsyncStorage I/O ~80% en tormentas
-    // mientras conservamos el "último error visible" para telemetría.
-    if (now - _lastBgErrWriteAt >= 30_000) {
-      _lastBgErrWriteAt = now;
-      try {
-        await AsyncStorage.setItem(
-          "sentinelx_gps_bg_lastErr",
-          `${now}|net-${String(e?.message || e).slice(0, 50)}`
-        );
-      } catch {}
-    }
-    // SIX SIGMA Iter 42 — Fix #13: throttle del flag retry_urgent.
-    // Antes se sobrescribía en cada fallo. Ahora solo se escribe si el
-    // flag no existe o tiene más de 30s (idempotente); múltiples fallos
-    // consecutivos ya no generan writes redundantes. El flag sigue
-    // activo para el próximo tick — cero regresión funcional del Fix #4.
-    if (now - _lastRetryUrgentWriteAt >= 30_000) {
-      _lastRetryUrgentWriteAt = now;
-      try {
-        await AsyncStorage.setItem("sentinelx_gps_retry_urgent", String(now));
-      } catch {}
-    }
+    // ROLLBACK Iter 43 — throttles Fix #13 y flag retry_urgent Fix #4 removidos.
+    // Comportamiento restaurado al de 1.0.4.
+    try {
+      await AsyncStorage.setItem(
+        "sentinelx_gps_bg_lastErr",
+        `${now}|net-${String(e?.message || e).slice(0, 50)}`
+      );
+    } catch {}
     logEvent("NETWORK_ERROR", {
       source: "bg_task_ping",
       message: String(e?.message || e).slice(0, 100),
@@ -1541,7 +1421,6 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
         console.warn("[SentinelX Watchdog] Stale detected. Forcing full restart.");
         await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
         await AsyncStorage.removeItem(LAST_KEY);
-  await AsyncStorage.removeItem(LAST_ATTEMPT_KEY);
         await AsyncStorage.removeItem(FIRST_STATIC_KEY);
         await AsyncStorage.removeItem(ACCURACY_KEY);
         // Sin delay adicional aquí: en Samsung setTimeout puede bloquear el hilo JS
@@ -1893,7 +1772,12 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
     const lastOk = parseInt(lastOkStr || "0", 10);
     const ageMs = lastOk > 0 ? Date.now() - lastOk : Infinity;
 
-    if (ageMs < 60_000) {
+    if (ageMs < 180_000) {
+      // SIX SIGMA Iter 43 — Fix #19: threshold 60s → 180s.
+      // Android 15 aplica jitter grande (~15-30s) al scheduling del FGS
+      // en régimen Doze light + Adaptive TI escalado a 60s. Con 60s de
+      // threshold, disparábamos ZOMBIE_RESET falsos que acumulaban score
+      // en HyperOS. 180s cubre 3x el TI máximo + margen para jitter.
       // Estado sano: ping reciente, no tocar (idempotente).
       return;
     }
@@ -1912,7 +1796,6 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   }
 
   await AsyncStorage.removeItem(LAST_KEY);
-  await AsyncStorage.removeItem(LAST_ATTEMPT_KEY);
   await AsyncStorage.removeItem(FIRST_STATIC_KEY);
   await AsyncStorage.removeItem(ACCURACY_KEY);
 
@@ -1993,7 +1876,6 @@ export async function stopBackgroundGps() {
   }
   logEvent("FGS_STOP", { was_running: running }).catch(() => {});
   await AsyncStorage.removeItem(LAST_KEY);
-  await AsyncStorage.removeItem(LAST_ATTEMPT_KEY);
   await AsyncStorage.removeItem(FIRST_STATIC_KEY);
   await AsyncStorage.removeItem(ACCURACY_KEY);
   await AsyncStorage.removeItem(QUEUE_KEY);

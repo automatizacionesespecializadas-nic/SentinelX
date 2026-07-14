@@ -565,7 +565,7 @@ const loadTurno = useCallback(async () => {
           // → guardias quedaban con FGS zombie tras llamada corta. Con 45s
           // cubrimos ese caso sin aumentar falsos positivos (rate-limit
           // sigue siendo el gatekeeper real).
-          const pausedByCall = gpsActiveRef.current && running && gapMs > 45_000;
+          const pausedByCall = gpsActiveRef.current && running && gapMs > 90_000; // ROLLBACK Iter 43
           const stale = gapMs > 2 * 60_000;
           const timeSinceLastReset = Date.now() - lastZombieResetAtRef.current;
           const canReset = timeSinceLastReset >= ZOMBIE_RESET_COOLDOWN_MS;

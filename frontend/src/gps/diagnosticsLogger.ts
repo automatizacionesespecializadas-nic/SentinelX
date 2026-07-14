@@ -120,12 +120,28 @@ export async function logEvent(
 ): Promise<void> {
   try {
     const state = await readState();
+    const now = Date.now();
     const evt: DiagnosticEvent = {
       seq: state.nextSeq,
       event_type,
       event_data,
-      event_ts: Date.now(),
+      event_ts: now,
     };
+    // SIX SIGMA Iter 43 — Fix #20: purge automático de eventos >48h.
+    // Root cause del bug UX "los logs cargan de fechas anteriores": el
+    // buffer FIFO acumulaba eventos hasta MAX_EVENTS (2000). En apps con
+    // baja actividad de eventos (post-Fix #13), 2000 eventos podían
+    // representar >7 días. El export incluía todos → confusión al debug.
+    // Fix: en cada logEvent, purgar eventos con event_ts < now - 48h.
+    // También al recibir DEVICE_INFO_INVALIDATED se hace purge más agresivo.
+    const STALE_MS = 48 * 60 * 60_000;
+    if (state.events.length > 0 && (now - state.events[0].event_ts) > STALE_MS) {
+      state.events = state.events.filter(e => (now - e.event_ts) <= STALE_MS);
+    }
+    // En upgrade/downgrade, purgar TODO lo anterior (nueva sesión limpia)
+    if (event_type === "DEVICE_INFO_INVALIDATED") {
+      state.events = [];
+    }
     state.events.push(evt);
     state.nextSeq += 1;
     // Trim FIFO cuando pasa del máximo.
