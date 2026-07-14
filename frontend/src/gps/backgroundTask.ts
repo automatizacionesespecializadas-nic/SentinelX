@@ -27,6 +27,25 @@ import { logEvent } from "@/src/gps/diagnosticsLogger";
 export const GPS_BG_TASK = "sentinelx-gps-bg-task";
 
 const LAST_KEY = "sentinelx_gps_bg_last";
+// SIX SIGMA Iter 42 — Fix #14: BUG CRÍTICO del gate static.
+// ═══════════════════════════════════════════════════════════════════════
+// El semántico previo de LAST_KEY.t es "timestamp del último POST exitoso".
+// Se usaba para el gate `now - last.t >= staticGap`. Pero cuando la red
+// falla, LAST_KEY NO se actualiza (solo se actualiza en res.ok) mientras
+// el ping va a enqueuePing(). En la próxima iteración, `last.t` sigue
+// congelado, el gate se cumple trivialmente, y el task dispara pings
+// cada 5s (TI base) durante toda la tormenta de red.
+//
+// Evidencia empírica en CSV Cristobal 07-13: 50 pings en 10 min de
+// régimen static (esperado 15). Ratio 3.3x, consistente con TI=5s
+// disparando bypass del gate durante fallos de red.
+//
+// FIX: agregar LAST_ATTEMPT_KEY que refleja el timestamp del último
+// INTENTO de send (exitoso O encolado), independiente del éxito HTTP.
+// El gate ahora usa LAST_ATTEMPT_KEY (garantiza espaciado real de
+// pings ANTES de intentar postearlos). LAST_KEY preserva su semántica
+// original (último éxito) para el resto del código.
+const LAST_ATTEMPT_KEY = "sentinelx_gps_bg_last_attempt";
 const FIRST_STATIC_KEY = "sentinelx_gps_bg_first_static";
 const ACCURACY_KEY = "sentinelx_gps_bg_accuracy";
 const TOKEN_KEY = "sentinelx_token";
@@ -1002,6 +1021,18 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
     if (raw) last = JSON.parse(raw);
   } catch {}
 
+  // SIX SIGMA Iter 42 — Fix #14: Cargar `lastAttemptT` (nuevo).
+  // Independiente de last.t (que es "último éxito"). lastAttemptT es
+  // "último intento" — se actualiza en cualquier send (POST o enqueue).
+  // El gate del régimen static usa este valor, garantizando espaciado
+  // real ANTES de intentar postearlo (evita el bypass durante network
+  // storms que causaba 50 pings en 10 min).
+  let lastAttemptT: number = 0;
+  try {
+    const rawA = await AsyncStorage.getItem(LAST_ATTEMPT_KEY);
+    if (rawA) lastAttemptT = parseInt(rawA, 10) || 0;
+  } catch {}
+
   const dist = last ? haversine(last, { lat, lng }) : Infinity;
 
   let heading: number | null = headingRaw;
@@ -1129,7 +1160,18 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
         ? STATIC_MID_MS
         : STATIC_HB_MS;
 
-    if (now - last.t >= staticGap) {
+    // SIX SIGMA Iter 42 — Fix #14: gate ahora usa lastAttemptT (nuevo)
+    // en vez de last.t. Esto previene el bypass del gate durante fallos
+    // de red que congelaban last.t (solo se actualizaba en éxito HTTP),
+    // haciendo que el gate se cumpliera trivialmente y dispararan pings
+    // cada 5s durante network storms (50 pings/10min observados en CSV
+    // Cristobal 07-13 vs. 15 esperados).
+    //
+    // lastAttemptT se actualiza más abajo cuando shouldSend=true,
+    // ANTES del intento de POST/enqueue. Fallback a last.t si el flag
+    // no existe todavía (primera invocación tras deploy 1.0.7).
+    const gateAnchor = lastAttemptT > 0 ? lastAttemptT : (last ? last.t : 0);
+    if (now - gateAnchor >= staticGap) {
       regime = staticAge >= STATIC_ESCALATE_2_MS ? "static_heartbeat" : "static";
       shouldSend = true;
     } else {
@@ -1231,6 +1273,12 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   } catch {}
 
   if (!shouldSend) return;
+
+  // SIX SIGMA Iter 42 — Fix #14: persistir lastAttemptT INMEDIATAMENTE
+  // antes de intentar POST/enqueue. Cierra el bug del gate static que
+  // permitía disparar 5-10x más pings de lo diseñado durante fallos de
+  // red. El write es fire-and-forget porque no bloquea el ping actual.
+  AsyncStorage.setItem(LAST_ATTEMPT_KEY, String(now)).catch(() => {});
 
   let token = await AsyncStorage.getItem(TOKEN_KEY);
   if (!token || token.length < 20) {
@@ -1493,6 +1541,7 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
         console.warn("[SentinelX Watchdog] Stale detected. Forcing full restart.");
         await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
         await AsyncStorage.removeItem(LAST_KEY);
+  await AsyncStorage.removeItem(LAST_ATTEMPT_KEY);
         await AsyncStorage.removeItem(FIRST_STATIC_KEY);
         await AsyncStorage.removeItem(ACCURACY_KEY);
         // Sin delay adicional aquí: en Samsung setTimeout puede bloquear el hilo JS
@@ -1863,6 +1912,7 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   }
 
   await AsyncStorage.removeItem(LAST_KEY);
+  await AsyncStorage.removeItem(LAST_ATTEMPT_KEY);
   await AsyncStorage.removeItem(FIRST_STATIC_KEY);
   await AsyncStorage.removeItem(ACCURACY_KEY);
 
@@ -1943,6 +1993,7 @@ export async function stopBackgroundGps() {
   }
   logEvent("FGS_STOP", { was_running: running }).catch(() => {});
   await AsyncStorage.removeItem(LAST_KEY);
+  await AsyncStorage.removeItem(LAST_ATTEMPT_KEY);
   await AsyncStorage.removeItem(FIRST_STATIC_KEY);
   await AsyncStorage.removeItem(ACCURACY_KEY);
   await AsyncStorage.removeItem(QUEUE_KEY);

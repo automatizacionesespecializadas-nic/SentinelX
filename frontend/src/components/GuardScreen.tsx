@@ -127,6 +127,7 @@ import { logEvent } from "@/src/gps/diagnosticsLogger";
 import { useDiagnosticsSession } from "@/src/gps/useDiagnosticsSession";
 
 import { AuthExpiredBanner } from "@/src/components/AuthExpiredBanner";
+import { OemOnboardingModal } from "@/src/components/OemOnboardingModal";
 
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
@@ -1649,6 +1650,7 @@ if (shouldSend) {
       <NetStatusBar pending={pending} online={online} />
 
      <AuthExpiredBanner />
+      <OemOnboardingModal />
       
 
       {gpsActive && (
