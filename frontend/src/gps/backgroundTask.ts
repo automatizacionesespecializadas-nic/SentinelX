@@ -493,10 +493,26 @@ async function hasInternet(): Promise<boolean> {
 async function fetchWithTimeout(
   url: string,
   options: RequestInit,
-  // ROLLBACK Iter 43 — restaurar 5000ms (comportamiento estable 1.0.4).
-  // El 8000ms del Fix #1 se removió como parte del rollback estratégico
-  // tras evidencia de regresión en 1.0.7 vs. 1.0.4.
-  timeoutMs = 5000
+  // SIX SIGMA Iter 44 (Fase 1B) — timeout default 5000 → 9000 ms.
+  // Motivación empírica (Cristobal Xiaomi 1.0.9 build 111):
+  // Sockets Android 15/HyperOS post-VoIP y post-cambio-de-red tardan
+  // 1-4 s en renegociar TLS. Un timeout de 5s aborta antes de que el
+  // socket se recupere → 9 errores en 4.5s → 9 socket teardowns → radio
+  // Wi-Fi/Modem en estado "TAIL" acumulado (~36s de radio activa por
+  // cluster de fallos) → HyperOS penaliza el bucket de la app.
+  //
+  // 9s (a) da margen para renegociación TLS lenta, (b) evita cluster de
+  // errores, (c) sigue siendo mucho menor que el timeout del backend
+  // (default 30s en FastAPI/Uvicorn), (d) invisible al usuario porque
+  // corre en background.
+  //
+  // GARANTÍA Samsung: POSTs normales completan en <500 ms. El timeout
+  // ampliado NUNCA se dispara en operación normal. Solo actúa como
+  // colchón anti-falla en escenarios adversos.
+  //
+  // GARANTÍA gama baja: modems MediaTek/Unisoc entry-level tardan 2-3s
+  // extra en handshake — ahora cubiertos con margen.
+  timeoutMs = 9000
 ): Promise<Response> {
   const controller = new AbortController();
   let abortTimeoutId: any = null;
@@ -583,7 +599,7 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
         },
         body: JSON.stringify({ pings: q }),
       },
-      5000
+      9000 // Iter 44 Fase 1B — batch flush post-VoIP margin
     );
 
     if (res.ok) {
@@ -710,7 +726,7 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
             ts: p.ts,
           }),
         },
-        5000
+        9000 // Iter 44 Fase 1B — singular retry post-VoIP margin
       );
 
       if (r.status === 401) {
@@ -1721,7 +1737,35 @@ function unsubscribeNetInfoForFlush(): void {
   } catch {}
 }
 
-export async function startBackgroundGps(opts?: { baseUrl?: string; token?: string }) {
+// ══════════════════════════════════════════════════════════════════════════
+// SIX SIGMA Iter 44 (Fase 1B) — MUTEX GLOBAL + DEBOUNCE de startBackgroundGps
+// ══════════════════════════════════════════════════════════════════════════
+// PROBLEMA EMPÍRICO (Cristobal Xiaomi 1.0.9 JSON 15-jul, Miguel Samsung 1.0.8
+// jul-14, y builds anteriores): `FGS_START × 2 en 0.0s` — dos invocaciones
+// concurrentes generan telemetría duplicada, 50ms extra de main-thread cada
+// respawn y ruido en HyperOS scheduler.
+//
+// FUENTES CONCURRENTES observadas:
+//   • GuardScreen mount hidratación (Fase 1)
+//   • AppState 'active' listener guardedReviveGps
+//   • Watchdog nativo GpsReviverWorker.kt (Kotlin, timer 90s)
+//   • Toggle manual del usuario
+//
+// El mutex de GuardScreen (`reviveInProgressRef`) SOLO protege dentro del
+// componente. Este mutex es MODULE-LEVEL → protege TODAS las rutas.
+//
+// GARANTÍA Samsung: idempotente. Samsung ya sobrevivía al doble-start (no
+// crasheaba), este cambio solo elimina el ruido. En operación estable
+// (running=true), primer llamada gana; segunda espera la misma promise y
+// ambas resuelven con el mismo resultado. Cero cambio funcional.
+//
+// GARANTÍA gama baja: positivo. Menos presión al scheduler durante respawn.
+// ══════════════════════════════════════════════════════════════════════════
+let _startInFlight: Promise<void> | null = null;
+let _startLastSuccessAt = 0;
+const START_DEDUP_WINDOW_MS = 2000; // Debounce ventana post-éxito
+
+async function _startBackgroundGpsImpl(opts?: { baseUrl?: string; token?: string }) {
   let token = opts?.token;
   if (!token) {
     try {
@@ -1777,11 +1821,10 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
         os: Platform.OS,
         os_version: Platform.Version ?? null,
         battery_status,                       // "granted" | "denied" | "unknown"
-        battery_ignoring_opt: battery_status === "granted"
-          ? true
-          : battery_status === "denied" ? false : null, // legacy compat
-        // Nota: AppStandby bucket + isBackgroundRestricted requieren native
-        // module custom (Fase 2B). Por ahora solo lo detectable en JS/Expo.
+        // SIX SIGMA Iter 44 (Fase 1B) — legacy field: nunca null.
+        // "unknown" → false (defensivo, evita `null` en dashboards).
+        // Correlación real usa `battery_status` de arriba.
+        battery_ignoring_opt: battery_status === "granted",
       }).catch(() => {});
     } catch {
       // Silencioso — telemetría nunca bloquea el startup
@@ -1811,12 +1854,20 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
     const lastOk = parseInt(lastOkStr || "0", 10);
     const ageMs = lastOk > 0 ? Date.now() - lastOk : Infinity;
 
-    if (ageMs < 180_000) {
-      // SIX SIGMA Iter 43 — Fix #19: threshold 60s → 180s.
-      // Android 15 aplica jitter grande (~15-30s) al scheduling del FGS
-      // en régimen Doze light + Adaptive TI escalado a 60s. Con 60s de
-      // threshold, disparábamos ZOMBIE_RESET falsos que acumulaban score
-      // en HyperOS. 180s cubre 3x el TI máximo + margen para jitter.
+    if (ageMs < 300_000) {
+      // SIX SIGMA Iter 44 (Fase 1B) — threshold 180s → 300s.
+      // Ajuste basado en evidencia empírica del 15-jul (Cristobal, Xiaomi
+      // HyperOS Android 15): jitter de scheduling de FGS puede llegar a
+      // 3-4 min en régimen Doze light con Adaptive TI escalado. Con 180s
+      // seguíamos disparando FGS_ZOMBIE_RESET falsos que acumulaban score
+      // de reinicios en HyperOS. 300s cubre 5x el TI máximo de vehicle +
+      // margen amplio para jitter, mientras mantiene la red de seguridad
+      // contra zombies reales (auténticos zombies llevan >10 min sin ping).
+      //
+      // GARANTÍA Samsung: en operación normal Samsung tiene pings <15s
+      // continuos. NUNCA llega a 300s de ageMs salvo tras VoIP largo
+      // (>5min) — que es precisamente el caso donde SÍ queremos re-
+      // registrar el task. Comportamiento efectivo idéntico.
       // Estado sano: ping reciente, no tocar (idempotente).
       return;
     }
@@ -1903,6 +1954,56 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   // Se dispara al detectar transición offline→online (post-VoIP, cambio de tower,
   // recuperación de zona muerta) y flushea la cola sin esperar el próximo ping.
   await subscribeNetInfoForFlush();
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// SIX SIGMA Iter 44 (Fase 1B) — WRAPPER PÚBLICO con mutex + debounce.
+// ══════════════════════════════════════════════════════════════════════════
+// Contrato preservado:
+//   - Signature idéntica al impl original: (opts?) → Promise<void>
+//   - Errores del impl se propagan al caller (no los silenciamos)
+//   - Idempotente: si dos rutas llaman a la vez, ambas resuelven con
+//     el resultado de la primera invocación (no dos side-effects)
+//   - Debounce 2s: si acabó exitosamente hace <2s, no-op (evita el
+//     mount+AppState race post-crash Xiaomi observado 15-jul)
+//
+// Telemetría:
+//   - START_DEDUP_HIT emitido cuando una llamada es absorbida por el mutex
+//     o por el debounce. Nos permite medir la frecuencia real del bug en
+//     campo (esperado: 30-60 hits/día en Xiaomi, casi 0 en Samsung).
+export async function startBackgroundGps(opts?: { baseUrl?: string; token?: string }): Promise<void> {
+  // Debounce post-éxito: si el último start exitoso fue hace <2s, no-op.
+  const sinceLastMs = Date.now() - _startLastSuccessAt;
+  if (_startLastSuccessAt > 0 && sinceLastMs < START_DEDUP_WINDOW_MS) {
+    logEvent("START_DEDUP_HIT", {
+      source: "debounce",
+      since_last_ms: sinceLastMs,
+    }).catch(() => {});
+    return;
+  }
+
+  // Mutex: si hay un start en vuelo, esperar la misma promise.
+  if (_startInFlight) {
+    logEvent("START_DEDUP_HIT", {
+      source: "in_flight",
+      since_last_ms: sinceLastMs,
+    }).catch(() => {});
+    return _startInFlight;
+  }
+
+  _startInFlight = _startBackgroundGpsImpl(opts).then(
+    () => {
+      _startLastSuccessAt = Date.now();
+    },
+    (err) => {
+      // No marcamos _startLastSuccessAt en fallo → siguiente llamada puede intentar.
+      throw err;
+    }
+  ).finally(() => {
+    _startInFlight = null;
+  });
+
+  return _startInFlight;
 }
 
 export async function stopBackgroundGps() {

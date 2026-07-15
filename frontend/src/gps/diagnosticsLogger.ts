@@ -73,7 +73,17 @@ export type DiagnosticEventType =
   // cache device en AsyncStorage no coincidía con el binario en runtime.
   // Se emite una sola vez al detectar el cambio; útil para diagnosticar
   // "residuos" de builds previos en la telemetría.
-  | "DEVICE_INFO_INVALIDATED";
+  | "DEVICE_INFO_INVALIDATED"
+  // SIX SIGMA Iter 44 (Fase 1B) — Telemetría de dedup en startBackgroundGps.
+  // Emitido cuando el mutex/debounce absorbe una segunda invocación
+  // concurrente. Nos permite medir la frecuencia real del bug FGS_START × 2.
+  | "START_DEDUP_HIT"
+  // SIX SIGMA Iter 44 (Fase 1) — Ping backlog acumulado post JS-freeze
+  // (HyperOS deep freeze) fue truncado para evitar OOM secundario.
+  | "BATCH_TRUNCATED"
+  // SIX SIGMA Iter 44 (Fase 1) — Auto-revive del FGS al montar GuardScreen
+  // tras crash/respawn en Xiaomi/HyperOS.
+  | "HYDRATION_AUTOREVIVE";
 
 export type DiagnosticEvent = {
   seq: number;              // monotonically increasing local id

@@ -414,7 +414,7 @@ const loadTurno = useCallback(async () => {
             gpsActiveRef.current = true;
           } else if (active && !running) {
             // ════════════════════════════════════════════════════════════════
-            // SIX SIGMA Iter 44 — HYDRATION AUTOREVIVE (fix Cristobal 1.0.8)
+            // SIX SIGMA Iter 44 (Fase 1B) — HYDRATION AUTOREVIVE robusto
             // ════════════════════════════════════════════════════════════════
             // Empíricamente (Cristobal Ruiz, Xiaomi HyperOS, 2026-07-14):
             // Tras un OOM crash de expo-location, MIUI hace respawn del
@@ -422,10 +422,13 @@ const loadTurno = useCallback(async () => {
             // pero el JS bundle arranca desde cero SIN reactivar el FGS →
             // guardia queda invisible con la app trabada en "círculo azul".
             //
-            // Fix: si el guardia ya había activado GPS (flag=true) y el FGS
-            // NO está corriendo, revivimos automáticamente en 1.5 s (debounce
-            // corto para no colisionar con el AppState listener que puede
-            // haber disparado el mismo revive en paralelo).
+            // Fix Fase 1B — cambios sobre Fase 1:
+            //   1. Debounce 1.5s → 3s: da más tiempo a AppState listener +
+            //      Watchdog Kotlin a resolver la carrera; menos double-start.
+            //   2. Guard JWT: si no hay token válido en SecureStore, no
+            //      arriesgamos un revive que dispararía POSTs con 401 en loop.
+            //      Fail-safe: si el JWT expiró, el user irá a login screen y
+            //      no queremos gastar red/CPU intentando pings inválidos.
             //
             // Samsung / high-end: en operación normal (FGS vivo) NUNCA entra
             // aquí. Solo dispara si algo mató el FGS previamente → mejora
@@ -436,22 +439,54 @@ const loadTurno = useCallback(async () => {
             setTimeout(() => {
               (async () => {
                 try {
-                  // Re-check: puede que el AppState listener ya haya revivido.
+                  // Guard 1: JWT válido. Si no hay token, no arriesgamos revive
+                  // con auth muerta (evita spam de 401 pings).
+                  let hasToken = false;
+                  try {
+                    const { storage } = await import("@/src/utils/storage");
+                    const { TOKEN_KEY } = await import("@/src/api/client");
+                    const t = await storage.secureGet<string>(TOKEN_KEY, "");
+                    hasToken = typeof t === "string" && t.length > 20;
+                  } catch { /* fail-safe → hasToken=false */ }
+                  if (!hasToken) {
+                    console.log("[GPS] Hydration autorevive skipped: no JWT.");
+                    logEvent("HYDRATION_AUTOREVIVE", {
+                      source: "mount",
+                      success: false,
+                      reason: "no_jwt",
+                    }).catch(() => {});
+                    return;
+                  }
+                  // Guard 2: puede que AppState listener ya haya revivido.
                   const stillRunning = await bg.isBackgroundGpsRunning().catch(() => false);
                   if (stillRunning) {
                     console.log("[GPS] Hydration autorevive: FGS already alive → skip.");
+                    logEvent("HYDRATION_AUTOREVIVE", {
+                      source: "mount",
+                      success: true,
+                      reason: "already_alive",
+                    }).catch(() => {});
                     return;
                   }
-                  const ok = await guardedReviveGps(bg, 5000, "hydration-revive", withTimeout);
+                  // Revive real. Timeout 12s (subimos de 5s → 12s Fase 1B) porque
+                  // HyperOS puede tardar en spawn del FGS tras un kill fresco.
+                  const ok = await guardedReviveGps(bg, 12000, "hydration-revive", withTimeout);
                   logEvent("HYDRATION_AUTOREVIVE", {
                     source: "mount",
                     success: ok,
+                    reason: ok ? "revived" : "timeout_or_error",
                   }).catch(() => {});
                 } catch (e: any) {
                   console.warn("[GPS] Hydration autorevive failed:", e?.message);
+                  logEvent("HYDRATION_AUTOREVIVE", {
+                    source: "mount",
+                    success: false,
+                    reason: "exception",
+                    err: (e?.message || String(e)).slice(0, 120),
+                  }).catch(() => {});
                 }
               })();
-            }, 1500);
+            }, 3000); // Debounce 3s (Iter 44 Fase 1B) — antes 1.5s
           } else if (!active && running) {
             // SIX SIGMA — Servicio huérfano: FGS vivo pero flag=false (sesión
             // previa no limpió). Detener limpiamente para NO mostrar la
@@ -1551,7 +1586,15 @@ if (shouldSend) {
                     // el proceso murió por Doze y el prompt estaba en throttle. Al detectar
                     // la evidencia, forzamos el prompt aunque el user haya dismissado antes.
                     let forcedByKill = false;
-                    if (!shouldPrompt) {
+                    let battStatusForGate: "granted" | "denied" | "unknown" = "unknown";
+                    try {
+                      const oem = await import("@/src/gps/oemBatteryHelper");
+                      battStatusForGate = await oem.getBatteryOptimizationStatus();
+                    } catch { /* fail-open */ }
+                    // SIX SIGMA Iter 44 (Fase 1B) — Skip prompt si el usuario ya tiene
+                    // la exención concedida (Miguel Samsung Unrestricted). Solo forzamos
+                    // ante kill Y sin exención — para no molestar tras cada upgrade.
+                    if (!shouldPrompt && battStatusForGate !== "granted") {
                       try {
                         const raw = await AsyncStorage.getItem("sentinelx_gps_event_log");
                         if (raw) {
@@ -1578,6 +1621,12 @@ if (shouldSend) {
                           }
                         }
                       } catch { /* silent — fallback al throttle normal */ }
+                    } else if (!shouldPrompt && battStatusForGate === "granted") {
+                      // Iter 44 Fase 1B — hubo kill pero el usuario ya tiene la exención;
+                      // dejamos huella y NO mostramos el prompt (no molestarlo tras upgrade).
+                      logEvent("BATTERY_OPT_PROMPT_SKIPPED", {
+                        reason: "already_granted_despite_kill",
+                      }).catch(() => {});
                     }
 
                     const promptNow = shouldPrompt || forcedByKill;
