@@ -908,8 +908,39 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
     console.error("[SentinelX GPS Task] Error:", error);
     return;
   }
-  const locations: Location.LocationObject[] = data?.locations || [];
-  if (!locations.length) return;
+  const rawLocations: Location.LocationObject[] = data?.locations || [];
+  if (!rawLocations.length) return;
+
+  // SIX SIGMA Iter 44 — Batch back-pressure defense.
+  // ────────────────────────────────────────────────────────────────────
+  // Empíricamente (Cristobal Ruiz, Xiaomi HyperOS, 2026-07-14 14:29):
+  // Cuando HyperOS congela el hilo `mqt_js`, el módulo nativo Kotlin de
+  // expo-location sigue recibiendo callbacks de FusedLocationProvider a
+  // 5 s/ping. Al descongelarse el JS, el `data.locations` array puede
+  // llegar con 100-1200 posiciones acumuladas (~200 KB c/u en heap
+  // Kotlin retenido por el bridge). Procesar/inspeccionar todo el array
+  // duplica innecesariamente la presión → riesgo de OOM secundario.
+  //
+  // Estrategia: nos quedamos SIEMPRE solo con las últimas 20 posiciones
+  // (más que suficiente para métricas anti-drift). Logueamos el evento
+  // sólo si truncamos >20 para no ensuciar telemetría en operación
+  // normal (Samsung, gama alta) donde el batch nunca supera 1-3.
+  //
+  // GARANTÍA — Samsung sin degradación: en un OneUI operativo, el batch
+  // llega con <5 items → nunca entra al branch de truncado, la array
+  // referencia original se preserva (no hay copy) y el comportamiento
+  // es exactamente el mismo que antes.
+  let locations: Location.LocationObject[] = rawLocations;
+  const MAX_BATCH = 20;
+  if (rawLocations.length > MAX_BATCH) {
+    locations = rawLocations.slice(-MAX_BATCH);
+    logEvent("BATCH_TRUNCATED", {
+      received: rawLocations.length,
+      kept: MAX_BATCH,
+      dropped: rawLocations.length - MAX_BATCH,
+      reason: "js_freeze_backlog",
+    }).catch(() => {});
+  }
 
   // ROLLBACK Iter 43 — bloque de reintento urgente removido como parte del
   // rollback estratégico. Restaura comportamiento 1.0.4.
@@ -1731,8 +1762,13 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
       const lastStr = await AsyncStorage.getItem("sentinelx_oem_status_last_ts");
       const last = lastStr ? parseInt(lastStr, 10) : 0;
       if (now - last < 30 * 60_000) return;
-      const { isIgnoringBatteryOptimizations, getOemBrand } = await import("./oemBatteryHelper");
-      const ignoring = await isIgnoringBatteryOptimizations().catch(() => null);
+      // SIX SIGMA Iter 44 — usar getBatteryOptimizationStatus (nunca-null)
+      // en lugar de isIgnoringBatteryOptimizations. Este helper devuelve
+      // string "granted"|"denied"|"unknown" — evita el `null` observado
+      // en logs de Cristobal Ruiz (Xiaomi 1.0.8, 2026-07-14) que rompe
+      // dashboards y correlación con PROCESS_EXIT_REASON.
+      const { getBatteryOptimizationStatus, getOemBrand } = await import("./oemBatteryHelper");
+      const battery_status = await getBatteryOptimizationStatus().catch(() => "unknown" as const);
       let brand = "unknown";
       try { brand = getOemBrand(); } catch {}
       await AsyncStorage.setItem("sentinelx_oem_status_last_ts", String(now));
@@ -1740,7 +1776,10 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
         brand,
         os: Platform.OS,
         os_version: Platform.Version ?? null,
-        battery_ignoring_opt: ignoring, // true = user granted "sin restricciones"
+        battery_status,                       // "granted" | "denied" | "unknown"
+        battery_ignoring_opt: battery_status === "granted"
+          ? true
+          : battery_status === "denied" ? false : null, // legacy compat
         // Nota: AppStandby bucket + isBackgroundRestricted requieren native
         // module custom (Fase 2B). Por ahora solo lo detectable en JS/Expo.
       }).catch(() => {});

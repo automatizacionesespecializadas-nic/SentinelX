@@ -339,9 +339,39 @@ export default function GuardScreen() {
  // ✅ CORREGIDO — Timeout 6s (< 10s auto-refresh)
 const loadTurno = useCallback(async () => {
   setLoading(true);
+  // ─────────────────────────────────────────────────────────────────────
+  // SIX SIGMA Iter 44 — Persistencia local del turno activo.
+  // Fix loading-circle tras respawn en Xiaomi/HyperOS (Cristobal 1.0.8).
+  // Primero mostramos cache local del día → luego revalidamos contra
+  // backend. Universal (Samsung también se beneficia si la red falla).
+  // ─────────────────────────────────────────────────────────────────────
+  const TURNO_CACHE_KEY = "sentinelx_active_turno_cache";
+  try {
+    const cachedRaw = await AsyncStorage.getItem(TURNO_CACHE_KEY);
+    if (cachedRaw) {
+      const cached = JSON.parse(cachedRaw);
+      const cachedDay = cached?.inicio ? String(cached.inicio).slice(0, 10) : null;
+      const today = new Date().toISOString().slice(0, 10);
+      // Sólo hidratamos si el turno cacheado es del mismo día calendario.
+      if (cachedDay && cachedDay === today) {
+        setTurno(cached);
+        setLoading(false); // UI visible ya; el fetch siguiente sólo refresca.
+      }
+    }
+  } catch { /* defensive: cache corrupto no debe romper flujo */ }
+
   try {
     const res = await withTimeout(api.turnoActual(), 6000, "load-turno");
-    if (res.ok) setTurno(res.data);
+    if (res.ok) {
+      setTurno(res.data);
+      try {
+        if (res.data) {
+          await AsyncStorage.setItem(TURNO_CACHE_KEY, JSON.stringify(res.data));
+        } else {
+          await AsyncStorage.removeItem(TURNO_CACHE_KEY);
+        }
+      } catch { /* defensive */ }
+    }
   } catch (e) {
     console.warn('[GuardScreen] loadTurno timeout:', e?.message);
   } finally {
@@ -372,16 +402,57 @@ const loadTurno = useCallback(async () => {
       (async () => {
         try {
           const bg = await import("@/src/gps/backgroundTask");
-          const running = await bg.isBackgroundGpsRunning().catch(() => false);
-          if (!running) return;
           const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
           const flag = await AsyncStorage.getItem("sentinelx_gps_active");
           const active = flag === JSON.stringify(true) || flag === "true";
-          if (active) {
+          const running = await bg.isBackgroundGpsRunning().catch(() => false);
+
+          if (active && running) {
+            // Caso ideal: intent del guardia y estado real coinciden.
             console.log("[GPS] Hydrating UI: service alive → restoring green state.");
             setGpsActive(true);
             gpsActiveRef.current = true;
-          } else {
+          } else if (active && !running) {
+            // ════════════════════════════════════════════════════════════════
+            // SIX SIGMA Iter 44 — HYDRATION AUTOREVIVE (fix Cristobal 1.0.8)
+            // ════════════════════════════════════════════════════════════════
+            // Empíricamente (Cristobal Ruiz, Xiaomi HyperOS, 2026-07-14):
+            // Tras un OOM crash de expo-location, MIUI hace respawn del
+            // proceso vía `Start proc for service` (comportamiento cooperativo),
+            // pero el JS bundle arranca desde cero SIN reactivar el FGS →
+            // guardia queda invisible con la app trabada en "círculo azul".
+            //
+            // Fix: si el guardia ya había activado GPS (flag=true) y el FGS
+            // NO está corriendo, revivimos automáticamente en 1.5 s (debounce
+            // corto para no colisionar con el AppState listener que puede
+            // haber disparado el mismo revive en paralelo).
+            //
+            // Samsung / high-end: en operación normal (FGS vivo) NUNCA entra
+            // aquí. Solo dispara si algo mató el FGS previamente → mejora
+            // universal, cero degradación.
+            console.log("[GPS] Hydration: flag=true but FGS dead → autorevive queued.");
+            setGpsActive(true);           // UX: mostrar intent inmediatamente
+            gpsActiveRef.current = true;
+            setTimeout(() => {
+              (async () => {
+                try {
+                  // Re-check: puede que el AppState listener ya haya revivido.
+                  const stillRunning = await bg.isBackgroundGpsRunning().catch(() => false);
+                  if (stillRunning) {
+                    console.log("[GPS] Hydration autorevive: FGS already alive → skip.");
+                    return;
+                  }
+                  const ok = await guardedReviveGps(bg, 5000, "hydration-revive", withTimeout);
+                  logEvent("HYDRATION_AUTOREVIVE", {
+                    source: "mount",
+                    success: ok,
+                  }).catch(() => {});
+                } catch (e: any) {
+                  console.warn("[GPS] Hydration autorevive failed:", e?.message);
+                }
+              })();
+            }, 1500);
+          } else if (!active && running) {
             // SIX SIGMA — Servicio huérfano: FGS vivo pero flag=false (sesión
             // previa no limpió). Detener limpiamente para NO mostrar la
             // notificación "Compartiendo ubicación" sin consentimiento
@@ -393,6 +464,7 @@ const loadTurno = useCallback(async () => {
               console.warn("[GPS] Mount orphan stop failed:", e?.message);
             }
           }
+          // Caso !active && !running → no-op (guardia no ha activado GPS aún).
         } catch (e: any) {
           console.warn("[GPS] Hydration skipped:", e?.message);
         }

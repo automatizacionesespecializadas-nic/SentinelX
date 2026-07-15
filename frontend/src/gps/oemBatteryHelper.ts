@@ -373,6 +373,26 @@ export async function isIgnoringBatteryOptimizations(): Promise<boolean | null> 
   }
 }
 
+/**
+ * SIX SIGMA Iter 44 — Wrapper "nunca-null" para telemetría.
+ *
+ * `isIgnoringBatteryOptimizations()` devuelve `null` cuando el archivo
+ * `battery_opt_state.txt` aún no fue escrito por el hook nativo
+ * (`GpsReviverWorker.kt` corre cada 90 s aprox). Empíricamente vimos en
+ * los logs de Cristobal Ruiz (Xiaomi HyperOS, 2026-07-14) el evento
+ * `OEM_RESTRICTION_STATUS` con `battery_ignoring_opt: null`, que es
+ * inútil para correlacionar con `PROCESS_EXIT_REASON`.
+ *
+ * Este helper devuelve SIEMPRE un string ("granted"|"denied"|"unknown")
+ * — nunca `null`. Correlacionable, dashboard-friendly, Six-Sigma-friendly.
+ */
+export async function getBatteryOptimizationStatus(): Promise<"granted" | "denied" | "unknown"> {
+  const v = await isIgnoringBatteryOptimizations().catch(() => null);
+  if (v === true) return "granted";
+  if (v === false) return "denied";
+  return "unknown";
+}
+
 /** Retorna true si el OEM detectado tiene un panel de autostart separado
  *  que también debemos pedirle al usuario que active (además de batería). */
 export function needsAutostartFlow(): boolean {
