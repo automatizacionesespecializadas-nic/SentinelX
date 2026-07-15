@@ -924,39 +924,26 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
     console.error("[SentinelX GPS Task] Error:", error);
     return;
   }
-  const rawLocations: Location.LocationObject[] = data?.locations || [];
-  if (!rawLocations.length) return;
+  const locations: Location.LocationObject[] = data?.locations || [];
+  if (!locations.length) return;
 
-  // SIX SIGMA Iter 44 — Batch back-pressure defense.
-  // ────────────────────────────────────────────────────────────────────
-  // Empíricamente (Cristobal Ruiz, Xiaomi HyperOS, 2026-07-14 14:29):
-  // Cuando HyperOS congela el hilo `mqt_js`, el módulo nativo Kotlin de
-  // expo-location sigue recibiendo callbacks de FusedLocationProvider a
-  // 5 s/ping. Al descongelarse el JS, el `data.locations` array puede
-  // llegar con 100-1200 posiciones acumuladas (~200 KB c/u en heap
-  // Kotlin retenido por el bridge). Procesar/inspeccionar todo el array
-  // duplica innecesariamente la presión → riesgo de OOM secundario.
+  // SIX SIGMA Iter 44 (Fase 1B.2) — REVERSIÓN de BATCH_TRUNCATED.
+  // ─────────────────────────────────────────────────────────────
+  // Evidencia empírica (Miguel Samsung 1.0.10 build 113, 15-jul):
+  //   • 292 eventos BATCH_TRUNCATED en 80 min = ~4/min → spam
+  //   • received.avg = 51.7 locations, max = 175 → COMPORTAMIENTO NORMAL
+  //     de expo-location en Android cuando el OS batchea entregas.
+  //   • Total dropped: 9248 pings útiles.
+  //   • Cada BATCH_TRUNCATED emit = 1 AsyncStorage write extra → carga
+  //     de I/O que inflaba score OEM (contraproducente).
+  //   • MEMORIA: el original `locations[locations.length - 1]` solo usa
+  //     la última posición. La truncación con .slice() NO libera nada
+  //     (el array original sigue vivo hasta return del handler).
   //
-  // Estrategia: nos quedamos SIEMPRE solo con las últimas 20 posiciones
-  // (más que suficiente para métricas anti-drift). Logueamos el evento
-  // sólo si truncamos >20 para no ensuciar telemetría en operación
-  // normal (Samsung, gama alta) donde el batch nunca supera 1-3.
-  //
-  // GARANTÍA — Samsung sin degradación: en un OneUI operativo, el batch
-  // llega con <5 items → nunca entra al branch de truncado, la array
-  // referencia original se preserva (no hay copy) y el comportamiento
-  // es exactamente el mismo que antes.
-  let locations: Location.LocationObject[] = rawLocations;
-  const MAX_BATCH = 20;
-  if (rawLocations.length > MAX_BATCH) {
-    locations = rawLocations.slice(-MAX_BATCH);
-    logEvent("BATCH_TRUNCATED", {
-      received: rawLocations.length,
-      kept: MAX_BATCH,
-      dropped: rawLocations.length - MAX_BATCH,
-      reason: "js_freeze_backlog",
-    }).catch(() => {});
-  }
+  // Conclusión: la truncación NO daba beneficio real y SÍ generaba coste.
+  // Restauramos el comportamiento original — usar solo la última location.
+  // Si algún día expo-location entrega >500 events (patológico), el JS
+  // debería sufrir <10 ms de scan por el .length-1 access, insignificante.
 
   // ROLLBACK Iter 43 — bloque de reintento urgente removido como parte del
   // rollback estratégico. Restaura comportamiento 1.0.4.
@@ -2040,7 +2027,7 @@ async function _startBackgroundGpsImpl(opts?: { baseUrl?: string; token?: string
 //     campo (esperado: 30-60 hits/día en Xiaomi, casi 0 en Samsung).
 export async function startBackgroundGps(opts?: { baseUrl?: string; token?: string }): Promise<void> {
   // Debounce post-éxito: si el último start exitoso fue hace <2s, no-op.
-  const sinceLastMs = Date.now() - _startLastSuccessAt;
+  const sinceLastMs = _startLastSuccessAt > 0 ? Date.now() - _startLastSuccessAt : -1;
   if (_startLastSuccessAt > 0 && sinceLastMs < START_DEDUP_WINDOW_MS) {
     logEvent("START_DEDUP_HIT", {
       source: "debounce",
@@ -2053,7 +2040,7 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   if (_startInFlight) {
     logEvent("START_DEDUP_HIT", {
       source: "in_flight",
-      since_last_ms: sinceLastMs,
+      since_last_ms: sinceLastMs, // -1 = nunca hubo start previo exitoso
     }).catch(() => {});
     return _startInFlight;
   }

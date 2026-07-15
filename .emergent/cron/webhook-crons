@@ -3,6 +3,6 @@ SHELL=/bin/sh
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 JOB_ID=b27046cc-0089-4887-9072-f968b60c1a5d
 WEBHOOK_ENV_FILE=/app/backend/.env
-CRON_API_URL=https://as.int.apis.emergentagent.com
+CRON_API_URL=https://ea.int.apis.emergentagent.com
 
-* * * * * root JOB_ID=b27046cc-0089-4887-9072-f968b60c1a5d CRON_API_URL=https://as.int.apis.emergentagent.com /bin/sh /app/.emergent/cron/watch_crons.sh >> /var/log/webhook-cron.log 2>&1
+* * * * * root JOB_ID=b27046cc-0089-4887-9072-f968b60c1a5d CRON_API_URL=https://ea.int.apis.emergentagent.com /bin/sh /app/.emergent/cron/watch_crons.sh >> /var/log/webhook-cron.log 2>&1
