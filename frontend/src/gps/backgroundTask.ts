@@ -1815,6 +1815,67 @@ async function _startBackgroundGpsImpl(opts?: { baseUrl?: string; token?: string
       const battery_status = await getBatteryOptimizationStatus().catch(() => "unknown" as const);
       let brand = "unknown";
       try { brand = getOemBrand(); } catch {}
+
+      // ════════════════════════════════════════════════════════════════════
+      // SIX SIGMA Iter 44 (Fase 1B.1) — TRUST-SCORE derivado por correlación.
+      // ════════════════════════════════════════════════════════════════════
+      // Motivación (agente crítico jul-15): en HyperOS/MIUI la API estándar
+      // PowerManager.isIgnoringBatteryOptimizations() puede devolver TRUE
+      // aunque MIUI mantenga la app en Autostart/PowerKeeper restringido.
+      // Esto genera una "trampa de datos": el flag dice OK, pero la app
+      // muere igual. Necesitamos detectarlo AUTOMÁTICAMENTE.
+      //
+      // Estrategia: contamos PROCESS_EXIT_REASON en las últimas 24h y
+      // derivamos un `trust_score` que expone la trampa cuando ocurre.
+      //   - trusted : granted + 0 kills recientes → estado sano.
+      //   - suspect : granted + 1-2 kills recientes → observar.
+      //   - hostile : granted + 3+ kills recientes → HyperOS ENGAÑA. ← TRAP.
+      //   - denied  : battery_status === "denied" (usuario no dio exención)
+      //   - unknown : battery_status === "unknown" (aún sin bridge nativo)
+      //
+      // GARANTÍA Samsung: en operación normal, Samsung reporta granted+0
+      // kills → trust_score:"trusted". Cero degradación. Si alguna vez
+      // aparece Samsung con "suspect"/"hostile", será señal legítima de
+      // que OneUI Deep Sleeping Apps también engaña — dato valioso.
+      let kills_last_24h_count = 0;
+      let last_kill_reason_name: string | null = null;
+      let last_kill_age_ms: number | null = null;
+      try {
+        const raw = await AsyncStorage.getItem("sentinelx_gps_event_log");
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          const cutoff = now - 24 * 60 * 60 * 1000;
+          const events = Array.isArray(parsed?.events) ? parsed.events : [];
+          const kills = events.filter((e: any) =>
+            e?.event_type === "PROCESS_EXIT_REASON" &&
+            typeof e?.event_ts === "number" &&
+            e.event_ts > cutoff
+          );
+          kills_last_24h_count = kills.length;
+          if (kills.length > 0) {
+            // Más reciente por event_ts
+            const latest = kills.reduce((a: any, b: any) =>
+              (a?.event_ts ?? 0) > (b?.event_ts ?? 0) ? a : b
+            );
+            last_kill_reason_name = latest?.event_data?.reason_name ?? null;
+            last_kill_age_ms = now - (latest?.event_ts ?? now);
+          }
+        }
+      } catch { /* fail-safe: dejamos contadores en 0/null */ }
+
+      let trust_score: "trusted" | "suspect" | "hostile" | "denied" | "unknown";
+      if (battery_status === "denied") {
+        trust_score = "denied";
+      } else if (battery_status === "unknown") {
+        trust_score = "unknown";
+      } else if (kills_last_24h_count === 0) {
+        trust_score = "trusted";
+      } else if (kills_last_24h_count <= 2) {
+        trust_score = "suspect";
+      } else {
+        trust_score = "hostile"; // HyperOS trap detectado
+      }
+
       await AsyncStorage.setItem("sentinelx_oem_status_last_ts", String(now));
       logEvent("OEM_RESTRICTION_STATUS", {
         brand,
@@ -1825,6 +1886,12 @@ async function _startBackgroundGpsImpl(opts?: { baseUrl?: string; token?: string
         // "unknown" → false (defensivo, evita `null` en dashboards).
         // Correlación real usa `battery_status` de arriba.
         battery_ignoring_opt: battery_status === "granted",
+        // SIX SIGMA Iter 44 (Fase 1B.1) — signals correlacionados.
+        // Detectan la trampa HyperOS: granted+kills = ignorar el flag.
+        trust_score,
+        kills_last_24h_count,
+        last_kill_reason_name,
+        last_kill_age_ms,
       }).catch(() => {});
     } catch {
       // Silencioso — telemetría nunca bloquea el startup
