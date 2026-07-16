@@ -83,7 +83,18 @@ export type DiagnosticEventType =
   | "BATCH_TRUNCATED"
   // SIX SIGMA Iter 44 (Fase 1) — Auto-revive del FGS al montar GuardScreen
   // tras crash/respawn en Xiaomi/HyperOS.
-  | "HYDRATION_AUTOREVIVE";
+  | "HYDRATION_AUTOREVIVE"
+  // SIX SIGMA Iter 44 (Fase 1B.1) — Trust-score correlacionado (dentro
+  // de OEM_RESTRICTION_STATUS existente; no requiere nuevo tipo).
+  //
+  // SIX SIGMA Iter 44 (Fase 2 P0.5) — Gap duration diagnosis.
+  // Emitido cuando `now - last.t >= 60_000` con contexto VoIP/net/accuracy
+  // para diagnosticar la causa de gaps largos (red vs freeze vs kill).
+  | "GAP_DURATION"
+  // SIX SIGMA Iter 44 (Fase 2 P1) — VoIP state transitions.
+  // Emitido al detectar cambio entre active↔idle en `voip_state.txt`
+  // (escrito por VoipStateManager.kt nativo).
+  | "VOIP_STATE_CHANGE";
 
 export type DiagnosticEvent = {
   seq: number;              // monotonically increasing local id

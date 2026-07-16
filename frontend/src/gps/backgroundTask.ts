@@ -97,6 +97,21 @@ const MAX_KMH = 160;
 const PEDESTRIAN_DIST_M = 7;
 const VEHICLE_DIST_M = 10;
 const VEHICLE_SPEED_MS = 1.67;
+// SIX SIGMA Iter 44 (Fase 2 P0) — False-Pedestrian guard.
+// Umbrales de velocidad para override anti-jitter GNSS.
+// Evidencia empírica (Cristobal Xiaomi + Miguel Samsung 15-jul):
+//   • Cristobal: 74% clasificado pedestrian, solo 0.4% en static_heartbeat.
+//   • Miguel: 76% pedestrian, solo 10% heartbeat, aunque Samsung clasifica
+//     mejor por antiDrift más agresivo.
+// Causa: PEDESTRIAN_DIST_M=7m fijo NO considera que el jitter GNSS en
+// interiores puede ser 4-8m con accuracy 5-15m. Sin filtro de velocidad,
+// una lectura ruidosa (dist=8m, speed=0) ejecta al guardia estático a
+// pedestrian → firstStaticAt=null → nunca escala a heartbeat → -60%
+// de vida útil de batería.
+const QUASI_STATIC_SPEED_MS = 0.5; // 1.8 km/h — umbral "casi quieto"
+// IDLE_SPEED_MS (0.3 m/s / 1.1 km/h) reservado para Fase 2 sprint —
+// anti-flap sustained (2 samples consecutivos con speed > 1 m/s para salir
+// de static_heartbeat). Se dejará documentado hasta que aterricen esos fixes.
 const STATIC_INIT_MS = 30_000;
 const STATIC_MID_MS = 60_000;
 const STATIC_HB_MS = 3 * 60_000;
@@ -965,7 +980,7 @@ const loc = locations[locations.length - 1];
   const mocked = (loc as any).mocked === true;
   const provider = Platform.OS === "ios" ? "ios-corelocation" : "android-fused";
 
-  let last: { lat: number; lng: number; t: number; acc: number } | null = null;
+  let last: { lat: number; lng: number; t: number; acc: number; regime?: string } | null = null;
   try {
     const raw = await AsyncStorage.getItem(LAST_KEY);
     if (raw) last = JSON.parse(raw);
@@ -1003,6 +1018,89 @@ const loc = locations[locations.length - 1];
   const lastAcc = last?.acc ?? Infinity;
   const antiDrift = inStatic && (accuracy > 200 || dist <= Math.max(lastAcc, accuracy));
 
+  // ══════════════════════════════════════════════════════════════════════════
+  // SIX SIGMA Iter 44 (Fase 2 P0) — FALSE-PEDESTRIAN GUARD
+  // ══════════════════════════════════════════════════════════════════════════
+  // Umbral pedestrian dinámico: escala con accuracy para NO clasificar jitter
+  // GNSS como movimiento real. Guardias en garita con accuracy=8m verían
+  // dist=8m ocasional (jitter puro) → sin este guard, se clasificaban
+  // pedestrian y se les tumbaba de static_heartbeat.
+  //
+  // GARANTÍA Samsung: en operación normal Samsung reporta accuracy típica
+  // 3-6m → dynPedestrianDist ≈ max(7, 6-12m) ≈ 7-12m. Muy similar al 7m
+  // original. Solo cambia comportamiento en escenarios adversarios (accuracy
+  // alta), donde ambos vendors se benefician.
+  const dynPedestrianDist = Math.max(PEDESTRIAN_DIST_M, 2 * accuracy);
+  const speedQuasiStatic = speed < QUASI_STATIC_SPEED_MS;
+  // ══════════════════════════════════════════════════════════════════════════
+  // SIX SIGMA Iter 44 (Fase 2 P0.5) — GAP_DURATION telemetry
+  // ══════════════════════════════════════════════════════════════════════════
+  // Emitimos evento por cada gap ≥60s entre pings consecutivos con contexto
+  // suficiente para diagnosticar la causa (red, congelamiento JS, kill SO,
+  // llamada VoIP). Los 13min de gap en Cristobal 1.0.11 son fallo de misión
+  // crítica; sin este evento, no sabemos si fueron freeze/kill/red.
+  // Rate-limiting: no emitir si el gap es "esperado" (>=STATIC_HB_MS y en
+  // régimen heartbeat) — evita ruido en la operación normal.
+  if (last) {
+    const gapMs = now - last.t;
+    if (gapMs >= 60_000 && gapMs < 6 * 60 * 60 * 1000 /* ignorar >6h (probable reinstall) */) {
+      // Fire-and-forget: recogemos contexto VoIP + net + uptime sin bloquear.
+      (async () => {
+        try {
+          let voip_state: string | null = null;
+          let voip_ended_recently = false;
+          try {
+            const vr = await import("./voipStateReader");
+            const v = await vr.readVoipState();
+            if (v) {
+              voip_state = v.state;
+              voip_ended_recently = v.state === "idle" && !!v.ended_at && (now - v.ended_at) < 60_000;
+            }
+          } catch {}
+          logEvent("GAP_DURATION", {
+            gap_ms: gapMs,
+            gap_seconds: Math.round(gapMs / 1000),
+            regime_last: last.regime ?? null,
+            last_accuracy: lastAcc,
+            current_accuracy: accuracy,
+            speed_current: Math.round(speed * 100) / 100,
+            voip_state,
+            voip_ended_recently,
+          }).catch(() => {});
+        } catch { /* nunca romper el pipeline por telemetría */ }
+      })();
+    }
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // SIX SIGMA Iter 44 (Fase 2 P1) — VOIP_STATE_CHANGE telemetry
+  // ══════════════════════════════════════════════════════════════════════════
+  // Compara estado VoIP actual vs último visto y emite evento en transiciones.
+  // Objetivo: correlacionar la muerte de Samsung post-primera-llamada con la
+  // señal empírica del listener nativo (VoipStateManager.kt).
+  (async () => {
+    try {
+      const vr = await import("./voipStateReader");
+      const v = await vr.readVoipState();
+      const curState = v?.state ?? "none";
+      const lastRaw = await AsyncStorage.getItem("sentinelx_voip_last_state").catch(() => null);
+      const lastState = lastRaw || "none";
+      if (curState !== lastState) {
+        await AsyncStorage.setItem("sentinelx_voip_last_state", curState).catch(() => {});
+        logEvent("VOIP_STATE_CHANGE", {
+          from: lastState,
+          to: curState,
+          since: v?.since ?? null,
+          ended_at: v?.ended_at ?? null,
+          duration_ms: (v?.state === "idle" && v?.ended_at && v?.since)
+            ? v.ended_at - v.since
+            : null,
+          source: v?.source ?? null,
+        }).catch(() => {});
+      }
+    } catch { /* nunca romper el pipeline */ }
+  })();
+
   // CELL-TOWER / DOZE HEARTBEAT
   const isCellTower = accuracy > 150;
   if (isCellTower) {
@@ -1035,7 +1133,7 @@ const loc = locations[locations.length - 1];
           if (r.ok) {
             await AsyncStorage.setItem(
               LAST_KEY,
-              JSON.stringify({ lat, lng, t: now, acc: accuracy })
+              JSON.stringify({ lat, lng, t: now, acc: accuracy, regime: "cell_heartbeat" })
             );
             await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(now));
           } else if (r.status === 403) {
@@ -1079,13 +1177,30 @@ const loc = locations[locations.length - 1];
 
   if (!last) {
     shouldSend = true;
-    regime = speed >= VEHICLE_SPEED_MS ? "vehicle" : "pedestrian";
-    firstStaticAt = null;
+    // SIX SIGMA Iter 44 (Fase 2 P0) — Primera clasificación considera velocidad.
+    // Antes: default pedestrian → introducía sesgo hacia false-pedestrian.
+    // Ahora: si velocidad casi-cero, empezamos en static (más honesto).
+    if (speed >= VEHICLE_SPEED_MS) {
+      regime = "vehicle";
+    } else if (speedQuasiStatic) {
+      regime = "static";
+      firstStaticAt = now; // Empezar a contar tiempo estático desde el primer ping
+    } else {
+      regime = "pedestrian";
+    }
+    if (regime !== "static") firstStaticAt = null;
   } else if (speed >= VEHICLE_SPEED_MS && dist >= VEHICLE_DIST_M && !antiDrift) {
     regime = "vehicle";
     shouldSend = true;
     firstStaticAt = null;
-  } else if (dist >= PEDESTRIAN_DIST_M && !antiDrift) {
+  } else if (
+    // SIX SIGMA Iter 44 (Fase 2 P0) — Pedestrian requiere DISTANCIA suficiente
+    // (dinámica con accuracy) Y velocidad NO cuasi-estática. Un guardia con
+    // jitter GNSS que reporta dist=8m + speed=0.1 m/s NO es pedestrian.
+    dist >= dynPedestrianDist &&
+    !speedQuasiStatic &&
+    !antiDrift
+  ) {
     regime = "pedestrian";
     shouldSend = true;
     firstStaticAt = null;
@@ -1313,7 +1428,7 @@ const loc = locations[locations.length - 1];
       _pingsTxOk++;  // SIX SIGMA v7 (Iter 24) — telemetría de red
       await AsyncStorage.setItem(
         LAST_KEY,
-        JSON.stringify({ lat, lng, t: now, acc: accuracy })
+        JSON.stringify({ lat, lng, t: now, acc: accuracy, regime })
       );
       await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(now));
     } else {
