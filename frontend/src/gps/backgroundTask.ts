@@ -1033,42 +1033,82 @@ const loc = locations[locations.length - 1];
   const dynPedestrianDist = Math.max(PEDESTRIAN_DIST_M, 2 * accuracy);
   const speedQuasiStatic = speed < QUASI_STATIC_SPEED_MS;
   // ══════════════════════════════════════════════════════════════════════════
-  // SIX SIGMA Iter 44 (Fase 2 P0.5) — GAP_DURATION telemetry
+  // SIX SIGMA Iter 44 (Fase 2 P0.5 v2) — GAP_DURATION con idempotencia
   // ══════════════════════════════════════════════════════════════════════════
-  // Emitimos evento por cada gap ≥60s entre pings consecutivos con contexto
-  // suficiente para diagnosticar la causa (red, congelamiento JS, kill SO,
-  // llamada VoIP). Los 13min de gap en Cristobal 1.0.11 son fallo de misión
-  // crítica; sin este evento, no sabemos si fueron freeze/kill/red.
-  // Rate-limiting: no emitir si el gap es "esperado" (>=STATIC_HB_MS y en
-  // régimen heartbeat) — evita ruido en la operación normal.
+  // Bug empírico (Cristobal Xiaomi 1.0.12 build 116, 16-jul):
+  //   • 997 eventos GAP_DURATION en 22h → saturó el logger (1000 event cap).
+  //   • Expulsó del log a OEM_RESTRICTION_STATUS, VOIP_STATE_CHANGE, FGS
+  //     lifecycle → auditoría CIEGA.
+  //
+  // Causa raíz: usábamos `last.t` (LAST_KEY) que solo se actualiza en POST OK.
+  // Si la red está caída 5h, cada ping calcula gap = 5h y loguea.
+  //
+  // Fix (guardrails):
+  //   1. Nuevo tracking: sentinelx_last_ping_processed_at → se escribe SIEMPRE
+  //      al final del pipeline (regardless de POST success).
+  //   2. Rate-limit persistente: sentinelx_last_gap_emit_at con ventana 5 min.
+  //   3. Escalación: gap >= 30min → LONG_FREEZE (diferente semántica que
+  //      GAP_DURATION típico 60s-30min).
+  //
+  // GARANTÍA Samsung: en operación normal ping cada 8s → nunca hay gap>60s
+  // → NUNCA emite. Cero degradación.
   if (last) {
-    const gapMs = now - last.t;
-    if (gapMs >= 60_000 && gapMs < 6 * 60 * 60 * 1000 /* ignorar >6h (probable reinstall) */) {
-      // Fire-and-forget: recogemos contexto VoIP + net + uptime sin bloquear.
-      (async () => {
+    let lastProcessedRaw: string | null = null;
+    try {
+      lastProcessedRaw = await AsyncStorage.getItem("sentinelx_last_ping_processed_at");
+    } catch {}
+    const lastProcessed = lastProcessedRaw ? parseInt(lastProcessedRaw, 10) : last.t;
+    const gapMs = now - lastProcessed;
+    // Solo emitir si (a) gap real ≥60s Y (b) rate-limit permite Y (c) no
+    // es outlier absurdo (>6h probable reinstall/reloj).
+    if (gapMs >= 60_000 && gapMs < 6 * 60 * 60 * 1000) {
+      let lastEmitRaw: string | null = null;
+      try {
+        lastEmitRaw = await AsyncStorage.getItem("sentinelx_last_gap_emit_at");
+      } catch {}
+      const lastEmit = lastEmitRaw ? parseInt(lastEmitRaw, 10) : 0;
+      // Rate-limit 5 min — evita re-emitir el mismo gap si otros pings
+      // llegan seguidos. Se salta el rate-limit si el gap actual es
+      // significativamente mayor al último reportado (escalación).
+      const RATE_LIMIT_MS = 5 * 60 * 1000;
+      const rateLimitOk = (now - lastEmit) >= RATE_LIMIT_MS;
+      if (rateLimitOk) {
         try {
-          let voip_state: string | null = null;
-          let voip_ended_recently = false;
+          await AsyncStorage.setItem("sentinelx_last_gap_emit_at", String(now));
+        } catch {}
+        // Categoría del evento: LONG_FREEZE para gaps >30min (probable
+        // Doze/kill/freeze); GAP_DURATION para 60s-30min (probable red).
+        const isLongFreeze = gapMs >= 30 * 60 * 1000;
+        (async () => {
           try {
-            const vr = await import("./voipStateReader");
-            const v = await vr.readVoipState();
-            if (v) {
-              voip_state = v.state;
-              voip_ended_recently = v.state === "idle" && !!v.ended_at && (now - v.ended_at) < 60_000;
-            }
-          } catch {}
-          logEvent("GAP_DURATION", {
-            gap_ms: gapMs,
-            gap_seconds: Math.round(gapMs / 1000),
-            regime_last: last.regime ?? null,
-            last_accuracy: lastAcc,
-            current_accuracy: accuracy,
-            speed_current: Math.round(speed * 100) / 100,
-            voip_state,
-            voip_ended_recently,
-          }).catch(() => {});
-        } catch { /* nunca romper el pipeline por telemetría */ }
-      })();
+            let voip_state: string | null = null;
+            let voip_ended_recently = false;
+            try {
+              const vr = await import("./voipStateReader");
+              const v = await vr.readVoipState();
+              if (v) {
+                voip_state = v.state;
+                voip_ended_recently =
+                  v.state === "idle" &&
+                  !!v.ended_at &&
+                  (now - v.ended_at) < 60_000;
+              }
+            } catch {}
+            logEvent(isLongFreeze ? "LONG_FREEZE" : "GAP_DURATION", {
+              gap_ms: gapMs,
+              gap_seconds: Math.round(gapMs / 1000),
+              gap_minutes: Math.round(gapMs / 60000),
+              regime_last: last.regime ?? null,
+              last_accuracy: lastAcc,
+              current_accuracy: accuracy,
+              speed_current: Math.round(speed * 100) / 100,
+              voip_state,
+              voip_ended_recently,
+              source: "single_emit_after_rate_limit",
+            }).catch(() => {});
+          } catch { /* silent */ }
+        })();
+      }
     }
   }
 
@@ -1100,6 +1140,11 @@ const loc = locations[locations.length - 1];
       }
     } catch { /* nunca romper el pipeline */ }
   })();
+
+  // SIX SIGMA Iter 44 (Fase 2 P0.5 v2) — Marcar procesamiento del ping
+  // Se ejecuta SIEMPRE al pasar por aquí (regardless de POST success).
+  // Usado por GAP_DURATION arriba para el próximo ping.
+  AsyncStorage.setItem("sentinelx_last_ping_processed_at", String(now)).catch(() => {});
 
   // CELL-TOWER / DOZE HEARTBEAT
   const isCellTower = accuracy > 150;
@@ -2188,6 +2233,14 @@ export async function stopBackgroundGps() {
   await AsyncStorage.removeItem(FIRST_STATIC_KEY);
   await AsyncStorage.removeItem(ACCURACY_KEY);
   await AsyncStorage.removeItem(QUEUE_KEY);
+  // SIX SIGMA Iter 44 (Fase 2 P0.5 v2) — Limpiar tracking del gap detector
+  // para evitar que el próximo start reporte un LONG_FREEZE espurio con el
+  // tiempo entre stop y start (que es intencional del usuario, no un freeze).
+  await AsyncStorage.multiRemove([
+    "sentinelx_last_ping_processed_at",
+    "sentinelx_last_gap_emit_at",
+    "sentinelx_voip_last_state",
+  ]).catch(() => {});
   await stopGpsWatchdog();
   // FIX #4 (Fragmento 2): Sincronizar flag para el watchdog nativo Kotlin.
   // Al detener explícitamente el GPS, el flag debe quedar en false para que

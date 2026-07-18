@@ -25,7 +25,31 @@ const CURSOR_KEY = "sentinelx_gps_event_log_cursor";
 // en operación normal. Con 200 se llenaba en ~2h y se auto-trimmeaba,
 // perdiendo los eventos más antiguos del turno. 2000 cubre 12-24h a
 // esa tasa sin perder eventos ni saturar AsyncStorage (~600 KB peak).
-const MAX_EVENTS = 2000;
+// SIX SIGMA Iter 44 (Fase 2 P0-B) — MAX_EVENTS reducido para bajar footprint.
+// Motivación: Cristobal Xiaomi murió por `prcp FGS` (mem-pressure global del
+// sistema, no OOM propio) tras 46.9h de vida. Reducir el RSS del proceso lo
+// saca del set de candidatos que MIUI mata bajo presión de RAM.
+// 2000 eventos ≈ 500KB en heap. Cambiar a 500 → ~125KB.
+// 48h de operación normal ≈ 200-350 eventos → 500 es margen suficiente.
+const MAX_EVENTS = 500;
+
+// Eventos de auditoría forense que DEBEN preservarse incluso al trimear el
+// buffer FIFO (para no perder visibilidad crítica ante spam de rate-limited
+// eventos como GAP_DURATION, HYDRATION_AUTOREVIVE post-storm, etc.):
+const CRITICAL_TYPES = new Set<string>([
+  "FGS_START",
+  "FGS_STOP",
+  "PROCESS_EXIT_REASON",
+  "VOIP_STATE_CHANGE",
+  "OEM_RESTRICTION_STATUS",
+  "DEVICE_INFO_INVALIDATED",
+  "HYDRATION_AUTOREVIVE",
+  "REVIVE_FGS_TIMEOUT_1",
+  "AUTH_403",
+  "BATTERY_OPT_PROMPT_SHOWN",
+  "LONG_FREEZE",
+  "START_DEDUP_HIT",
+]);
 
 export type DiagnosticEventType =
   | "WATCHDOG_RUN"
@@ -94,7 +118,11 @@ export type DiagnosticEventType =
   // SIX SIGMA Iter 44 (Fase 2 P1) — VoIP state transitions.
   // Emitido al detectar cambio entre active↔idle en `voip_state.txt`
   // (escrito por VoipStateManager.kt nativo).
-  | "VOIP_STATE_CHANGE";
+  | "VOIP_STATE_CHANGE"
+  // SIX SIGMA Iter 44 (Fase 2 P0.5 v2) — Long freeze categorizado (≥30 min).
+  // Semántica diferente que GAP_DURATION: probable Doze/kill/native freeze.
+  // Preservado en CRITICAL_TYPES para auditoría forense.
+  | "LONG_FREEZE";
 
 export type DiagnosticEvent = {
   seq: number;              // monotonically increasing local id
@@ -165,9 +193,31 @@ export async function logEvent(
     }
     state.events.push(evt);
     state.nextSeq += 1;
-    // Trim FIFO cuando pasa del máximo.
+    // SIX SIGMA Iter 44 (Fase 2 P0-B) — Trim con priority-preserve.
+    // Al pasar del MAX_EVENTS, borrar SOLO eventos NO-críticos. Los tipos en
+    // CRITICAL_TYPES se preservan para auditoría forense (FGS lifecycle,
+    // process exits, VoIP transitions, OEM state) aunque haya spam de
+    // rate-limited events.
     if (state.events.length > MAX_EVENTS) {
-      state.events.splice(0, state.events.length - MAX_EVENTS);
+      const excess = state.events.length - MAX_EVENTS;
+      // Estrategia: borrar los `excess` eventos más antiguos que NO sean críticos.
+      // Si aún así no alcanzamos MAX_EVENTS (todos los antiguos son críticos),
+      // caemos al FIFO simple como fallback para no crecer sin límite.
+      const toDelete = new Set<number>();
+      let removed = 0;
+      for (let i = 0; i < state.events.length && removed < excess; i++) {
+        if (!CRITICAL_TYPES.has(state.events[i].event_type)) {
+          toDelete.add(i);
+          removed++;
+        }
+      }
+      if (removed >= excess) {
+        state.events = state.events.filter((_, i) => !toDelete.has(i));
+      } else {
+        // Fallback FIFO (protección contra crecimiento ilimitado si TODO es
+        // crítico — improbable pero defensivo).
+        state.events.splice(0, state.events.length - MAX_EVENTS);
+      }
     }
     await writeState(state);
   } catch {
