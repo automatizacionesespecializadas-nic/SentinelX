@@ -217,6 +217,23 @@ export default function GuardScreen() {
   //                el timeout de 12s o lanzo excepcion)
   const [gpsRecovery, setGpsRecovery] = useState<"none" | "reviving" | "error">("none");
 
+  // ══════════════════════════════════════════════════════════════════════
+  // SIX SIGMA Sprint 1.2 — Espejo sincronizado de `gpsRecovery` para el
+  // setInterval age-based (Item A).
+  // ──────────────────────────────────────────────────────────────────────
+  // El useEffect age-based lee gpsRecovery cada 5s. Si lo hiciéramos con
+  // dependencia state, cada cambio recrearía el interval (clearInterval +
+  // setInterval) y perderíamos el fase de reloj (jitter hasta 5s por edit).
+  // Usar un ref sincronizado por un useEffect trivial garantiza:
+  //   - Un solo setInterval durante toda la vida del componente.
+  //   - Lecturas siempre frescas dentro del callback del interval.
+  //   - Cero re-suscripción del timer en cambios de estado.
+  // ══════════════════════════════════════════════════════════════════════
+  const gpsRecoveryRef = useRef<"none" | "reviving" | "error">("none");
+  useEffect(() => {
+    gpsRecoveryRef.current = gpsRecovery;
+  }, [gpsRecovery]);
+
 
   // Espejo sincronizado de `gpsActive` para lecturas dentro de
   // callbacks de larga vida (AppState listener) que se montan UNA
@@ -382,6 +399,132 @@ export default function GuardScreen() {
   // static/static_heartbeat→Balanced). Arranca alto por defecto.
 
   const currentRegimeRef = useRef<"vehicle" | "pedestrian" | "static" | "static_heartbeat">("vehicle");
+
+  // ══════════════════════════════════════════════════════════════════════
+  // SIX SIGMA Sprint 1.2 (Item A) — ESCALADA UX AGE-BASED
+  // ──────────────────────────────────────────────────────────────────────
+  // Complementa (no reemplaza) al pipeline event-driven de recuperación.
+  // El pipeline event-driven (AppState listener, VoIP-end, wake_zombie)
+  // reacciona rápido cuando el sistema SABE que algo fallo, pero deja un
+  // agujero: **zombies silenciosos** (task registrado, callbacks callados,
+  // sin evento AppState). Este useEffect cubre esa laguna monitorizando
+  // la edad del ultimo ping enviado.
+  //
+  // ARQUITECTURA (post-refutacion senior):
+  //   - setInterval(5000): 80% menos wake-ups JS que 1s. Solo activo cuando
+  //     gpsActive=true -> cero costo si el toggle esta OFF.
+  //   - gpsRecoveryRef (ref, no state) para lecturas frescas sin
+  //     re-suscribir el timer en cada cambio de estado.
+  //   - Guards diferenciados por rama (fix del bug logico detectado en
+  //     revision senior):
+  //       - Rama >12s: dispara si prev !== "error" (permite escalada
+  //         amarillo->rojo incluso durante un revive en curso que colgo).
+  //       - Rama >3s y <=12s: dispara solo si prev === "none" (no
+  //         interfiere con revives event-driven ya en curso).
+  //   - Fires-once por transicion: rate-limit 30s por nivel via
+  //     _lastAgeEscalationAtRef para evitar spam de telemetria.
+  //   - Telemetria explicita HYDRATION_AGE_ESCALATION diferenciada del
+  //     path event-driven (trigger:"age_based") -> QA discrimina zombies
+  //     silenciosos vs zombies detectados por el pipeline reactivo.
+  // ══════════════════════════════════════════════════════════════════════
+  const AGE_YELLOW_MS = 3_000;
+  const AGE_RED_MS = 12_000;
+  const AGE_ESCALATION_RATELIMIT_MS = 30_000;
+  const _lastAgeEscalationAtRef = useRef<{ yellow: number; red: number }>({ yellow: 0, red: 0 });
+
+  useEffect(() => {
+    if (!gpsActive) {
+      // Cero costo cuando el toggle esta OFF: no arrancamos el interval.
+      return;
+    }
+    let stopped = false;
+    const intervalId = setInterval(() => {
+      if (stopped) return;
+      try {
+        // Gate defensivo: si el toggle cambio a OFF entre ticks (edge-case
+        // cleanup no corrio aun), aborta este tick.
+        if (!gpsActiveRef.current) return;
+
+        const lastPingTs = lastSentRef.current?.t ?? 0;
+        // Si nunca hubo un ping (arranque en frio), no escalar: el flujo
+        // de mount ya dispara HYDRATION_AUTOREVIVE si expira su timeout.
+        if (lastPingTs === 0) return;
+
+        const nowMs = Date.now();
+        const ageMs = nowMs - lastPingTs;
+        const prev = gpsRecoveryRef.current;
+        const nowAt = nowMs;
+
+        // ═══ RAMA >12s (RED) ═══
+        // Guard senior: !== "error" (permite escalar amarillo->rojo aunque
+        // haya un revive event-driven pegado en "reviving").
+        if (ageMs > AGE_RED_MS && prev !== "error") {
+          const sinceLast = nowAt - _lastAgeEscalationAtRef.current.red;
+          if (sinceLast >= AGE_ESCALATION_RATELIMIT_MS) {
+            _lastAgeEscalationAtRef.current.red = nowAt;
+            setGpsRecovery("error");
+            logEvent("HYDRATION_AGE_ESCALATION", {
+              age_ms: ageMs,
+              level: "red",
+              trigger: "age_based",
+              prev_recovery: prev,
+            }).catch(() => {});
+          }
+          return;
+        }
+
+        // ═══ RAMA >3s y <=12s (YELLOW) ═══
+        // Guard senior: === "none" (no interferimos con revive en curso ni
+        // con "error" que espera retry manual del usuario).
+        if (ageMs > AGE_YELLOW_MS && prev === "none") {
+          const sinceLast = nowAt - _lastAgeEscalationAtRef.current.yellow;
+          if (sinceLast >= AGE_ESCALATION_RATELIMIT_MS) {
+            _lastAgeEscalationAtRef.current.yellow = nowAt;
+            setGpsRecovery("reviving");
+            logEvent("HYDRATION_AGE_ESCALATION", {
+              age_ms: ageMs,
+              level: "yellow",
+              trigger: "age_based",
+              prev_recovery: prev,
+            }).catch(() => {});
+            // Disparar revive silencioso age-based. Reutilizamos el mismo
+            // runGuardedRevive del pipeline event-driven -> Regla de Oro
+            // (try/catch/finally interno) + reset de gpsRecovery al fin.
+            (async () => {
+              try {
+                const bg = await import("@/src/gps/backgroundTask");
+                await runGuardedRevive(bg, "age_based_yellow", 12000, "age-based-revive");
+              } catch {
+                // runGuardedRevive ya maneja setGpsRecovery("error") en fallo.
+              }
+            })();
+          }
+          return;
+        }
+
+        // ═══ AGE <= 3s -> estado sano ═══
+        // Si veniamos de "error" o "reviving" y ahora el ping esta fresco,
+        // reset a "none" para que la UI vuelva a verde. Solo si NO hay un
+        // revive event-driven en curso (reviveInProgressRef == null).
+        if (ageMs <= AGE_YELLOW_MS && prev !== "none") {
+          if (reviveInProgressRef.current == null) {
+            setGpsRecovery("none");
+            _lastAgeEscalationAtRef.current = { yellow: 0, red: 0 };
+          }
+        }
+      } catch {
+        // El interval JAMAS crashea el componente.
+      }
+    }, 5000);
+
+    return () => {
+      stopped = true;
+      clearInterval(intervalId);
+    };
+    // Dep exclusivo [gpsActive] -- cambios en gpsRecovery los captura via ref.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gpsActive]);
+
 
   // Haversine — meters between two lat/lng pairs.
 

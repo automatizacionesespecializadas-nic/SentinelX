@@ -346,6 +346,14 @@ function withReceiversManifest(config) {
               { $: { "android:name": "android.intent.action.BOOT_COMPLETED" } },
               { $: { "android:name": "android.intent.action.QUICKBOOT_POWERON" } },
               { $: { "android:name": "com.htc.intent.action.QUICKBOOT_POWERON" } },
+              // SPRINT 1.2 (Item B) — Cierre de brecha post-update Play Store.
+              // Android envía MY_PACKAGE_REPLACED exclusivamente a la propia
+              // app cuando su package es reemplazado (auto-update Play Store,
+              // sideload de APK, etc.). Sin este action, ni el WorkManager
+              // ni el AlarmManager se re-programan tras el update → gap
+              // silencioso de rastreo hasta que el usuario abra la app.
+              // No requiere <data> scheme (es intent explícito al propio pkg).
+              { $: { "android:name": "android.intent.action.MY_PACKAGE_REPLACED" } },
             ],
           },
         ],
@@ -734,9 +742,15 @@ class BootCompletedReceiver : BroadcastReceiver() {
                 Intent.ACTION_BOOT_COMPLETED,
                 "android.intent.action.QUICKBOOT_POWERON",
                 "com.htc.intent.action.QUICKBOOT_POWERON",
+                // SPRINT 1.2 (Item B) — Cierre de brecha post-update Play Store.
+                // Delivered SOLO al propio package tras auto-update / sideload.
+                // Mismo path que BOOT_COMPLETED: encolar Worker + programar
+                // alarm si intent=true. Nunca arrancar FGS directo (Guardrail
+                // BOOT_COMPLETED puro respetado).
+                Intent.ACTION_MY_PACKAGE_REPLACED,
             )
             if (action !in validActions) return
-            Log.d(TAG, "Boot completed. Armando watchdog GPS...")
+            Log.d(TAG, "Action=\${action}. Armando watchdog GPS...")
             // Path principal: WorkManager (adaptativo 90s/180s/600s).
             GpsReviverWorker.scheduleImmediate(context)
 
@@ -751,8 +765,13 @@ class BootCompletedReceiver : BroadcastReceiver() {
             try {
                 val intentActive = SentinelXAlarmReceiver.readSentinelxGpsActive(context)
                 if (intentActive) {
-                    SentinelXAlarmReceiver.scheduleNextAlarm(context, "boot")
-                    Log.i(TAG, "AlarmManager 15min armado (intent=true).")
+                    // SPRINT 1.2 (Item B) — source distingue el disparador:
+                    // "boot" para reinicios reales, "package_replaced" para
+                    // updates Play Store. Facilita el A/B en QA de campo.
+                    val source = if (action == Intent.ACTION_MY_PACKAGE_REPLACED)
+                        "package_replaced" else "boot"
+                    SentinelXAlarmReceiver.scheduleNextAlarm(context, source)
+                    Log.i(TAG, "AlarmManager 15min armado (intent=true, src=\${source}).")
                 } else {
                     Log.d(TAG, "AlarmManager NO armado (intent=false).")
                 }

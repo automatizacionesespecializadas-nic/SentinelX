@@ -254,3 +254,53 @@ Cerrar los gaps de 10-15 min en Samsung One UI 7 y Xiaomi HyperOS donde el Cgrou
   - Wake locks acumulados ≤ 20 min/24h (Iter 21 fue 5h).
   - Gaps GPS máximos ≤ 5 min en régimen estático.
   - Zero `ALARM_CIRCUIT_BREAKER_TRIP` events.
+
+## 2026-07-18 · Sprint 1.2 — Hotfix quirúrgico Six Sigma (post-refutación senior)
+
+### Contexto
+Tras refutación senior de la matriz de trazabilidad Sprint 1.1 + Sprint 2, se identifican 4 items quirúrgicos:
+- **Item A**: escalada UX age-based (complementa event-driven).
+- **Item B**: cierre de brecha `MY_PACKAGE_REPLACED`.
+- **Item C**: documentación de deuda técnica P1 (`cancelAlarm` bridge).
+- **Item D**: nueva telemetría `HYDRATION_AGE_ESCALATION`.
+
+### Item A — Age-based UX escalation (APLICADO)
+- **Archivo**: `frontend/src/components/GuardScreen.tsx`
+- **Nuevo ref**: `gpsRecoveryRef` sincronizado por useEffect trivial `[gpsRecovery]` → evita re-suscripción del setInterval.
+- **Nuevo ref**: `_lastAgeEscalationAtRef` con rate-limit 30s por nivel (yellow/red) → evita spam de HYDRATION_AGE_ESCALATION.
+- **Nuevo useEffect**: `setInterval(5000)` gated por `gpsActive === true` (cero costo cuando OFF).
+- **Guards diferenciados senior (fix del bug propuesto en snippet de refutación)**:
+  - Rama `>12s (RED)`: `prev !== "error"` → permite escalar amarillo→rojo aunque un revive quede pegado en "reviving".
+  - Rama `>3s ≤12s (YELLOW)`: `prev === "none"` → no interfiere con revives event-driven en curso.
+- **Auto-heal**: si `age ≤ 3s` y `prev !== "none"` y `reviveInProgressRef == null` → reset a "none" y reset del rate-limit.
+- **Reutiliza `runGuardedRevive`** del pipeline event-driven → misma Regla de Oro (try/catch/finally + reset gpsRecovery).
+
+### Item B — MY_PACKAGE_REPLACED (APLICADO)
+- **Archivo**: `frontend/plugins/withSentinelXNativeFixes.js`
+- **Manifest**: `<action android:name="android.intent.action.MY_PACKAGE_REPLACED" />` añadido al intent-filter de `.BootCompletedReceiver`.
+- **Kotlin `BootCompletedReceiver`**:
+  - `validActions` set incluye `Intent.ACTION_MY_PACKAGE_REPLACED`.
+  - `scheduleNextAlarm(_, source)` diferencia `"boot"` vs `"package_replaced"` para trazabilidad QA.
+  - **Guardrail BOOT_COMPLETED puro respetado**: nunca arranca FGS directo; sólo Worker + Alarm.
+- Cierra la brecha de gap silencioso post-auto-update Play Store hasta que el usuario abre la app manualmente.
+
+### Item C — Deuda técnica P1 (DOCUMENTADA)
+- **Ítem**: puente JS→Kotlin para `cancelAlarm` cuando el usuario apaga GPS explícitamente.
+- **Fecha objetivo**: Sprint 3 (Fase 3 Nativa OkHttp + Room queue).
+- **Owner**: Equipo de arquitectura nativa.
+- **Métrica de éxito (criterio de aceptación)**: 0 wake-ups innecesarios post-toggle-OFF, verificable con `adb shell dumpsys alarm | grep sentinelx` — el receiver debe estar ausente de la cola tras un toggle-OFF.
+- **Justificación cuantitativa**: 96 wake-ups/día × ~75 mJ por wake-up = ~7.2 J/día por dispositivo desperdiciados en NO-OPs (aunque el circuit-breaker los limita, sacan a la CPU de deep-idle e interfieren con el propio Doze que el AlarmManager explota).
+- **Solución técnica preferida**: comando por archivo `filesDir/sentinelx_alarm_cancel_request.txt` escrito por JS en `stopBackgroundGps()` (patrón `voip_state.txt`), consumido por el próximo tick del AlarmReceiver o del Worker → invoca `SentinelXAlarmReceiver.cancelAlarm(context)` que ya existe. Cero infra de native module nueva.
+
+### Item D — HYDRATION_AGE_ESCALATION (APLICADO)
+- **Archivo**: `frontend/src/gps/diagnosticsLogger.ts`
+- Añadido al union `DiagnosticEventType` y al set `CRITICAL_TYPES` (su presencia indica zombie silencioso no detectado por pipeline reactivo).
+- Fields: `age_ms`, `level` ∈ {`yellow`,`red`}, `trigger:"age_based"`, `prev_recovery` ∈ {`none`,`reviving`,`error`}.
+- QA de campo lo usa para discriminar zombies silenciosos vs zombies detectados por AppState/VoIP/wake.
+
+### Verificación
+- `node --check` sobre el plugin: OK.
+- ESLint `GuardScreen.tsx`: sólo warnings pre-existentes (0 nuevos).
+- ESLint `diagnosticsLogger.ts`: OK.
+- Kotlin `BootCompletedReceiver.kt` extraído: `Intent.ACTION_MY_PACKAGE_REPLACED` presente en `validActions`, source diferenciado.
+- Validación de campo pendiente: requiere build nativo. Escenario específico Item B: instalar APK v1, activar GPS, actualizar a v2 via Play Store, confirmar que el rastreo se re-programa sin abrir la app.

@@ -69,6 +69,10 @@ const CRITICAL_TYPES = new Set<string>([
   // Sprint 2 — Auditoría de estrategia AlarmManager (exact vs inexact
   // vs fallback). Baja frecuencia; crítico durante A/B de OEMs.
   "ALARM_SCHEDULED",
+  // Sprint 1.2 — Escalada age-based (complementa event-driven). CRÍTICO
+  // porque su presencia indica un zombie silencioso que el pipeline
+  // reactivo NO detectó — señal fuerte de defecto sistémico a auditar.
+  "HYDRATION_AGE_ESCALATION",
 ]);
 
 export type DiagnosticEventType =
@@ -173,12 +177,28 @@ export type DiagnosticEventType =
   // se re-arma hasta reset manual o próximo boot.
   | "ALARM_CIRCUIT_BREAKER_TRIP"
   // SIX SIGMA Sprint 2 — Programación de tick del AlarmManager.
-  // event_data: { source: "boot"|"app_start"|"self", strategy:
+  // event_data: { source: "boot"|"app_start"|"self"|"package_replaced",
+  //               strategy:
   //               "exact_allow_while_idle"|"inexact_allow_while_idle"|
   //               "inexact_fallback_after_security_ex"|"legacy_set",
   //               delta_ms }
+  // "package_replaced" (Sprint 1.2 Item B) — cierre de brecha post-update
+  // Play Store: MY_PACKAGE_REPLACED re-programa el alarm sin esperar a
+  // que el usuario abra la app.
   // Baja frecuencia (~1x/boot + 1x/tick = ~5/hora). Auditoría de estrategia.
-  | "ALARM_SCHEDULED";
+  | "ALARM_SCHEDULED"
+  // SIX SIGMA Sprint 1.2 — Escalada UX age-based (complementa event-driven).
+  // event_data: {
+  //   age_ms: number,                       // edad del último ping (ms)
+  //   level: "yellow"|"red",                // color destino de la UI
+  //   trigger: "age_based",                 // discriminador vs event-driven
+  //   prev_recovery: "none"|"reviving"|"error"  // estado previo
+  // }
+  // Emitido cuando el setInterval(5000) detecta un ping estancado sin que
+  // ningún path event-driven (AppState/VoIP/wake) haya intervenido. QA de
+  // campo lo usa para discriminar zombies silenciosos vs zombies detectados
+  // por el pipeline reactivo.
+  | "HYDRATION_AGE_ESCALATION";
 
 export type DiagnosticEvent = {
   seq: number;              // monotonically increasing local id
