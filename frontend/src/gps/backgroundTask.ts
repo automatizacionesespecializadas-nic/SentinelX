@@ -306,6 +306,121 @@ async function enqueuePing(p: QueuedPing): Promise<void> {
 }
 
 // ══════════════════════════════════════════════════════════════════════════
+// SIX SIGMA Sprint 1 (Enmienda 2) — VENTANA DE RECUPERACIÓN POST-VoIP (TTL)
+// ══════════════════════════════════════════════════════════════════════════
+// Evidencia empírica (Miguel Samsung S24, builds 113-118): al colgar una
+// llamada WhatsApp, el módem Snapdragon X70 tarda 2-10s en renegociar la
+// pila de datos. Cualquier HTTP disparado en esa ventana produce una cascada
+// de NETWORK_ERROR / socket teardowns que (a) engaña al pipeline haciéndole
+// creer que la sesión murió y (b) acumula "radio tail" que One UI penaliza.
+//
+// Contrato:
+//   • markPostVoipRecovery(endedAt?) — arma la ventana: TTL = ended_at + 10s.
+//     Si la llamada terminó hace >10s, es no-op (módem ya estable).
+//   • isPostVoipRecoveryActive() — gate consultado por flushQueue y
+//     getCurrentPositionWithTimeout. OPTIMIZACIÓN (guardrail usuario):
+//     caché en memoria a nivel de módulo; AsyncStorage SOLO como fallback
+//     cuando la memoria está vacía (proceso recién spawneado).
+//   • scheduleDeferredPostVoipFlush() — difiere el flush 10s con su propio
+//     try/catch + timeout duro (guardrail usuario: cero Unhandled Promise
+//     Rejections aunque el estado de la app cambie durante la espera).
+//
+// GARANTÍA Samsung/Xiaomi operación normal: sin VoIP, la ventana jamás se
+// arma → todos los gates son un simple compare en memoria (<1µs). Cero
+// degradación.
+// ══════════════════════════════════════════════════════════════════════════
+
+export const POST_VOIP_UNTIL_KEY = "sentinelx_post_voip_until";
+export const POST_VOIP_TTL_MS = 10_000;
+
+// Caché en memoria (guardrail TTL): evita lecturas de AsyncStorage en cada
+// ping/flush. null = aún no sabemos (proceso frío) → 1 sola lectura lazy.
+let _postVoipUntilMem: number | null = null;
+
+export async function markPostVoipRecovery(endedAt?: number): Promise<void> {
+  try {
+    const base = typeof endedAt === "number" && endedAt > 0 ? endedAt : Date.now();
+    const until = base + POST_VOIP_TTL_MS;
+    if (until <= Date.now()) {
+      // Llamada terminó hace >10s → módem ya estable. No armar ventana,
+      // pero sí poblar la caché para que el gate no lea AsyncStorage.
+      if (_postVoipUntilMem == null || until > _postVoipUntilMem) _postVoipUntilMem = until;
+      return;
+    }
+    _postVoipUntilMem = until; // memoria PRIMERO (gate inmediato, mismo tick)
+    await AsyncStorage.setItem(POST_VOIP_UNTIL_KEY, String(until));
+  } catch {
+    /* la caché en memoria ya quedó armada; persistencia es best-effort */
+  }
+}
+
+export async function isPostVoipRecoveryActive(): Promise<boolean> {
+  const now = Date.now();
+  // Fast-path: memoria caliente (99.9% de las invocaciones).
+  if (_postVoipUntilMem != null) return now < _postVoipUntilMem;
+  // Fallback: proceso frío (respawn post-kill durante la ventana).
+  try {
+    const raw = await AsyncStorage.getItem(POST_VOIP_UNTIL_KEY);
+    const until = raw ? parseInt(raw, 10) : 0;
+    _postVoipUntilMem = Number.isFinite(until) ? until : 0;
+    return now < _postVoipUntilMem;
+  } catch {
+    _postVoipUntilMem = 0; // fail-open: no volver a leer AsyncStorage
+    return false;
+  }
+}
+
+// Timer singleton del flush diferido — idempotente: múltiples revives dentro
+// de la misma ventana agendan UN solo flush.
+let _deferredPostVoipFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function scheduleDeferredPostVoipFlush(delayMs: number = POST_VOIP_TTL_MS): void {
+  if (_deferredPostVoipFlushTimer != null) return; // ya agendado
+  _deferredPostVoipFlushTimer = setTimeout(() => {
+    _deferredPostVoipFlushTimer = null;
+    // Guardrail usuario (Enmienda 3): el flush diferido corre BLINDADO con
+    // su propio try/catch + timeout duro de 30s. Si el estado de la app
+    // cambió durante la espera (logout, stop manual, otro VoIP), el flush
+    // falla silencioso y el ciclo normal reintenta después.
+    (async () => {
+      let hardTimeoutId: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const [token, baseUrl] = await Promise.all([
+          AsyncStorage.getItem(TOKEN_KEY),
+          AsyncStorage.getItem(BASE_URL_KEY),
+        ]);
+        if (!token || !baseUrl) return;
+        const hardTimeout = new Promise<never>((_, reject) => {
+          hardTimeoutId = setTimeout(
+            () => reject(new Error("TIMEOUT:deferred_post_voip_flush")),
+            30_000
+          );
+        });
+        const flushed = await Promise.race([flushQueue(baseUrl, token), hardTimeout]);
+        logEvent("POST_VOIP_DEFERRED_FLUSH", {
+          success: flushed === true,
+          delay_ms: delayMs,
+        }).catch(() => {});
+      } catch (e: any) {
+        logEvent("POST_VOIP_DEFERRED_FLUSH", {
+          success: false,
+          delay_ms: delayMs,
+          err: String(e?.message || e).slice(0, 120),
+        }).catch(() => {});
+      } finally {
+        if (hardTimeoutId != null) clearTimeout(hardTimeoutId);
+      }
+    })().catch(() => {
+      /* doble red de seguridad: jamás propagar rejection al event loop */
+    });
+  }, delayMs);
+}
+
+// Rate-limit del log del gate (evita spam si varios flushes chocan con la
+// misma ventana de 10s).
+let _lastPostVoipDeferLogAt = 0;
+
+// ══════════════════════════════════════════════════════════════════════════
 // SIX SIGMA Iter 38 — Bridge JS ↔ SentinelxLocationService (FGS custom Kotlin)
 // ══════════════════════════════════════════════════════════════════════════
 // Feature-flagged detrás de AsyncStorage["sentinelx_use_native_fgs"] (leído
@@ -407,7 +522,10 @@ export async function drainNativePings(): Promise<number> {
 
     let raw = "";
     try {
-      raw = file.text();
+      // Sprint 1 (Issue 3) — ROOT CAUSE FIX: File.text() es Promise<string>
+      // en expo-file-system 19.x. Sin await, raw.split() lanzaba TypeError
+      // → catch → 0 pings drenados SIEMPRE (drain nativo muerto).
+      raw = await file.text();
     } catch {
       return 0;
     }
@@ -587,6 +705,27 @@ async function fetchWithTimeout(
  * - Solo actualizamos `sentinelx_gps_bg_lastOk` cuando efectivamente hubo un envío ok.
  */
 export async function flushQueue(baseUrl: string, token: string): Promise<boolean> {
+  // ══════════════════════════════════════════════════════════════════════
+  // SIX SIGMA Sprint 1 (Enmienda 2) — GATE POST-VoIP.
+  // Si la ventana de recuperación del módem está activa (10s tras colgar),
+  // NO disparamos HTTP: retornamos false (pending) y auto-agendamos el
+  // flush diferido. Los pings quedan intactos en la cola (cero pérdida).
+  // Costo en operación normal: 1 compare en memoria.
+  // ══════════════════════════════════════════════════════════════════════
+  try {
+    if (await isPostVoipRecoveryActive()) {
+      const nowTs = Date.now();
+      if (nowTs - _lastPostVoipDeferLogAt >= POST_VOIP_TTL_MS) {
+        _lastPostVoipDeferLogAt = nowTs;
+        logEvent("FLUSH_DEFERRED_POST_VOIP", { source: "flushQueue_gate" }).catch(() => {});
+      }
+      scheduleDeferredPostVoipFlush();
+      return false;
+    }
+  } catch {
+    /* el gate nunca bloquea el flush */
+  }
+
   // ══════════════════════════════════════════════════════════════════════
   // SIX SIGMA Iter 38 — Drain de pings emitidos por SentinelxLocationService
   // (FGS custom nativo). Se ejecuta ANTES de leer el queue para mergear los
@@ -1127,6 +1266,14 @@ const loc = locations[locations.length - 1];
       const lastState = lastRaw || "none";
       if (curState !== lastState) {
         await AsyncStorage.setItem("sentinelx_voip_last_state", curState).catch(() => {});
+        // SIX SIGMA Sprint 1 (Enmienda 2) — transición active→idle = fin de
+        // llamada VoIP detectado desde el pipeline background (cubre el caso
+        // donde el guardia NO abre la app tras colgar). Armamos la ventana
+        // post-VoIP para que flushQueue/getCurrentPosition no golpeen el
+        // módem en renegociación.
+        if (lastState === "active" && curState === "idle") {
+          try { await markPostVoipRecovery(v?.ended_at); } catch { /* no-op */ }
+        }
         logEvent("VOIP_STATE_CHANGE", {
           from: lastState,
           to: curState,
@@ -1552,6 +1699,16 @@ const GPS_WATCHDOG_TASK = "sentinelx-gps-watchdog";
 async function getCurrentPositionWithTimeout(
   timeoutMs = NATIVE_LOC_TIMEOUT_MS
 ): Promise<Location.LocationObject | null> {
+  // SIX SIGMA Sprint 1 (Enmienda 2) — GATE POST-VoIP: durante los 10s de
+  // estabilización del módem NO forzamos lecturas GNSS on-demand (el chip
+  // comparte antenas/pipeline con el módem en varios SoCs). El watchdog
+  // simplemente reporta "sin fix" este tick y reintenta al siguiente.
+  try {
+    if (await isPostVoipRecoveryActive()) {
+      console.warn("[SentinelX] getCurrentPosition bloqueado: ventana post-VoIP activa.");
+      return null;
+    }
+  } catch { /* el gate nunca bloquea la lectura */ }
   let timeoutId: any = null;
   try {
     const timeoutPromise = new Promise<null>((resolve) => {
@@ -1958,8 +2115,14 @@ async function _startBackgroundGpsImpl(opts?: { baseUrl?: string; token?: string
       // string "granted"|"denied"|"unknown" — evita el `null` observado
       // en logs de Cristobal Ruiz (Xiaomi 1.0.8, 2026-07-14) que rompe
       // dashboards y correlación con PROCESS_EXIT_REASON.
-      const { getBatteryOptimizationStatus, getOemBrand } = await import("./oemBatteryHelper");
+      const { getBatteryOptimizationStatus, getOemBrand, getBatteryOptStateDiagnostics } = await import("./oemBatteryHelper");
       const battery_status = await getBatteryOptimizationStatus().catch(() => "unknown" as const);
+      // SIX SIGMA Sprint 1 (Issue 3) — diagnóstico del bridge nativo→JS.
+      // battery_status="unknown" permanente en campo = el archivo
+      // battery_opt_state.txt no es visible desde JS. Este diag expone
+      // exists/dir_uri/raw_len/parse_ok para auditar la discrepancia
+      // Kotlin context.filesDir vs expo Paths.document (SDK 54).
+      const battery_file_diag = await getBatteryOptStateDiagnostics().catch(() => null);
       let brand = "unknown";
       try { brand = getOemBrand(); } catch {}
 
@@ -2033,6 +2196,8 @@ async function _startBackgroundGpsImpl(opts?: { baseUrl?: string; token?: string
         // "unknown" → false (defensivo, evita `null` en dashboards).
         // Correlación real usa `battery_status` de arriba.
         battery_ignoring_opt: battery_status === "granted",
+        // SIX SIGMA Sprint 1 (Issue 3) — forensia del bridge de archivo.
+        battery_file_diag,
         // SIX SIGMA Iter 44 (Fase 1B.1) — signals correlacionados.
         // Detectan la trampa HyperOS: granted+kills = ignorar el flag.
         trust_score,

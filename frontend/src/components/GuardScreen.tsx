@@ -209,6 +209,14 @@ export default function GuardScreen() {
 
   const [gpsActive, setGpsActive] = useState(false);
 
+  // SIX SIGMA Sprint 1 (Enmienda 1) — Escalacion UX del ciclo de revive:
+  //   "none"     → estado normal (verde si gpsActive, gris si no)
+  //   "reviving" → amarillo "Reactivando GPS..." (revive en curso, se pinta
+  //                al disparar el revive, tipicamente a los 3s del mount)
+  //   "error"    → rojo "Error de GPS · Toque para reintentar" (revive agoto
+  //                el timeout de 12s o lanzo excepcion)
+  const [gpsRecovery, setGpsRecovery] = useState<"none" | "reviving" | "error">("none");
+
 
   // Espejo sincronizado de `gpsActive` para lecturas dentro de
   // callbacks de larga vida (AppState listener) que se montan UNA
@@ -248,23 +256,84 @@ export default function GuardScreen() {
   // Fix: promise-cache singleton. Si ya hay un revive en curso, las
   // llamadas subsecuentes ESPERAN la misma promise en vez de disparar
   // otra. Resultado: 1 sola invocación efectiva por ventana de tiempo.
-  const reviveInProgressRef = useRef<Promise<any> | null>(null);
-  const guardedReviveGps = async (
-    bg: any,
-    timeoutMs: number,
-    label: string,
-    withTimeoutFn: any,
-  ): Promise<boolean> => {
-    if (reviveInProgressRef.current) {
-      try { await reviveInProgressRef.current; return true; }
-      catch { return false; }
-    }
-    const p = withTimeoutFn(bg.startBackgroundGps(), timeoutMs, label);
-    reviveInProgressRef.current = p;
-    try { await p; return true; }
-    catch { return false; }
-    finally { reviveInProgressRef.current = null; }
-  };
+  const reviveInProgressRef = useRef<Promise<any> | null>(null);
+  const guardedReviveGps = async (
+    bg: any,
+    timeoutMs: number,
+    label: string,
+    withTimeoutFn: any,
+  ): Promise<"ok" | "timeout" | "exception"> => {
+    // Sprint 1 — resultado granular para telemetria (timeout_12s vs exception).
+    const classify = (e: any): "timeout" | "exception" =>
+      String(e?.message || "").startsWith("TIMEOUT:") ? "timeout" : "exception";
+    if (reviveInProgressRef.current) {
+      try { await reviveInProgressRef.current; return "ok"; }
+      catch (e: any) { return classify(e); }
+    }
+    const p = withTimeoutFn(bg.startBackgroundGps(), timeoutMs, label);
+    reviveInProgressRef.current = p;
+    try { await p; return "ok"; }
+    catch (e: any) { return classify(e); }
+    finally { reviveInProgressRef.current = null; }
+  };
+
+  // ══════════════════════════════════════════════════════════════════════
+  // SIX SIGMA Sprint 1 — "REGLA DE ORO" (Enmienda 4) + Enmienda 3.
+  // ══════════════════════════════════════════════════════════════════════
+  // UNICO punto de entrada para TODOS los revives del componente (mount,
+  // AppState, VoIP-end, retry manual). Contrato:
+  //   1. try { setGpsRecovery("reviving") ... } catch { ... } finally
+  //      { setGpsRecovery(ok ? "none" : "error") } — la UI JAMAS queda
+  //      deadlockeada en "Reactivando..." aunque una promise cuelgue
+  //      (withTimeout 12s la corta) o lance excepcion.
+  //   2. Enmienda 3 — respeta la ventana post-VoIP: el FGS se arranca igual
+  //      (startLocationUpdatesAsync no toca la red), pero el flush de la
+  //      cola se DIFIERE 10s via scheduleDeferredPostVoipFlush (blindado
+  //      con try/catch + timeout propio en backgroundTask.ts).
+  //   3. Telemetria explicita (guardrail usuario): HYDRATION_AUTOREVIVE
+  //      SIEMPRE incluye reason ∈ {success, post_voip_deferred,
+  //      timeout_12s, exception}.
+  const runGuardedRevive = async (
+    bg: any,
+    source: string,
+    timeoutMs: number = 12_000,
+    label: string = source,
+  ): Promise<boolean> => {
+    let outcome: "ok" | "timeout" | "exception" = "exception";
+    let postVoipDeferred = false;
+    try {
+      setGpsRecovery("reviving"); // UX: amarillo "Reactivando GPS..."
+      let postVoip = false;
+      try { postVoip = await bg.isPostVoipRecoveryActive(); } catch { /* fail-open */ }
+      outcome = await guardedReviveGps(bg, timeoutMs, label, withTimeout);
+      if (outcome === "ok" && postVoip) {
+        postVoipDeferred = true;
+        try { bg.scheduleDeferredPostVoipFlush(); } catch { /* no-op */ }
+      }
+    } catch {
+      outcome = "exception"; // guardedReviveGps es no-throw; defensa extra
+    } finally {
+      setGpsRecovery(outcome === "ok" ? "none" : "error");
+    }
+    const ok = outcome === "ok";
+    logEvent("HYDRATION_AUTOREVIVE", {
+      source,
+      success: ok,
+      reason: ok
+        ? (postVoipDeferred ? "post_voip_deferred" : "success")
+        : (outcome === "timeout" ? "timeout_12s" : "exception"),
+    }).catch(() => {});
+    return ok;
+  };
+
+  // Sprint 1 — retry manual desde el estado "error" (rojo) del toggle.
+  const retryGpsRevive = async () => {
+    if (Platform.OS === "web") return;
+    try {
+      const bg = await import("@/src/gps/backgroundTask");
+      await runGuardedRevive(bg, "manual_retry", 12000, "manual-retry-revive");
+    } catch { /* runGuardedRevive es no-throw; defensa extra */ }
+  };
 
   // SIX SIGMA -- Diagnostics session poller. Solo actua cuando super_admin
   // habilita el flag para este guardia. Cero costo si esta apagado.
@@ -468,14 +537,12 @@ const loadTurno = useCallback(async () => {
                     }).catch(() => {});
                     return;
                   }
-                  // Revive real. Timeout 12s (subimos de 5s → 12s Fase 1B) porque
-                  // HyperOS puede tardar en spawn del FGS tras un kill fresco.
-                  const ok = await guardedReviveGps(bg, 12000, "hydration-revive", withTimeout);
-                  logEvent("HYDRATION_AUTOREVIVE", {
-                    source: "mount",
-                    success: ok,
-                    reason: ok ? "revived" : "timeout_or_error",
-                  }).catch(() => {});
+                  // Revive real. Timeout 12s — HyperOS puede tardar en spawn
+                  // del FGS tras un kill fresco. runGuardedRevive aplica la
+                  // Regla de Oro (try/catch/finally + escalación UX amarillo→
+                  // rojo) y emite HYDRATION_AUTOREVIVE con reason granular
+                  // (success | post_voip_deferred | timeout_12s | exception).
+                  await runGuardedRevive(bg, "mount", 12000, "hydration-revive");
                 } catch (e: any) {
                   console.warn("[GPS] Hydration autorevive failed:", e?.message);
                   logEvent("HYDRATION_AUTOREVIVE", {
@@ -644,13 +711,24 @@ const loadTurno = useCallback(async () => {
           try {
             const voip = await import("@/src/gps/voipStateReader");
             const endedRecently = await voip.voipEndedRecently(30_000);
+            if (endedRecently) {
+              // SIX SIGMA Sprint 1 (Enmienda 2) — armar ventana post-VoIP.
+              // TTL preciso = ended_at + 10s: si la llamada terminó hace >10s
+              // el módem ya está estable y markPostVoipRecovery es no-op.
+              try {
+                const v = await voip.readVoipState();
+                await bg.markPostVoipRecovery(v?.ended_at);
+              } catch { /* nunca bloquear el listener */ }
+            }
             if (endedRecently && gpsActiveRef.current && running && gapMs > 15_000) {
               const rlTime = Date.now() - lastZombieResetAtRef.current;
               if (rlTime >= ZOMBIE_RESET_COOLDOWN_MS) {
                 lastZombieResetAtRef.current = Date.now();
                 console.log(`[GPS] VoIP end detected (gap=${Math.round(gapMs/1000)}s). Force revive.`);
                 await withTimeout(bg.stopBackgroundGps(), 3000, "voip-end-stop").catch(() => {});
-                await guardedReviveGps(bg, 3000, "voip-end-start", withTimeout);
+                // Sprint 1 — Regla de Oro: 12s + try/catch/finally + telemetría.
+                // El flush queda diferido 10s (la ventana post-VoIP está activa).
+                await runGuardedRevive(bg, "voip_end", 12000, "voip-end-start");
               } else {
                 console.log(`[GPS] VoIP end detected but rate-limited (${Math.round(rlTime/1000)}s < 300s).`);
               }
@@ -681,8 +759,9 @@ const loadTurno = useCallback(async () => {
             lastZombieResetAtRef.current = Date.now();
             console.log(`[GPS] Zombie detected (gap=${Math.round(gapMs/1000)}s). Reset (rate-limited 5min).`);
             await withTimeout(bg.stopBackgroundGps(), 3000, "wake-stop").catch(() => {});
-            // SIX SIGMA v6 GAP-5 — usar guardedReviveGps para deduplicar.
-            await guardedReviveGps(bg, 3000, "wake-start", withTimeout);
+            // SIX SIGMA Sprint 1 — Regla de Oro (12s + try/catch/finally +
+            // telemetria HYDRATION_AUTOREVIVE con reason granular).
+            await runGuardedRevive(bg, "wake_zombie", 12000, "wake-start");
           } else if ((pausedByCall || (running && stale)) && !canReset) {
             console.log(`[GPS] Zombie detected but rate-limited (${Math.round(timeSinceLastReset/1000)}s < 300s).`);
           }
@@ -737,41 +816,28 @@ const loadTurno = useCallback(async () => {
 
             console.log("[GPS] FGS muerto detectado. Intentando revivir post-VoIP...");
 
-            // SIX SIGMA F2 — Revive con retry defensivo.
-            // ────────────────────────────────
-            // Post-VoIP el módem tarda 5-15s en estabilizarse. Un solo
-            // timeout de 5s fallaba con alta probabilidad → veneno del
-            // flag → watchdog Kotlin ya no revivía. Ahora: T1 con 5s;
-            // si falla, espera 3s (handoff LTE/VoLTE) y T2 con 10s.
-            // Sólo si AMBOS fallan sincronizamos UI a false.
-            const t1Start = Date.now();
-            let revived = await guardedReviveGps(bg, 5000, "revive-fgs-1", withTimeout);
-            if (!revived) {
-              logEvent("REVIVE_FGS_TIMEOUT_1", {
-                elapsed_ms: Date.now() - t1Start,
-              }).catch(() => {});
-            }
+            // SIX SIGMA Sprint 1 — Regla de Oro en ambos intentos.
+            // ─────────────────────────────────────────────────────
+            // T1: 12s. Si falla, 3s de gracia (handoff LTE/VoLTE) y T2: 12s.
+            // Si AMBOS fallan: NO bajamos gpsActive a false — el flag
+            // persistido `sentinelx_gps_active=true` mantiene vivo el
+            // watchdog Kotlin (vida-critico: seguira intentando revivir).
+            // La UI ya no miente: runGuardedRevive la deja en "error"
+            // (rojo, "Toque para reintentar") en vez del gris ambiguo.
+            let revived = await runGuardedRevive(bg, "appstate_fgs_dead", 12000, "revive-fgs-1");
 
-            if (!revived) {
-              // Esperar 3s a que el módem/GPS terminen de estabilizar
-              // antes del segundo intento.
-              await new Promise((r) => setTimeout(r, 3000));
-              const t2Start = Date.now();
-            revived = await guardedReviveGps(bg, 10000, "revive-fgs-2", withTimeout);
-            if (!revived) {
-              logEvent("REVIVE_FGS_TIMEOUT_2", {
-                elapsed_ms: Date.now() - t2Start,
-              }).catch(() => {});
-            }
-            }
+            if (!revived) {
+              // Esperar 3s a que el modem/GPS terminen de estabilizar
+              // antes del segundo intento.
+              await new Promise((r) => setTimeout(r, 3000));
+              revived = await runGuardedRevive(bg, "appstate_fgs_dead_retry2", 12000, "revive-fgs-2");
+            }
 
-            if (!revived) {
-              console.warn("[GPS] FGS no pudo revivir tras 2 intentos. Sincronizando UI a false.");
-              setGpsActive(false);
-              gpsActiveRef.current = false; // SIX SIGMA v6 — sync inmediata
-            } else {
-              console.log("[GPS] FGS revivido OK post-VoIP.");
-            }
+            if (!revived) {
+              console.warn("[GPS] FGS no pudo revivir tras 2 intentos. UI en estado error (retry manual disponible).");
+            } else {
+              console.log("[GPS] FGS revivido OK post-VoIP.");
+            }
 
           }
 
@@ -790,6 +856,14 @@ const loadTurno = useCallback(async () => {
           if (gpsActiveRef.current) {
 
             try {
+
+              // SIX SIGMA Sprint 1 (Enmienda 2) — durante la ventana post-VoIP
+              // (TTL 10s tras colgar) NO tocamos GNSS ni red: el modem esta
+              // renegociando (Samsung X70 stall). El wake-ping se omite y el
+              // pipeline background retoma al expirar la ventana.
+              if (await bg.isPostVoipRecoveryActive().catch(() => false)) {
+                console.log("[GPS] Wake-ping omitido: ventana post-VoIP activa.");
+              } else {
 
               // Timeout 5s sobre GNSS — en Samsung S24 al colgar WhatsApp el
               // receptor GPS recién se re-activa y puede no responder. Sin esto,
@@ -823,6 +897,8 @@ const loadTurno = useCallback(async () => {
 
               }), 5000, "wake-ping");
 
+
+              } // fin else post-VoIP gate
             } catch {}
 
           }
@@ -926,6 +1002,7 @@ const loadTurno = useCallback(async () => {
   if (gpsActive) {
     setGpsActive(false);
     gpsActiveRef.current = false; // SIX SIGMA v6 — sync inmediata (evita race con AppState listener)
+    setGpsRecovery("none"); // Sprint 1 — apagado manual limpia la escalacion UX
     lastSentRef.current = null;
     firstStaticAtRef.current = null;
     currentRegimeRef.current = "vehicle";
@@ -1457,6 +1534,7 @@ if (shouldSend) {
 
             setGpsActive(true);
             gpsActiveRef.current = true; // SIX SIGMA v6 — sync inmediata (AppState listener necesita ver true YA)
+            setGpsRecovery("none"); // Sprint 1 — encendido manual resetea la escalacion UX
 
             // Kick off the loop immediately (first ping ASAP).
 
@@ -1778,9 +1856,9 @@ if (shouldSend) {
 
         <View style={styles.gpsBar} testID="gps-active-banner">
 
-          <MapPin size={14} color={colors.tactical.safe} />
+          <MapPin size={14} color={gpsRecovery === "error" ? colors.tactical.panic : gpsRecovery === "reviving" ? colors.tactical.warning : colors.tactical.safe} />
 
-          <Text style={styles.gpsBarText}>Ubicación compartiéndose en tiempo real</Text>
+          <Text style={styles.gpsBarText}>{gpsRecovery === "reviving" ? "Reactivando GPS en segundo plano..." : gpsRecovery === "error" ? "GPS con error · Reintente desde Inicio" : "Ubicación compartiéndose en tiempo real"}</Text>
 
           <TouchableOpacity onPress={toggleGps} style={{ marginLeft: "auto" }}>
 
@@ -1807,6 +1885,10 @@ if (shouldSend) {
             gpsActive={gpsActive}
 
             onToggleGps={toggleGps}
+
+            gpsRecovery={gpsRecovery}
+
+            onRetryGps={retryGpsRevive}
 
             confirmPanic={confirmPanic}
 
@@ -2022,6 +2104,10 @@ function HomeTab({
 
   onToggleGps,
 
+  gpsRecovery,
+
+  onRetryGps,
+
   confirmPanic,
 
   setConfirmPanic,
@@ -2033,6 +2119,10 @@ function HomeTab({
   gpsActive: boolean;
 
   onToggleGps: () => void;
+
+  gpsRecovery: "none" | "reviving" | "error";
+
+  onRetryGps: () => void;
 
   confirmPanic: boolean;
 
@@ -2232,21 +2322,25 @@ function HomeTab({
 
       <TouchableOpacity
 
-        style={[styles.gpsToggle, gpsActive && { backgroundColor: colors.tactical.safe + "20", borderColor: colors.tactical.safe }]}
+        style={[styles.gpsToggle, gpsActive && gpsRecovery === "none" && { backgroundColor: colors.tactical.safe + "20", borderColor: colors.tactical.safe }, gpsActive && gpsRecovery === "reviving" && { backgroundColor: colors.tactical.warning + "20", borderColor: colors.tactical.warning }, gpsActive && gpsRecovery === "error" && { backgroundColor: colors.tactical.panic + "20", borderColor: colors.tactical.panic }]}
 
-        onPress={onToggleGps}
+        onPress={gpsActive && gpsRecovery === "error" ? onRetryGps : onToggleGps}
 
         testID="gps-toggle"
 
       >
 
-        <MapPin size={20} color={gpsActive ? colors.tactical.safe : colors.text.secondary} />
+        {gpsActive && gpsRecovery === "reviving" ? (
+          <ActivityIndicator size="small" color={colors.tactical.warning} />
+        ) : (
+          <MapPin size={20} color={gpsActive ? (gpsRecovery === "error" ? colors.tactical.panic : colors.tactical.safe) : colors.text.secondary} />
+        )}
 
         <View style={{ flex: 1 }}>
 
-          <Text style={styles.gpsToggleTitle}>{gpsActive ? "Ubicación COMPARTIENDO" : "Compartir ubicación"}</Text>
+          <Text style={styles.gpsToggleTitle}>{!gpsActive ? "Compartir ubicación" : gpsRecovery === "reviving" ? "Reactivando GPS..." : gpsRecovery === "error" ? "Error de GPS" : "Ubicación COMPARTIENDO"}</Text>
 
-          <Text style={styles.gpsToggleSub}>{gpsActive ? "Enviando cada 30s · Toque para detener" : "Solo durante turno activo · Consentimiento requerido"}</Text>
+          <Text style={styles.gpsToggleSub}>{!gpsActive ? "Solo durante turno activo · Consentimiento requerido" : gpsRecovery === "reviving" ? "Restaurando servicio en segundo plano..." : gpsRecovery === "error" ? "No se pudo reactivar · Toque para reintentar" : "Enviando cada 30s · Toque para detener"}</Text>
 
         </View>
 

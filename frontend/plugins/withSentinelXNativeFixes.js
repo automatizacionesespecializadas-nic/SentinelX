@@ -379,6 +379,9 @@ try {
     val stateFile = java.io.File(applicationContext.filesDir, "battery_opt_state.txt")
     val payload = "{\\\"is_ignoring\\\":" + isIgnoring + ",\\\"checked_at\\\":" + now + "}"
     stateFile.writeText(payload)
+    // SIX SIGMA Sprint 1 (Issue 3) — log forense: confirma creación + path
+    // exacto para comparar vía adb con el dir_uri que resuelve el JS.
+    android.util.Log.i("SentinelX", "battery_opt_state.txt written (onCreate): path=" + stateFile.absolutePath + " isIgnoring=" + isIgnoring)
   } catch (_: Throwable) { /* best-effort */ }
 
   val shouldPrompt = !isIgnoring && (recentKill || (now - lastAskedAt) >= REPROMPT_INTERVAL_MS)
@@ -1578,6 +1581,9 @@ class GpsReviverWorker(
                 val stateFile = java.io.File(ctx.filesDir, "battery_opt_state.txt")
                 val payload = "{\\\"is_ignoring\\\":" + isIgnoring + ",\\\"checked_at\\\":" + System.currentTimeMillis() + "}"
                 stateFile.writeText(payload)
+                // SIX SIGMA Sprint 1 (Issue 3) — log forense: confirma creación
+                // + path exacto para comparar vía adb con el dir_uri del JS.
+                Log.i(TAG, "battery_opt_state.txt written (watchdog): path=" + stateFile.absolutePath + " isIgnoring=" + isIgnoring)
             }
         } catch (_: Throwable) { /* nunca crashear por esto */ }
 

@@ -52,7 +52,11 @@ export async function readVoipState(): Promise<VoipState | null> {
 
     let raw = "";
     try {
-      raw = file.text();
+      // SIX SIGMA Sprint 1 (Issue 3) — ROOT CAUSE FIX: File.text() es
+      // Promise<string> en expo-file-system 19.x (SDK 54). Sin await,
+      // JSON.parse(Promise) lanzaba → catch → null → el fast-path VoIP
+      // (voipEndedRecently) fue CÓDIGO MUERTO en producción.
+      raw = await file.text();
     } catch {
       return null;
     }
@@ -151,7 +155,10 @@ export async function readNativeFgsStatus(): Promise<NativeFgsStatus | null> {
 
     let raw = "";
     try {
-      raw = file.text();
+      // Sprint 1 (Issue 3) — mismo ROOT CAUSE FIX que readVoipState:
+      // File.text() es async en expo-file-system 19.x. Sin await, el
+      // staleness gate del FGS custom nunca operó.
+      raw = await file.text();
     } catch {
       return null;
     }

@@ -363,7 +363,12 @@ export async function isIgnoringBatteryOptimizations(): Promise<boolean | null> 
   try {
     const file = new File(Paths.document, "battery_opt_state.txt");
     if (!file.exists) return null;
-    const raw = file.text();
+    // SIX SIGMA Sprint 1 (Issue 3) — ROOT CAUSE FIX: expo-file-system 19.x
+    // (SDK 54) cambió File.text() de síncrono a Promise<string>. Sin await,
+    // JSON.parse recibía un objeto Promise → SyntaxError → catch → null →
+    // battery_status "unknown" PERPETUO en campo. El await restaura el
+    // contrato original.
+    const raw = await file.text();
     const parsed = JSON.parse(raw);
     const v = parsed?.is_ignoring;
     if (typeof v === "boolean") return v;
@@ -391,6 +396,62 @@ export async function getBatteryOptimizationStatus(): Promise<"granted" | "denie
   if (v === true) return "granted";
   if (v === false) return "denied";
   return "unknown";
+}
+
+/**
+ * SIX SIGMA Sprint 1 (Issue 3) — Forensia del bridge nativo→JS.
+ *
+ * En campo, `battery_status` retorna "unknown" permanente (trust_score
+ * inutilizado). Hipótesis a auditar: discrepancia entre el path donde
+ * Kotlin escribe (`context.filesDir`) y el que JS lee (`Paths.document`
+ * de expo-file-system SDK 54). Este diagnóstico expone:
+ *   - exists: ¿JS ve el archivo?
+ *   - dir_uri: directorio EXACTO que JS está resolviendo (comparable con
+ *     el `stateFile.absolutePath` que ahora loguea el Kotlin vía adb).
+ *   - raw_len / parse_ok: ¿el contenido es legible y JSON válido?
+ *   - checked_at_age_ms: frescura del último write nativo.
+ *
+ * Se adjunta al evento OEM_RESTRICTION_STATUS (rate-limited 30 min) —
+ * costo marginal cero. Nunca lanza.
+ */
+export type BatteryOptFileDiag = {
+  exists: boolean;
+  dir_uri: string | null;
+  raw_len: number;
+  parse_ok: boolean;
+  checked_at_age_ms: number | null;
+};
+
+export async function getBatteryOptStateDiagnostics(): Promise<BatteryOptFileDiag | null> {
+  if (Platform.OS !== "android") return null;
+  try {
+    let dirUri: string | null = null;
+    try {
+      dirUri = (Paths.document as any)?.uri ?? String(Paths.document);
+    } catch { /* dirUri queda null */ }
+    const file = new File(Paths.document, "battery_opt_state.txt");
+    if (!file.exists) {
+      return { exists: false, dir_uri: dirUri, raw_len: 0, parse_ok: false, checked_at_age_ms: null };
+    }
+    let raw = "";
+    try { raw = await file.text(); } catch { /* raw queda "" */ }
+    let parseOk = false;
+    let age: number | null = null;
+    try {
+      const p = JSON.parse(raw);
+      parseOk = typeof p?.is_ignoring === "boolean";
+      if (typeof p?.checked_at === "number") age = Date.now() - p.checked_at;
+    } catch { /* parseOk queda false */ }
+    return {
+      exists: true,
+      dir_uri: dirUri,
+      raw_len: raw.length,
+      parse_ok: parseOk,
+      checked_at_age_ms: age,
+    };
+  } catch {
+    return null;
+  }
 }
 
 /** Retorna true si el OEM detectado tiene un panel de autostart separado

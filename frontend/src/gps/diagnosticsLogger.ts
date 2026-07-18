@@ -49,6 +49,9 @@ const CRITICAL_TYPES = new Set<string>([
   "BATTERY_OPT_PROMPT_SHOWN",
   "LONG_FREEZE",
   "START_DEDUP_HIT",
+  // Sprint 1 — resultado del flush diferido post-VoIP (baja frecuencia,
+  // crítico para validar la Enmienda 3 en campo).
+  "POST_VOIP_DEFERRED_FLUSH",
 ]);
 
 export type DiagnosticEventType =
@@ -122,7 +125,13 @@ export type DiagnosticEventType =
   // SIX SIGMA Iter 44 (Fase 2 P0.5 v2) — Long freeze categorizado (≥30 min).
   // Semántica diferente que GAP_DURATION: probable Doze/kill/native freeze.
   // Preservado en CRITICAL_TYPES para auditoría forense.
-  | "LONG_FREEZE";
+  | "LONG_FREEZE"
+  // SIX SIGMA Sprint 1 (Enmienda 2) — Ventana post-VoIP (TTL 10s).
+  // FLUSH_DEFERRED_POST_VOIP: flushQueue bloqueado por gate (módem
+  // renegociando). POST_VOIP_DEFERRED_FLUSH: resultado del flush diferido
+  // agendado a los 10s (success + err para auditar el guardrail).
+  | "FLUSH_DEFERRED_POST_VOIP"
+  | "POST_VOIP_DEFERRED_FLUSH";
 
 export type DiagnosticEvent = {
   seq: number;              // monotonically increasing local id

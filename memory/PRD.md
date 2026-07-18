@@ -129,3 +129,37 @@ The CrudPanel is **schema-driven**: adding a new entity in Fase 3+ takes minutes
 ## Smart Business Hook (Fase 6)
 Los gráficos están construidos con **react-native-svg puro** — sin libs externas — lo cual asegura que **funcionan idénticamente en web, iOS y Android** sin diferencias de renderizado. Esto elimina riesgos de incompatibilidad y reduce el bundle. Los exports Excel/PDF se generan server-side con branding del tenant, permitiendo a los clientes entregar reportes ejecutivos imprimibles a sus directivos sin trabajo manual.
 
+
+---
+
+## Sprint 1 — Resiliencia Nativa JS (Build 1.0.14) — Delivered 2026-06 (fork actual)
+
+### Alcance aprobado por usuario (4 enmiendas Six Sigma + 3 guardrails)
+1. **Enmienda 1 — Escalación UX de hidratación** (`GuardScreen.tsx`): nuevo estado `gpsRecovery` ("none"|"reviving"|"error"). 0s=verde (confía en `sentinelx_gps_active`), 3s=amarillo "Reactivando GPS..." (spinner), 12s=rojo "Error de GPS · Toque para reintentar" (tap = retry manual, NO toggle-off). Banner gpsBar refleja los 3 estados. Fin del "círculo azul infinito".
+2. **Enmienda 2 — TTL post-VoIP** (`backgroundTask.ts`): `sentinelx_post_voip_until` = ended_at + 10s. Caché en memoria a nivel de módulo (`_postVoipUntilMem`), AsyncStorage solo como fallback en proceso frío (guardrail 1). Gates: `flushQueue` (retorna false + auto-agenda flush diferido) y `getCurrentPositionWithTimeout` (retorna null). Se arma desde: (a) transición active→idle en VOIP_STATE_CHANGE del bg task, (b) `voipEndedRecently` en AppState listener.
+3. **Enmienda 3 — Revive respeta VoIP**: `runGuardedRevive` arranca el FGS igual pero difiere el flush vía `scheduleDeferredPostVoipFlush()` (setTimeout 10s, singleton, blindado con try/catch propio + hard timeout 30s — guardrail 2). Telemetría `POST_VOIP_DEFERRED_FLUSH` (en CRITICAL_TYPES).
+4. **Enmienda 4 — Regla de Oro**: TODOS los 6 sitios de revive (mount, voip_end, wake_zombie, appstate_fgs_dead ×2, manual_retry) pasan por `runGuardedRevive` = try{setGpsRecovery("reviving")...}catch{...}finally{setGpsRecovery(ok?"none":"error")} + withTimeout 12s. `HYDRATION_AUTOREVIVE` emite SIEMPRE `reason` ∈ {success, post_voip_deferred, timeout_12s, exception} + `source` (guardrail 3). `guardedReviveGps` ahora retorna "ok"|"timeout"|"exception". Al fallar ambos intentos post-VoIP ya NO se baja `gpsActive` a false (el flag mantiene vivo el watchdog Kotlin); la UI muestra rojo+retry.
+
+### 🎯 ROOT CAUSE del Issue 3 ENCONTRADO Y CORREGIDO
+**expo-file-system 19.x (SDK 54) cambió `File.text()` de síncrono a `Promise<string>`** (la variante sync es `textSync()`). Todo el código JS lo llamaba SIN await → `JSON.parse(Promise)` → SyntaxError → catch → null/"unknown" PERPETUO. Afectaba a:
+- `oemBatteryHelper.isIgnoringBatteryOptimizations` → battery_status "unknown" (Issue 3 exacto)
+- `voipStateReader.readVoipState` → **el fast-path VoIP de AppState era CÓDIGO MUERTO en producción**
+- `voipStateReader.readNativeFgsStatus` → staleness gate del FGS custom inoperante
+- `backgroundTask.drainNativePings` → drain nativo siempre 0
+Fix: `await file.text()` en los 5 sitios. Verificado vía types instalados (`text(): Promise<string>`).
+
+### Forensia adicional Issue 3
+- Kotlin (`withSentinelXNativeFixes.js`): `Log.i` con `stateFile.absolutePath` en ambos sitios de escritura de `battery_opt_state.txt` (onCreate + watchdog tick) — comparable vía adb.
+- JS: `getBatteryOptStateDiagnostics()` (exists/dir_uri/raw_len/parse_ok/checked_at_age_ms) adjunto a `OEM_RESTRICTION_STATUS` como `battery_file_diag`.
+
+### Nuevos eventos de telemetría
+`FLUSH_DEFERRED_POST_VOIP`, `POST_VOIP_DEFERRED_FLUSH` (crítico). Eliminados: `REVIVE_FGS_TIMEOUT_1/2` (redundantes con HYDRATION_AUTOREVIVE granular).
+
+### Verificación
+- tsc: cero errores NUEVOS (los 3 restantes son pre-existentes, verificado vs HEAD). ESLint: solo warnings pre-existentes. Web smoke: app renderiza login OK.
+- **Validación de campo pendiente**: requiere build 1.0.14 (usuario = QA de campo). Los paths de revive son Android-only (Expo Go NO los soporta).
+
+### Pendiente (próximos sprints)
+- Sprint 2: Kotlin `AlarmManager.setExactAndAllowWhileIdle` cada 5 min + flag `sentinelx_should_be_running` (gaps 10-15 min Samsung/Xiaomi).
+- Sprint 3: POST HTTP nativo en Kotlin (OkHttpClient + Room queue).
+- Migración expo-av → expo-audio/expo-video (P2). Trust-score con banner correctivo (P3).
