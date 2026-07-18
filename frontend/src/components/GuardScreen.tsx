@@ -724,14 +724,60 @@ const loadTurno = useCallback(async () => {
               const rlTime = Date.now() - lastZombieResetAtRef.current;
               if (rlTime >= ZOMBIE_RESET_COOLDOWN_MS) {
                 lastZombieResetAtRef.current = Date.now();
-                console.log(`[GPS] VoIP end detected (gap=${Math.round(gapMs/1000)}s). Force revive.`);
-                await withTimeout(bg.stopBackgroundGps(), 3000, "voip-end-stop").catch(() => {});
-                // Sprint 1 — Regla de Oro: 12s + try/catch/finally + telemetría.
-                // El flush queda diferido 10s (la ventana post-VoIP está activa).
-                await runGuardedRevive(bg, "voip_end", 12000, "voip-end-start");
+                console.log(`[GPS] VoIP end detected (gap=${Math.round(gapMs/1000)}s). Surgical restart.`);
+                // ══════════════════════════════════════════════════════════
+                // SPRINT 1.1 (Six Sigma) — SURGICAL RESTART.
+                // ══════════════════════════════════════════════════════════
+                // Reemplaza el patrón anterior `stopBackgroundGps + startBackgroundGps`
+                // por `restartBackgroundGpsSurgical` que NUNCA envenena el flag
+                // `sentinelx_gps_active`. Si el start hard-timeouta (5s nativa
+                // o 15s mutex), la UI queda en estado FAILED (rojo, retry manual)
+                // pero el Watchdog Kotlin sigue viendo flag=true y hará
+                // startForegroundService desde nativo — cero UI Zombie.
+                let outcome: "ok" | "hard_timeout_15s" | "exception" = "exception";
+                try {
+                  setGpsRecovery("reviving");
+                  const ok = await withTimeout(
+                    bg.restartBackgroundGpsSurgical("voip_end"),
+                    16000, // 500ms grace + 15s mutex ceiling + margen
+                    "voip-end-surgical"
+                  );
+                  outcome = ok ? "ok" : "exception"; // ok=false → algo salió mal internamente
+                } catch (e: any) {
+                  outcome = String(e?.message || "").startsWith("TIMEOUT:")
+                    ? "hard_timeout_15s"
+                    : "exception";
+                } finally {
+                  setGpsRecovery(outcome === "ok" ? "none" : "error");
+                }
+                logEvent("VOIP_END_RECOVERY", {
+                  branch: "surgical_restart",
+                  outcome,
+                  gap_ms: gapMs,
+                  cooldown_remaining_ms: 0,
+                }).catch(() => {});
               } else {
                 console.log(`[GPS] VoIP end detected but rate-limited (${Math.round(rlTime/1000)}s < 300s).`);
+                logEvent("VOIP_END_RECOVERY", {
+                  branch: "skipped_rate_limited",
+                  outcome: "n/a",
+                  gap_ms: gapMs,
+                  cooldown_remaining_ms: Math.max(0, ZOMBIE_RESET_COOLDOWN_MS - rlTime),
+                }).catch(() => {});
               }
+            } else if (endedRecently) {
+              // Rama de auditoría: llamada terminó pero no cumplió condiciones
+              // para restart (GPS no activo, task no corriendo, o gap<15s).
+              // Sin este log no sabemos POR QUÉ el AppState listener se abstuvo.
+              logEvent("VOIP_END_RECOVERY", {
+                branch: gpsActiveRef.current
+                  ? (running ? "skipped_gap_below_threshold" : "skipped_not_running")
+                  : "skipped_no_gps_intent",
+                outcome: "n/a",
+                gap_ms: gapMs,
+                gps_active: gpsActiveRef.current,
+                running,
+              }).catch(() => {});
             }
           } catch (e: any) {
             console.warn("[GPS] voip check failed:", e?.message);
@@ -757,11 +803,34 @@ const loadTurno = useCallback(async () => {
 
           if ((pausedByCall || (running && stale)) && canReset) {
             lastZombieResetAtRef.current = Date.now();
-            console.log(`[GPS] Zombie detected (gap=${Math.round(gapMs/1000)}s). Reset (rate-limited 5min).`);
-            await withTimeout(bg.stopBackgroundGps(), 3000, "wake-stop").catch(() => {});
-            // SIX SIGMA Sprint 1 — Regla de Oro (12s + try/catch/finally +
-            // telemetria HYDRATION_AUTOREVIVE con reason granular).
-            await runGuardedRevive(bg, "wake_zombie", 12000, "wake-start");
+            console.log(`[GPS] Zombie detected (gap=${Math.round(gapMs/1000)}s). Surgical restart (rate-limited 5min).`);
+            // SPRINT 1.1 (Six Sigma) — restart quirúrgico: NO envenena el flag intent.
+            // Si el start hard-timeouta (5s nativa o 15s mutex), la UI queda en
+            // "error" (rojo) pero el Watchdog Kotlin sigue viendo flag=true y hará
+            // startForegroundService desde nativo (cero UI Zombie).
+            let outcomeWake: "ok" | "hard_timeout_15s" | "exception" = "exception";
+            try {
+              setGpsRecovery("reviving");
+              const okWake = await withTimeout(
+                bg.restartBackgroundGpsSurgical("wake_zombie"),
+                16000,
+                "wake-surgical"
+              );
+              outcomeWake = okWake ? "ok" : "exception";
+            } catch (e: any) {
+              outcomeWake = String(e?.message || "").startsWith("TIMEOUT:")
+                ? "hard_timeout_15s"
+                : "exception";
+            } finally {
+              setGpsRecovery(outcomeWake === "ok" ? "none" : "error");
+            }
+            logEvent("HYDRATION_AUTOREVIVE", {
+              source: "wake_zombie_surgical",
+              success: outcomeWake === "ok",
+              reason: outcomeWake === "ok"
+                ? "success"
+                : (outcomeWake === "hard_timeout_15s" ? "hard_timeout_15s" : "exception"),
+            }).catch(() => {});
           } else if ((pausedByCall || (running && stale)) && !canReset) {
             console.log(`[GPS] Zombie detected but rate-limited (${Math.round(timeSinceLastReset/1000)}s < 300s).`);
           }

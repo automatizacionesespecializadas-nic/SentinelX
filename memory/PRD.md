@@ -163,3 +163,40 @@ Fix: `await file.text()` en los 5 sitios. Verificado vía types instalados (`tex
 - Sprint 2: Kotlin `AlarmManager.setExactAndAllowWhileIdle` cada 5 min + flag `sentinelx_should_be_running` (gaps 10-15 min Samsung/Xiaomi).
 - Sprint 3: POST HTTP nativo en Kotlin (OkHttpClient + Room queue).
 - Migración expo-av → expo-audio/expo-video (P2). Trust-score con banner correctivo (P3).
+
+## 2026-07-18 · Sprint 1.1 — CORRECCIÓN ARQUITECTÓNICA POST-REGRESIÓN
+
+### Regresión detectada en Sprint 1
+Al arreglar `voipStateReader.readVoipState` en Sprint 1, se activó una rama legacy en `GuardScreen.tsx` que llamaba a `bg.stopBackgroundGps()` al terminar cada VoIP. `stopBackgroundGps()` escribe `sentinelx_gps_active=false` → envenena el flag intent → el Watchdog Kotlin dejaba de revivir el FGS. Log S24 (08:56:29.972): UNREGISTERING TaskManager 369 ms después de terminar VoIP → rastreo silenciosamente muerto.
+
+### Refutación arquitectónica del usuario (adoptada)
+1. **"Ley del Flag" absoluta es una trampa "UI Zombie"**: el flag `sentinelx_gps_active` representa INTENCIÓN del usuario. Nunca lo tocan las rutinas de recuperación. Un flag separado (`gpsRecovery` en state React, con `reviving`/`error`) refleja SALUD del sistema.
+2. **Idempotencia post-VoIP no basta**: `Location.startLocationUpdatesAsync` se cuelga en Samsung post-VoIP (audio focus + location focus del módem X70). Hay que envolverla en `Promise.race` con hard timeout JS.
+3. **Mutex debe liberarse en `finally` incondicional** aunque la promesa nativa cuelgue.
+
+### Correcciones aplicadas (Sprint 1.1)
+**`backgroundTask.ts`:**
+- Nuevo helper `withHardTimeout(p, ms, label)` con cleanup del timer via `.finally` sobre `p`.
+- `startLocationUpdatesAsync` envuelta con **HARD_TIMEOUT 5s** dentro de `_startBackgroundGpsImpl` — aísla el cuelgue del puente JS↔Nativo.
+- Safety-net **HARD_TIMEOUT 15s** en el mutex `_startInFlight` (`Promise.race` en el wrapper público `startBackgroundGps`). Si el impl cuelga, el `.finally` libera el mutex de todos modos.
+- Nueva función exportada **`restartBackgroundGpsSurgical(reason)`**: `stopLocationUpdatesAsync` + grace 500 ms + `startBackgroundGps()`. **JAMÁS toca `sentinelx_gps_active`**. Preserva la INTENCIÓN → Watchdog Kotlin queda autoritativo.
+
+**`GuardScreen.tsx`:**
+- Rama `voip-end` del AppState listener reemplazada: `stopBackgroundGps + runGuardedRevive` → `restartBackgroundGpsSurgical("voip_end")`. Ceiling 16 s (500 ms grace + 15 s mutex + margen).
+- Rama `wake_zombie` idem: `restartBackgroundGpsSurgical("wake_zombie")`.
+- Ambas siguen manejando la máquina de estados UX (`gpsRecovery: reviving → none|error`).
+
+**`diagnosticsLogger.ts`:**
+- Añadido tipo `VOIP_END_RECOVERY` (CRITICAL) con branches: `surgical_restart`, `skipped_rate_limited`, `skipped_not_running`, `skipped_no_gps_intent`, `skipped_gap_below_threshold`. Outcome: `ok | hard_timeout_15s | exception | n/a`. Auditoría forense completa de qué decidió el listener post-VoIP.
+
+### Garantías empíricas (Six Sigma)
+- **Latencia acotada**: worst-case restart quirúrgico ≤ 16 s (antes: potencialmente infinito).
+- **Cero UI Zombie**: si el start hard-timeouta, UI = "error" (rojo + retry), NO verde-mentira.
+- **Watchdog Kotlin siempre autoritativo**: flag `sentinelx_gps_active` inmutable durante recovery → nativo revive tras 90 s.
+- **Cero regresión Samsung sano**: `restartBackgroundGpsSurgical` sólo se ejecuta cuando `voipEndedRecently && gap>15s && cooldown_elapsed`.
+
+### Verificación
+- ESLint: solo warnings pre-existentes.
+- Metro bundling: OK, sin errores.
+- Web smoke: login screen renderiza.
+- **Validación de campo pendiente**: requiere build (Samsung post-VoIP WhatsApp real).

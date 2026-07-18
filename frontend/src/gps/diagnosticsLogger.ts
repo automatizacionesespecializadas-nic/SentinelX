@@ -52,6 +52,10 @@ const CRITICAL_TYPES = new Set<string>([
   // Sprint 1 — resultado del flush diferido post-VoIP (baja frecuencia,
   // crítico para validar la Enmienda 3 en campo).
   "POST_VOIP_DEFERRED_FLUSH",
+  // Sprint 1.1 — telemetría granular de la rama VoIP-end en AppState.
+  // Necesaria para auditar qué branch se ejecuta post-llamada (surgical
+  // restart, skip por rate-limit, skip por no-running) y su outcome.
+  "VOIP_END_RECOVERY",
 ]);
 
 export type DiagnosticEventType =
@@ -131,7 +135,15 @@ export type DiagnosticEventType =
   // renegociando). POST_VOIP_DEFERRED_FLUSH: resultado del flush diferido
   // agendado a los 10s (success + err para auditar el guardrail).
   | "FLUSH_DEFERRED_POST_VOIP"
-  | "POST_VOIP_DEFERRED_FLUSH";
+  | "POST_VOIP_DEFERRED_FLUSH"
+  // SIX SIGMA Sprint 1.1 — Rama VoIP-end en AppState listener.
+  // event_data: { branch: "surgical_restart"|"skipped_rate_limited"|
+  //               "skipped_not_running"|"skipped_no_gps_intent",
+  //               outcome: "ok"|"hard_timeout_15s"|"exception"|"n/a",
+  //               gap_ms, cooldown_remaining_ms }
+  // Guarda la línea de tiempo forense pedida por Six Sigma: por qué el
+  // AppState listener decidió (o no) recuperar tras terminar una VoIP.
+  | "VOIP_END_RECOVERY";
 
 export type DiagnosticEvent = {
   seq: number;              // monotonically increasing local id

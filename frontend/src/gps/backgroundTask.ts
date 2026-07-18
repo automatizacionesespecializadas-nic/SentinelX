@@ -121,6 +121,37 @@ const STATIC_ESCALATE_2_MS = 30 * 60_000;
 // OPCIÓN C (5): timeout duro para llamadas nativas (getCurrentPositionAsync) dentro del watchdog.
 const NATIVE_LOC_TIMEOUT_MS = 8000;
 
+// ══════════════════════════════════════════════════════════════════════════
+// SPRINT 1.1 (Six Sigma) — TIMEOUT DURO PARA PUENTE JS↔NATIVO.
+// ══════════════════════════════════════════════════════════════════════════
+// Motivación empírica (Samsung S24 One UI 7, post-VoIP WhatsApp):
+//   Location.startLocationUpdatesAsync se COLGABA sin resolve ni reject
+//   tras colgar una llamada (audio focus + location focus del módem X70
+//   tarda 2-10s en liberarse). La promesa quedaba huérfana en el puente,
+//   secuestrando el mutex `_startInFlight` y bloqueando futuros revives.
+//
+// Contrato:
+//   • Race entre la promesa nativa y un setTimeout hard-cap.
+//   • Si el timer gana, rechazamos con `HARD_TIMEOUT:<label>` y CEDEMOS
+//     control al Watchdog Kotlin (que sabe que el flag intent sigue true).
+//   • Cleanup del timer garantizado incluso si la promesa nativa cuelga
+//     (el .finally sobre `p` cancela el timer si la nativa resuelve tarde).
+//
+// GARANTÍA: la promesa nativa colgada NO se cancela (no podemos abortar
+// llamadas Expo), pero SÍ liberamos el hilo JS y el mutex → siguiente
+// revive puede intentar limpio.
+// ══════════════════════════════════════════════════════════════════════════
+function withHardTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<T>((_, reject) => {
+    timerId = setTimeout(() => reject(new Error(`HARD_TIMEOUT:${label}`)), ms);
+  });
+  return Promise.race<T>([
+    p.finally(() => { if (timerId != null) clearTimeout(timerId); }),
+    timeoutPromise,
+  ]);
+}
+
 function haversine(a: { lat: number; lng: number }, b: { lat: number; lng: number }): number {
   const R = 6371e3;
   const toRad = (x: number) => (x * Math.PI) / 180;
@@ -2292,7 +2323,11 @@ async function _startBackgroundGpsImpl(opts?: { baseUrl?: string; token?: string
     /* fallback a defaults */
   }
 
-  await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc, targetTi, targetDi));
+  await withHardTimeout(
+    Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc, targetTi, targetDi)),
+    5000,
+    "start_location_updates_native"
+  );
   await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
   await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now()));
   logEvent("FGS_START", { accuracy: "High", time_interval: targetTi, distance_interval: targetDi, platform: Platform.OS }).catch(() => {});
@@ -2370,7 +2405,20 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
     return _startInFlight;
   }
 
-  _startInFlight = _startBackgroundGpsImpl(opts).then(
+  _startInFlight = Promise.race<void>([
+    _startBackgroundGpsImpl(opts),
+    // SPRINT 1.1 (Six Sigma) — Safety-net de 15s sobre el MUTEX.
+    // ─────────────────────────────────────────────────────────────
+    // Aunque el `withHardTimeout` interno ya cubre startLocationUpdatesAsync
+    // (5s), este race protege contra cualquier OTRA promesa colgada del impl
+    // (AsyncStorage bloqueado, dynamic imports lentos post-hot-reload, etc.).
+    // Si el impl no resuelve en 15s, rechazamos y el .finally libera el mutex
+    // → siguiente revive puede intentar limpio. La promesa impl colgada NO
+    // se cancela (Expo no lo permite), pero el hilo JS queda libre.
+    new Promise<void>((_, reject) => {
+      setTimeout(() => reject(new Error("HARD_TIMEOUT:start_mutex_15s")), 15000);
+    }),
+  ]).then(
     () => {
       _startLastSuccessAt = Date.now();
     },
@@ -2412,6 +2460,79 @@ export async function stopBackgroundGps() {
   // GpsReviverWorker NO intente revivir un FGS que apagamos a propósito.
   // Formato: JSON.stringify(false) → "false" (5 chars, coincide con GuardScreen).
   await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(false));
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// SPRINT 1.1 (Six Sigma) — RESTART QUIRÚRGICO: preserva la INTENCIÓN.
+// ══════════════════════════════════════════════════════════════════════════
+// PROBLEMA (empírico, S24 One UI 7 post-VoIP):
+//   La rama `voip-end-stop` en GuardScreen llamaba a `stopBackgroundGps()`
+//   → escribe `sentinelx_gps_active=false` → **envenena el flag intent**.
+//   Si el `startBackgroundGps()` posterior fallaba o se colgaba, el
+//   Watchdog Kotlin leía flag=false y NO revivía. Resultado: rastreo
+//   silenciosamente muerto. UI zombie verde-mentira si el flag JS interno
+//   no se sincronizaba.
+//
+// SOLUCIÓN (arquitectura Six Sigma acordada con el usuario):
+//   • `sentinelx_gps_active` = INTENCIÓN del usuario (toggle explícito).
+//     NUNCA la tocamos desde rutinas de recuperación.
+//   • Este helper hace `stopLocationUpdatesAsync` + grace 500ms + `startBackgroundGps`
+//     SIN pasar por `stopBackgroundGps()` (que sí envenena el flag).
+//   • `startBackgroundGps` es idempotente (mutex + debounce) — si otro
+//     revive ya está en vuelo, esta llamada espera la misma promesa.
+//   • Si el start hard-timeouta (5s en la nativa o 15s en el mutex),
+//     retornamos `false` para que la UI muestre estado RECOVERING/FAILED
+//     y el caller cede control al Watchdog Kotlin (que sigue viendo
+//     flag=true y hará startForegroundService desde nativo).
+//
+// GARANTÍA:
+//   • Cero side-effect sobre el flag intent → Watchdog Kotlin autoritativo.
+//   • Bounded latency: worst-case ~15.5s (500ms grace + 15s mutex ceiling).
+//   • Idempotente: llamadas concurrentes coalescen en la misma promise.
+//   • Cero red HTTP tocada aquí — solo el ciclo TaskManager local.
+// ══════════════════════════════════════════════════════════════════════════
+export async function restartBackgroundGpsSurgical(reason: string = "manual"): Promise<boolean> {
+  // 1) Detener el TaskManager local SIN llamar a stopBackgroundGps().
+  //    Solo tocamos la registración expo-location — nunca el flag intent
+  //    ni la cola persistente ni el watchdog nativo.
+  try {
+    const running = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
+    if (running) {
+      await withHardTimeout(
+        Location.stopLocationUpdatesAsync(GPS_BG_TASK),
+        3000,
+        "surgical_stop_updates"
+      ).catch(() => { /* aunque cuelgue, seguimos: Android tolera doble start */ });
+      logEvent("FGS_STOP", {
+        was_running: true,
+        source: `surgical:${reason}`,
+        preserved_intent: true,
+      }).catch(() => {});
+    }
+  } catch { /* fail-open: no bloqueamos el restart por errores de introspección */ }
+
+  // 2) Grace de 500ms para que Android desmonte el service nativo.
+  //    Sin esto, un start inmediato puede colisionar con el shutdown y
+  //    generar zombie (task registrado sin callbacks).
+  await new Promise((r) => setTimeout(r, 500));
+
+  // 3) Restart idempotente. `startBackgroundGps` maneja mutex, debounce,
+  //    hard-timeout de 5s sobre la nativa, y safety-net de 15s sobre el
+  //    mutex. Si algo se cuelga, el error propagado nos permite marcar
+  //    outcome=failed y ceder control al Watchdog Kotlin.
+  try {
+    await startBackgroundGps();
+    return true;
+  } catch (e: any) {
+    const msg = String(e?.message || e || "").slice(0, 160);
+    logEvent("FGS_START", {
+      success: false,
+      source: `surgical:${reason}`,
+      preserved_intent: true,
+      err: msg,
+    }).catch(() => {});
+    return false;
+  }
 }
 
 export async function isBackgroundGpsRunning(): Promise<boolean> {
