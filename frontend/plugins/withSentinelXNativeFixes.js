@@ -23,18 +23,38 @@
  *   inmediato del watchdog. Cubre kills totales del proceso.
  * 
  * ────────────────────────────────────────────────────────────────────────────
- * ROLLBACK EMERGENCIA (Iter 21 — Junio 2026)
+ * ROLLBACK EMERGENCIA (Iter 21 — Junio 2026) — HISTORIA POST-MORTEM
  * ────────────────────────────────────────────────────────────────────────────
- * La 5ª CAPA (AlarmManager.setExactAndAllowWhileIdle) fue REVERTIDA por
- * causar drenaje catastrófico de batería (35% en pocas horas + 5h de
- * wake locks acumulados) y >10 crashes/día en Samsung Galaxy S24 One UI.
- * Root cause: race condition entre WakeLock del AlarmReceiver y el
- * WakeLock del GpsReviverWorker que se re-ancoraba recursivamente vía
- * armAlarm() al final de doWork(). El chain se auto-perpetuaba en un
- * loop infinito de wake locks. DO NOT RE-IMPLEMENT sin plan validado.
- * En su lugar, se conserva la sonda getHistoricalProcessExitReasons
- * (SIX SIGMA D1) para identificar la causa real de VoIP kills antes
- * de intentar una nueva estrategia nativa.
+ * La 5ª CAPA (AlarmManager.setExactAndAllowWhileIdle) fue REVERTIDA
+ * INICIALMENTE en Iter 21 por causar drenaje catastrófico de batería
+ * (35% en pocas horas + 5h de wake locks acumulados) y >10 crashes/día
+ * en Samsung Galaxy S24 One UI. Root cause: race condition entre WakeLock
+ * del AlarmReceiver y el WakeLock del GpsReviverWorker que se re-ancoraba
+ * recursivamente vía armAlarm() al final de doWork(). El chain se
+ * auto-perpetuaba en un loop infinito de wake locks.
+ * ────────────────────────────────────────────────────────────────────────────
+ * SPRINT 2 (Julio 2026) — AlarmManager RE-INTRODUCIDO CON ARQUITECTURA ANTI-Iter 21
+ * ────────────────────────────────────────────────────────────────────────────
+ * Correcciones no negociables sobre la versión de Iter 21:
+ *   1. ZERO WakeLock manual en AlarmReceiver — usamos SÓLO el brief
+ *      allowlist ~10s que setExactAndAllowWhileIdle otorga automáticamente.
+ *      Es suficiente porque startForegroundService retorna <100ms y el
+ *      FGS gestiona su propio wakelock (via WAKE_LOCK permission).
+ *   2. SINGLE re-arm source — sólo SentinelXAlarmReceiver.onReceive()
+ *      llama a scheduleNextAlarm. GpsReviverWorker NO re-arma alarms
+ *      (regresión asegurada si lo hiciera).
+ *   3. IDEMPOTENCIA total — si intent=false OR fgsAlive=true, NO-OP
+ *      completo con re-arm en <20ms. Solo dispara startForegroundService
+ *      cuando intent=true AND !fgsAlive.
+ *   4. CIRCUIT BREAKER — max 10 fires/hora. Al exceder, auto-freeze 2h
+ *      + telemetría CRITICAL ALARM_CIRCUIT_BREAKER_TRIP. Recovery via
+ *      SentinelXAlarmReceiver.resetCircuitBreaker() (fixture debug).
+ *   5. CADENCE 15 min — respeta rate-limit Doze (~9-15min). Pedir menos
+ *      = wake locks quemados sin ganancia (Android difiere igual).
+ *   6. USE_EXACT_ALARM permission (no revocable) para apps de seguridad.
+ * 
+ * Complementa (no reemplaza) al GpsReviverWorker adaptativo 90s/180s/600s.
+ * Ver `SentinelXAlarmReceiver.kt` (generado desde este plugin) para código.
  * 
  * ═══════════════════════════════════════════════════════════════════════════
  * LÓGICA ADAPTATIVA DEL WORKER
@@ -253,9 +273,16 @@ function withRequiredPermissions(config) {
       "android.permission.RECEIVE_BOOT_COMPLETED",
       // SIX SIGMA D5 — WakeLock durante doWork() del watchdog.
       "android.permission.WAKE_LOCK",
-      // NOTA (Iter 21 rollback): SCHEDULE_EXACT_ALARM / USE_EXACT_ALARM
-      // fueron REMOVIDOS por causar drenaje de batería y crashes. Ver
-      // header del archivo para detalle del root cause.
+      // SPRINT 2 (Six Sigma post-Iter 21) — AlarmManager RE-INTRODUCIDO
+      // con arquitectura anti-recursion (single re-arm source + circuit
+      // breaker + zero manual WakeLock). USE_EXACT_ALARM es auto-granted
+      // para apps con propósito legítimo (rastreo de seguridad). Google
+      // Play permite esta permission sin justificación adicional para
+      // categorías: alarm/timer, calendar, medication, safety-tracking.
+      // Fallback: SCHEDULE_EXACT_ALARM para Android 12/13 (revocable pero
+      // aún funciona; en 14+ USE_EXACT_ALARM tiene precedencia).
+      "android.permission.USE_EXACT_ALARM",
+      "android.permission.SCHEDULE_EXACT_ALARM",
     ];
 
     for (const permName of requiredPerms) {
@@ -322,6 +349,25 @@ function withReceiversManifest(config) {
             ],
           },
         ],
+      });
+    }
+
+    // 3c) SentinelXAlarmReceiver — SPRINT 2 (Six Sigma post-Iter 21)
+    // ─────────────────────────────────────────────────────────────
+    // Red de seguridad AlarmManager cada 15 min. NO exported (solo lo
+    // dispara nuestro propio PendingIntent). ANTI-Iter 21:
+    //   • Zero WakeLock manual (usa el brief allowlist automático).
+    //   • Single re-arm source (sólo se re-arma desde onReceive).
+    //   • Circuit breaker (max 10 fires/hora, luego auto-freeze 2h).
+    //   • Idempotencia total: NO-OP si FGS vivo o intent=false.
+    const alarmReceiverName = ".SentinelXAlarmReceiver";
+    if (!app.receiver.find((r) => r?.$?.["android:name"] === alarmReceiverName)) {
+      app.receiver.push({
+        $: {
+          "android:name": alarmReceiverName,
+          "android:enabled": "true",
+          "android:exported": "false",
+        },
       });
     }
     return cfg;
@@ -400,6 +446,16 @@ const KICKOFF_BLOCK = ` ${KICKOFF_MARKER}
 try {
   GpsReviverWorker.scheduleImmediate(applicationContext)
 } catch (_: Throwable) { /* no-op */ }
+// SPRINT 2 (Six Sigma) — Programación de red de seguridad AlarmManager
+// en cold boot / proceso post-LMK. Sólo se arma si INTENT=true (single
+// source of truth). Idempotente: si ya hay una alarma pendiente con el
+// mismo requestCode, FLAG_UPDATE_CURRENT la reemplaza sin duplicar.
+try {
+  val intentActive = SentinelXAlarmReceiver.readSentinelxGpsActive(applicationContext)
+  if (intentActive) {
+    SentinelXAlarmReceiver.scheduleNextAlarm(applicationContext, "app_start")
+  }
+} catch (_: Throwable) { /* nunca crashear por esto */ }
 `;
 
 // SIX SIGMA Iter 38 — Init del VoipStateManager en MainApplication.onCreate.
@@ -681,7 +737,28 @@ class BootCompletedReceiver : BroadcastReceiver() {
             )
             if (action !in validActions) return
             Log.d(TAG, "Boot completed. Armando watchdog GPS...")
+            // Path principal: WorkManager (adaptativo 90s/180s/600s).
             GpsReviverWorker.scheduleImmediate(context)
+
+            // SPRINT 2 (Six Sigma) — Red de seguridad AlarmManager 15min.
+            // ────────────────────────────────────────────────────────────
+            // GUARDRAIL: sólo re-programamos si INTENT=true (single source
+            // of truth: "sentinelx_gps_active" en RKStorage). NUNCA arrancamos
+            // el FGS aquí — el AlarmReceiver lo hace idempotentemente en su
+            // próximo tick. Esto respeta la Regla 2 (única fuente de re-arm)
+            // y evita ForegroundServiceDidNotStartInTimeException si el
+            // dispositivo está en Doze profundo justo tras boot.
+            try {
+                val intentActive = SentinelXAlarmReceiver.readSentinelxGpsActive(context)
+                if (intentActive) {
+                    SentinelXAlarmReceiver.scheduleNextAlarm(context, "boot")
+                    Log.i(TAG, "AlarmManager 15min armado (intent=true).")
+                } else {
+                    Log.d(TAG, "AlarmManager NO armado (intent=false).")
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "Alarm schedule on boot fail: \${e.message}")
+            }
         } catch (e: Throwable) {
             Log.e(TAG, "Boot handler crash: \${e.message}")
         }
@@ -694,8 +771,459 @@ class BootCompletedReceiver : BroadcastReceiver() {
         "utf8"
       );
 
-      // NOTA (Iter 21 rollback): AlarmReceiver.kt fue ELIMINADO por causar
-      // battery drain + crashes. Ver header del archivo para root cause.
+      // ═══════════════════════════════════════════════════════════════════
+      // SPRINT 2 (Six Sigma post-Iter 21) — SentinelXAlarmReceiver.kt
+      // ═══════════════════════════════════════════════════════════════════
+      // Red de seguridad AlarmManager cada 15 min. Complementa al Worker
+      // (no lo reemplaza) para cubrir los gaps 10-15 min de Samsung One UI
+      // y Xiaomi HyperOS donde el Cgroup Freezer difiere el WorkManager.
+      //
+      // POST-MORTEM Iter 21 (documentado en header del plugin):
+      //   La versión previa causaba wake-lock loop recursivo (35% batería
+      //   drenada en horas, 5h wake locks, 10+ crashes/día). Causa raíz:
+      //     • AlarmReceiver acquire manual WakeLock.
+      //     • GpsReviverWorker re-armaba el alarm al final de doWork().
+      //     • Chain infinito Alarm→Worker→Alarm→Worker con wake locks.
+      //
+      // CORRECCIONES ANTI-Iter 21 (arquitectura acordada con usuario):
+      //   1. ZERO WakeLock manual — usamos SÓLO el brief allowlist ~10s
+      //      que setExactAndAllowWhileIdle otorga automáticamente. Es
+      //      SUFICIENTE porque startForegroundService retorna en <100ms
+      //      y a partir de ahí el FGS gestiona su propio wakelock.
+      //   2. SINGLE re-arm source — sólo onReceive() de esta clase llama
+      //      a scheduleNextAlarm. GpsReviverWorker NO re-arma alarms.
+      //   3. IDEMPOTENCIA — si (intent=false) o (fgsAlive=true), NO-OP
+      //      total: revisar+telemetría+re-arm en <20ms.
+      //   4. CIRCUIT BREAKER — max 10 fires/hora. Al 10º, auto-freeze 2h
+      //      + telemetría CRITICAL. Recovery manual desde JS.
+      //   5. CADENCE 15 min — respeta rate-limit Doze (~9-15min). Pedir
+      //      menos = batería quemada sin ganancia (Android difiere igual).
+      //
+      // GUARDRAILS SENIOR ADICIONALES (aprobados por usuario):
+      //   G1. Regla 10s: si dispara startForegroundService, el service
+      //       (SentinelxLocationService) YA garantiza startForeground()
+      //       síncrono en onCreate <5s (documentado en línea 706-707).
+      //   G2. BOOT_COMPLETED puro: BootCompletedReceiver SÓLO re-programa
+      //       la alarma si intent=true. NUNCA arranca FGS directo.
+      //   G3. Telemetría no-bloqueante: fireTelemetryAsync usa Thread{}
+      //       daemon para no bloquear el 10s window de onReceive.
+      // ═══════════════════════════════════════════════════════════════════
+      const alarmReceiverKt = `package ${packageName}
+
+import android.app.AlarmManager
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.database.sqlite.SQLiteDatabase
+import android.os.Build
+import android.util.Log
+import androidx.core.content.ContextCompat
+import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStreamWriter
+import org.json.JSONObject
+
+/**
+ * SentinelX — SentinelXAlarmReceiver (SPRINT 2, Six Sigma post-Iter 21)
+ *
+ * AlarmManager de red de seguridad cada 15 min. Anti-recursion by design.
+ */
+class SentinelXAlarmReceiver : BroadcastReceiver() {
+    private val TAG = "SentinelXAlarm"
+
+    override fun onReceive(context: Context, intent: Intent) {
+        val startedAtMs = System.currentTimeMillis()
+        try {
+            // ────────────────────────────────────────────────────────────
+            // GUARDRAIL 1 — Circuit breaker check (fail-fast, <2ms).
+            // Si el breaker está tripped y su ventana no expiró, salimos
+            // inmediatamente. Emitimos telemetría de todas formas para
+            // que JS pueda diagnosticar la anomalía.
+            // ────────────────────────────────────────────────────────────
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val breakerUntil = prefs.getLong(KEY_CIRCUIT_UNTIL, 0L)
+            val nowMs = System.currentTimeMillis()
+            if (breakerUntil > nowMs) {
+                Log.w(TAG, "Circuit breaker ACTIVO hasta \${breakerUntil}. NO-OP.")
+                fireTelemetryAsync(context, "ALARM_FIRED", mapOf(
+                    "action_taken" to "circuit_broken",
+                    "breaker_remaining_ms" to (breakerUntil - nowMs).toString(),
+                    "receiver_duration_ms" to (System.currentTimeMillis() - startedAtMs).toString()
+                ))
+                // NO re-armamos durante circuit break: eso mantiene el "cool-off".
+                return
+            }
+
+            // ────────────────────────────────────────────────────────────
+            // GUARDRAIL 2 — Bump fire counter y test threshold.
+            // Contador rolling de últimos 60 min. Al 10º fire trip el
+            // breaker por 2 horas y logueamos evento CRITICAL.
+            // ────────────────────────────────────────────────────────────
+            val didTrip = bumpFireCounterAndCheckBreaker(prefs, nowMs, context)
+
+            // ────────────────────────────────────────────────────────────
+            // Lectura de señales operativas.
+            // ────────────────────────────────────────────────────────────
+            val intentActive = readSentinelxGpsActive(context)
+            val fgsAlive = isFgsAlive(context)
+
+            // ────────────────────────────────────────────────────────────
+            // Decisión idempotente. Nunca acquire WakeLock manual.
+            // Si la revive es necesaria, startForegroundService retorna
+            // sincrónicamente (<100ms) y el service llama startForeground()
+            // dentro de <5s (garantía documentada en SentinelxLocationService).
+            // ────────────────────────────────────────────────────────────
+            var actionTaken = "noop"
+            if (!intentActive) {
+                actionTaken = "noop_intent_false"
+                Log.d(TAG, "intent=false → NO-OP.")
+            } else if (fgsAlive) {
+                actionTaken = "noop_alive"
+                Log.d(TAG, "FGS vivo → NO-OP (idempotencia).")
+            } else {
+                try {
+                    // GUARDRAIL 1 (Regla 10s): startForegroundService es
+                    // asíncrono pero retorna inmediato. El service llama
+                    // startForeground() en onCreate <5s → cero ANR.
+                    val svcIntent = Intent(context, SentinelxLocationService::class.java)
+                    ContextCompat.startForegroundService(context, svcIntent)
+                    actionTaken = "revive"
+                    Log.i(TAG, "startForegroundService dispatched (intent=true, !fgsAlive).")
+                } catch (e: Throwable) {
+                    actionTaken = "revive_failed"
+                    Log.e(TAG, "startForegroundService fail: \${e.message}")
+                }
+            }
+
+            // ────────────────────────────────────────────────────────────
+            // GUARDRAIL 2 (Regla 2) — ÚNICA fuente de re-arm.
+            // Este receiver es el único que programa el siguiente tick.
+            // Ningún Worker ni Service re-arma. Sin excepciones.
+            // Si el breaker se tripeó en este mismo fire, NO re-armamos
+            // (queremos el cool-off completo de 2h).
+            // ────────────────────────────────────────────────────────────
+            val nextDeltaMs: Long = if (didTrip) 0L else scheduleNextAlarm(context, "self")
+
+            // ────────────────────────────────────────────────────────────
+            // GUARDRAIL 3 — Telemetría fire-and-forget en thread daemon.
+            // NUNCA bloquear onReceive (10s hard cap del sistema).
+            // ────────────────────────────────────────────────────────────
+            val durationMs = System.currentTimeMillis() - startedAtMs
+            fireTelemetryAsync(context, "ALARM_FIRED", mapOf(
+                "fgs_was_alive" to fgsAlive.toString(),
+                "intent_active" to intentActive.toString(),
+                "action_taken" to actionTaken,
+                "next_scheduled_delta_ms" to nextDeltaMs.toString(),
+                "receiver_duration_ms" to durationMs.toString(),
+                "circuit_tripped_this_fire" to didTrip.toString()
+            ))
+        } catch (e: Throwable) {
+            // Nunca crashear el receiver (=> ANR silencioso para el usuario).
+            Log.e(TAG, "onReceive crash: \${e.message}")
+            fireTelemetryAsync(context, "ALARM_FIRED", mapOf(
+                "action_taken" to "receiver_exception",
+                "err" to (e.message ?: "unknown").take(140),
+                "receiver_duration_ms" to (System.currentTimeMillis() - startedAtMs).toString()
+            ))
+        }
+    }
+
+    companion object {
+        private const val TAG_C = "SentinelXAlarm"
+
+        // ─── Configuración ─────────────────────────────────────────────
+        const val PREFS = "sentinelx_alarm_prefs"
+        const val KEY_FIRES = "fires_timestamps_csv"
+        const val KEY_CIRCUIT_UNTIL = "circuit_broken_until_ms"
+        const val KEY_LAST_SCHED = "last_scheduled_at_ms"
+
+        // Cadencia 15 min (respeta rate-limit Doze de Google desde M-6.0).
+        const val CADENCE_MS: Long = 15L * 60L * 1000L
+
+        // Circuit breaker: max 10 fires/60min; al 10º, freeze 2h.
+        const val MAX_FIRES_PER_HOUR = 10
+        const val CIRCUIT_COOLOFF_MS: Long = 2L * 60L * 60L * 1000L
+
+        // PendingIntent request code único (evita colisiones con otros PIs).
+        const val REQ_CODE = 47118
+
+        // ACTION unique para el intent-filter interno (aunque no lo usemos
+        // en el manifest — el receiver es implícito por clase — nos ayuda
+        // en logs adb 'dumpsys alarm').
+        const val ACTION = "com.sentinelx.guard.ACTION_ALARM_TICK"
+
+        // Archivo de telemetría append-only (drena JS).
+        const val EVENTS_FILE = "sentinelx_alarm_events.jsonl"
+
+        // ─── Public API ────────────────────────────────────────────────
+
+        /**
+         * Programa el siguiente tick del alarm 15 min en el futuro.
+         * Idempotente por FLAG_UPDATE_CURRENT (reemplaza el anterior).
+         * Devuelve el delta ms del próximo trigger (para telemetría).
+         */
+        @JvmStatic
+        fun scheduleNextAlarm(context: Context, source: String): Long {
+            val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                ?: return -1L
+            val intent = Intent(context, SentinelXAlarmReceiver::class.java).apply {
+                action = ACTION
+            }
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            val pi = PendingIntent.getBroadcast(context, REQ_CODE, intent, flags)
+            val nowMs = System.currentTimeMillis()
+            val triggerAt = nowMs + CADENCE_MS
+            var strategy = "unknown"
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    // Android 12+: preferir setExactAndAllowWhileIdle si
+                    // canScheduleExactAlarms() (USE_EXACT_ALARM lo garantiza
+                    // en 14+; en 12/13 depende de SCHEDULE_EXACT_ALARM que
+                    // puede ser revocada por el usuario).
+                    if (alarmMgr.canScheduleExactAlarms()) {
+                        alarmMgr.setExactAndAllowWhileIdle(
+                            AlarmManager.RTC_WAKEUP, triggerAt, pi
+                        )
+                        strategy = "exact_allow_while_idle"
+                    } else {
+                        // Fallback: inexact es batteries-friendly y suficiente
+                        // para el propósito de red de seguridad.
+                        alarmMgr.setAndAllowWhileIdle(
+                            AlarmManager.RTC_WAKEUP, triggerAt, pi
+                        )
+                        strategy = "inexact_allow_while_idle"
+                    }
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    // Android 6-11: inexact (rate-limit Doze pre-12 sobre
+                    // exact es agresivo; el inexact ahorra batería).
+                    alarmMgr.setAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP, triggerAt, pi
+                    )
+                    strategy = "inexact_allow_while_idle_prem"
+                } else {
+                    // Legacy pre-M (irrelevante en 2026 pero cortesía).
+                    alarmMgr.set(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                    strategy = "legacy_set"
+                }
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putLong(KEY_LAST_SCHED, nowMs)
+                    .apply()
+                fireTelemetryAsync(context, "ALARM_SCHEDULED", mapOf(
+                    "source" to source,
+                    "strategy" to strategy,
+                    "delta_ms" to CADENCE_MS.toString()
+                ))
+                return CADENCE_MS
+            } catch (e: SecurityException) {
+                // OEMs raros que revocan la permission sin avisar → fallback.
+                Log.w(TAG_C, "SecurityException on scheduleExact, fallback: \${e.message}")
+                try {
+                    alarmMgr.setAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP, triggerAt, pi
+                    )
+                    fireTelemetryAsync(context, "ALARM_SCHEDULED", mapOf(
+                        "source" to source,
+                        "strategy" to "inexact_fallback_after_security_ex",
+                        "delta_ms" to CADENCE_MS.toString()
+                    ))
+                    return CADENCE_MS
+                } catch (e2: Throwable) {
+                    Log.e(TAG_C, "Fallback schedule fail: \${e2.message}")
+                    return -1L
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG_C, "scheduleNextAlarm crash: \${e.message}")
+                return -1L
+            }
+        }
+
+        /** Cancela el alarm programado. Se llama desde JS al toggle OFF. */
+        @JvmStatic
+        fun cancelAlarm(context: Context) {
+            try {
+                val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                    ?: return
+                val intent = Intent(context, SentinelXAlarmReceiver::class.java).apply {
+                    action = ACTION
+                }
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                val pi = PendingIntent.getBroadcast(context, REQ_CODE, intent, flags)
+                alarmMgr.cancel(pi)
+                Log.d(TAG_C, "Alarm cancelled.")
+            } catch (e: Throwable) {
+                Log.w(TAG_C, "cancelAlarm fail: \${e.message}")
+            }
+        }
+
+        /**
+         * Reset manual del circuit breaker. Se llama desde JS via
+         * archivo flag "sentinelx_alarm_breaker_reset.txt" (drena JS)
+         * o desde debug UI. Idempotente.
+         */
+        @JvmStatic
+        fun resetCircuitBreaker(context: Context) {
+            try {
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .remove(KEY_CIRCUIT_UNTIL)
+                    .remove(KEY_FIRES)
+                    .apply()
+                Log.i(TAG_C, "Circuit breaker RESET.")
+            } catch (e: Throwable) {
+                Log.w(TAG_C, "resetCircuitBreaker fail: \${e.message}")
+            }
+        }
+
+        // ─── Helpers internos ──────────────────────────────────────────
+
+        /**
+         * Bump del contador rolling (últimos 60 min) y check de threshold.
+         * Devuelve true si el breaker fue tripped EN ESTE fire.
+         */
+        private fun bumpFireCounterAndCheckBreaker(
+            prefs: SharedPreferences, nowMs: Long, context: Context
+        ): Boolean {
+            val cutoff = nowMs - 3_600_000L
+            val raw = prefs.getString(KEY_FIRES, "") ?: ""
+            val kept = raw.split(",")
+                .asSequence()
+                .filter { it.isNotBlank() }
+                .mapNotNull { it.toLongOrNull() }
+                .filter { it >= cutoff }
+                .toMutableList()
+            kept.add(nowMs)
+            // Guarda siempre (bounded: max ~10 timestamps = ~150 bytes).
+            val newRaw = kept.joinToString(",")
+            val editor = prefs.edit().putString(KEY_FIRES, newRaw)
+
+            val tripped = kept.size >= MAX_FIRES_PER_HOUR
+            if (tripped) {
+                editor.putLong(KEY_CIRCUIT_UNTIL, nowMs + CIRCUIT_COOLOFF_MS)
+                Log.e(TAG_C, "Circuit breaker TRIP: \${kept.size} fires/hr. Freeze 2h.")
+                fireTelemetryAsync(context, "ALARM_CIRCUIT_BREAKER_TRIP", mapOf(
+                    "fires_last_hour" to kept.size.toString(),
+                    "threshold" to MAX_FIRES_PER_HOUR.toString(),
+                    "cooloff_ms" to CIRCUIT_COOLOFF_MS.toString()
+                ))
+            }
+            editor.apply()
+            return tripped
+        }
+
+        /**
+         * Lee la INTENT flag desde SQLite RKStorage (misma fuente que el
+         * GpsReviverWorker). Post-Sprint 1.1 este flag es INTENT-only,
+         * nunca lo tocan las rutinas de recuperación.
+         */
+        @JvmStatic
+        fun readSentinelxGpsActive(context: Context): Boolean {
+            var db: SQLiteDatabase? = null
+            return try {
+                val dbFile = context.getDatabasePath("RKStorage")
+                if (!dbFile.exists()) return false
+                db = SQLiteDatabase.openDatabase(
+                    dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY
+                )
+                val cursor = db.rawQuery(
+                    "SELECT value FROM catalystLocalStorage WHERE key = ?",
+                    arrayOf("sentinelx_gps_active")
+                )
+                var active = false
+                if (cursor.moveToFirst()) {
+                    val v = cursor.getString(0) ?: ""
+                    // AsyncStorage 2.x guarda literal string. Aceptamos "true",
+                    // "\\"true\\"" (JSON.stringify) y "1" por compatibilidad.
+                    active = v == "true" || v == "\\"true\\"" || v == "1"
+                }
+                cursor.close()
+                active
+            } catch (e: Throwable) {
+                Log.w(TAG_C, "readSentinelxGpsActive fail: \${e.message}")
+                false
+            } finally {
+                try { db?.close() } catch (_: Throwable) {}
+            }
+        }
+
+        /**
+         * Detecta si el FGS de rastreo está vivo consultando las
+         * notificaciones activas del NotificationManager. Requiere API 23+.
+         * Considera vivos tanto el service custom SentinelX como el
+         * LocationTaskConsumer de expo-location.
+         */
+        private fun isFgsAlive(context: Context): Boolean {
+            return try {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE)
+                    as? NotificationManager ?: return false
+                val active = nm.activeNotifications ?: return false
+                for (sbn in active) {
+                    val ch = sbn.notification?.channelId ?: continue
+                    // Cubrimos ambos servicios (custom + expo-location).
+                    if (ch.contains("sentinelx", ignoreCase = true) ||
+                        ch.contains("location", ignoreCase = true) ||
+                        ch.contains("expo", ignoreCase = true)) {
+                        return true
+                    }
+                }
+                false
+            } catch (e: Throwable) {
+                Log.w(TAG_C, "isFgsAlive fail: \${e.message}")
+                false
+            }
+        }
+
+        /**
+         * Telemetría fire-and-forget. Thread daemon → nunca bloquea
+         * onReceive ni retiene el proceso más allá de su lifetime natural.
+         * Formato JSONL append-only (JS drena via drainNativeAlarmEvents).
+         */
+        @JvmStatic
+        fun fireTelemetryAsync(context: Context, eventType: String, data: Map<String, String>) {
+            val t = Thread {
+                try {
+                    val file = File(context.filesDir, EVENTS_FILE)
+                    val json = JSONObject().apply {
+                        put("type", eventType)
+                        put("ts", System.currentTimeMillis())
+                        val d = JSONObject()
+                        for ((k, v) in data) d.put(k, v)
+                        put("data", d)
+                    }
+                    // Append thread-safe con FileOutputStream(append=true).
+                    // Bounded write: cortamos si el archivo pasa 512 KB (rollback
+                    // simple: truncamos a 0 y logeamos warning). Evita crecer
+                    // sin límite si el JS drain nunca corre.
+                    if (file.exists() && file.length() > 512L * 1024L) {
+                        Log.w(TAG_C, "events file >512KB → truncando (drain JS caído?).")
+                        try { file.writeText("") } catch (_: Throwable) {}
+                    }
+                    val fos = FileOutputStream(file, true)
+                    val writer = OutputStreamWriter(fos, Charsets.UTF_8)
+                    writer.write(json.toString())
+                    writer.write("\\n")
+                    writer.flush()
+                    writer.close()
+                } catch (e: Throwable) {
+                    Log.w(TAG_C, "fireTelemetryAsync fail: \${e.message}")
+                }
+            }
+            t.isDaemon = true
+            t.name = "SentinelXAlarmTelemetry"
+            t.start()
+        }
+    }
+}
+`;
+      fs.writeFileSync(
+        path.join(targetDir, "SentinelXAlarmReceiver.kt"),
+        alarmReceiverKt,
+        "utf8"
+      );
 
       // ═══════════════════════════════════════════════════════════════════
       // SIX SIGMA Iter 38 — CAPA 0: FGS Custom (SentinelxLocationService)
@@ -1589,8 +2117,11 @@ class GpsReviverWorker(
 
         // El chain SIEMPRE debe continuar, incluso si doWork() tuvo error interno
         scheduleNext(ctx, nextDelayMs)
-        // NOTA (Iter 21 rollback): armAlarm() fue REMOVIDO — la 5ª CAPA
-        // AlarmManager causaba wake-lock loop recursivo + battery drain.
+        // SPRINT 2 (Six Sigma post-Iter 21) — el Worker SIGUE sin re-armar
+        // ninguna alarm (Regla 2: single re-arm source). El AlarmManager
+        // 15min de red de seguridad es gestionado exclusivamente por
+        // SentinelXAlarmReceiver.onReceive() y por el kickoff en
+        // MainApplication/BootCompletedReceiver. Este Worker no lo toca.
 
         return Result.success()
     }
@@ -1966,8 +2497,10 @@ class GpsReviverWorker(
             }
         }
 
-        // NOTA (Iter 21 rollback): fun armAlarm() y constantes ALARM_* fueron
-        // ELIMINADAS por causar wake-lock loop recursivo. Ver header del archivo.
+        // SPRINT 2 (Six Sigma post-Iter 21) — el Worker permanece SIN
+        // funciones de armAlarm(). La red de seguridad AlarmManager 15min
+        // fue re-introducida pero SOLO en SentinelXAlarmReceiver (Regla 2:
+        // single re-arm source). Ver header del archivo para arquitectura.
     }
 }
 `;

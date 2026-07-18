@@ -56,6 +56,19 @@ const CRITICAL_TYPES = new Set<string>([
   // Necesaria para auditar qué branch se ejecuta post-llamada (surgical
   // restart, skip por rate-limit, skip por no-running) y su outcome.
   "VOIP_END_RECOVERY",
+  // Sprint 2 — Red de seguridad AlarmManager. ALARM_FIRED se emite en
+  // cada tick pero SÓLO los con action_taken="revive"/"revive_failed"/
+  // "receiver_exception" son verdaderamente críticos. Sin embargo lo
+  // marcamos crítico para asegurar upload prioritario en QA de campo
+  // durante las primeras 2 semanas post-deploy; se puede desmarcar tras
+  // validación empírica (issue #alarm-critical-degrade).
+  "ALARM_FIRED",
+  // Sprint 2 — Circuit breaker: SIEMPRE crítico. Indica anomalía severa
+  // (bucle wake-lock estilo Iter 21) que auto-desactivó la red de seguridad.
+  "ALARM_CIRCUIT_BREAKER_TRIP",
+  // Sprint 2 — Auditoría de estrategia AlarmManager (exact vs inexact
+  // vs fallback). Baja frecuencia; crítico durante A/B de OEMs.
+  "ALARM_SCHEDULED",
 ]);
 
 export type DiagnosticEventType =
@@ -143,7 +156,29 @@ export type DiagnosticEventType =
   //               gap_ms, cooldown_remaining_ms }
   // Guarda la línea de tiempo forense pedida por Six Sigma: por qué el
   // AppState listener decidió (o no) recuperar tras terminar una VoIP.
-  | "VOIP_END_RECOVERY";
+  | "VOIP_END_RECOVERY"
+  // SIX SIGMA Sprint 2 — Red de seguridad AlarmManager 15min (anti-Iter 21).
+  // event_data: { fgs_was_alive, intent_active, action_taken:
+  //               "revive"|"noop_alive"|"noop_intent_false"|
+  //               "revive_failed"|"circuit_broken"|"receiver_exception",
+  //               next_scheduled_delta_ms, receiver_duration_ms,
+  //               circuit_tripped_this_fire }
+  // Emitido en cada tick del SentinelXAlarmReceiver (fire-and-forget desde
+  // Kotlin). Frecuencia esperada ≤ 6/hora en régimen normal.
+  | "ALARM_FIRED"
+  // SIX SIGMA Sprint 2 — Circuit breaker del AlarmReceiver.
+  // event_data: { fires_last_hour, threshold, cooloff_ms }
+  // CRÍTICO: se emite cuando el contador rolling excede el threshold (10/h).
+  // Post-emisión, el receiver queda dormido durante `cooloff_ms` (2h) y NO
+  // se re-arma hasta reset manual o próximo boot.
+  | "ALARM_CIRCUIT_BREAKER_TRIP"
+  // SIX SIGMA Sprint 2 — Programación de tick del AlarmManager.
+  // event_data: { source: "boot"|"app_start"|"self", strategy:
+  //               "exact_allow_while_idle"|"inexact_allow_while_idle"|
+  //               "inexact_fallback_after_security_ex"|"legacy_set",
+  //               delta_ms }
+  // Baja frecuencia (~1x/boot + 1x/tick = ~5/hora). Auditoría de estrategia.
+  | "ALARM_SCHEDULED";
 
 export type DiagnosticEvent = {
   seq: number;              // monotonically increasing local id

@@ -636,6 +636,98 @@ export async function drainNativePings(): Promise<number> {
   }
 }
 
+// ══════════════════════════════════════════════════════════════════════════
+// SPRINT 2 (Six Sigma post-Iter 21) — DRAIN DE EVENTOS DEL ALARM RECEIVER.
+// ══════════════════════════════════════════════════════════════════════════
+// El SentinelXAlarmReceiver escribe eventos JSONL fire-and-forget en
+// `filesDir/sentinelx_alarm_events.jsonl` (append-only, thread daemon).
+// Aquí los drenamos y los reenviamos al pipeline oficial `logEvent()`
+// para que aparezcan en el diagnóstico central junto al resto de la
+// telemetría (`HYDRATION_AUTOREVIVE`, `VOIP_END_RECOVERY`, etc.).
+//
+// TIPOS DE EVENTOS ESPERADOS:
+//   - ALARM_FIRED (frecuencia esperada ≤6/hora en régimen normal)
+//   - ALARM_SCHEDULED (frecuencia esperada ≤6/hora)
+//   - ALARM_CIRCUIT_BREAKER_TRIP (CRÍTICO, esperado 0/día)
+//
+// FORMATO DEL ARCHIVO:
+//   {"type":"ALARM_FIRED","ts":<epoch_ms>,"data":{k:v,...}}\n
+//   ...
+//
+// Estrategia read-and-truncate atómica (igual pattern que drainNativePings).
+// Retorna el número de eventos drenados. Nunca lanza.
+// ══════════════════════════════════════════════════════════════════════════
+const NATIVE_ALARM_EVENTS_FILE = "sentinelx_alarm_events.jsonl";
+const ALLOWED_ALARM_EVENT_TYPES = new Set([
+  "ALARM_FIRED",
+  "ALARM_SCHEDULED",
+  "ALARM_CIRCUIT_BREAKER_TRIP",
+]);
+
+export async function drainNativeAlarmEvents(): Promise<number> {
+  if (Platform.OS !== "android") return 0;
+  try {
+    // Import dinámico (misma razón que drainNativePings).
+    const FS: any = await import("expo-file-system");
+    const File = FS.File;
+    const Paths = FS.Paths;
+    if (!File || !Paths) return 0;
+
+    const file = new File(Paths.document, NATIVE_ALARM_EVENTS_FILE);
+    if (!file.exists) return 0;
+
+    let raw = "";
+    try {
+      // Sprint 1 fix: File.text() es Promise<string> en expo-file-system 19.x.
+      raw = await file.text();
+    } catch {
+      return 0;
+    }
+    if (!raw) {
+      try { file.delete(); } catch {}
+      return 0;
+    }
+
+    const lines = raw.split("\n");
+    let forwarded = 0;
+    // Bounded: nunca reenviamos >200 eventos por drain (evita spamming el
+    // pipeline si el JS estuvo dormido por horas). Si hay más, los primeros
+    // (más antiguos) se pierden — aceptable para telemetría no-crítica.
+    const trimmedLines = lines.length > 200 ? lines.slice(lines.length - 200) : lines;
+
+    for (const line of trimmedLines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const obj = JSON.parse(trimmed);
+        const type: string | undefined = obj?.type;
+        if (!type || !ALLOWED_ALARM_EVENT_TYPES.has(type)) continue;
+        const data = (typeof obj?.data === "object" && obj.data !== null) ? obj.data : {};
+        // Preservamos el timestamp original del receiver Kotlin adjuntándolo
+        // al payload (logEvent le pondrá su propio ts de emisión JS también).
+        const payload = {
+          ...data,
+          native_ts: typeof obj?.ts === "number" ? obj.ts : undefined,
+          source: "native_alarm_receiver",
+        };
+        // Fire-and-forget: si logEvent falla, ignoramos.
+        logEvent(type as any, payload).catch(() => {});
+        forwarded += 1;
+      } catch {
+        // Línea corrupta — skip silencioso.
+      }
+    }
+
+    // Truncar el archivo (Kotlin lo recreará al próximo evento).
+    try { file.delete(); } catch {}
+
+    return forwarded;
+  } catch (e: any) {
+    console.warn("[NATIVE_ALARM] drainNativeAlarmEvents fail:", e?.message);
+    return 0;
+  }
+}
+
 async function hasInternet(): Promise<boolean> {
   try {
     const Network = await import("expo-network");
@@ -765,6 +857,17 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
   // ══════════════════════════════════════════════════════════════════════
   try {
     await drainNativePings();
+  } catch {
+    /* nunca bloquear el flush por el drain */
+  }
+
+  // ══════════════════════════════════════════════════════════════════════
+  // SPRINT 2 (Six Sigma) — Drain de eventos del SentinelXAlarmReceiver.
+  // Piggyback en el ciclo de flush existente. El drain es ultra-ligero
+  // (JSONL append-only, típicamente <10 líneas por ciclo), fire-and-forget.
+  // ══════════════════════════════════════════════════════════════════════
+  try {
+    await drainNativeAlarmEvents();
   } catch {
     /* nunca bloquear el flush por el drain */
   }

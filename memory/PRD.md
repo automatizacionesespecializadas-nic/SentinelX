@@ -200,3 +200,57 @@ Al arreglar `voipStateReader.readVoipState` en Sprint 1, se activó una rama leg
 - Metro bundling: OK, sin errores.
 - Web smoke: login screen renderiza.
 - **Validación de campo pendiente**: requiere build (Samsung post-VoIP WhatsApp real).
+
+## 2026-07-18 · Sprint 2 — AlarmManager RE-INTRODUCIDO (Six Sigma post-Iter 21)
+
+### Objetivo
+Cerrar los gaps de 10-15 min en Samsung One UI 7 y Xiaomi HyperOS donde el Cgroup Freezer difiere el WorkManager. Complementa (no reemplaza) al watchdog adaptativo actual.
+
+### Decisiones arquitectónicas aprobadas por usuario
+- **Cadencia 15 min** (respeta rate-limit Doze de Google ≥9-15min).
+- **NO añadir `sentinelx_should_be_running`** — reuso `sentinelx_gps_active` (single source of truth tras Sprint 1.1).
+- **Circuit breaker threshold 10 fires/hora** + cool-off 2h.
+- **3 guardrails senior integrados**: Regla 10s (startForeground <5s), BOOT_COMPLETED puro (nunca arranca FGS directo), Telemetría no-bloqueante (Thread daemon).
+
+### Anti-Iter 21 (rollback previo por wake-lock loop)
+1. **Zero WakeLock manual** en AlarmReceiver — usamos SÓLO el brief allowlist ~10s de `setExactAndAllowWhileIdle`.
+2. **Single re-arm source** — sólo `SentinelXAlarmReceiver.onReceive()` programa el siguiente tick. `GpsReviverWorker` NO re-arma (regresión asegurada si lo hiciera).
+3. **Idempotencia total** — si `intent=false` OR `fgsAlive=true`: NO-OP en <20ms.
+4. **Circuit breaker** — al 10º fire/hora auto-freeze 2h + telemetría CRITICAL `ALARM_CIRCUIT_BREAKER_TRIP`.
+5. **USE_EXACT_ALARM** permission (no revocable) + fallback `SCHEDULE_EXACT_ALARM` + fallback runtime `setAndAllowWhileIdle` si SecurityException.
+
+### Cambios entregados
+
+**`withSentinelXNativeFixes.js` (config plugin)**
+- Header actualizado: sección "SPRINT 2 — AlarmManager RE-INTRODUCIDO" documenta las 6 correcciones vs Iter 21.
+- Permisos: añadidos `USE_EXACT_ALARM` + `SCHEDULE_EXACT_ALARM`.
+- Manifest: nuevo `<receiver .SentinelXAlarmReceiver android:exported="false">`.
+- `BootCompletedReceiver.kt`: post-boot, sólo re-programa alarm si `intent=true` (Guardrail 2 — nunca arranca FGS directo).
+- `MainApplication.kt` KICKOFF_BLOCK: en cold-boot programa la primera alarm si `intent=true`.
+- **Nuevo archivo `SentinelXAlarmReceiver.kt`** (411 líneas Kotlin):
+  - `onReceive`: circuit-breaker fail-fast → bump counter → read signals (intent, fgsAlive) → idempotent decision (`revive`/`noop_alive`/`noop_intent_false`) → single re-arm → telemetría async.
+  - `scheduleNextAlarm(context, source)`: adaptativa por SDK (12+ exact, 6-11 inexact, legacy). SecurityException fallback.
+  - `cancelAlarm(context)`: idempotente (para toggle OFF desde JS futuro).
+  - `resetCircuitBreaker(context)`: reset manual del breaker (fixture debug).
+  - `readSentinelxGpsActive(context)`: lee RKStorage SQLite (single source).
+  - `isFgsAlive(context)`: consulta NotificationManager (cubre FGS custom + expo-location).
+  - `fireTelemetryAsync(context, type, data)`: Thread daemon, JSONL append-only, bounded write 512KB.
+
+**`diagnosticsLogger.ts`**
+- Añadidos 3 nuevos event types críticos: `ALARM_FIRED`, `ALARM_CIRCUIT_BREAKER_TRIP`, `ALARM_SCHEDULED`. Todos en `CRITICAL_TYPES` set.
+
+**`backgroundTask.ts`**
+- Nueva función exportada `drainNativeAlarmEvents()`: lee `filesDir/sentinelx_alarm_events.jsonl`, forwardea eventos permitidos a `logEvent()`, borra el archivo (read-and-truncate).
+- Piggyback en `flushQueue()` cycle: se ejecuta tras `drainNativePings()`, cero coupling nuevo.
+
+### Verificación
+- `node --check` en el plugin: OK.
+- ESLint TypeScript: sólo warnings pre-existentes.
+- Metro bundling: OK.
+- Preview web: login screen renderiza.
+- Kotlin generado: extraído e inspeccionado (411 líneas, cero errores sintácticos aparentes).
+- **Validación de campo**: requiere APK/EAS build en Samsung + Xiaomi. Métricas target:
+  - Batería ≤ 8%/24h (Iter 21 fue 35%/pocas horas).
+  - Wake locks acumulados ≤ 20 min/24h (Iter 21 fue 5h).
+  - Gaps GPS máximos ≤ 5 min en régimen estático.
+  - Zero `ALARM_CIRCUIT_BREAKER_TRIP` events.
