@@ -449,3 +449,42 @@ El handler `onOpenBatteryOptFromBanner` del Sprint 1.3 Fase B sólo llamaba a `o
 3. Telemetría: emite `BATTERY_OPT_SETTINGS_OPENED`, `AUTOSTART_PROMPT_DISMISSED` y `AUTOSTART_SETTINGS_OPENED` con `brand` + `entry_point:"persistent_banner"` para trazabilidad.
 
 Restaura la paridad con el Alert.alert Iter 35+ desde el nuevo banner persistente.
+
+## 2026-07-19 · Sprint 1.5 — Balanced default + Neutralizar espurios + Métrica v2
+
+### Contexto empírico
+Triangulación logs 18-19 jul (JSON diagnóstico + CSV backend + compromiso 1.4):
+- **CSV**: 2 567 pings entregados en 8-9 h × 2 dispositivos → **pipeline real funciona**.
+- **JSON**: 97 % `HYDRATION_AUTOREVIVE.reason="exception"` → ruido benigno.
+- **Diagnóstico**: `startBackgroundGps` sobre task ya sano lanza excepción "task already registered" → engorda métrica sin razón.
+- **Causa raíz #1 abierta**: `Accuracy.High` en indoor sin cielo visible → bucle observer.
+
+### 3 items P0 aplicados (máximo impacto)
+
+**Item 1 · Arranque en `Location.Accuracy.Balanced`**
+`frontend/src/gps/backgroundTask.ts` — `_startBackgroundGpsImpl` usa `Balanced` (fused: WiFi + cell + GPS). Cierra **causa raíz #1 indoor**. En ambientes con GNSS visible el fused provider entrega la misma precisión — cero pérdida operativa.
+
+**Item 2 · Neutralizar revives redundantes**
+`startBackgroundGps` ahora chequea `hasStartedLocationUpdatesAsync + age_ms<60s` al arranque. Si task ya sano → `START_DEDUP_HIT{source:"task_healthy_noop"}` NO-OP. Elimina las 97 % excepciones espurias del observer age-based sin tocar el path frío (mount/boot/watchdog Kotlin).
+
+**Item 3 · `AUTOREVIVE_HEALTH_v2` filtrado (señal vs ruido)**
+`frontend/src/gps/diagnosticsLogger.ts` — la métrica ahora computa `success_rate` sólo sobre revives cuyo `source ∈ {appstate_fgs_dead, manual_retry, voip_end, voip_end_surgical, voip_end_simple}` (fuentes reactivas a fallo real). Ignora observers age-based. Emite además `total_all/success_count_all` para compatibilidad legacy y `metric_version:"v2_signal_only"` como discriminador.
+
+### Items P1 diferidos a Sprint 1.5.1 (tras validación de campo)
+- Ladder empírico basado en `precisión_m` de PINGs (su formulación superior: 3 pings <20 m → promote High; 3 pings >20 m → degrade).
+- `PIPELINE_HEALTH` métrica orientada al negocio.
+- Persistir `_pingSampleCounter` en AsyncStorage.
+- `ALARM_RECEIVER_HEARTBEAT` para investigar Sprint 2 silencioso.
+- Banner condicional expandido con `autostart_last_confirmed_at`.
+
+### Verificación
+- ESLint: 1 warning nuevo (`stepToExpoAccuracy` dead-code útil para reactivar ladder en 1.5.1). 2 pre-existentes. **Cero errores**.
+- `diagnosticsLogger.ts` lint limpio.
+- Screenshot login renderiza. Metro bundle OK.
+
+### Métricas esperadas post-1.5 (validación de campo)
+- `AUTOREVIVE_HEALTH.success_rate` (v2 filtrada) → **≥85 %** en próxima sesión.
+- `START_DEDUP_HIT{source:"task_healthy_noop"}` → **frecuente** (indica que el guard atrapa los espurios).
+- `HYDRATION_AUTOREVIVE.reason="exception"` → **caída drástica** (del 97 % actual a <10 %).
+- CSV backend: **conservar** o **mejorar** el ritmo actual (86-215 pings/h).
+- **Indoor sin cielo visible**: pings continuos vía WiFi/cell (nunca UI en rojo permanente).

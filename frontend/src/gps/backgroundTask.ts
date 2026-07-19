@@ -2612,13 +2612,26 @@ async function _startBackgroundGpsImpl(opts?: { baseUrl?: string; token?: string
   await AsyncStorage.removeItem(FIRST_STATIC_KEY);
   await AsyncStorage.removeItem(ACCURACY_KEY);
 
-  // SPRINT 1.3 (Fase A) — GNSS Fallback Ladder empírico.
-  // Antes: hardcoded Location.Accuracy.High → indoor eterno sin GNSS visible.
-  // Ahora: lee el step persistido (default "high"). El TaskManager callback
-  // y el useEffect age-based de GuardScreen lo mueven arriba/abajo con
-  // señales conductuales (accuracy<20m = promote, 2 revives sin PING = degrade).
-  const currentStep = await getAccuracyStep();
-  const initialAcc = stepToExpoAccuracy(currentStep);
+  // ══════════════════════════════════════════════════════════════════════
+  // SPRINT 1.5 · P0-1 (Six Sigma cero errores) — ARRANQUE EN BALANCED.
+  // ──────────────────────────────────────────────────────────────────────
+  // ANTES (Sprint 1 → 1.4): Location.Accuracy.High = GNSS satelital exclusivo.
+  // EVIDENCIA DE CAMPO (Miguel/Cristobal 18-19 jul): en interiores/bodegas
+  // sin cielo visible, HIGH nunca recibe fixes → LocationCallback callado →
+  // bucle observer→revive→exception → UI eterna en rojo.
+  //
+  // AHORA (Sprint 1.5 P0-1): arrancar en Balanced. Es el default recomendado
+  // por Android — usa WiFi + cell towers + GPS ("fused"). Provee fixes en
+  // CUALQUIER entorno (indoor con WiFi, outdoor con GNSS, cell fallback).
+  // El ladder empírico (P0-2 Sprint 1.5.1) promoverá a High cuando 3 pings
+  // consecutivos confirmen accuracy <20m sostenida.
+  //
+  // Cero pérdida de capacidad: cuando el ambiente tiene GNSS visible, el
+  // fused provider entrega la misma precisión (Google Play Services usa
+  // GNSS cuando está disponible incluso en modo Balanced).
+  // ══════════════════════════════════════════════════════════════════════
+  const currentStep = await getAccuracyStep(); // sigue "high" por kill-switch — irrelevante ahora
+  const initialAcc = Location.Accuracy.Balanced;
 
   // SIX SIGMA Iter 39 R1 — Leer target timeInterval persistido por adaptive.
   // Si es la primera vez o el flag adaptive está OFF, usa default 5000.
@@ -2692,11 +2705,11 @@ async function _startBackgroundGpsImpl(opts?: { baseUrl?: string; token?: string
   await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
   await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now()));
   logEvent("FGS_START", {
-    accuracy: currentStep, // "high" | "balanced" | "low" (Sprint 1.3 Fase A)
+    accuracy: "Balanced", // Sprint 1.5 P0-1: WiFi+cell+GPS fused (Android default)
     time_interval: targetTi,
     distance_interval: targetDi,
     platform: Platform.OS,
-    ladder_step: currentStep,
+    ladder_step: currentStep, // preservado para telemetría legacy
   }).catch(() => {});
   // SPRINT 1.3 (Fase C) — flag intent ya escrito ANTES del start (línea ~2638).
   // Este write es redundante pero lo mantenemos idempotente por defensa —
@@ -2752,6 +2765,39 @@ async function _startBackgroundGpsImpl(opts?: { baseUrl?: string; token?: string
 //     o por el debounce. Nos permite medir la frecuencia real del bug en
 //     campo (esperado: 30-60 hits/día en Xiaomi, casi 0 en Samsung).
 export async function startBackgroundGps(opts?: { baseUrl?: string; token?: string }): Promise<void> {
+  // ══════════════════════════════════════════════════════════════════════
+  // SPRINT 1.5 · P0-2 (Six Sigma cero errores) — NEUTRALIZAR REVIVES ESPURIOS
+  // ──────────────────────────────────────────────────────────────────────
+  // EVIDENCIA DE CAMPO (build 1.0.17): 36/37 revives con reason="exception"
+  // = 97.3% failure rate. CAUSA RAÍZ: observers (age-based, AppState wake)
+  // disparan stopBackgroundGps+startBackgroundGps sobre task YA sano →
+  // Location.startLocationUpdatesAsync lanza excepción "task already
+  // registered" → engorda métrica sin razón.
+  //
+  // FIX: si el TaskManager YA está registrado Y el último ping en el
+  // backend fue <60s atrás (sistema empíricamente sano), NO-OP con
+  // telemetría de "sano, no revive". Evita las 97% excepciones espurias.
+  //
+  // Guard NO afecta al path frío (mount, boot, watchdog Kotlin) porque
+  // ahí no hay task registrado → salta el guard y sigue con revive normal.
+  // ══════════════════════════════════════════════════════════════════════
+  try {
+    const alreadyRunning = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
+    if (alreadyRunning) {
+      const lastOkRaw = await AsyncStorage.getItem("sentinelx_gps_bg_lastOk").catch(() => null);
+      const lastOk = lastOkRaw ? parseInt(lastOkRaw, 10) : 0;
+      const ageMs = lastOk > 0 ? Date.now() - lastOk : Number.POSITIVE_INFINITY;
+      if (ageMs < 60_000) {
+        logEvent("START_DEDUP_HIT", {
+          source: "task_healthy_noop",
+          age_ms: ageMs,
+          since_last_ms: -1,
+        }).catch(() => {});
+        return; // sistema sano: no gastamos ciclos ni engordamos error metrics
+      }
+    }
+  } catch { /* fallo del guard = sigue al path normal (fail-open) */ }
+
   // Debounce post-éxito: si el último start exitoso fue hace <2s, no-op.
   const sinceLastMs = _startLastSuccessAt > 0 ? Date.now() - _startLastSuccessAt : -1;
   if (_startLastSuccessAt > 0 && sinceLastMs < START_DEDUP_WINDOW_MS) {

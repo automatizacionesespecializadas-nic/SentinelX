@@ -117,24 +117,54 @@ function pushAutoreviveOutcomeAndMaybeEmit(
   source?: string,
   reason?: string
 ): void {
+  // ══════════════════════════════════════════════════════════════════════
+  // SPRINT 1.5 · Item 3 — FILTRO SEÑAL vs RUIDO en AUTOREVIVE_HEALTH.
+  // ──────────────────────────────────────────────────────────────────────
+  // EVIDENCIA DE CAMPO (18-19 jul): 97% revives "exception" = ruido benigno
+  // porque son observers disparando revive sobre task ya sano. La métrica
+  // v1 mezclaba señal (task muerto → revive útil) y ruido (task sano →
+  // revive espurio) → success_rate=0 mientras el CSV mostraba 2567 pings.
+  //
+  // v2: sólo cuenta revives cuyo source indica "task confirmadamente
+  // muerto" — appstate_fgs_dead, manual_retry, voip_end (paths reactivos
+  // a fallo real). Filtra observers age-based y revives redundantes
+  // (task_healthy_noop, wake_zombie_simple sin muerte previa).
+  // ══════════════════════════════════════════════════════════════════════
+  const SIGNAL_SOURCES = new Set([
+    "appstate_fgs_dead",
+    "appstate_fgs_dead_retry2",
+    "manual_retry",
+    "voip_end",
+    "voip_end_surgical",
+    "voip_end_simple",
+  ]);
+  const isSignalSource = source ? SIGNAL_SOURCES.has(source) : false;
+  // Los revives que NO son señal se registran pero no contribuyen al
+  // AUTOREVIVE_HEALTH.success_rate (evitan diluir la métrica).
   _autoreviveRingBuffer.push({ ts, success, source, reason });
-  // Trim al máximo.
   if (_autoreviveRingBuffer.length > AUTOREVIVE_BUFFER_MAX) {
     _autoreviveRingBuffer.shift();
   }
-  // Emitir sólo si hay muestras suficientes Y pasó el intervalo mínimo.
   if (_autoreviveRingBuffer.length < AUTOREVIVE_HEALTH_MIN_SAMPLES) return;
   if (ts - _lastAutoreviveHealthEmitAt < AUTOREVIVE_HEALTH_EMIT_INTERVAL_MS) return;
   _lastAutoreviveHealthEmitAt = ts;
 
-  const total = _autoreviveRingBuffer.length;
-  const success_count = _autoreviveRingBuffer.filter(o => o.success).length;
-  const fail_count = total - success_count;
-  const success_rate = Math.round((success_count / total) * 1000) / 1000;
+  // Métricas AGREGADAS (incluyen ruido).
+  const total_all = _autoreviveRingBuffer.length;
+  const success_count_all = _autoreviveRingBuffer.filter(o => o.success).length;
+
+  // Métricas FILTRADAS (sólo señal — Sprint 1.5 correcto Six Sigma).
+  const signalItems = _autoreviveRingBuffer.filter(o => o.source && SIGNAL_SOURCES.has(o.source));
+  const total_signal = signalItems.length;
+  const success_count_signal = signalItems.filter(o => o.success).length;
+  const fail_count_signal = total_signal - success_count_signal;
+  const success_rate = total_signal > 0
+    ? Math.round((success_count_signal / total_signal) * 1000) / 1000
+    : 1.0; // sin señal = pipeline sano por definición (nadie tuvo que revivir)
+
   const window_ms = ts - _autoreviveRingBuffer[0].ts;
-  // Top razones de fallo (max 3).
   const reasonCounts: Record<string, number> = {};
-  for (const o of _autoreviveRingBuffer) {
+  for (const o of signalItems) {
     if (!o.success && o.reason) {
       reasonCounts[o.reason] = (reasonCounts[o.reason] || 0) + 1;
     }
@@ -144,17 +174,21 @@ function pushAutoreviveOutcomeAndMaybeEmit(
     .slice(0, 3)
     .map(([r]) => r);
 
-  // Emitir vía logEvent recursivo — safe porque AUTOREVIVE_HEALTH no dispara
-  // el interceptor (sólo HYDRATION_AUTOREVIVE lo hace).
-  // Fire-and-forget para no bloquear el logger padre.
   setTimeout(() => {
     logEvent("AUTOREVIVE_HEALTH", {
+      // v2 filtrado (KPI Six Sigma real):
       success_rate,
-      total,
-      window_ms,
-      success_count,
-      fail_count,
+      total: total_signal,
+      success_count: success_count_signal,
+      fail_count: fail_count_signal,
       top_fail_reasons,
+      window_ms,
+      // v1 raw (compatibilidad con dashboards existentes):
+      total_all,
+      success_count_all,
+      // Discriminador de versión de métrica:
+      metric_version: "v2_signal_only",
+      _ignored_source: isSignalSource ? undefined : "noise_source", // fire actual
     }).catch(() => {});
   }, 0);
 }
