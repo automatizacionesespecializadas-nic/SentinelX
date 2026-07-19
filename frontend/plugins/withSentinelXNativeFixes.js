@@ -1134,16 +1134,33 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
         }
 
         /**
-         * Lee la INTENT flag desde SQLite RKStorage (misma fuente que el
-         * GpsReviverWorker). Post-Sprint 1.1 este flag es INTENT-only,
-         * nunca lo tocan las rutinas de recuperación.
+         * Lee la INTENT flag. Prioridad Six Sigma Sprint 1.3 (Fase C):
+         *   1) SQLite RKStorage (misma fuente que GpsReviverWorker).
+         *   2) Fallback: archivo plano \`sentinelx_intent_flag.txt\` en filesDir.
+         *      Escrito por JS en \`startBackgroundGps\`/\`stopBackgroundGps\`.
+         *      Más resistente a kills abruptos que SQLite (write atómico).
+         *
+         * POST Sprint 1.1 este flag es INTENT-only: nunca lo tocan las
+         * rutinas de recuperación.
          */
         @JvmStatic
         fun readSentinelxGpsActive(context: Context): Boolean {
+            // ─── Path 1: SQLite RKStorage (fuente primaria) ─────────────
+            val sqliteResult = readIntentFromRKStorage(context)
+            if (sqliteResult != null) return sqliteResult
+
+            // ─── Path 2: archivo .txt (fallback Sprint 1.3 Fase C) ──────
+            // Se usa cuando RKStorage falla (archivo corrupto post-LMK,
+            // permisos denegados, DB no abierta, etc.). Escribir a .txt
+            // desde JS es más resistente a kills abruptos que SQLite.
+            return readIntentFromFile(context)
+        }
+
+        private fun readIntentFromRKStorage(context: Context): Boolean? {
             var db: SQLiteDatabase? = null
             return try {
                 val dbFile = context.getDatabasePath("RKStorage")
-                if (!dbFile.exists()) return false
+                if (!dbFile.exists()) return null
                 db = SQLiteDatabase.openDatabase(
                     dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY
                 )
@@ -1151,20 +1168,33 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
                     "SELECT value FROM catalystLocalStorage WHERE key = ?",
                     arrayOf("sentinelx_gps_active")
                 )
-                var active = false
+                var result: Boolean? = null
                 if (cursor.moveToFirst()) {
                     val v = cursor.getString(0) ?: ""
                     // AsyncStorage 2.x guarda literal string. Aceptamos "true",
                     // "\\"true\\"" (JSON.stringify) y "1" por compatibilidad.
-                    active = v == "true" || v == "\\"true\\"" || v == "1"
+                    result = v == "true" || v == "\\"true\\"" || v == "1"
                 }
                 cursor.close()
-                active
+                result
             } catch (e: Throwable) {
-                Log.w(TAG_C, "readSentinelxGpsActive fail: \${e.message}")
-                false
+                Log.w(TAG_C, "readIntentFromRKStorage fail: \${e.message}")
+                null
             } finally {
                 try { db?.close() } catch (_: Throwable) {}
+            }
+        }
+
+        private fun readIntentFromFile(context: Context): Boolean {
+            return try {
+                val flagFile = File(context.filesDir, "sentinelx_intent_flag.txt")
+                if (!flagFile.exists()) return false
+                val raw = flagFile.readText(Charsets.UTF_8).trim().lowercase()
+                Log.d(TAG_C, "readIntentFromFile: raw='\${raw}'")
+                raw == "true" || raw == "\\"true\\"" || raw == "1"
+            } catch (e: Throwable) {
+                Log.w(TAG_C, "readIntentFromFile fail: \${e.message}")
+                false
             }
         }
 

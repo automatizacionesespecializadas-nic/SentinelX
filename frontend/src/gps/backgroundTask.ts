@@ -185,6 +185,146 @@ function haversine(a: { lat: number; lng: number }, b: { lat: number; lng: numbe
 const ADAPTIVE_ACCURACY_FLAG_KEY = "sentinelx_adaptive_accuracy";
 const ADAPTIVE_TARGET_TI_KEY = "sentinelx_target_time_interval";
 const ADAPTIVE_LAST_RESTART_KEY = "sentinelx_adaptive_last_restart_at";
+
+// ══════════════════════════════════════════════════════════════════════════
+// SPRINT 1.3 (Fase A) — GNSS FALLBACK LADDER (adaptive accuracy empírico)
+// ══════════════════════════════════════════════════════════════════════════
+// PROBLEMA (evidencia empírica S24 + Xiaomi 18-jul-2026):
+//   Location.Accuracy.High indoors sin cielo visible → el LocationCallback
+//   nunca fires, aunque startLocationUpdatesAsync retorne success. La app
+//   entra en bucle eterno de "revive success" pero sin PINGs frescos → UI
+//   permanentemente en rojo. Batería 18% (S24) o 80% (Xiaomi) da MISMO
+//   síntoma → NO es política OS ni batería, es semántica GNSS.
+//
+// SOLUCIÓN: Ladder empírico degradación/promoción basado en COMPORTAMIENTO:
+//   • Degrade: 2 revives success + PING no fresco → step = balanced/low.
+//   • Promote: PING con accuracy<20m (GNSS confirmado) o speed>1m/s → up.
+//   • Persistencia en AsyncStorage → sobrevive restarts del proceso.
+//   • Cero dependencia de proxies (WiFi/battery) que dan falsos positivos.
+// ══════════════════════════════════════════════════════════════════════════
+const ACCURACY_LADDER_KEY = "sentinelx_accuracy_step";
+const INDOOR_STREAK_KEY = "sentinelx_indoor_streak_count";
+const INDOOR_STREAK_THRESHOLD = 2; // 2 revives consecutivos sin PING → degrade
+const GNSS_CONFIRM_ACCURACY_M = 20; // <20m = fix satelital confirmado
+const MOVEMENT_SPEED_MS = 1.0;      // >1m/s = movimiento real
+type AccuracyStep = "high" | "balanced" | "low";
+
+/** Lee el step actual del ladder. Default "high" (comportamiento previo). */
+async function getAccuracyStep(): Promise<AccuracyStep> {
+  try {
+    const raw = await AsyncStorage.getItem(ACCURACY_LADDER_KEY);
+    if (raw === "balanced" || raw === "low" || raw === "high") return raw;
+  } catch {}
+  return "high";
+}
+
+/**
+ * Cambia el step del ladder. Emite ACCURACY_LADDER_STEP (crítico) con
+ * `trigger` para trazabilidad Six Sigma. Idempotente: si to===from, no-op.
+ */
+async function setAccuracyStep(
+  to: AccuracyStep,
+  trigger: "indoor_detected" | "gnss_confirmed" | "movement_promoted" | "manual_reset" | "boot_default",
+  extra?: { age_ms?: number; accuracy_m?: number; net_type?: string; speed_ms?: number }
+): Promise<AccuracyStep> {
+  const from = await getAccuracyStep();
+  if (from === to) return from;
+  try {
+    await AsyncStorage.setItem(ACCURACY_LADDER_KEY, to);
+    // Reset del streak counter en cualquier cambio (evita degradar de más).
+    await AsyncStorage.setItem(INDOOR_STREAK_KEY, "0");
+  } catch {}
+  logEvent("ACCURACY_LADDER_STEP", { from, to, trigger, ...(extra || {}) }).catch(() => {});
+  return to;
+}
+
+/** Traduce step del ladder a la enum de expo-location. */
+function stepToExpoAccuracy(step: AccuracyStep): Location.LocationAccuracy {
+  switch (step) {
+    case "high": return Location.Accuracy.High;         // GNSS satelital (~10m)
+    case "balanced": return Location.Accuracy.Balanced; // WiFi + cell (~100m)
+    case "low": return Location.Accuracy.Low;           // Cell only (~1km)
+  }
+}
+
+/**
+ * Ajusta timeInterval según el step. En degrade, subimos el intervalo
+ * porque un fix WiFi/Cell no requiere sampling denso (menos batería).
+ */
+function stepToTimeInterval(step: AccuracyStep, base: number): number {
+  switch (step) {
+    case "high": return base;
+    case "balanced": return Math.max(base, 15_000);  // 15s min en balanced
+    case "low": return Math.max(base, 30_000);       // 30s min en low
+  }
+}
+
+/**
+ * Incrementa el contador de "revives success pero PING no fresco" y,
+ * si supera el threshold, degrada el ladder un escalón.
+ * Llamado desde el useEffect age-based de GuardScreen tras un revive
+ * exitoso que no restauró la frescura del ping.
+ * Retorna el step post-decisión (útil para caller que quiera re-arrancar).
+ */
+export async function reportPossibleIndoorAndMaybeDegrade(ageMs: number): Promise<AccuracyStep> {
+  try {
+    const raw = await AsyncStorage.getItem(INDOOR_STREAK_KEY);
+    const streak = raw ? Math.max(0, parseInt(raw, 10) || 0) : 0;
+    const next = streak + 1;
+    await AsyncStorage.setItem(INDOOR_STREAK_KEY, String(next));
+    if (next < INDOOR_STREAK_THRESHOLD) {
+      return await getAccuracyStep();
+    }
+    // Degrade
+    const cur = await getAccuracyStep();
+    const target: AccuracyStep = cur === "high" ? "balanced" : cur === "balanced" ? "low" : "low";
+    return await setAccuracyStep(target, "indoor_detected", { age_ms: ageMs });
+  } catch {
+    return await getAccuracyStep();
+  }
+}
+
+/**
+ * Reporta que un PING llegó con calidad "sana" (GNSS confirmado o
+ * movimiento). Promueve el ladder un escalón hacia "high".
+ * Llamado desde el TaskManager callback cuando un fix cumple criterios.
+ */
+export async function reportHealthyPingAndMaybePromote(
+  accuracyM: number,
+  speedMs: number | null | undefined,
+  netType?: string
+): Promise<AccuracyStep> {
+  try {
+    // Reset streak — recibimos PING sano, ya no estamos indoor.
+    await AsyncStorage.setItem(INDOOR_STREAK_KEY, "0");
+    const cur = await getAccuracyStep();
+    if (cur === "high") return cur; // ya en el tope
+    const isGnss = accuracyM > 0 && accuracyM < GNSS_CONFIRM_ACCURACY_M;
+    const isMoving = typeof speedMs === "number" && speedMs > MOVEMENT_SPEED_MS;
+    if (!isGnss && !isMoving) return cur;
+    // Promote un escalón
+    const target: AccuracyStep = cur === "low" ? "balanced" : "high";
+    const trigger = isGnss ? "gnss_confirmed" : "movement_promoted";
+    return await setAccuracyStep(target, trigger as any, {
+      accuracy_m: accuracyM,
+      speed_ms: typeof speedMs === "number" ? speedMs : undefined,
+      net_type: netType,
+    });
+  } catch {
+    return await getAccuracyStep();
+  }
+}
+
+/** Reset manual (debug o toggle OFF/ON explícito). */
+export async function resetAccuracyLadder(): Promise<void> {
+  try {
+    const cur = await getAccuracyStep();
+    if (cur !== "high") {
+      await setAccuracyStep("high", "manual_reset");
+    }
+    await AsyncStorage.setItem(INDOOR_STREAK_KEY, "0");
+  } catch {}
+}
 const ADAPTIVE_RESTART_COOLDOWN_MS = 15 * 60_000; // Max 1 restart por 15 min
 
 export type BgConfigParams = {
@@ -1154,6 +1294,9 @@ let _pingsTxFail = 0;
 let _pingsEnqueued = 0;
 let _pingsFlushed = 0;
 let _lastPingHealthAt = 0;
+// SPRINT 1.3 (Fase D) — muestreo PING_SAMPLE
+let _pingSampleCounter = 0;
+let _lastPingSampleTs = 0;
 
 // ROLLBACK Iter 43 — Fix #13 throttles vars removidas
 // SIX SIGMA Iter 42 — Fix #13: PING_HEALTH cadencia 5 min → 15 min.
@@ -1245,6 +1388,22 @@ const loc = locations[locations.length - 1];
   const lng = loc.coords.longitude;
   const speed = loc.coords.speed ?? 0;
   const now = Date.now();
+
+  // ══════════════════════════════════════════════════════════════════════
+  // SPRINT 1.3 (Fase A) — Promoción del ladder al recibir un PING sano.
+  // ══════════════════════════════════════════════════════════════════════
+  // Criterios (empíricos, no proxies OS):
+  //   • accuracy < 20m → GNSS confirmado (fix satelital) → promote.
+  //   • speed > 1 m/s → movimiento real → probablemente outdoor → promote.
+  // Fire-and-forget: NUNCA bloquear el pipeline de ingestión de PINGs.
+  // La promoción se aplicará en el próximo restart del TaskManager (el
+  // step nuevo se lee en _startBackgroundGpsImpl). En el meantime, seguimos
+  // recibiendo fixes en el step actual — ganancia progresiva.
+  // ══════════════════════════════════════════════════════════════════════
+  try {
+    reportHealthyPingAndMaybePromote(accuracy, speed).catch(() => {});
+  } catch { /* nunca bloquear */ }
+
 
   const headingRaw =
     loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null;
@@ -1573,6 +1732,31 @@ const loc = locations[locations.length - 1];
   //
   // Rate limit: max 1 stop+restart cada 15 min (ADAPTIVE_RESTART_COOLDOWN_MS)
   // ══════════════════════════════════════════════════════════════════════════
+
+  // ══════════════════════════════════════════════════════════════════════
+  // SPRINT 1.3 (Fase D) — PING_SAMPLE (muestreo 1/10 de PINGs).
+  // ──────────────────────────────────────────────────────────────────────
+  // Emitido AQUÍ (post-clasificación de regime) porque necesita el regime
+  // real. Muestreo módulo-10 en memoria; cero I/O, cero coste operacional.
+  // Habilita QA empírico para discriminar fixes GNSS/WiFi/Cell.
+  // ══════════════════════════════════════════════════════════════════════
+  try {
+    _pingSampleCounter = (_pingSampleCounter + 1) % 10;
+    if (_pingSampleCounter === 0) {
+      const prevSampleTs = _lastPingSampleTs;
+      _lastPingSampleTs = now;
+      const laddStep = await getAccuracyStep();
+      logEvent("PING_SAMPLE", {
+        accuracy_m: Math.round(accuracy),
+        net_type: _lastNetType,
+        regime,
+        age_ms_since_last: prevSampleTs > 0 ? (now - prevSampleTs) : 0,
+        speed_ms: typeof speed === "number" ? Math.round(speed * 100) / 100 : null,
+        ladder_step: laddStep,
+      }).catch(() => {});
+    }
+  } catch { /* muestreo NUNCA bloquea el pipeline */ }
+
   try {
     const adaptiveOn = await isAdaptiveAccuracyEnabled();
     const currentStaticAge = firstStaticAt ? now - firstStaticAt : 0;
@@ -2402,7 +2586,13 @@ async function _startBackgroundGpsImpl(opts?: { baseUrl?: string; token?: string
   await AsyncStorage.removeItem(FIRST_STATIC_KEY);
   await AsyncStorage.removeItem(ACCURACY_KEY);
 
-  const initialAcc = Location.Accuracy.High;
+  // SPRINT 1.3 (Fase A) — GNSS Fallback Ladder empírico.
+  // Antes: hardcoded Location.Accuracy.High → indoor eterno sin GNSS visible.
+  // Ahora: lee el step persistido (default "high"). El TaskManager callback
+  // y el useEffect age-based de GuardScreen lo mueven arriba/abajo con
+  // señales conductuales (accuracy<20m = promote, 2 revives sin PING = degrade).
+  const currentStep = await getAccuracyStep();
+  const initialAcc = stepToExpoAccuracy(currentStep);
 
   // SIX SIGMA Iter 39 R1 — Leer target timeInterval persistido por adaptive.
   // Si es la primera vez o el flag adaptive está OFF, usa default 5000.
@@ -2426,6 +2616,37 @@ async function _startBackgroundGpsImpl(opts?: { baseUrl?: string; token?: string
     /* fallback a defaults */
   }
 
+  // SPRINT 1.3 (Fase A) — Aplicar el mínimo de timeInterval según el step.
+  // En "balanced" y "low" no tiene sentido samplear cada 5s (waste batería
+  // sin mejorar la resolución de fuentes celulares). Aplicamos un floor.
+  const stepFloor = stepToTimeInterval(currentStep, targetTi);
+  if (stepFloor !== targetTi) {
+    targetTi = stepFloor;
+    targetDi = targetTi >= 30_000 ? 20 : targetTi >= 15_000 ? 10 : 5;
+  }
+
+  // ══════════════════════════════════════════════════════════════════════
+  // SPRINT 1.3 (Fase C) — Persistir INTENT antes del start (no después).
+  // ──────────────────────────────────────────────────────────────────────
+  // ANTES (bug): el flag `sentinelx_gps_active=true` se escribía DESPUÉS
+  // de `startLocationUpdatesAsync`. Si el proceso moría entre ambas
+  // llamadas (kill agresivo Samsung/Xiaomi post-VoIP en la ventana de
+  // ~300-500ms del write RKStorage), el Watchdog Kotlin al arrancar leía
+  // intent=false y NO revivía → rastreo silenciosamente muerto.
+  // AHORA: escribimos el flag ANTES + duplicamos en un archivo .txt plano
+  // (más resistente a kills abruptos que SQLite RKStorage). El Kotlin
+  // AlarmReceiver leerá primero SQLite, y si falla, el .txt como fallback.
+  // ══════════════════════════════════════════════════════════════════════
+  await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true));
+  try {
+    const FS: any = await import("expo-file-system");
+    if (FS?.File && FS?.Paths) {
+      const flagFile = new FS.File(FS.Paths.document, "sentinelx_intent_flag.txt");
+      // writeString (no append) — sobrescribe. Escritura atómica-like en filesDir.
+      flagFile.write("true");
+    }
+  } catch { /* fallback: solo AsyncStorage persistió, mejor que nada */ }
+
   await withHardTimeout(
     Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc, targetTi, targetDi)),
     5000,
@@ -2433,12 +2654,17 @@ async function _startBackgroundGpsImpl(opts?: { baseUrl?: string; token?: string
   );
   await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
   await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now()));
-  logEvent("FGS_START", { accuracy: "High", time_interval: targetTi, distance_interval: targetDi, platform: Platform.OS }).catch(() => {});
-  // FIX #4 (Fragmento 1): Sincronizar flag para el watchdog nativo Kotlin.
-  // GpsReviverWorker lee "sentinelx_gps_active" desde SQLite (RKStorage) para
-  // decidir si revivir el FGS tras kill del sistema. Este write elimina la race
-  // con el useEffect de GuardScreen (que corre post-render, ~50-500ms después).
-  // Formato: JSON.stringify(true) → "true" (4 chars, coincide con GuardScreen).
+  logEvent("FGS_START", {
+    accuracy: currentStep, // "high" | "balanced" | "low" (Sprint 1.3 Fase A)
+    time_interval: targetTi,
+    distance_interval: targetDi,
+    platform: Platform.OS,
+    ladder_step: currentStep,
+  }).catch(() => {});
+  // SPRINT 1.3 (Fase C) — flag intent ya escrito ANTES del start (línea ~2638).
+  // Este write es redundante pero lo mantenemos idempotente por defensa —
+  // si el pre-write falló (AsyncStorage momentáneamente bloqueado), aquí
+  // damos otra oportunidad. El .txt mirror ya está escrito arriba.
   await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true));
 
   if (Platform.OS === "android") {
@@ -2563,6 +2789,22 @@ export async function stopBackgroundGps() {
   // GpsReviverWorker NO intente revivir un FGS que apagamos a propósito.
   // Formato: JSON.stringify(false) → "false" (5 chars, coincide con GuardScreen).
   await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(false));
+  // SPRINT 1.3 (Fase C) — Borrar espejo .txt en el toggle OFF explícito.
+  // El Kotlin AlarmReceiver lee este archivo como fallback cuando RKStorage
+  // no está accesible; si el usuario apagó GPS a propósito, ambos flags
+  // deben quedar en "false". Idempotente: si no existe, no falla.
+  try {
+    const FS: any = await import("expo-file-system");
+    if (FS?.File && FS?.Paths) {
+      const flagFile = new FS.File(FS.Paths.document, "sentinelx_intent_flag.txt");
+      if (flagFile.exists) {
+        // Escribimos "false" en vez de delete() → así el Kotlin distingue
+        // "toggle OFF explícito" (contenido=false) vs "primera vez sin flag"
+        // (archivo no existe). Semántica más precisa.
+        flagFile.write("false");
+      }
+    }
+  } catch { /* no bloquear el stop por esto */ }
 }
 
 // ══════════════════════════════════════════════════════════════════════════

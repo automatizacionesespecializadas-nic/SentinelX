@@ -234,6 +234,59 @@ export default function GuardScreen() {
     gpsRecoveryRef.current = gpsRecovery;
   }, [gpsRecovery]);
 
+  // ══════════════════════════════════════════════════════════════════════
+  // SPRINT 1.3 (Fase B) — BATTERY-OPT HARDENING BANNER PERSISTENTE
+  // ──────────────────────────────────────────────────────────────────────
+  // Complementa (no reemplaza) al Alert.alert existente que se dispara
+  // por throttle o post-kill. El Alert es reactivo (aparece 1x y desaparece);
+  // este banner es SIEMPRE VISIBLE cuando la exclusión Doze está denegada.
+  //
+  // Evidencia empírica (Sesión 18-jul-2026 S24):
+  //   OEM_RESTRICTION_STATUS.battery_status: "denied" → Samsung One UI
+  //   mata post-VoIP agresivamente. El banner recuerda visualmente y con
+  //   deep-link 1-tap que el sistema NO está protegido.
+  //
+  // Estados posibles:
+  //   • null   → aún no leído (mount fresh, muestra nada)
+  //   • true   → exclusión concedida, banner OCULTO (feliz path)
+  //   • false  → denegada, banner AMARILLO persistente con deep-link
+  // ══════════════════════════════════════════════════════════════════════
+  const [batteryOptGranted, setBatteryOptGranted] = useState<boolean | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    const readBatteryStatus = async () => {
+      try {
+        const oem = await import("@/src/gps/oemBatteryHelper");
+        const ignoring = await oem.isIgnoringBatteryOptimizations();
+        if (!cancelled) {
+          // ignoring==true → granted; false → denied; null → unknown (no cambiar).
+          if (ignoring !== null) setBatteryOptGranted(ignoring);
+        }
+      } catch { /* silent */ }
+    };
+    readBatteryStatus();
+    // Re-leer cada 60s por si el usuario cambió los settings mientras la app corre.
+    const id = setInterval(readBatteryStatus, 60_000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, []);
+
+  const onOpenBatteryOptFromBanner = useCallback(async () => {
+    try {
+      logEvent("BATTERY_OPT_MODAL", {
+        action: "opened_settings",
+        battery_status: batteryOptGranted === true ? "granted" : batteryOptGranted === false ? "denied" : "unknown",
+        trust_score: "n/a",
+        session_dismiss_count: 0,
+        entry_point: "persistent_banner",
+      } as any).catch(() => {});
+      const oem = await import("@/src/gps/oemBatteryHelper");
+      await oem.openBatteryOptimizationSettings();
+    } catch { /* silent */ }
+  }, [batteryOptGranted]);
+
 
   // Espejo sincronizado de `gpsActive` para lecturas dentro de
   // callbacks de larga vida (AppState listener) que se montan UNA
@@ -469,6 +522,27 @@ export default function GuardScreen() {
               trigger: "age_based",
               prev_recovery: prev,
             }).catch(() => {});
+            // ══════════════════════════════════════════════════════════
+            // SPRINT 1.3 (Fase A) — DEGRADE del GNSS Fallback Ladder.
+            // ──────────────────────────────────────────────────────────
+            // Que hayamos llegado a RED (age > 12s) sin que ningun revive
+            // event-driven haya restaurado la frescura es la evidencia
+            // conductual de indoor sin GNSS. Incrementamos el streak;
+            // si supera el threshold, el ladder degrada un escalon y el
+            // siguiente start usara Balanced/Low (WiFi/cell fallback).
+            // Fire-and-forget: NUNCA bloquear el interval.
+            // Ademas: si el ladder degrado, forzamos un surgical restart
+            // para que el nuevo step tome efecto inmediatamente.
+            // ══════════════════════════════════════════════════════════
+            (async () => {
+              try {
+                const bg = await import("@/src/gps/backgroundTask");
+                const newStep = await bg.reportPossibleIndoorAndMaybeDegrade(ageMs);
+                if (newStep && newStep !== "high") {
+                  await bg.restartBackgroundGpsSurgical("ladder_degrade").catch(() => {});
+                }
+              } catch { /* nunca crashear el interval */ }
+            })();
           }
           return;
         }
@@ -2080,6 +2154,37 @@ if (shouldSend) {
 
         </View>
 
+      )}
+
+      {/* SPRINT 1.3 (Fase B) — Banner persistente ambar cuando la exclusion */}
+      {/* Doze esta denegada. Visible SIEMPRE (independiente de gpsActive) para */}
+      {/* que el usuario sepa que el sistema NO esta protegido. */}
+      {batteryOptGranted === false && (
+        <TouchableOpacity
+          onPress={onOpenBatteryOptFromBanner}
+          testID="battery-opt-warning-banner"
+          activeOpacity={0.7}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            paddingVertical: 10,
+            paddingHorizontal: 14,
+            backgroundColor: "rgba(255, 176, 32, 0.14)",
+            borderBottomWidth: 1,
+            borderBottomColor: "rgba(255, 176, 32, 0.35)",
+          }}
+        >
+          <MapPin size={14} color={colors.tactical.warning} />
+          <Text style={{
+            marginLeft: 8,
+            flex: 1,
+            color: colors.tactical.warning,
+            fontSize: 13,
+            fontWeight: "600",
+          }} numberOfLines={2}>
+            Proteccion OEM incompleta - Samsung/Xiaomi pueden cerrar SentinelX tras llamadas VoIP. Toque para configurar.
+          </Text>
+        </TouchableOpacity>
       )}
 
       <View style={{ flex: 1 }}>

@@ -73,6 +73,15 @@ const CRITICAL_TYPES = new Set<string>([
   // porque su presencia indica un zombie silencioso que el pipeline
   // reactivo NO detectó — señal fuerte de defecto sistémico a auditar.
   "HYDRATION_AGE_ESCALATION",
+  // Sprint 1.3 (Fase A) — CRÍTICO: cambios del ladder señalan degradación
+  // GNSS o promoción tras confirmación. Necesario para QA empírico.
+  "ACCURACY_LADDER_STEP",
+  // Sprint 1.3 (Fase B) — CRÍTICO: modal battery-opt. Su presencia con
+  // action="dismissed_with_risk" indica usuario advertido pero sin
+  // protección → predictor de kills post-VoIP.
+  "BATTERY_OPT_MODAL",
+  // Sprint 1.3 (Fase D) — PING_SAMPLE es muestreo, NO crítico por default
+  // (baja prioridad de upload) — se puede promover a crítico en QA runs.
 ]);
 
 export type DiagnosticEventType =
@@ -198,7 +207,43 @@ export type DiagnosticEventType =
   // ningún path event-driven (AppState/VoIP/wake) haya intervenido. QA de
   // campo lo usa para discriminar zombies silenciosos vs zombies detectados
   // por el pipeline reactivo.
-  | "HYDRATION_AGE_ESCALATION";
+  | "HYDRATION_AGE_ESCALATION"
+  // SIX SIGMA Sprint 1.3 (Fase A) — Cambios de step en el GNSS Fallback Ladder.
+  // event_data: {
+  //   from: "high"|"balanced"|"low",
+  //   to:   "high"|"balanced"|"low",
+  //   trigger: "indoor_detected"|"gnss_confirmed"|"movement_promoted"|
+  //            "manual_reset"|"boot_default",
+  //   age_ms?: number,      // edad del último ping cuando disparó (degrade)
+  //   accuracy_m?: number,  // accuracy del PING que promovió (promote)
+  //   net_type?: string     // wifi/cellular/none
+  // }
+  // Discrimina en QA por qué el sistema degradó/promocionó la precisión.
+  // La presencia repetida de "indoor_detected" es señal fuerte de que el
+  // guardia opera indoor sin GNSS visible → confirmación empírica del
+  // fenómeno reportado 18-jul-2026.
+  | "ACCURACY_LADDER_STEP"
+  // SIX SIGMA Sprint 1.3 (Fase D) — Muestreo esporádico de PINGs con detalle.
+  // event_data: {
+  //   accuracy_m: number,   // precisión del fix (metros)
+  //   net_type: string,     // wifi | cellular | none | unknown
+  //   regime: string,       // vehicle | pedestrian | static | static_heartbeat
+  //   age_ms_since_last: number,  // gap desde el PING anterior
+  //   speed_ms?: number,    // velocidad en m/s si disponible
+  //   ladder_step: "high"|"balanced"|"low"  // step actual del ladder
+  // }
+  // Muestreo 1/10 (baja frecuencia). Habilita QA empírico: discrimina si
+  // los fixes son GNSS (<20m), WiFi (20-100m) o Cell (>500m). Sin esto no
+  // podemos auditar la efectividad real del ladder.
+  | "PING_SAMPLE"
+  // SIX SIGMA Sprint 1.3 (Fase B) — Modal bloqueante battery-opt.
+  // event_data: {
+  //   action: "shown"|"opened_settings"|"dismissed_with_risk"|"auto_dismissed",
+  //   battery_status: "granted"|"denied"|"unknown",
+  //   trust_score: string,
+  //   session_dismiss_count: number   // veces que este usuario dismisseó esta sesión
+  // }
+  | "BATTERY_OPT_MODAL";
 
 export type DiagnosticEvent = {
   seq: number;              // monotonically increasing local id

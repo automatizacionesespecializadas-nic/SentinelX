@@ -304,3 +304,62 @@ Tras refutación senior de la matriz de trazabilidad Sprint 1.1 + Sprint 2, se i
 - ESLint `diagnosticsLogger.ts`: OK.
 - Kotlin `BootCompletedReceiver.kt` extraído: `Intent.ACTION_MY_PACKAGE_REPLACED` presente en `validActions`, source diferenciado.
 - Validación de campo pendiente: requiere build nativo. Escenario específico Item B: instalar APK v1, activar GPS, actualizar a v2 via Play Store, confirmar que el rastreo se re-programa sin abrir la app.
+
+## 2026-07-18 · Sprint 1.3 — GNSS Fallback Ladder + Battery Hardening + Watchdog Resilience
+
+### Contexto empírico
+Análisis forense de logs 18-jul-2026 (Miguel Espinoza S24 + Xiaomi 80% con MISMO síntoma) reveló 2 causas raíz simultáneas:
+- **CR#1** — `LocationAccuracy.High` en indoor sin cielo → `LocationCallback` nunca fires, aunque `startLocationUpdatesAsync` retorne success → bucle eterno de revives exitosos sin PINGs frescos → UI en rojo permanente. Cross-device (Samsung 18% + Xiaomi 80%) demuestra que NO es batería ni política OS, es semántica GNSS.
+- **CR#2** — Samsung One UI mata proceso post-VoIP con `battery_status="denied"` (evidencia del `OEM_RESTRICTION_STATUS`) y el flag `sentinelx_gps_active` escrito DESPUÉS del start dejaba ventana ~300-500 ms donde el kill dejaba el flag inconsistente en RKStorage.
+
+### Fase A · GNSS Fallback Ladder empírico (APLICADO)
+`frontend/src/gps/backgroundTask.ts`
+- **Nueva ladder state**: `sentinelx_accuracy_step` ∈ {`high`,`balanced`,`low`} + `sentinelx_indoor_streak_count`.
+- **Helpers exportados**:
+  - `getAccuracyStep()`, `setAccuracyStep(to, trigger, extra)`, `stepToExpoAccuracy`, `stepToTimeInterval`.
+  - `reportPossibleIndoorAndMaybeDegrade(ageMs)` — incrementa streak; al 2º consecutivo degrada un step.
+  - `reportHealthyPingAndMaybePromote(accuracyM, speedMs, netType?)` — promueve si `accuracy<20m` o `speed>1m/s`.
+  - `resetAccuracyLadder()` — reset manual (debug/toggle explícito).
+- **`_startBackgroundGpsImpl`**: lee el step persistido y usa `stepToExpoAccuracy(step)` en vez del hardcoded `High`. Ajusta timeInterval según step (floor 15s balanced, 30s low).
+- **Hook promoción** en TaskManager callback: cada PING intenta promover fire-and-forget.
+- **Hook degrade** en GuardScreen useEffect age-based: en la rama RED (age>12s + no error), llama `bg.reportPossibleIndoorAndMaybeDegrade(ageMs)` y si degrada, dispara `restartBackgroundGpsSurgical("ladder_degrade")`.
+
+### Fase B · Battery-Opt Hardening (APLICADO — versión pragmática)
+`frontend/src/components/GuardScreen.tsx`
+- Nuevo state `batteryOptGranted: boolean | null`.
+- useEffect que lee status en mount + poll cada 60s vía `oemBatteryHelper.isIgnoringBatteryOptimizations()`.
+- **Banner ámbar persistente** (`testID="battery-opt-warning-banner"`) visible SIEMPRE cuando `batteryOptGranted === false` (independiente de gpsActive). Copy: *"Protección OEM incompleta · Samsung/Xiaomi pueden cerrar SentinelX tras llamadas VoIP. Toque para configurar."*.
+- Tap sobre el banner → emite `BATTERY_OPT_MODAL{action:"opened_settings", entry_point:"persistent_banner"}` + abre deep-link OEM.
+- **Nota**: no reemplazamos el `Alert.alert` reactivo pre-existente. El banner es COMPLEMENTARIO — el Alert aparece 1x y desaparece, el banner es persistente hasta que el usuario configura.
+
+### Fase C · Watchdog Kotlin Resilience (APLICADO)
+`frontend/src/gps/backgroundTask.ts` + `frontend/plugins/withSentinelXNativeFixes.js`
+- **JS**: `AsyncStorage.setItem("sentinelx_gps_active", true)` movido ANTES del `startLocationUpdatesAsync` (era después). Ventana de kill inconsistente cerrada.
+- **JS**: espejo del flag en archivo plano `filesDir/sentinelx_intent_flag.txt` — más resistente a kills abruptos que SQLite RKStorage.
+- **JS `stopBackgroundGps`**: escribe `"false"` en el .txt (no delete) para semántica precisa (`toggle OFF explícito` vs `nunca configurado`).
+- **Kotlin `SentinelXAlarmReceiver.readSentinelxGpsActive`**: reestructurada. Path 1 SQLite → Path 2 fallback `sentinelx_intent_flag.txt`. Si SQLite falla (return null), usa el archivo.
+
+### Fase D · Instrumentación PING con accuracy (APLICADO)
+`frontend/src/gps/backgroundTask.ts` + `frontend/src/gps/diagnosticsLogger.ts`
+- Nuevo tipo `PING_SAMPLE` (no crítico por default).
+- Muestreo 1/10 de PINGs vía contador módulo en memoria (`_pingSampleCounter`, `_lastPingSampleTs`).
+- Fields: `accuracy_m`, `net_type`, `regime`, `age_ms_since_last`, `speed_ms`, `ladder_step`.
+- QA de campo discrimina fixes GNSS (<20 m) vs WiFi (20-100 m) vs Cell (>500 m).
+
+### Nuevos tipos de telemetría (todos CRITICAL salvo PING_SAMPLE)
+- `ACCURACY_LADDER_STEP` — cambios del ladder con trigger (`indoor_detected`, `gnss_confirmed`, `movement_promoted`, `manual_reset`, `boot_default`).
+- `BATTERY_OPT_MODAL` — acciones sobre el banner/modal.
+- `PING_SAMPLE` — muestreo esporádico (no crítico, se puede promover en QA runs).
+
+### Verificación
+- `node --check` sobre el plugin: OK.
+- ESLint TS: 26 warnings pre-existentes en GuardScreen (imports no usados); 2 pre-existentes en backgroundTask (`_error`). **0 errores nuevos**.
+- Kotlin `SentinelXAlarmReceiver.kt` extraído (20 842 chars): `readIntentFromRKStorage` + `readIntentFromFile` presentes, escapes correctos.
+- Screenshot login preview: renderiza correctamente. Metro bundle sin regresiones.
+
+### Validación de campo pendiente
+Requiere APK/EAS build. Escenarios QA:
+1. **CR#1 (Fase A)**: guardia en interior sin cielo visible → observar transición ladder `high → balanced → low` en telemetría `ACCURACY_LADDER_STEP` con `trigger:"indoor_detected"`. PINGs deben continuar llegando (cell/wifi). Al salir a exterior con movimiento, transición inversa `low → balanced → high` con `trigger:"gnss_confirmed"` o `movement_promoted`.
+2. **CR#2 (Fase B)**: dispositivo con `battery_status="denied"` → banner ámbar visible. Tap → abre settings OEM. Tras conceder exclusión, banner desaparece en <60 s (siguiente poll).
+3. **CR#2 (Fase C)**: forzar kill del proceso post-VoIP con app corriendo (adb kill -9). Al reiniciar (WorkManager/Alarm), verificar que `SentinelXAlarmReceiver.readSentinelxGpsActive` retorna `true` — ya sea vía RKStorage (path 1) o vía `.txt` fallback (path 2).
+4. **Fase D**: correr sesión de 30 min y verificar ≥3 eventos `PING_SAMPLE` con `accuracy_m` variando según entorno.
