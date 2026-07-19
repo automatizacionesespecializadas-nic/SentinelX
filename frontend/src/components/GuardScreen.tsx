@@ -283,7 +283,52 @@ export default function GuardScreen() {
         entry_point: "persistent_banner",
       } as any).catch(() => {});
       const oem = await import("@/src/gps/oemBatteryHelper");
-      await oem.openBatteryOptimizationSettings();
+      // ══════════════════════════════════════════════════════════════════
+      // SIX SIGMA Sprint 1.4.1 — Deep-link OEM-especifico ENCADENADO.
+      // ══════════════════════════════════════════════════════════════════
+      // Motivo (reporte usuario 2026-07-19): "antes me llevaba a cada lugar
+      // especifico, ahora no lo hace". Bug: mi banner solo abria battery-opt.
+      // Los OEMs agresivos (MIUI/EMUI/ColorOS/FuntouchOS) necesitan
+      // adicionalmente el panel de Autostart. Sin ambos, el sistema mata
+      // igual la app en background.
+      //
+      // Estrategia (igual al Alert.alert Iter 35+ que sí funcionaba):
+      //   1) openBatteryOptimizationSettings() -> panel exacto exclusion
+      //      Doze via cascada OEM (Samsung Battery Activity, MIUI PowerKeeper,
+      //      Huawei Protected Apps, OPPO/Vivo battery, etc.).
+      //   2) Si needsAutostartFlow() (MIUI/EMUI/ColorOS/FuntouchOS),
+      //      Alert.alert intermedio que informa el 2do paso y encadena
+      //      openAutostartSettings() al confirmar (respeta interaccion humana
+      //      obligatoria de MIUI/EMUI que exige tap tras cada panel).
+      // ══════════════════════════════════════════════════════════════════
+      const brand = oem.getOemBrand();
+      const openedBattery = await oem.openBatteryOptimizationSettings();
+      logEvent("BATTERY_OPT_SETTINGS_OPENED", { opened: openedBattery, brand, entry_point: "persistent_banner" }).catch(() => {});
+      if (openedBattery && oem.needsAutostartFlow()) {
+        // Damos 1.5s para que el usuario "vea" el primer panel antes del
+        // segundo prompt (evita pantalla-tras-pantalla desorientadora).
+        setTimeout(() => {
+          try {
+            const title = brand === "xiaomi" ? "Un paso mas (Xiaomi/MIUI)"
+                        : brand === "huawei" ? "Un paso mas (Huawei/EMUI)"
+                        : brand === "oppo"   ? "Un paso mas (OPPO/ColorOS)"
+                        : brand === "vivo"   ? "Un paso mas (Vivo/FuntouchOS)"
+                        : "Un paso mas";
+            const msg = brand === "xiaomi"
+              ? "MIUI/HyperOS tambien necesita habilitar 'Autostart' (Inicio automatico) para SentinelX. Sin esto, el sistema cierra la app aunque hayas dado la exencion de bateria."
+              : "Tu dispositivo requiere habilitar el inicio automatico (Autostart) para SentinelX. Sin esto, el sistema cierra la app aunque hayas dado la exencion de bateria.";
+            Alert.alert(title, msg, [
+              { text: "Mas tarde", style: "cancel", onPress: () => {
+                  logEvent("AUTOSTART_PROMPT_DISMISSED", { brand, entry_point: "persistent_banner" }).catch(() => {});
+                }},
+              { text: "Abrir ajustes", onPress: async () => {
+                  const openedAutostart = await oem.openAutostartSettings();
+                  logEvent("AUTOSTART_SETTINGS_OPENED", { opened: openedAutostart, brand, entry_point: "persistent_banner" }).catch(() => {});
+                }},
+            ]);
+          } catch { /* silent */ }
+        }, 1500);
+      }
     } catch { /* silent */ }
   }, [batteryOptGranted]);
 

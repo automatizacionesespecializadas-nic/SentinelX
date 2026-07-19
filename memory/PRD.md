@@ -433,3 +433,19 @@ Log Miguel Espinoza S24 (build 1.0.16=124, sesión 4:01 min):
 - **Target Sprint 1.4**: `AUTOREVIVE_HEALTH.success_rate ≥ 85%` en la próxima sesión de 30+ min.
 - **Además**: al menos 1 PING de posición cada 30s en happy path (indoor sano con WiFi o exterior).
 - Si se supera → validación cerrada. Si NO se supera → auditar de nuevo con nuevos logs.
+
+## 2026-07-19 · Hotfix 1.4.1 · Banner battery-opt encadena AUTOSTART
+
+### Reporte usuario
+"El banner ya no lleva a los lugares específicos como antes: protección batería sin restricciones, exclusiones de app, autoencendido. Antes lo hacía."
+
+### Diagnóstico
+El handler `onOpenBatteryOptFromBanner` del Sprint 1.3 Fase B sólo llamaba a `openBatteryOptimizationSettings()`. En OEMs agresivos (MIUI/HyperOS, EMUI, ColorOS, FuntouchOS) esa exclusión es INSUFICIENTE — se necesita adicionalmente el panel de Autostart. El Alert.alert pre-existente (Iter 35+) YA encadenaba ambos flows via `needsAutostartFlow()` + `openAutostartSettings()`. Mi banner lo había perdido.
+
+### Fix aplicado
+`frontend/src/components/GuardScreen.tsx` — `onOpenBatteryOptFromBanner`:
+1. Abre `openBatteryOptimizationSettings()` con deep-link OEM-específico (Samsung Battery Activity / MIUI PowerKeeper / Huawei Protected Apps / OPPO/Vivo battery).
+2. Si `needsAutostartFlow()` es true (MIUI/EMUI/ColorOS/FuntouchOS), tras 1.5 s muestra Alert.alert intermedio explicando el 2º paso, y al confirmar abre `openAutostartSettings()`.
+3. Telemetría: emite `BATTERY_OPT_SETTINGS_OPENED`, `AUTOSTART_PROMPT_DISMISSED` y `AUTOSTART_SETTINGS_OPENED` con `brand` + `entry_point:"persistent_banner"` para trazabilidad.
+
+Restaura la paridad con el Alert.alert Iter 35+ desde el nuevo banner persistente.
