@@ -997,32 +997,56 @@ const loadTurno = useCallback(async () => {
           if ((pausedByCall || (running && stale)) && canReset) {
             lastZombieResetAtRef.current = Date.now();
             console.log(`[GPS] Zombie detected (gap=${Math.round(gapMs/1000)}s). Surgical restart (rate-limited 5min).`);
-            // SPRINT 1.4 P0-B (REGRESION CONTROLADA) - simple stop+start pre-1.0.10.
-            // Motivo: el path quirurgico dependia de withHardTimeout(5s) que abortaba
-            // llamadas nativas validas post-VoIP -> 75% failure rate en campo.
-            let outcomeWake: "ok" | "exception" = "exception";
-            let _capturedErrNameWake: string | null = null;
-            let _capturedErrMsgWake: string | null = null;
-            try {
-              setGpsRecovery("reviving");
-              await withTimeout(bg.stopBackgroundGps(), 3000, "wake-stop").catch(() => {});
-              await bg.startBackgroundGps();
-              outcomeWake = "ok";
-            } catch (e: any) {
-              outcomeWake = "exception";
-              _capturedErrNameWake = String(e?.name || e?.code || "UnknownError").slice(0, 60);
-              _capturedErrMsgWake = String(e?.message || e || "").slice(0, 240);
-            } finally {
-              setGpsRecovery(outcomeWake === "ok" ? "none" : "error");
-            }
-            logEvent("HYDRATION_AUTOREVIVE", {
-              source: "wake_zombie_simple",
-              success: outcomeWake === "ok",
-              reason: outcomeWake === "ok" ? "success" : "exception",
-              err_name: _capturedErrNameWake,
-              err_msg: _capturedErrMsgWake,
-            }).catch(() => {});
-          } else if ((pausedByCall || (running && stale)) && !canReset) {
+            // SPRINT 1.7 (P0.2) — GATE DE PERMISOS PRE-REVIVE.
+            // Root cause Samsung One UI (jul-2026): revoca ACCESS_BACKGROUND_LOCATION
+            // al swipe-up. Sin gate, startBackgroundGps lanza excepcion en loop
+            // (15+ excepciones/10s medidas en campo). Regla v1.0.9: si permisos
+            // revocados NO intentar (imposible por definicion), 1 solo evento,
+            // esperar proximo AppState=active (usuario abrio Settings).
+            let permsOkWake = true;
+            try {
+              const [bgP, fgP] = await Promise.all([
+                Location.getBackgroundPermissionsAsync().catch(() => ({ granted: false } as any)),
+                Location.getForegroundPermissionsAsync().catch(() => ({ granted: false } as any)),
+              ]);
+              permsOkWake = (bgP?.granted === true) && (fgP?.granted === true);
+              if (!permsOkWake) {
+                logEvent("HYDRATION_AUTOREVIVE", {
+                  source: "wake_zombie_simple",
+                  success: false,
+                  reason: "permission_revoked",
+                  hasBackgroundPermission: !!bgP?.granted,
+                  hasForegroundPermission: !!fgP?.granted,
+                }).catch(() => {});
+                setGpsRecovery("error");
+              }
+            } catch { /* fail-open: si el check falla, intentamos igual */ }
+            if (permsOkWake) {
+              // SPRINT 1.4 P0-B (REGRESION CONTROLADA) - simple stop+start pre-1.0.10.
+              let outcomeWake: "ok" | "exception" = "exception";
+              let _capturedErrNameWake: string | null = null;
+              let _capturedErrMsgWake: string | null = null;
+              try {
+                setGpsRecovery("reviving");
+                await withTimeout(bg.stopBackgroundGps(), 3000, "wake-stop").catch(() => {});
+                await bg.startBackgroundGps();
+                outcomeWake = "ok";
+              } catch (e: any) {
+                outcomeWake = "exception";
+                _capturedErrNameWake = String(e?.name || e?.code || "UnknownError").slice(0, 60);
+                _capturedErrMsgWake = String(e?.message || e || "").slice(0, 240);
+              } finally {
+                setGpsRecovery(outcomeWake === "ok" ? "none" : "error");
+              }
+              logEvent("HYDRATION_AUTOREVIVE", {
+                source: "wake_zombie_simple",
+                success: outcomeWake === "ok",
+                reason: outcomeWake === "ok" ? "success" : "exception",
+                err_name: _capturedErrNameWake,
+                err_msg: _capturedErrMsgWake,
+              }).catch(() => {});
+            }
+          } else if ((pausedByCall || (running && stale)) && !canReset) {
             console.log(`[GPS] Zombie detected but rate-limited (${Math.round(timeSinceLastReset/1000)}s < 300s).`);
           }
 
@@ -1084,17 +1108,38 @@ const loadTurno = useCallback(async () => {
             // watchdog Kotlin (vida-critico: seguira intentando revivir).
             // La UI ya no miente: runGuardedRevive la deja en "error"
             // (rojo, "Toque para reintentar") en vez del gris ambiguo.
-            let revived = await runGuardedRevive(bg, "appstate_fgs_dead", 12000, "revive-fgs-1");
+            // SPRINT 1.7 (P0.1) — RETRY-LOOP ELIMINADO (restauracion v1.0.9).
+            // Root cause: 15+ HYDRATION_AUTOREVIVE con reason=exception en <10s
+            // (Miguel Espinoza jul-2026). El retry2 inline duplicaba fallas si
+            // el primero fallaba por permisos revocados o task-in-flight.
+            // v1.0.9: UN solo intento por transicion AppState=active. El watchdog
+            // Kotlin + el proximo ciclo AppState cubren el reintento natural.
+            // SPRINT 1.7 (P0.2) — GATE DE PERMISOS pre-revive.
+            let permsOkFgs = true;
+            try {
+              const [bgP2, fgP2] = await Promise.all([
+                Location.getBackgroundPermissionsAsync().catch(() => ({ granted: false } as any)),
+                Location.getForegroundPermissionsAsync().catch(() => ({ granted: false } as any)),
+              ]);
+              permsOkFgs = (bgP2?.granted === true) && (fgP2?.granted === true);
+              if (!permsOkFgs) {
+                logEvent("HYDRATION_AUTOREVIVE", {
+                  source: "appstate_fgs_dead",
+                  success: false,
+                  reason: "permission_revoked",
+                  hasBackgroundPermission: !!bgP2?.granted,
+                  hasForegroundPermission: !!fgP2?.granted,
+                }).catch(() => {});
+                setGpsRecovery("error");
+              }
+            } catch { /* fail-open */ }
+
+            const revived = permsOkFgs
+              ? await runGuardedRevive(bg, "appstate_fgs_dead", 12000, "revive-fgs-1")
+              : false;
 
             if (!revived) {
-              // Esperar 3s a que el modem/GPS terminen de estabilizar
-              // antes del segundo intento.
-              await new Promise((r) => setTimeout(r, 3000));
-              revived = await runGuardedRevive(bg, "appstate_fgs_dead_retry2", 12000, "revive-fgs-2");
-            }
-
-            if (!revived) {
-              console.warn("[GPS] FGS no pudo revivir tras 2 intentos. UI en estado error (retry manual disponible).");
+              console.warn("[GPS] FGS no pudo revivir. UI en estado error (retry manual disponible).");
             } else {
               console.log("[GPS] FGS revivido OK post-VoIP.");
             }

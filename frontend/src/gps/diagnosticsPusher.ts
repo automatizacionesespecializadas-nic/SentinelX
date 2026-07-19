@@ -195,6 +195,9 @@ export function startPusher(sessionId: string): void {
   if (!sessionId) return;
   if (activeSessionId === sessionId && timerHandle) return;
 
+  const isSessionSwitch = activeSessionId !== null && activeSessionId !== sessionId;
+  const isFirstSession = activeSessionId === null;
+
   if (activeSessionId !== sessionId) {
     // Nueva sesión → reset del backfill flag para reenviar todo.
     backfillDone = false;
@@ -205,8 +208,39 @@ export function startPusher(sessionId: string): void {
     clearInterval(timerHandle);
     timerHandle = null;
   }
-  // Push inmediato al arrancar (backfill) + interval.
-  pushOnce().catch(() => {});
+
+  // ══════════════════════════════════════════════════════════════════════
+  // SPRINT 1.7 (P0.3) — SESSION BOUNDARY CUT (fix session-bleed regresión).
+  // ──────────────────────────────────────────────────────────────────────
+  // Root cause del ruido en GpsLogsPanel: al cambiar de session_id, el ring
+  // buffer local retenía eventos hasta 48h y el cursor markSent apuntaba a
+  // seq de la sesión anterior. Consecuencia: los eventos viejos se
+  // re-etiquetaban con el session_id nuevo y aparecían en el panel del
+  // super_admin como parte de la nueva sesión. Regla v1.0.9: cambio de
+  // session = tabula rasa (buffer + cursor reset ANTES del primer push).
+  //
+  // NO se resetea en "primera sesión del ciclo de vida del proceso" para
+  // no perder eventos generados entre el mount de la app y el primer poll
+  // de useDiagnosticsSession (~60s de ventana).
+  // ══════════════════════════════════════════════════════════════════════
+  if (isSessionSwitch) {
+    (async () => {
+      try {
+        const dl = await import("@/src/gps/diagnosticsLogger");
+        await (dl as any).resetLog?.();
+      } catch {
+        // logger es fire-and-forget: nunca romper el pusher
+      } finally {
+        // Push inmediato tras el reset (backfill limpio) + interval.
+        pushOnce().catch(() => {});
+      }
+    })();
+  } else {
+    // Push inmediato al arrancar (backfill) + interval.
+    pushOnce().catch(() => {});
+  }
+  // Referenciar isFirstSession para el linter (documentación semántica)
+  void isFirstSession;
   timerHandle = setInterval(() => {
     pushOnce().catch(() => {});
   }, PUSH_INTERVAL_MS);

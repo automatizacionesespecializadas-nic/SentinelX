@@ -525,3 +525,39 @@ Triangulación logs 18-19 jul (JSON diagnóstico + CSV backend + compromiso 1.4)
 - Banner ámbar **VISIBLE** en Samsung One UI 7 con battery-opt denied → sin regresión visual.
 - `HYDRATION_AUTOREVIVE` con `err_name/err_msg` diligentemente poblados → diagnóstico de la causa raíz real de las 97 % excepciones.
 - Con esos datos, Sprint 1.7 podrá targetear la causa raíz específica sin adivinar.
+
+---
+
+## SPRINT 1.7 — RESTAURACIÓN v1.0.9 + FIX SESSION-BLEED (jul-2026)
+
+### Root cause empírico (extraído de logs Cristobal ce7a69b6 + Miguel e8b17fe5)
+Post-Sprint 1.6 telemetry capturó exactamente lo esperado:
+- **errName** = `"Error"`
+- **errMessage** = `"Call to function 'ExpoLocation.startLocationUpdatesAsync' has been rejected. → Caused by: Not authorized to use background location services"`
+- **hasBackgroundPermission** = `false`
+- **hasForegroundPermission** = `false`
+- **hasLocationServicesEnabled** = `true`
+
+**Conclusión Six Sigma**: Samsung One UI revoca `ACCESS_BACKGROUND_LOCATION` y `ACCESS_FINE_LOCATION` al swipe-up. Sin gate previo, cada intento de `startLocationUpdatesAsync` lanza excepción; el observer age-based re-dispara → **15+ excepciones en 10 s** (medido en Miguel S24).
+
+### 3 cambios quirúrgicos aplicados (cero features, restauración pura)
+
+**P0.1 — Retry-loop inline eliminado (`GuardScreen.tsx` ~L1093, ahora L1111)**
+- Antes: `revive-fgs-1` → si falla → `revive-fgs-2` en el mismo tick.
+- Ahora: **UN solo intento por transición AppState=active** (comportamiento v1.0.9).
+- El watchdog Kotlin + próximo ciclo AppState cubren el reintento natural.
+
+**P0.2 — Gate de permisos pre-revive (2 puntos)**
+- `wake_zombie_simple` (~L1000): valida `getBackgroundPermissionsAsync/getForegroundPermissionsAsync` antes de `startBackgroundGps`. Si `granted=false` → NO intentar (imposible por definición), emitir 1 solo evento `HYDRATION_AUTOREVIVE` con `reason=permission_revoked`, dejar `setGpsRecovery("error")`.
+- `appstate_fgs_dead` (~L1117): mismo gate. Elimina el spam de 15 excepciones/10 s observado en campo.
+
+**P0.3 — Session boundary cut (`diagnosticsPusher.ts` startPusher)**
+- Antes: al cambiar `session_id` sólo se reseteaba `backfillDone`. El ring buffer local retenía hasta 48 h de eventos → arrastre entre sesiones.
+- Ahora: si `activeSessionId` cambia (session switch, no primer arranque) → `resetLog()` **antes** del primer `pushOnce()`. Sesión nueva = buffer limpio + cursor limpio.
+
+### Regla Six Sigma aplicada
+Cero código nuevo. Cero features. Cero UI extra. Sólo remoción de mecanismos post-v1.0.9 que amplificaron defectos + gates defensivos mínimos + restauración del boundary de sesión que ya existía y regresionó.
+
+### Lint / Bundler
+- ESLint: 26 warnings pre-existentes; **0 errores nuevos**.
+- Metro bundler: OK, sin errores.
