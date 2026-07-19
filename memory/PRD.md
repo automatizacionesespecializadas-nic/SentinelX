@@ -488,3 +488,40 @@ Triangulación logs 18-19 jul (JSON diagnóstico + CSV backend + compromiso 1.4)
 - `HYDRATION_AUTOREVIVE.reason="exception"` → **caída drástica** (del 97 % actual a <10 %).
 - CSV backend: **conservar** o **mejorar** el ritmo actual (86-215 pings/h).
 - **Indoor sin cielo visible**: pings continuos vía WiFi/cell (nunca UI en rojo permanente).
+
+## 2026-07-19 · Sprint 1.6 — Banner Samsung + Instrumentación forense err.name/message
+
+### Evidencia empírica que cambió el diagnóstico
+`adb shell dumpsys alarm` (Samsung S24, 19-jul-2026):
+- **AlarmManager Sprint 2 SÍ está firing**: 4 ticks reales cada 15 min (08:56, 08:59, 09:14, 09:29, 09:44), `Top Alarms: u0a391:com.sentinelx.app +136ms running, 2 wakeups`.
+- Pero JSON reporta 0 ALARM_* events → **puente Kotlin→JS roto**. Kotlin escribe pero JS drain no lee (o Kotlin no llega a escribir por `circuit_broken` early-return silencioso).
+- `battery_saver=-3m27s508ms tare=-3m27s508ms` → Samsung difiere alarms 3m27s por policy denied.
+
+### Items P0 aplicados (max impacto empírico)
+
+**Item 1 · Banner ámbar condicional `!== true`**
+`frontend/src/components/GuardScreen.tsx`
+- Antes: `batteryOptGranted === false` → si Samsung One UI 7 retornaba `null` (API inconsistente), banner NUNCA aparecía.
+- Ahora: `!== true` → aparece con `false` (denied confirmado) **Y** con `null` (unknown/API inconsistente).
+- Adicionalmente en el poll: `setBatteryOptGranted(ignoring === true ? true : false)`. La carga de la prueba recae en el sistema para probar exención; ausencia de prueba = denied.
+
+**Item 2 · Capturar `err.name + err.message` en catch de HYDRATION_AUTOREVIVE**
+`frontend/src/components/GuardScreen.tsx` — ramas `wake_zombie_simple` y `voip-end simple_stop_start`:
+- Vars `_capturedErrNameWake/Voip` y `_capturedErrMsgWake/Voip` capturan `e.name || e.code` (max 60 chars) y `e.message` (max 240 chars).
+- Los eventos `HYDRATION_AUTOREVIVE` ahora incluyen `err_name` y `err_msg`.
+- **Discriminador Six Sigma**: próximos logs mostrarán si las 97 % excepciones son `E_LOCATION_UNAUTHORIZED`, `ForegroundServiceStartNotAllowedException`, `E_FOREGROUND_SERVICE_TYPE_UNDEFINED`, `TaskAlreadyRegistered`, `SecurityException`, u otra clase — cada una con solución distinta.
+
+### Items diferidos a Sprint 1.7 (necesitan investigación externa antes de código)
+- **Puente Kotlin↔JS de alarms**: verificar identidad de `context.filesDir` vs `FileSystem.documentDirectory` en dispositivo real, o adicionar en el Kotlin un log a `Log.i(TAG, "wrote to X")` para adb-diagnosticar path exacto.
+- **Diff `1.0.9 → 1.0.14`**: extraer del git el `startBackgroundGps` original para restaurar quirúrgicamente (no reinventar).
+- **Reactivar ladder empírico** con la formulación del usuario: 3 pings <20 m → High, 3 pings >20 m → Balanced.
+- **Detección OEM dinámica** en copy del banner con `Device.brand`.
+
+### Verificación cero-errores
+- ESLint: 26 warnings pre-existentes; **0 errores nuevos**.
+- Screenshot preview: renderiza correctamente. Metro bundle OK.
+
+### Métricas esperadas post-Sprint 1.6 (próxima sesión de campo)
+- Banner ámbar **VISIBLE** en Samsung One UI 7 con battery-opt denied → sin regresión visual.
+- `HYDRATION_AUTOREVIVE` con `err_name/err_msg` diligentemente poblados → diagnóstico de la causa raíz real de las 97 % excepciones.
+- Con esos datos, Sprint 1.7 podrá targetear la causa raíz específica sin adivinar.

@@ -259,8 +259,13 @@ export default function GuardScreen() {
         const oem = await import("@/src/gps/oemBatteryHelper");
         const ignoring = await oem.isIgnoringBatteryOptimizations();
         if (!cancelled) {
-          // ignoring==true → granted; false → denied; null → unknown (no cambiar).
-          if (ignoring !== null) setBatteryOptGranted(ignoring);
+          // SPRINT 1.6 P0-4 (Six Sigma cero errores) — carga de la prueba invertida.
+          // Antes: solo actualizábamos state si ignoring !== null → si la API retornaba
+          // null (Samsung One UI a veces), el banner NUNCA aparecía porque batteryOptGranted
+          // se quedaba en null (estado inicial) y el banner exigía === false explícito.
+          // Ahora: null se trata como "denied hasta que el sistema pruebe granted".
+          // Sólo consideramos `true` como concedido; `false` y `null` disparan banner.
+          setBatteryOptGranted(ignoring === true ? true : false);
         }
       } catch { /* silent */ }
     };
@@ -922,13 +927,17 @@ const loadTurno = useCallback(async () => {
                 // (Sprint 1.3 Fase C) + AlarmManager Kotlin (Sprint 2) son las redes
                 // de seguridad ortogonales para el edge case de kill durante el stop.
                 let outcome: "ok" | "exception" = "exception";
+                let _capturedErrNameVoip: string | null = null;
+                let _capturedErrMsgVoip: string | null = null;
                 try {
                   setGpsRecovery("reviving");
                   await withTimeout(bg.stopBackgroundGps(), 3000, "voip-end-stop").catch(() => {});
                   await bg.startBackgroundGps();
                   outcome = "ok";
-                } catch {
+                } catch (e: any) {
                   outcome = "exception";
+                  _capturedErrNameVoip = String(e?.name || e?.code || "UnknownError").slice(0, 60);
+                  _capturedErrMsgVoip = String(e?.message || e || "").slice(0, 240);
                 } finally {
                   setGpsRecovery(outcome === "ok" ? "none" : "error");
                 }
@@ -937,7 +946,9 @@ const loadTurno = useCallback(async () => {
                   outcome,
                   gap_ms: gapMs,
                   cooldown_remaining_ms: 0,
-                }).catch(() => {});
+                err_name: _capturedErrNameVoip,
+                  err_msg: _capturedErrMsgVoip,
+                  }).catch(() => {});
               } else {
                 console.log(`[GPS] VoIP end detected but rate-limited (${Math.round(rlTime/1000)}s < 300s).`);
                 logEvent("VOIP_END_RECOVERY", {
@@ -990,13 +1001,17 @@ const loadTurno = useCallback(async () => {
             // Motivo: el path quirurgico dependia de withHardTimeout(5s) que abortaba
             // llamadas nativas validas post-VoIP -> 75% failure rate en campo.
             let outcomeWake: "ok" | "exception" = "exception";
+            let _capturedErrNameWake: string | null = null;
+            let _capturedErrMsgWake: string | null = null;
             try {
               setGpsRecovery("reviving");
               await withTimeout(bg.stopBackgroundGps(), 3000, "wake-stop").catch(() => {});
               await bg.startBackgroundGps();
               outcomeWake = "ok";
-            } catch {
+            } catch (e: any) {
               outcomeWake = "exception";
+              _capturedErrNameWake = String(e?.name || e?.code || "UnknownError").slice(0, 60);
+              _capturedErrMsgWake = String(e?.message || e || "").slice(0, 240);
             } finally {
               setGpsRecovery(outcomeWake === "ok" ? "none" : "error");
             }
@@ -1004,6 +1019,8 @@ const loadTurno = useCallback(async () => {
               source: "wake_zombie_simple",
               success: outcomeWake === "ok",
               reason: outcomeWake === "ok" ? "success" : "exception",
+              err_name: _capturedErrNameWake,
+              err_msg: _capturedErrMsgWake,
             }).catch(() => {});
           } else if ((pausedByCall || (running && stale)) && !canReset) {
             console.log(`[GPS] Zombie detected but rate-limited (${Math.round(timeSinceLastReset/1000)}s < 300s).`);
@@ -2116,7 +2133,7 @@ if (shouldSend) {
       {/* SPRINT 1.3 (Fase B) — Banner persistente ambar cuando la exclusion */}
       {/* Doze esta denegada. Visible SIEMPRE (independiente de gpsActive) para */}
       {/* que el usuario sepa que el sistema NO esta protegido. */}
-      {batteryOptGranted === false && (
+      {batteryOptGranted !== true && ( /* Sprint 1.6 P0-4: aparece con false Y null - fix Samsung One UI */
         <TouchableOpacity
           onPress={onOpenBatteryOptFromBanner}
           testID="battery-opt-warning-banner"
