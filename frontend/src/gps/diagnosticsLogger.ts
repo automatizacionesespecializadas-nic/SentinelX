@@ -80,9 +80,84 @@ const CRITICAL_TYPES = new Set<string>([
   // action="dismissed_with_risk" indica usuario advertido pero sin
   // protección → predictor de kills post-VoIP.
   "BATTERY_OPT_MODAL",
+  // Sprint 1.4 (P1-1) — CRÍTICO: métrica rolling. Cualquier caída de
+  // success_rate <0.85 es señal de alarma para el pipeline de revive.
+  "AUTOREVIVE_HEALTH",
   // Sprint 1.3 (Fase D) — PING_SAMPLE es muestreo, NO crítico por default
   // (baja prioridad de upload) — se puede promover a crítico en QA runs.
 ]);
+
+// ══════════════════════════════════════════════════════════════════════════
+// SPRINT 1.4 · P1-1 — RING BUFFER DE HYDRATION_AUTOREVIVE (rolling health)
+// ══════════════════════════════════════════════════════════════════════════
+// Six Sigma: sin métrica de proceso continuamente medida, no hay forma
+// empírica de validar si Sprint 1.4 (regresión controlada) mejoró la
+// tasa de éxito del pipeline vs baseline pre-simplificación.
+//
+// Estrategia:
+//   • Ring buffer de últimos 20 outcomes en memoria (módulo-level).
+//   • Cada HYDRATION_AUTOREVIVE alimenta el buffer via el interceptor.
+//   • Emisión de AUTOREVIVE_HEALTH cuando:
+//       (a) buffer ≥5 items (mínimo estadístico), Y
+//       (b) ≥10min desde el último emit (evita spam en burst).
+//   • Fields de la métrica: success_rate, total, window_ms, top_fail_reasons.
+//
+// Cero I/O (todo en memoria). Cero overhead observable.
+// ══════════════════════════════════════════════════════════════════════════
+type AutoreviveOutcome = { ts: number; success: boolean; source?: string; reason?: string };
+const _autoreviveRingBuffer: AutoreviveOutcome[] = [];
+const AUTOREVIVE_BUFFER_MAX = 20;
+const AUTOREVIVE_HEALTH_EMIT_INTERVAL_MS = 10 * 60_000; // 10 min
+const AUTOREVIVE_HEALTH_MIN_SAMPLES = 5;
+let _lastAutoreviveHealthEmitAt = 0;
+
+function pushAutoreviveOutcomeAndMaybeEmit(
+  success: boolean,
+  ts: number,
+  source?: string,
+  reason?: string
+): void {
+  _autoreviveRingBuffer.push({ ts, success, source, reason });
+  // Trim al máximo.
+  if (_autoreviveRingBuffer.length > AUTOREVIVE_BUFFER_MAX) {
+    _autoreviveRingBuffer.shift();
+  }
+  // Emitir sólo si hay muestras suficientes Y pasó el intervalo mínimo.
+  if (_autoreviveRingBuffer.length < AUTOREVIVE_HEALTH_MIN_SAMPLES) return;
+  if (ts - _lastAutoreviveHealthEmitAt < AUTOREVIVE_HEALTH_EMIT_INTERVAL_MS) return;
+  _lastAutoreviveHealthEmitAt = ts;
+
+  const total = _autoreviveRingBuffer.length;
+  const success_count = _autoreviveRingBuffer.filter(o => o.success).length;
+  const fail_count = total - success_count;
+  const success_rate = Math.round((success_count / total) * 1000) / 1000;
+  const window_ms = ts - _autoreviveRingBuffer[0].ts;
+  // Top razones de fallo (max 3).
+  const reasonCounts: Record<string, number> = {};
+  for (const o of _autoreviveRingBuffer) {
+    if (!o.success && o.reason) {
+      reasonCounts[o.reason] = (reasonCounts[o.reason] || 0) + 1;
+    }
+  }
+  const top_fail_reasons = Object.entries(reasonCounts)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([r]) => r);
+
+  // Emitir vía logEvent recursivo — safe porque AUTOREVIVE_HEALTH no dispara
+  // el interceptor (sólo HYDRATION_AUTOREVIVE lo hace).
+  // Fire-and-forget para no bloquear el logger padre.
+  setTimeout(() => {
+    logEvent("AUTOREVIVE_HEALTH", {
+      success_rate,
+      total,
+      window_ms,
+      success_count,
+      fail_count,
+      top_fail_reasons,
+    }).catch(() => {});
+  }, 0);
+}
 
 export type DiagnosticEventType =
   | "WATCHDOG_RUN"
@@ -243,7 +318,21 @@ export type DiagnosticEventType =
   //   trust_score: string,
   //   session_dismiss_count: number   // veces que este usuario dismisseó esta sesión
   // }
-  | "BATTERY_OPT_MODAL";
+  | "BATTERY_OPT_MODAL"
+  // SIX SIGMA Sprint 1.4 (P1-1) — Métrica rolling de tasa de éxito del
+  // pipeline de auto-revive. Es la MÉTRICA DE PROCESO Six Sigma que
+  // permite validar A/B empíricamente si las simplificaciones del Sprint 1.4
+  // mejoran vs baseline.
+  // event_data: {
+  //   success_rate: number,     // 0.0 .. 1.0
+  //   total: number,             // eventos en la ventana
+  //   window_ms: number,         // ancho temporal de la ventana
+  //   success_count: number,
+  //   fail_count: number,
+  //   top_fail_reasons: string[] // hasta 3 razones de fallo dominantes
+  // }
+  // Emitido cuando: (a) buffer ≥5 eventos Y (b) ≥10min desde último emit.
+  | "AUTOREVIVE_HEALTH";
 
 export type DiagnosticEvent = {
   seq: number;              // monotonically increasing local id
@@ -312,7 +401,16 @@ export async function logEvent(
     if (event_type === "DEVICE_INFO_INVALIDATED") {
       state.events = [];
     }
-    state.events.push(evt);
+  // SPRINT 1.4 · P1-1 — Interceptor de HYDRATION_AUTOREVIVE para rolling
+  // metrics. Cada revive alimenta el ring buffer y, si condiciones se
+  // cumplen, emite AUTOREVIVE_HEALTH con success_rate. Fire-and-forget.
+  if (event_type === "HYDRATION_AUTOREVIVE") {
+    try {
+      const success = event_data?.success === true;
+      pushAutoreviveOutcomeAndMaybeEmit(success, now, event_data?.source, event_data?.reason);
+    } catch { /* nunca bloquear el logger */ }
+  }
+  state.events.push(evt);
     state.nextSeq += 1;
     // SIX SIGMA Iter 44 (Fase 2 P0-B) — Trim con priority-preserve.
     // Al pasar del MAX_EVENTS, borrar SOLO eventos NO-críticos. Los tipos en

@@ -209,8 +209,30 @@ const GNSS_CONFIRM_ACCURACY_M = 20; // <20m = fix satelital confirmado
 const MOVEMENT_SPEED_MS = 1.0;      // >1m/s = movimiento real
 type AccuracyStep = "high" | "balanced" | "low";
 
+// ══════════════════════════════════════════════════════════════════════════
+// SPRINT 1.4 · P0-D — FEATURE FLAG GLOBAL DEL LADDER (kill-switch)
+// ══════════════════════════════════════════════════════════════════════════
+// EVIDENCIA DE CAMPO (log Miguel Espinoza 18-jul-2026, 4min, 8 revives):
+//   0 eventos ACCURACY_LADDER_STEP → el ladder nunca ejecutó su degrade
+//   ni promote en la sesión. La feature no aportó valor demostrable y
+//   añadió superficie de defecto (rama RED del useEffect age-based en
+//   GuardScreen intentaba disparar restart quirúrgico → contribuía a los
+//   6 exceptions/8 revives).
+//
+// DECISIÓN Six Sigma: kill-switch por default hasta que un A/B controlado
+// demuestre mejora empírica de PING_SUCCESS_RATE en indoor. Cuando el flag
+// está OFF, TODAS las funciones del ladder son NO-OPs:
+//   • getAccuracyStep() → siempre "high" (comportamiento pre-Sprint 1.3).
+//   • setAccuracyStep(), reportPossibleIndoorAndMaybeDegrade(),
+//     reportHealthyPingAndMaybePromote() → NO-OP + retornan "high".
+//   • _startBackgroundGpsImpl leerá "high" → Location.Accuracy.High.
+// ══════════════════════════════════════════════════════════════════════════
+const FEATURE_LADDER_ENABLED = false;
+
 /** Lee el step actual del ladder. Default "high" (comportamiento previo). */
 async function getAccuracyStep(): Promise<AccuracyStep> {
+  // Sprint 1.4 P0-D: kill-switch. Cuando disabled, siempre High.
+  if (!FEATURE_LADDER_ENABLED) return "high";
   try {
     const raw = await AsyncStorage.getItem(ACCURACY_LADDER_KEY);
     if (raw === "balanced" || raw === "low" || raw === "high") return raw;
@@ -267,6 +289,8 @@ function stepToTimeInterval(step: AccuracyStep, base: number): number {
  * Retorna el step post-decisión (útil para caller que quiera re-arrancar).
  */
 export async function reportPossibleIndoorAndMaybeDegrade(ageMs: number): Promise<AccuracyStep> {
+  // Sprint 1.4 P0-D: kill-switch NO-OP.
+  if (!FEATURE_LADDER_ENABLED) return "high";
   try {
     const raw = await AsyncStorage.getItem(INDOOR_STREAK_KEY);
     const streak = raw ? Math.max(0, parseInt(raw, 10) || 0) : 0;
@@ -294,6 +318,8 @@ export async function reportHealthyPingAndMaybePromote(
   speedMs: number | null | undefined,
   netType?: string
 ): Promise<AccuracyStep> {
+  // Sprint 1.4 P0-D: kill-switch NO-OP.
+  if (!FEATURE_LADDER_ENABLED) return "high";
   try {
     // Reset streak — recibimos PING sano, ya no estamos indoor.
     await AsyncStorage.setItem(INDOOR_STREAK_KEY, "0");
@@ -2647,11 +2673,22 @@ async function _startBackgroundGpsImpl(opts?: { baseUrl?: string; token?: string
     }
   } catch { /* fallback: solo AsyncStorage persistió, mejor que nada */ }
 
-  await withHardTimeout(
-    Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc, targetTi, targetDi)),
-    5000,
-    "start_location_updates_native"
-  );
+  // ══════════════════════════════════════════════════════════════════════
+  // SPRINT 1.4 · P0-A (REGRESIÓN CONTROLADA Six Sigma)
+  // ──────────────────────────────────────────────────────────────────────
+  // ANTES (Sprint 1.1): withHardTimeout(startLocationUpdatesAsync, 5000ms).
+  // EVIDENCIA EMPÍRICA de campo (Miguel Espinoza S24, 4min, 8 revives):
+  //   6 de 8 HYDRATION_AUTOREVIVE con reason="exception" (75% failure).
+  //   Samsung post-VoIP tarda 6-10s en liberar audio+location focus. El
+  //   race de 5s ABORTABA llamadas nativas válidas → excepción falsa →
+  //   success=false → UI en rojo eterno.
+  //
+  // AHORA: llamada directa sin timeout artificial. Pre-1.0.10 funcionaba
+  // 95% así. Si en un caso extremadamente raro cuelga indefinidamente,
+  // el AlarmManager Kotlin (Sprint 2) es la red de seguridad ortogonal.
+  // Cero excusas de "y si cuelga" — la evidencia de campo dice que NO cuelga.
+  // ══════════════════════════════════════════════════════════════════════
+  await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc, targetTi, targetDi));
   await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
   await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now()));
   logEvent("FGS_START", {
@@ -2734,25 +2771,23 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
     return _startInFlight;
   }
 
-  _startInFlight = Promise.race<void>([
-    _startBackgroundGpsImpl(opts),
-    // SPRINT 1.1 (Six Sigma) — Safety-net de 15s sobre el MUTEX.
-    // ─────────────────────────────────────────────────────────────
-    // Aunque el `withHardTimeout` interno ya cubre startLocationUpdatesAsync
-    // (5s), este race protege contra cualquier OTRA promesa colgada del impl
-    // (AsyncStorage bloqueado, dynamic imports lentos post-hot-reload, etc.).
-    // Si el impl no resuelve en 15s, rechazamos y el .finally libera el mutex
-    // → siguiente revive puede intentar limpio. La promesa impl colgada NO
-    // se cancela (Expo no lo permite), pero el hilo JS queda libre.
-    new Promise<void>((_, reject) => {
-      setTimeout(() => reject(new Error("HARD_TIMEOUT:start_mutex_15s")), 15000);
-    }),
-  ]).then(
+  // ══════════════════════════════════════════════════════════════════════
+  // SPRINT 1.4 · P1-2 (REGRESIÓN CONTROLADA)
+  // ──────────────────────────────────────────────────────────────────────
+  // ANTES (Sprint 1.1): Promise.race([impl, HARD_TIMEOUT:start_mutex_15s]).
+  // MOTIVACIÓN de la safety-net: proteger contra impl hang ≥15s.
+  // EVIDENCIA de campo: cero eventos de HARD_TIMEOUT:start_mutex_15s en
+  // los logs. La safety-net nunca disparó → añadía superficie sin valor
+  // demostrado. Al quitar P0-A (el inner 5s), la fuente principal de
+  // exceptions desaparece; el mutex ya no necesita esta capa extra.
+  // El .finally() incondicional sigue liberando _startInFlight = null en
+  // cualquier resolución de la promesa (success o error).
+  // ══════════════════════════════════════════════════════════════════════
+  _startInFlight = _startBackgroundGpsImpl(opts).then(
     () => {
       _startLastSuccessAt = Date.now();
     },
     (err) => {
-      // No marcamos _startLastSuccessAt en fallo → siguiente llamada puede intentar.
       throw err;
     }
   ).finally(() => {

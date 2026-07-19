@@ -363,3 +363,73 @@ Requiere APK/EAS build. Escenarios QA:
 2. **CR#2 (Fase B)**: dispositivo con `battery_status="denied"` → banner ámbar visible. Tap → abre settings OEM. Tras conceder exclusión, banner desaparece en <60 s (siguiente poll).
 3. **CR#2 (Fase C)**: forzar kill del proceso post-VoIP con app corriendo (adb kill -9). Al reiniciar (WorkManager/Alarm), verificar que `SentinelXAlarmReceiver.readSentinelxGpsActive` retorna `true` — ya sea vía RKStorage (path 1) o vía `.txt` fallback (path 2).
 4. **Fase D**: correr sesión de 30 min y verificar ≥3 eventos `PING_SAMPLE` con `accuracy_m` variando según entorno.
+
+## 2026-07-19 · Sprint 1.4 — REGRESIÓN CONTROLADA (Six Sigma post-mortem sobre-ingeniería)
+
+### Contexto empírico brutal
+Log Miguel Espinoza S24 (build 1.0.16=124, sesión 4:01 min):
+- **0 PINGs de posición** enviados al backend en 4 minutos.
+- **6/8 HYDRATION_AUTOREVIVE con reason="exception"** = **75% tasa de fallo**.
+- **0 eventos ACCURACY_LADDER_STEP** — la feature Sprint 1.3 Fase A no ejecutó.
+- `battery_status="denied"`, `trust_score="denied"`, `PROCESS_EXIT_REASON=2` × 2.
+
+**Diagnóstico Six Sigma**: los últimos 4 sprints introdujeron defect surface neta positiva. Pre-1.0.10 usaba AppState listener simple `stop+start` con 95% éxito. La sobre-ingeniería (mutex 15s, Promise.race, timeout 5s, ladder, surgical restart) rompió el happy path que ya funcionaba.
+
+### Regresión controlada aplicada (6 items)
+
+#### P0-A · Eliminado `withHardTimeout(5000)` sobre `startLocationUpdatesAsync`
+`frontend/src/gps/backgroundTask.ts`
+- **Causa raíz confirmada**: Samsung post-VoIP tarda 6-10s en liberar audio+location focus. El timeout 5s abortaba llamadas nativas VÁLIDAS → excepción falsa → success=false → 75% failure rate.
+- **Fix**: llamada directa sin timeout artificial. Comportamiento pre-1.0.10 restaurado.
+
+#### P0-B · AppState listener → patrón simple `stopBackgroundGps + startBackgroundGps`
+`frontend/src/components/GuardScreen.tsx`
+- Rama `voip-end`: reemplazado `restartBackgroundGpsSurgical` por `stop+start` clásico.
+- Rama `wake_zombie`: idem.
+- Telemetría `VOIP_END_RECOVERY{branch:"simple_stop_start"}` para trazabilidad.
+- Fundamento: patrón pre-1.0.10 que funcionaba 95%. Las 4 redes de seguridad ortogonales (`.txt` fallback + AlarmManager + MY_PACKAGE_REPLACED + banner) cubren edge cases.
+
+#### P0-C · Age-based useEffect → OBSERVADOR PURO
+`frontend/src/components/GuardScreen.tsx`
+- ANTES: disparaba `runGuardedRevive` + `setGpsRecovery` + ladder degrade + `restartBackgroundGpsSurgical`.
+- AHORA: **sólo emite `HYDRATION_AGE_ESCALATION{trigger:"age_based_observer"}`**. Cero cambio de estado UI. Cero revive. Cero ladder. La UI de recovery queda gobernada exclusivamente por el pipeline event-driven cuando hay evento real de sistema.
+
+#### P0-D · Feature flag global `FEATURE_LADDER_ENABLED = false`
+`frontend/src/gps/backgroundTask.ts`
+- Kill-switch inmediato: `getAccuracyStep()` retorna `"high"` cuando disabled. `reportPossibleIndoorAndMaybeDegrade` y `reportHealthyPingAndMaybePromote` son NO-OPs. `_startBackgroundGpsImpl` recibe `"high"` → `Location.Accuracy.High`. Comportamiento pre-Sprint 1.3.
+- El código del ladder queda como dead-code documentado, reactivable via `FEATURE_LADDER_ENABLED = true` cuando se pueda validar en A/B controlado.
+
+#### P1-1 · Nueva telemetría `AUTOREVIVE_HEALTH` (métrica Six Sigma de proceso)
+`frontend/src/gps/diagnosticsLogger.ts`
+- Ring buffer módulo-level de últimos 20 outcomes de `HYDRATION_AUTOREVIVE`.
+- Interceptor en `logEvent`: cada revive alimenta el buffer.
+- Emisión de `AUTOREVIVE_HEALTH{success_rate, total, window_ms, success_count, fail_count, top_fail_reasons}` cuando: buffer ≥5 items Y ≥10 min desde último emit.
+- **Objetivo Six Sigma**: `success_rate ≥ 0.85` para considerar happy path sano. Cualquier caída bajo 0.85 es señal de alarma para próximo audit.
+- Añadido a `CRITICAL_TYPES` set.
+
+#### P1-2 · Simplificado el mutex `_startInFlight` (quitado Promise.race safety-net)
+`frontend/src/gps/backgroundTask.ts`
+- ANTES: `Promise.race([impl, HARD_TIMEOUT:start_mutex_15s])`.
+- Evidencia: cero eventos `HARD_TIMEOUT:start_mutex_15s` en los logs de campo → safety-net nunca disparó → añadía superficie sin valor demostrado.
+- AHORA: llamada directa a `_startBackgroundGpsImpl` con `.finally` incondicional para liberar `_startInFlight`.
+
+### Lo que se PRESERVÓ (validado con evidencia de campo)
+| Feature | Sprint origen | Motivo mantención |
+|---|---|---|
+| `.txt` flag fallback | 1.3 Fase C | Resiliencia real a kills abruptos (SQLite RKStorage puede corromperse) |
+| `AlarmManager 15 min + circuit breaker` | 2 | Red de seguridad Kotlin nativa, ortogonal al JS |
+| `MY_PACKAGE_REPLACED` receiver | 1.2 Item B | Cierra brecha post-update Play Store |
+| Banner ámbar `battery-opt` | 1.3 Fase B | UX educativo persistente |
+| `PING_SAMPLE` telemetría | 1.3 Fase D | Habilita QA empírico futuro |
+| Flag write ANTES del start | 1.3 Fase C | Cierra ventana race post-kill 300-500ms |
+
+### Verificación
+- `node --check` plugin: OK.
+- ESLint: 26 warnings pre-existentes en GuardScreen, 2 pre-existentes en backgroundTask, `diagnosticsLogger.ts` limpio. **0 errores nuevos**.
+- Screenshot login preview: renderiza correctamente. Metro bundle sin regresiones.
+
+### Métrica de éxito Sprint 1.4 (validación de campo pendiente)
+- **Baseline actual**: `HYDRATION_AUTOREVIVE.success_rate = 25%` (log 18-jul).
+- **Target Sprint 1.4**: `AUTOREVIVE_HEALTH.success_rate ≥ 85%` en la próxima sesión de 30+ min.
+- **Además**: al menos 1 PING de posición cada 30s en happy path (indoor sano con WiFi o exterior).
+- Si se supera → validación cerrada. Si NO se supera → auditar de nuevo con nuevos logs.

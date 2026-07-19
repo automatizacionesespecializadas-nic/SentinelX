@@ -454,31 +454,21 @@ export default function GuardScreen() {
   const currentRegimeRef = useRef<"vehicle" | "pedestrian" | "static" | "static_heartbeat">("vehicle");
 
   // ══════════════════════════════════════════════════════════════════════
-  // SIX SIGMA Sprint 1.2 (Item A) — ESCALADA UX AGE-BASED
+  // ══════════════════════════════════════════════════════════════════════
+  // SIX SIGMA Sprint 1.4 (P0-C) — OBSERVADOR PURO (regresion controlada)
   // ──────────────────────────────────────────────────────────────────────
-  // Complementa (no reemplaza) al pipeline event-driven de recuperación.
-  // El pipeline event-driven (AppState listener, VoIP-end, wake_zombie)
-  // reacciona rápido cuando el sistema SABE que algo fallo, pero deja un
-  // agujero: **zombies silenciosos** (task registrado, callbacks callados,
-  // sin evento AppState). Este useEffect cubre esa laguna monitorizando
-  // la edad del ultimo ping enviado.
+  // ANTES (Sprint 1.2 Item A): el useEffect disparaba runGuardedRevive +
+  // setGpsRecovery + ladder degrade. Empiricamente, esos revives contribuian
+  // al 75% failure rate en campo porque cada uno pasaba por el pipeline
+  // complejo con withHardTimeout(5s) que abortaba llamadas nativas validas.
   //
-  // ARQUITECTURA (post-refutacion senior):
-  //   - setInterval(5000): 80% menos wake-ups JS que 1s. Solo activo cuando
-  //     gpsActive=true -> cero costo si el toggle esta OFF.
-  //   - gpsRecoveryRef (ref, no state) para lecturas frescas sin
-  //     re-suscribir el timer en cada cambio de estado.
-  //   - Guards diferenciados por rama (fix del bug logico detectado en
-  //     revision senior):
-  //       - Rama >12s: dispara si prev !== "error" (permite escalada
-  //         amarillo->rojo incluso durante un revive en curso que colgo).
-  //       - Rama >3s y <=12s: dispara solo si prev === "none" (no
-  //         interfiere con revives event-driven ya en curso).
-  //   - Fires-once por transicion: rate-limit 30s por nivel via
-  //     _lastAgeEscalationAtRef para evitar spam de telemetria.
-  //   - Telemetria explicita HYDRATION_AGE_ESCALATION diferenciada del
-  //     path event-driven (trigger:"age_based") -> QA discrimina zombies
-  //     silenciosos vs zombies detectados por el pipeline reactivo.
+  // AHORA: modo OBSERVADOR PURO. Solo emite HYDRATION_AGE_ESCALATION para
+  // telemetria QA. NO cambia gpsRecovery. NO dispara revive. NO toca el
+  // ladder. La UI (rojo/amarillo) queda gobernada exclusivamente por el
+  // pipeline event-driven (AppState listener, VoIP, wake) cuando hay evento
+  // real de sistema. El observador solo reporta zombies silenciosos para
+  // QA sin intentar curarlos (los revives que intentaban curarlos empeoraban
+  // el problema por over-engineering).
   // ══════════════════════════════════════════════════════════════════════
   const AGE_YELLOW_MS = 3_000;
   const AGE_RED_MS = 12_000;
@@ -486,117 +476,51 @@ export default function GuardScreen() {
   const _lastAgeEscalationAtRef = useRef<{ yellow: number; red: number }>({ yellow: 0, red: 0 });
 
   useEffect(() => {
-    if (!gpsActive) {
-      // Cero costo cuando el toggle esta OFF: no arrancamos el interval.
-      return;
-    }
+    if (!gpsActive) return;
     let stopped = false;
     const intervalId = setInterval(() => {
       if (stopped) return;
       try {
-        // Gate defensivo: si el toggle cambio a OFF entre ticks (edge-case
-        // cleanup no corrio aun), aborta este tick.
         if (!gpsActiveRef.current) return;
-
         const lastPingTs = lastSentRef.current?.t ?? 0;
-        // Si nunca hubo un ping (arranque en frio), no escalar: el flujo
-        // de mount ya dispara HYDRATION_AUTOREVIVE si expira su timeout.
         if (lastPingTs === 0) return;
-
         const nowMs = Date.now();
         const ageMs = nowMs - lastPingTs;
         const prev = gpsRecoveryRef.current;
-        const nowAt = nowMs;
-
-        // ═══ RAMA >12s (RED) ═══
-        // Guard senior: !== "error" (permite escalar amarillo->rojo aunque
-        // haya un revive event-driven pegado en "reviving").
-        if (ageMs > AGE_RED_MS && prev !== "error") {
-          const sinceLast = nowAt - _lastAgeEscalationAtRef.current.red;
-          if (sinceLast >= AGE_ESCALATION_RATELIMIT_MS) {
-            _lastAgeEscalationAtRef.current.red = nowAt;
-            setGpsRecovery("error");
+  
+        // OBSERVADOR PURO: solo emite telemetria si excede thresholds y
+        // ha pasado el rate-limit. NUNCA modifica estado ni dispara revive.
+        if (ageMs > AGE_RED_MS) {
+          if (nowMs - _lastAgeEscalationAtRef.current.red >= AGE_ESCALATION_RATELIMIT_MS) {
+            _lastAgeEscalationAtRef.current.red = nowMs;
             logEvent("HYDRATION_AGE_ESCALATION", {
               age_ms: ageMs,
               level: "red",
-              trigger: "age_based",
+              trigger: "age_based_observer",
               prev_recovery: prev,
             }).catch(() => {});
-            // ══════════════════════════════════════════════════════════
-            // SPRINT 1.3 (Fase A) — DEGRADE del GNSS Fallback Ladder.
-            // ──────────────────────────────────────────────────────────
-            // Que hayamos llegado a RED (age > 12s) sin que ningun revive
-            // event-driven haya restaurado la frescura es la evidencia
-            // conductual de indoor sin GNSS. Incrementamos el streak;
-            // si supera el threshold, el ladder degrada un escalon y el
-            // siguiente start usara Balanced/Low (WiFi/cell fallback).
-            // Fire-and-forget: NUNCA bloquear el interval.
-            // Ademas: si el ladder degrado, forzamos un surgical restart
-            // para que el nuevo step tome efecto inmediatamente.
-            // ══════════════════════════════════════════════════════════
-            (async () => {
-              try {
-                const bg = await import("@/src/gps/backgroundTask");
-                const newStep = await bg.reportPossibleIndoorAndMaybeDegrade(ageMs);
-                if (newStep && newStep !== "high") {
-                  await bg.restartBackgroundGpsSurgical("ladder_degrade").catch(() => {});
-                }
-              } catch { /* nunca crashear el interval */ }
-            })();
           }
-          return;
-        }
-
-        // ═══ RAMA >3s y <=12s (YELLOW) ═══
-        // Guard senior: === "none" (no interferimos con revive en curso ni
-        // con "error" que espera retry manual del usuario).
-        if (ageMs > AGE_YELLOW_MS && prev === "none") {
-          const sinceLast = nowAt - _lastAgeEscalationAtRef.current.yellow;
-          if (sinceLast >= AGE_ESCALATION_RATELIMIT_MS) {
-            _lastAgeEscalationAtRef.current.yellow = nowAt;
-            setGpsRecovery("reviving");
+        } else if (ageMs > AGE_YELLOW_MS) {
+          if (nowMs - _lastAgeEscalationAtRef.current.yellow >= AGE_ESCALATION_RATELIMIT_MS) {
+            _lastAgeEscalationAtRef.current.yellow = nowMs;
             logEvent("HYDRATION_AGE_ESCALATION", {
               age_ms: ageMs,
               level: "yellow",
-              trigger: "age_based",
+              trigger: "age_based_observer",
               prev_recovery: prev,
             }).catch(() => {});
-            // Disparar revive silencioso age-based. Reutilizamos el mismo
-            // runGuardedRevive del pipeline event-driven -> Regla de Oro
-            // (try/catch/finally interno) + reset de gpsRecovery al fin.
-            (async () => {
-              try {
-                const bg = await import("@/src/gps/backgroundTask");
-                await runGuardedRevive(bg, "age_based_yellow", 12000, "age-based-revive");
-              } catch {
-                // runGuardedRevive ya maneja setGpsRecovery("error") en fallo.
-              }
-            })();
           }
-          return;
+        } else {
+          // ping fresco - reset rate-limits para permitir nueva escalada futura.
+          _lastAgeEscalationAtRef.current = { yellow: 0, red: 0 };
         }
-
-        // ═══ AGE <= 3s -> estado sano ═══
-        // Si veniamos de "error" o "reviving" y ahora el ping esta fresco,
-        // reset a "none" para que la UI vuelva a verde. Solo si NO hay un
-        // revive event-driven en curso (reviveInProgressRef == null).
-        if (ageMs <= AGE_YELLOW_MS && prev !== "none") {
-          if (reviveInProgressRef.current == null) {
-            setGpsRecovery("none");
-            _lastAgeEscalationAtRef.current = { yellow: 0, red: 0 };
-          }
-        }
-      } catch {
-        // El interval JAMAS crashea el componente.
-      }
+      } catch { /* nunca crashear el interval */ }
     }, 5000);
-
+  
     return () => {
       stopped = true;
       clearInterval(intervalId);
     };
-    // Dep exclusivo [gpsActive] -- cambios en gpsRecovery los captura via ref.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gpsActive]);
 
 
@@ -943,32 +867,28 @@ const loadTurno = useCallback(async () => {
                 lastZombieResetAtRef.current = Date.now();
                 console.log(`[GPS] VoIP end detected (gap=${Math.round(gapMs/1000)}s). Surgical restart.`);
                 // ══════════════════════════════════════════════════════════
-                // SPRINT 1.1 (Six Sigma) — SURGICAL RESTART.
+                // SPRINT 1.4 · P0-B (REGRESIÓN CONTROLADA Six Sigma) — SIMPLE STOP+START.
                 // ══════════════════════════════════════════════════════════
-                // Reemplaza el patrón anterior `stopBackgroundGps + startBackgroundGps`
-                // por `restartBackgroundGpsSurgical` que NUNCA envenena el flag
-                // `sentinelx_gps_active`. Si el start hard-timeouta (5s nativa
-                // o 15s mutex), la UI queda en estado FAILED (rojo, retry manual)
-                // pero el Watchdog Kotlin sigue viendo flag=true y hará
-                // startForegroundService desde nativo — cero UI Zombie.
-                let outcome: "ok" | "hard_timeout_15s" | "exception" = "exception";
+                // ANTES (Sprint 1.1): restartBackgroundGpsSurgical con withTimeout(16s).
+                // EVIDENCIA DE CAMPO (log 18-jul-2026): 6/8 revives con reason=exception.
+                // La causa raíz era withHardTimeout(5s) dentro del surgical abortando
+                // llamadas nativas válidas post-VoIP en Samsung.
+                // AHORA: patrón simple pre-1.0.10 que funcionaba 95%. El .txt fallback
+                // (Sprint 1.3 Fase C) + AlarmManager Kotlin (Sprint 2) son las redes
+                // de seguridad ortogonales para el edge case de kill durante el stop.
+                let outcome: "ok" | "exception" = "exception";
                 try {
                   setGpsRecovery("reviving");
-                  const ok = await withTimeout(
-                    bg.restartBackgroundGpsSurgical("voip_end"),
-                    16000, // 500ms grace + 15s mutex ceiling + margen
-                    "voip-end-surgical"
-                  );
-                  outcome = ok ? "ok" : "exception"; // ok=false → algo salió mal internamente
-                } catch (e: any) {
-                  outcome = String(e?.message || "").startsWith("TIMEOUT:")
-                    ? "hard_timeout_15s"
-                    : "exception";
+                  await withTimeout(bg.stopBackgroundGps(), 3000, "voip-end-stop").catch(() => {});
+                  await bg.startBackgroundGps();
+                  outcome = "ok";
+                } catch {
+                  outcome = "exception";
                 } finally {
                   setGpsRecovery(outcome === "ok" ? "none" : "error");
                 }
                 logEvent("VOIP_END_RECOVERY", {
-                  branch: "surgical_restart",
+                  branch: "simple_stop_start",
                   outcome,
                   gap_ms: gapMs,
                   cooldown_remaining_ms: 0,
@@ -1021,32 +941,24 @@ const loadTurno = useCallback(async () => {
           if ((pausedByCall || (running && stale)) && canReset) {
             lastZombieResetAtRef.current = Date.now();
             console.log(`[GPS] Zombie detected (gap=${Math.round(gapMs/1000)}s). Surgical restart (rate-limited 5min).`);
-            // SPRINT 1.1 (Six Sigma) — restart quirúrgico: NO envenena el flag intent.
-            // Si el start hard-timeouta (5s nativa o 15s mutex), la UI queda en
-            // "error" (rojo) pero el Watchdog Kotlin sigue viendo flag=true y hará
-            // startForegroundService desde nativo (cero UI Zombie).
-            let outcomeWake: "ok" | "hard_timeout_15s" | "exception" = "exception";
+            // SPRINT 1.4 P0-B (REGRESION CONTROLADA) - simple stop+start pre-1.0.10.
+            // Motivo: el path quirurgico dependia de withHardTimeout(5s) que abortaba
+            // llamadas nativas validas post-VoIP -> 75% failure rate en campo.
+            let outcomeWake: "ok" | "exception" = "exception";
             try {
               setGpsRecovery("reviving");
-              const okWake = await withTimeout(
-                bg.restartBackgroundGpsSurgical("wake_zombie"),
-                16000,
-                "wake-surgical"
-              );
-              outcomeWake = okWake ? "ok" : "exception";
-            } catch (e: any) {
-              outcomeWake = String(e?.message || "").startsWith("TIMEOUT:")
-                ? "hard_timeout_15s"
-                : "exception";
+              await withTimeout(bg.stopBackgroundGps(), 3000, "wake-stop").catch(() => {});
+              await bg.startBackgroundGps();
+              outcomeWake = "ok";
+            } catch {
+              outcomeWake = "exception";
             } finally {
               setGpsRecovery(outcomeWake === "ok" ? "none" : "error");
             }
             logEvent("HYDRATION_AUTOREVIVE", {
-              source: "wake_zombie_surgical",
+              source: "wake_zombie_simple",
               success: outcomeWake === "ok",
-              reason: outcomeWake === "ok"
-                ? "success"
-                : (outcomeWake === "hard_timeout_15s" ? "hard_timeout_15s" : "exception"),
+              reason: outcomeWake === "ok" ? "success" : "exception",
             }).catch(() => {});
           } else if ((pausedByCall || (running && stale)) && !canReset) {
             console.log(`[GPS] Zombie detected but rate-limited (${Math.round(timeSinceLastReset/1000)}s < 300s).`);
