@@ -507,71 +507,23 @@ export default function GuardScreen() {
   // ══════════════════════════════════════════════════════════════════════
   // SIX SIGMA Sprint 1.4 (P0-C) — OBSERVADOR PURO (regresion controlada)
   // ──────────────────────────────────────────────────────────────────────
-  // ANTES (Sprint 1.2 Item A): el useEffect disparaba runGuardedRevive +
-  // setGpsRecovery + ladder degrade. Empiricamente, esos revives contribuian
-  // al 75% failure rate en campo porque cada uno pasaba por el pipeline
-  // complejo con withHardTimeout(5s) que abortaba llamadas nativas validas.
-  //
-  // AHORA: modo OBSERVADOR PURO. Solo emite HYDRATION_AGE_ESCALATION para
-  // telemetria QA. NO cambia gpsRecovery. NO dispara revive. NO toca el
-  // ladder. La UI (rojo/amarillo) queda gobernada exclusivamente por el
-  // pipeline event-driven (AppState listener, VoIP, wake) cuando hay evento
-  // real de sistema. El observador solo reporta zombies silenciosos para
-  // QA sin intentar curarlos (los revives que intentaban curarlos empeoraban
-  // el problema por over-engineering).
-  // ══════════════════════════════════════════════════════════════════════
-  const AGE_YELLOW_MS = 3_000;
-  const AGE_RED_MS = 12_000;
-  const AGE_ESCALATION_RATELIMIT_MS = 30_000;
-  const _lastAgeEscalationAtRef = useRef<{ yellow: number; red: number }>({ yellow: 0, red: 0 });
-
-  useEffect(() => {
-    if (!gpsActive) return;
-    let stopped = false;
-    const intervalId = setInterval(() => {
-      if (stopped) return;
-      try {
-        if (!gpsActiveRef.current) return;
-        const lastPingTs = lastSentRef.current?.t ?? 0;
-        if (lastPingTs === 0) return;
-        const nowMs = Date.now();
-        const ageMs = nowMs - lastPingTs;
-        const prev = gpsRecoveryRef.current;
-  
-        // OBSERVADOR PURO: solo emite telemetria si excede thresholds y
-        // ha pasado el rate-limit. NUNCA modifica estado ni dispara revive.
-        if (ageMs > AGE_RED_MS) {
-          if (nowMs - _lastAgeEscalationAtRef.current.red >= AGE_ESCALATION_RATELIMIT_MS) {
-            _lastAgeEscalationAtRef.current.red = nowMs;
-            logEvent("HYDRATION_AGE_ESCALATION", {
-              age_ms: ageMs,
-              level: "red",
-              trigger: "age_based_observer",
-              prev_recovery: prev,
-            }).catch(() => {});
-          }
-        } else if (ageMs > AGE_YELLOW_MS) {
-          if (nowMs - _lastAgeEscalationAtRef.current.yellow >= AGE_ESCALATION_RATELIMIT_MS) {
-            _lastAgeEscalationAtRef.current.yellow = nowMs;
-            logEvent("HYDRATION_AGE_ESCALATION", {
-              age_ms: ageMs,
-              level: "yellow",
-              trigger: "age_based_observer",
-              prev_recovery: prev,
-            }).catch(() => {});
-          }
-        } else {
-          // ping fresco - reset rate-limits para permitir nueva escalada futura.
-          _lastAgeEscalationAtRef.current = { yellow: 0, red: 0 };
-        }
-      } catch { /* nunca crashear el interval */ }
-    }, 5000);
-  
-    return () => {
-      stopped = true;
-      clearInterval(intervalId);
-    };
-  }, [gpsActive]);
+  // ══════════════════════════════════════════════════════════════════════
+  // SPRINT 1.8 T3 — HYDRATION_AGE_ESCALATION observer ELIMINADO.
+  // ──────────────────────────────────────────────────────────────────────
+  // Root cause removal: Hallazgo #3 ADB Samsung S24 (jul 2026) — evidencia
+  // nandswap sobre com.sentinelx.app (adj=200) → memory compression cada
+  // ciclo. Cada setInterval(5000) que corre indefinidamente aumenta el
+  // working set del proceso JS → mayor probabilidad de nandswap → mayor
+  // exposición a kill silencioso Samsung bajo presión de memoria.
+  //
+  // El observer era PURO telemetría (no acción). HYDRATION_AUTOREVIVE ya
+  // cubre la telemetría accionable durante revives reales. Su eliminación
+  // reduce footprint sin pérdida de visibilidad operativa.
+  //
+  // Ratificado con Sprint 1.6 (banner age-based en linea 2200+): la UI
+  // sigue mostrando rojo/amarillo por edad del último ping en runtime, sin
+  // necesidad de este observer paralelo.
+  // ══════════════════════════════════════════════════════════════════════
 
 
   // Haversine — meters between two lat/lng pairs.
@@ -1428,15 +1380,17 @@ const loadTurno = useCallback(async () => {
 
             const PEDESTRIAN_DELAY_MS = 10_000;   // peatón: cadencia 10 s
 
-            const STATIC_INIT_MS = 30_000;        // estático inicial (0-5 min)
+            const STATIC_INIT_MS = 30_000;        // estático inicial (0-5 min)
 
-            const STATIC_MID_MS = 60_000;         // 5-30 min estático
+            const STATIC_MID_MS = 60_000;         // 5-30 min estático
 
-            const STATIC_HB_MS = 5 * 60_000;      // >30 min: heartbeat 5 min
+            // SPRINT 1.8 T2 — Cap static heartbeat a 90s (antes 5 min).
+            // Congela bucket Samsung One UI 6.1 en 10/20 evitando degradación a 5.
+            const STATIC_HB_MS = 90_000;          // >30 min: heartbeat 90 s
 
-            const STATIC_ESCALATE_1_MS = 5 * 60_000;   // umbral 1 → 60 s
+            const STATIC_ESCALATE_1_MS = 5 * 60_000;   // umbral 1 → 60 s
 
-            const STATIC_ESCALATE_2_MS = 30 * 60_000;  // umbral 2 → heartbeat
+            const STATIC_ESCALATE_2_MS = 30 * 60_000;  // umbral 2 → heartbeat
 
             const ERROR_BACKOFF_MS = 30_000;
 

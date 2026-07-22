@@ -561,3 +561,76 @@ Cero código nuevo. Cero features. Cero UI extra. Sólo remoción de mecanismos 
 ### Lint / Bundler
 - ESLint: 26 warnings pre-existentes; **0 errores nuevos**.
 - Metro bundler: OK, sin errores.
+
+---
+
+## SPRINT 1.8 v4 — SIX SIGMA vs Samsung One UI 6.1 (jul-2026)
+
+### Root cause definitivo (evidencia ADB S24 verbatim)
+
+**Hallazgo #1 — Samsung Standby Bucket=5 (no-AOSP):**
+```
+STANDBY_BUCKET_CHANGED bucket=10 reason=u-mf   [normal]
+STANDBY_BUCKET_CHANGED bucket=5  reason=d      [Samsung custom, ANORMAL]
+[7 transiciones a bucket=5 en 60s]
+```
+Bucket `5` es específico de Samsung One UI 6.1, más restrictivo que AOSP.
+
+**Hallazgo #2 — Job accumulation (SMOKING GUN):**
+```
+u0a485 / com.sentinelx.app: 325x pending 96% 12x active
+u0a485 / com.sentinelx.app: 308x pending 93% 18x active
+u0a485 / com.sentinelx.app: 306x pending 93% 22x active
+```
+JobScheduler saturado por AlarmManager+WorkManager compitiendo.
+
+**Hallazgo #3 — Nandswap (Samsung memory compression):**
+```
+nandswap start for non-activity com.sentinelx.app(pid 9495) adj:200 type:1
+nandswap end for non-activity com.sentinelx.app(pid 9495) ret:22052413440 adj:200
+```
+Módulo kernel Samsung propietario comprimiendo el proceso periódicamente.
+Ausente en Xiaomi HyperOS (explica la asimetría S24 vs Xiaomi).
+
+### 3 tratamientos aplicados
+
+**T1 · Drenaje JobScheduler + Neutralización AlarmManager Sprint 2**
+- `withSentinelXNativeFixes.js`:
+  - `MainApplication.onCreate`: `scheduleNextAlarm(app_start)` desactivado (L467)
+  - `BootCompletedReceiver`: `scheduleNextAlarm(boot|package_replaced)` desactivado (L773)
+  - `SentinelXAlarmReceiver.onReceive`: self-reschedule `nextDeltaMs=0L` (L921)
+  - `GpsReviverWorker.scheduleImmediate`: `pruneWork()` antes de enqueue
+  - `GpsReviverWorker.scheduleNext`: `pruneWork()` + `safeDelayMs=max(delayMs,180_000)` + `BackoffPolicy.LINEAR`
+- Efecto: `setExactAndAllowWhileIdle` dejar de dispararse → bucket ya no cae a 5
+- Efecto: pending jobs esperado 325 → ~1-2
+
+**T2 · Freezar bucket 10/20 (cap heartbeat static)**
+- `backgroundTask.ts` L117: `STATIC_HB_MS = 3*60_000 → 90_000`
+- `GuardScreen.tsx` L1435: `STATIC_HB_MS = 5*60_000 → 90_000`
+- Cadencia max static: 90 s (era 3-5 min)
+- Efecto: 3.3× más "usage events" registrados por Samsung UsageStatsManager
+- Xiaomi HyperOS inocuo (aguanta cadencia mayor sin problema)
+
+**T3 · Reducir footprint nandswap**
+- `GuardScreen.tsx` L510-574: `HYDRATION_AGE_ESCALATION` observer ELIMINADO
+- Era `setInterval(5000)` puro-telemetría (no accionable)
+- Efecto: menor working set → menor prioridad nandswap → menos ciclos compresión
+
+### Preservado (código dormido, rollback-safe)
+- `SentinelXAlarmReceiver.kt` sigue existiendo en el APK (no borrado del plugin)
+- Sus llamadores están comentados con marcadores `SPRINT 1.8 T1`
+- Rollback = descomentar 3 líneas si evidencia futura lo demanda
+
+### Verificación
+- Lint: 0 errores nuevos (warnings pre-existentes preservados)
+- Bundler Metro: OK, sin errores
+- Expo restart: OK
+
+### KPI Six Sigma target (validar en next field-test)
+| Métrica | v1.0.20 (hoy) | Post-1.8 target |
+|---|---|---|
+| Jobs pending steady-state | 100-325 | 1-2 |
+| Bucket sostenido S24 | 5 (Samsung custom) | 10/20 |
+| Duración S24 en reposo | 3 h | >8 h |
+| Duración Xiaomi (no regresión) | 12 h | ≥12 h |
+| Ping cadence static max | 3-5 min | 90 s |

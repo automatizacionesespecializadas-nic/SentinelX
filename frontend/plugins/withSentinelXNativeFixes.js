@@ -461,7 +461,10 @@ try {
 try {
   val intentActive = SentinelXAlarmReceiver.readSentinelxGpsActive(applicationContext)
   if (intentActive) {
-    SentinelXAlarmReceiver.scheduleNextAlarm(applicationContext, "app_start")
+    // SPRINT 1.8 T1 (neutralizado): AlarmManager causa bucket=5 en Samsung One UI 6.1.
+    // Evidencia empírica: setExactAndAllowWhileIdle en bucket restricted → 
+    // "abusive app" heuristic → kill FGS a las 3h. Mantenemos WorkManager como capa única.
+    // SentinelXAlarmReceiver.scheduleNextAlarm(applicationContext, "app_start")  // ← DESACTIVADO
   }
 } catch (_: Throwable) { /* nunca crashear por esto */ }
 `;
@@ -764,17 +767,11 @@ class BootCompletedReceiver : BroadcastReceiver() {
             // dispositivo está en Doze profundo justo tras boot.
             try {
                 val intentActive = SentinelXAlarmReceiver.readSentinelxGpsActive(context)
-                if (intentActive) {
-                    // SPRINT 1.2 (Item B) — source distingue el disparador:
-                    // "boot" para reinicios reales, "package_replaced" para
-                    // updates Play Store. Facilita el A/B en QA de campo.
-                    val source = if (action == Intent.ACTION_MY_PACKAGE_REPLACED)
-                        "package_replaced" else "boot"
-                    SentinelXAlarmReceiver.scheduleNextAlarm(context, source)
-                    Log.i(TAG, "AlarmManager 15min armado (intent=true, src=\${source}).")
-                } else {
-                    Log.d(TAG, "AlarmManager NO armado (intent=false).")
-                }
+                // SPRINT 1.8 T1 — AlarmManager Sprint 2 neutralizado en boot.
+                // Evidencia ADB Samsung S24: setExactAndAllowWhileIdle en bucket=5
+                // dispara heuristic "abusive location app" → kill a las 3h.
+                // WorkManager (Capa 1) es suficiente y respeta el bucket.
+                Log.d(TAG, "AlarmManager Sprint 2 neutralizado (T1). intentActive=\${intentActive}")
             } catch (e: Throwable) {
                 Log.w(TAG, "Alarm schedule on boot fail: \${e.message}")
             }
@@ -924,7 +921,7 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
             // Si el breaker se tripeó en este mismo fire, NO re-armamos
             // (queremos el cool-off completo de 2h).
             // ────────────────────────────────────────────────────────────
-            val nextDeltaMs: Long = if (didTrip) 0L else scheduleNextAlarm(context, "self")
+            val nextDeltaMs: Long = 0L  // SPRINT 1.8 T1: self-reschedule desactivado. WorkManager es capa única.
 
             // ────────────────────────────────────────────────────────────
             // GUARDRAIL 3 — Telemetría fire-and-forget en thread daemon.
@@ -2490,11 +2487,19 @@ class GpsReviverWorker(
         @JvmStatic
         fun scheduleImmediate(ctx: Context) {
             try {
+                val workManager = WorkManager.getInstance(ctx)
+                // SPRINT 1.8 T1 — Drenaje quota Samsung One UI 6.1.
+                // ────────────────────────────────────────────────
+                // Evidencia ADB S24 (jul 2026): 325 jobs pending para com.sentinelx.app
+                // en bucket=5. pruneWork() elimina jobs SUCCEEDED/FAILED que no se
+                // están limpiando automáticamente en bucket restricted. Reduce el
+                // conteo dumpsys y libera cuota JobScheduler.
+                try { workManager.pruneWork() } catch (_: Throwable) {}
+                
                 val builder = OneTimeWorkRequest.Builder(GpsReviverWorker::class.java)
                     .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 
                 // ✅ FIX v4: Validar cuota expedited antes de usarla
-                val workManager = WorkManager.getInstance(ctx)
                 val workInfos = workManager.getWorkInfosByTag("sentinelx_expedited").get()
                 val recentExpedited = workInfos.count { 
                     it.state == androidx.work.WorkInfo.State.ENQUEUED || 
@@ -2533,12 +2538,20 @@ class GpsReviverWorker(
         @JvmStatic
         fun scheduleNext(ctx: Context, delayMs: Long) {
             try {
+                val wm = WorkManager.getInstance(ctx)
+                // SPRINT 1.8 T1 — Drenaje quota Samsung
+                try { wm.pruneWork() } catch (_: Throwable) {}
+                
+                // SPRINT 1.8 T1 — Min-delay 180s (bucket-safe Samsung One UI 6.1).
+                // Cadencias <180s en bucket=5 saturan el JobScheduler quota → 
+                // acumulación pending → FGS sin re-armado.
+                val safeDelayMs = if (delayMs < 180_000L) 180_000L else delayMs
+                
                 val builder = OneTimeWorkRequest.Builder(GpsReviverWorker::class.java)
-                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
-                if (delayMs > 0) {
-                    builder.setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
-                }
-                WorkManager.getInstance(ctx).enqueueUniqueWork(
+                    .setBackoffCriteria(BackoffPolicy.LINEAR, 60, TimeUnit.SECONDS)
+                    .setInitialDelay(safeDelayMs, TimeUnit.MILLISECONDS)
+                
+                wm.enqueueUniqueWork(
                     UNIQUE_NAME, ExistingWorkPolicy.REPLACE, builder.build()
                 )
             } catch (e: Throwable) {

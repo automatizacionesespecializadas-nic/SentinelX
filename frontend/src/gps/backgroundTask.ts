@@ -114,7 +114,13 @@ const QUASI_STATIC_SPEED_MS = 0.5; // 1.8 km/h — umbral "casi quieto"
 // de static_heartbeat). Se dejará documentado hasta que aterricen esos fixes.
 const STATIC_INIT_MS = 30_000;
 const STATIC_MID_MS = 60_000;
-const STATIC_HB_MS = 3 * 60_000;
+// SPRINT 1.8 T2 — Cap heartbeat static a 90s (antes 3 min) para congelar
+// bucket Samsung One UI 6.1 en 10/20. Evidencia ADB S24 (jul 2026): gaps
+// >90s permiten degradación silenciosa a bucket=5 (Samsung custom, no-AOSP)
+// donde JobScheduler quota se agota → 325 jobs pending → FGS killed 3h.
+// Xiaomi HyperOS aguanta 3 min sin problema (no tiene bucket=5), pero 90s
+// es inocuo para HyperOS y salva a Samsung.
+const STATIC_HB_MS = 90_000;
 const STATIC_ESCALATE_1_MS = 5 * 60_000;
 const STATIC_ESCALATE_2_MS = 30 * 60_000;
 
