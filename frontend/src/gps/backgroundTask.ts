@@ -1715,6 +1715,11 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   // con el useEffect de GuardScreen (que corre post-render, ~50-500ms después).
   // Formato: JSON.stringify(true) → "true" (4 chars, coincide con GuardScreen).
   await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true));
+  // ✅ ACTIVAR REVIVE NATIVO SEGURO (CAPA 0)
+  // Esto le dice al Watchdog Kotlin que, si detecta que el FGS muere, 
+  // use SentinelxLocationService (que es seguro) en lugar de quedarse 
+  // solo "observando" o intentar revivir el path de expo-location directamente.
+  await AsyncStorage.setItem("sentinelx_use_native_fgs", "true");
 
   if (Platform.OS === "android") {
     try {
