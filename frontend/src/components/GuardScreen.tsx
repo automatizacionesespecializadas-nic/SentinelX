@@ -126,9 +126,6 @@ import { logEvent } from "@/src/gps/diagnosticsLogger";
 
 import { useDiagnosticsSession } from "@/src/gps/useDiagnosticsSession";
 
-import { AuthExpiredBanner } from "@/src/components/AuthExpiredBanner";
-import { OemOnboardingModal } from "@/src/components/OemOnboardingModal";
-
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
 import * as IntentLauncher from "expo-intent-launcher";
@@ -209,134 +206,6 @@ export default function GuardScreen() {
 
   const [gpsActive, setGpsActive] = useState(false);
 
-  // SIX SIGMA Sprint 1 (Enmienda 1) — Escalacion UX del ciclo de revive:
-  //   "none"     → estado normal (verde si gpsActive, gris si no)
-  //   "reviving" → amarillo "Reactivando GPS..." (revive en curso, se pinta
-  //                al disparar el revive, tipicamente a los 3s del mount)
-  //   "error"    → rojo "Error de GPS · Toque para reintentar" (revive agoto
-  //                el timeout de 12s o lanzo excepcion)
-  const [gpsRecovery, setGpsRecovery] = useState<"none" | "reviving" | "error">("none");
-
-  // ══════════════════════════════════════════════════════════════════════
-  // SIX SIGMA Sprint 1.2 — Espejo sincronizado de `gpsRecovery` para el
-  // setInterval age-based (Item A).
-  // ──────────────────────────────────────────────────────────────────────
-  // El useEffect age-based lee gpsRecovery cada 5s. Si lo hiciéramos con
-  // dependencia state, cada cambio recrearía el interval (clearInterval +
-  // setInterval) y perderíamos el fase de reloj (jitter hasta 5s por edit).
-  // Usar un ref sincronizado por un useEffect trivial garantiza:
-  //   - Un solo setInterval durante toda la vida del componente.
-  //   - Lecturas siempre frescas dentro del callback del interval.
-  //   - Cero re-suscripción del timer en cambios de estado.
-  // ══════════════════════════════════════════════════════════════════════
-  const gpsRecoveryRef = useRef<"none" | "reviving" | "error">("none");
-  useEffect(() => {
-    gpsRecoveryRef.current = gpsRecovery;
-  }, [gpsRecovery]);
-
-  // ══════════════════════════════════════════════════════════════════════
-  // SPRINT 1.3 (Fase B) — BATTERY-OPT HARDENING BANNER PERSISTENTE
-  // ──────────────────────────────────────────────────────────────────────
-  // Complementa (no reemplaza) al Alert.alert existente que se dispara
-  // por throttle o post-kill. El Alert es reactivo (aparece 1x y desaparece);
-  // este banner es SIEMPRE VISIBLE cuando la exclusión Doze está denegada.
-  //
-  // Evidencia empírica (Sesión 18-jul-2026 S24):
-  //   OEM_RESTRICTION_STATUS.battery_status: "denied" → Samsung One UI
-  //   mata post-VoIP agresivamente. El banner recuerda visualmente y con
-  //   deep-link 1-tap que el sistema NO está protegido.
-  //
-  // Estados posibles:
-  //   • null   → aún no leído (mount fresh, muestra nada)
-  //   • true   → exclusión concedida, banner OCULTO (feliz path)
-  //   • false  → denegada, banner AMARILLO persistente con deep-link
-  // ══════════════════════════════════════════════════════════════════════
-  const [batteryOptGranted, setBatteryOptGranted] = useState<boolean | null>(null);
-  useEffect(() => {
-    let cancelled = false;
-    const readBatteryStatus = async () => {
-      try {
-        const oem = await import("@/src/gps/oemBatteryHelper");
-        const ignoring = await oem.isIgnoringBatteryOptimizations();
-        if (!cancelled) {
-          // SPRINT 1.6 P0-4 (Six Sigma cero errores) — carga de la prueba invertida.
-          // Antes: solo actualizábamos state si ignoring !== null → si la API retornaba
-          // null (Samsung One UI a veces), el banner NUNCA aparecía porque batteryOptGranted
-          // se quedaba en null (estado inicial) y el banner exigía === false explícito.
-          // Ahora: null se trata como "denied hasta que el sistema pruebe granted".
-          // Sólo consideramos `true` como concedido; `false` y `null` disparan banner.
-          setBatteryOptGranted(ignoring === true ? true : false);
-        }
-      } catch { /* silent */ }
-    };
-    readBatteryStatus();
-    // Re-leer cada 60s por si el usuario cambió los settings mientras la app corre.
-    const id = setInterval(readBatteryStatus, 60_000);
-    return () => {
-      cancelled = true;
-      clearInterval(id);
-    };
-  }, []);
-
-  const onOpenBatteryOptFromBanner = useCallback(async () => {
-    try {
-      logEvent("BATTERY_OPT_MODAL", {
-        action: "opened_settings",
-        battery_status: batteryOptGranted === true ? "granted" : batteryOptGranted === false ? "denied" : "unknown",
-        trust_score: "n/a",
-        session_dismiss_count: 0,
-        entry_point: "persistent_banner",
-      } as any).catch(() => {});
-      const oem = await import("@/src/gps/oemBatteryHelper");
-      // ══════════════════════════════════════════════════════════════════
-      // SIX SIGMA Sprint 1.4.1 — Deep-link OEM-especifico ENCADENADO.
-      // ══════════════════════════════════════════════════════════════════
-      // Motivo (reporte usuario 2026-07-19): "antes me llevaba a cada lugar
-      // especifico, ahora no lo hace". Bug: mi banner solo abria battery-opt.
-      // Los OEMs agresivos (MIUI/EMUI/ColorOS/FuntouchOS) necesitan
-      // adicionalmente el panel de Autostart. Sin ambos, el sistema mata
-      // igual la app en background.
-      //
-      // Estrategia (igual al Alert.alert Iter 35+ que sí funcionaba):
-      //   1) openBatteryOptimizationSettings() -> panel exacto exclusion
-      //      Doze via cascada OEM (Samsung Battery Activity, MIUI PowerKeeper,
-      //      Huawei Protected Apps, OPPO/Vivo battery, etc.).
-      //   2) Si needsAutostartFlow() (MIUI/EMUI/ColorOS/FuntouchOS),
-      //      Alert.alert intermedio que informa el 2do paso y encadena
-      //      openAutostartSettings() al confirmar (respeta interaccion humana
-      //      obligatoria de MIUI/EMUI que exige tap tras cada panel).
-      // ══════════════════════════════════════════════════════════════════
-      const brand = oem.getOemBrand();
-      const openedBattery = await oem.openBatteryOptimizationSettings();
-      logEvent("BATTERY_OPT_SETTINGS_OPENED", { opened: openedBattery, brand, entry_point: "persistent_banner" }).catch(() => {});
-      if (openedBattery && oem.needsAutostartFlow()) {
-        // Damos 1.5s para que el usuario "vea" el primer panel antes del
-        // segundo prompt (evita pantalla-tras-pantalla desorientadora).
-        setTimeout(() => {
-          try {
-            const title = brand === "xiaomi" ? "Un paso mas (Xiaomi/MIUI)"
-                        : brand === "huawei" ? "Un paso mas (Huawei/EMUI)"
-                        : brand === "oppo"   ? "Un paso mas (OPPO/ColorOS)"
-                        : brand === "vivo"   ? "Un paso mas (Vivo/FuntouchOS)"
-                        : "Un paso mas";
-            const msg = brand === "xiaomi"
-              ? "MIUI/HyperOS tambien necesita habilitar 'Autostart' (Inicio automatico) para SentinelX. Sin esto, el sistema cierra la app aunque hayas dado la exencion de bateria."
-              : "Tu dispositivo requiere habilitar el inicio automatico (Autostart) para SentinelX. Sin esto, el sistema cierra la app aunque hayas dado la exencion de bateria.";
-            Alert.alert(title, msg, [
-              { text: "Mas tarde", style: "cancel", onPress: () => {
-                  logEvent("AUTOSTART_PROMPT_DISMISSED", { brand, entry_point: "persistent_banner" }).catch(() => {});
-                }},
-              { text: "Abrir ajustes", onPress: async () => {
-                  const openedAutostart = await oem.openAutostartSettings();
-                  logEvent("AUTOSTART_SETTINGS_OPENED", { opened: openedAutostart, brand, entry_point: "persistent_banner" }).catch(() => {});
-                }},
-            ]);
-          } catch { /* silent */ }
-        }, 1500);
-      }
-    } catch { /* silent */ }
-  }, [batteryOptGranted]);
-
 
   // Espejo sincronizado de `gpsActive` para lecturas dentro de
   // callbacks de larga vida (AppState listener) que se montan UNA
@@ -376,84 +245,23 @@ export default function GuardScreen() {
   // Fix: promise-cache singleton. Si ya hay un revive en curso, las
   // llamadas subsecuentes ESPERAN la misma promise en vez de disparar
   // otra. Resultado: 1 sola invocación efectiva por ventana de tiempo.
-  const reviveInProgressRef = useRef<Promise<any> | null>(null);
-  const guardedReviveGps = async (
-    bg: any,
-    timeoutMs: number,
-    label: string,
-    withTimeoutFn: any,
-  ): Promise<"ok" | "timeout" | "exception"> => {
-    // Sprint 1 — resultado granular para telemetria (timeout_12s vs exception).
-    const classify = (e: any): "timeout" | "exception" =>
-      String(e?.message || "").startsWith("TIMEOUT:") ? "timeout" : "exception";
-    if (reviveInProgressRef.current) {
-      try { await reviveInProgressRef.current; return "ok"; }
-      catch (e: any) { return classify(e); }
-    }
-    const p = withTimeoutFn(bg.startBackgroundGps(), timeoutMs, label);
-    reviveInProgressRef.current = p;
-    try { await p; return "ok"; }
-    catch (e: any) { return classify(e); }
-    finally { reviveInProgressRef.current = null; }
-  };
-
-  // ══════════════════════════════════════════════════════════════════════
-  // SIX SIGMA Sprint 1 — "REGLA DE ORO" (Enmienda 4) + Enmienda 3.
-  // ══════════════════════════════════════════════════════════════════════
-  // UNICO punto de entrada para TODOS los revives del componente (mount,
-  // AppState, VoIP-end, retry manual). Contrato:
-  //   1. try { setGpsRecovery("reviving") ... } catch { ... } finally
-  //      { setGpsRecovery(ok ? "none" : "error") } — la UI JAMAS queda
-  //      deadlockeada en "Reactivando..." aunque una promise cuelgue
-  //      (withTimeout 12s la corta) o lance excepcion.
-  //   2. Enmienda 3 — respeta la ventana post-VoIP: el FGS se arranca igual
-  //      (startLocationUpdatesAsync no toca la red), pero el flush de la
-  //      cola se DIFIERE 10s via scheduleDeferredPostVoipFlush (blindado
-  //      con try/catch + timeout propio en backgroundTask.ts).
-  //   3. Telemetria explicita (guardrail usuario): HYDRATION_AUTOREVIVE
-  //      SIEMPRE incluye reason ∈ {success, post_voip_deferred,
-  //      timeout_12s, exception}.
-  const runGuardedRevive = async (
-    bg: any,
-    source: string,
-    timeoutMs: number = 12_000,
-    label: string = source,
-  ): Promise<boolean> => {
-    let outcome: "ok" | "timeout" | "exception" = "exception";
-    let postVoipDeferred = false;
-    try {
-      setGpsRecovery("reviving"); // UX: amarillo "Reactivando GPS..."
-      let postVoip = false;
-      try { postVoip = await bg.isPostVoipRecoveryActive(); } catch { /* fail-open */ }
-      outcome = await guardedReviveGps(bg, timeoutMs, label, withTimeout);
-      if (outcome === "ok" && postVoip) {
-        postVoipDeferred = true;
-        try { bg.scheduleDeferredPostVoipFlush(); } catch { /* no-op */ }
-      }
-    } catch {
-      outcome = "exception"; // guardedReviveGps es no-throw; defensa extra
-    } finally {
-      setGpsRecovery(outcome === "ok" ? "none" : "error");
-    }
-    const ok = outcome === "ok";
-    logEvent("HYDRATION_AUTOREVIVE", {
-      source,
-      success: ok,
-      reason: ok
-        ? (postVoipDeferred ? "post_voip_deferred" : "success")
-        : (outcome === "timeout" ? "timeout_12s" : "exception"),
-    }).catch(() => {});
-    return ok;
-  };
-
-  // Sprint 1 — retry manual desde el estado "error" (rojo) del toggle.
-  const retryGpsRevive = async () => {
-    if (Platform.OS === "web") return;
-    try {
-      const bg = await import("@/src/gps/backgroundTask");
-      await runGuardedRevive(bg, "manual_retry", 12000, "manual-retry-revive");
-    } catch { /* runGuardedRevive es no-throw; defensa extra */ }
-  };
+  const reviveInProgressRef = useRef<Promise<any> | null>(null);
+  const guardedReviveGps = async (
+    bg: any,
+    timeoutMs: number,
+    label: string,
+    withTimeoutFn: any,
+  ): Promise<boolean> => {
+    if (reviveInProgressRef.current) {
+      try { await reviveInProgressRef.current; return true; }
+      catch { return false; }
+    }
+    const p = withTimeoutFn(bg.startBackgroundGps(), timeoutMs, label);
+    reviveInProgressRef.current = p;
+    try { await p; return true; }
+    catch { return false; }
+    finally { reviveInProgressRef.current = null; }
+  };
 
   // SIX SIGMA -- Diagnostics session poller. Solo actua cuando super_admin
   // habilita el flag para este guardia. Cero costo si esta apagado.
@@ -503,29 +311,6 @@ export default function GuardScreen() {
 
   const currentRegimeRef = useRef<"vehicle" | "pedestrian" | "static" | "static_heartbeat">("vehicle");
 
-  // ══════════════════════════════════════════════════════════════════════
-  // ══════════════════════════════════════════════════════════════════════
-  // SIX SIGMA Sprint 1.4 (P0-C) — OBSERVADOR PURO (regresion controlada)
-  // ──────────────────────────────────────────────────────────────────────
-  // ══════════════════════════════════════════════════════════════════════
-  // SPRINT 1.8 T3 — HYDRATION_AGE_ESCALATION observer ELIMINADO.
-  // ──────────────────────────────────────────────────────────────────────
-  // Root cause removal: Hallazgo #3 ADB Samsung S24 (jul 2026) — evidencia
-  // nandswap sobre com.sentinelx.app (adj=200) → memory compression cada
-  // ciclo. Cada setInterval(5000) que corre indefinidamente aumenta el
-  // working set del proceso JS → mayor probabilidad de nandswap → mayor
-  // exposición a kill silencioso Samsung bajo presión de memoria.
-  //
-  // El observer era PURO telemetría (no acción). HYDRATION_AUTOREVIVE ya
-  // cubre la telemetría accionable durante revives reales. Su eliminación
-  // reduce footprint sin pérdida de visibilidad operativa.
-  //
-  // Ratificado con Sprint 1.6 (banner age-based en linea 2200+): la UI
-  // sigue mostrando rojo/amarillo por edad del último ping en runtime, sin
-  // necesidad de este observer paralelo.
-  // ══════════════════════════════════════════════════════════════════════
-
-
   // Haversine — meters between two lat/lng pairs.
 
   const haversineMeters = useCallback((a: { lat: number; lng: number }, b: { lat: number; lng: number }) => {
@@ -551,39 +336,9 @@ export default function GuardScreen() {
  // ✅ CORREGIDO — Timeout 6s (< 10s auto-refresh)
 const loadTurno = useCallback(async () => {
   setLoading(true);
-  // ─────────────────────────────────────────────────────────────────────
-  // SIX SIGMA Iter 44 — Persistencia local del turno activo.
-  // Fix loading-circle tras respawn en Xiaomi/HyperOS (Cristobal 1.0.8).
-  // Primero mostramos cache local del día → luego revalidamos contra
-  // backend. Universal (Samsung también se beneficia si la red falla).
-  // ─────────────────────────────────────────────────────────────────────
-  const TURNO_CACHE_KEY = "sentinelx_active_turno_cache";
-  try {
-    const cachedRaw = await AsyncStorage.getItem(TURNO_CACHE_KEY);
-    if (cachedRaw) {
-      const cached = JSON.parse(cachedRaw);
-      const cachedDay = cached?.inicio ? String(cached.inicio).slice(0, 10) : null;
-      const today = new Date().toISOString().slice(0, 10);
-      // Sólo hidratamos si el turno cacheado es del mismo día calendario.
-      if (cachedDay && cachedDay === today) {
-        setTurno(cached);
-        setLoading(false); // UI visible ya; el fetch siguiente sólo refresca.
-      }
-    }
-  } catch { /* defensive: cache corrupto no debe romper flujo */ }
-
   try {
     const res = await withTimeout(api.turnoActual(), 6000, "load-turno");
-    if (res.ok) {
-      setTurno(res.data);
-      try {
-        if (res.data) {
-          await AsyncStorage.setItem(TURNO_CACHE_KEY, JSON.stringify(res.data));
-        } else {
-          await AsyncStorage.removeItem(TURNO_CACHE_KEY);
-        }
-      } catch { /* defensive */ }
-    }
+    if (res.ok) setTurno(res.data);
   } catch (e) {
     console.warn('[GuardScreen] loadTurno timeout:', e?.message);
   } finally {
@@ -614,90 +369,16 @@ const loadTurno = useCallback(async () => {
       (async () => {
         try {
           const bg = await import("@/src/gps/backgroundTask");
+          const running = await bg.isBackgroundGpsRunning().catch(() => false);
+          if (!running) return;
           const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
           const flag = await AsyncStorage.getItem("sentinelx_gps_active");
           const active = flag === JSON.stringify(true) || flag === "true";
-          const running = await bg.isBackgroundGpsRunning().catch(() => false);
-
-          if (active && running) {
-            // Caso ideal: intent del guardia y estado real coinciden.
+          if (active) {
             console.log("[GPS] Hydrating UI: service alive → restoring green state.");
             setGpsActive(true);
             gpsActiveRef.current = true;
-          } else if (active && !running) {
-            // ════════════════════════════════════════════════════════════════
-            // SIX SIGMA Iter 44 (Fase 1B) — HYDRATION AUTOREVIVE robusto
-            // ════════════════════════════════════════════════════════════════
-            // Empíricamente (Cristobal Ruiz, Xiaomi HyperOS, 2026-07-14):
-            // Tras un OOM crash de expo-location, MIUI hace respawn del
-            // proceso vía `Start proc for service` (comportamiento cooperativo),
-            // pero el JS bundle arranca desde cero SIN reactivar el FGS →
-            // guardia queda invisible con la app trabada en "círculo azul".
-            //
-            // Fix Fase 1B — cambios sobre Fase 1:
-            //   1. Debounce 1.5s → 3s: da más tiempo a AppState listener +
-            //      Watchdog Kotlin a resolver la carrera; menos double-start.
-            //   2. Guard JWT: si no hay token válido en SecureStore, no
-            //      arriesgamos un revive que dispararía POSTs con 401 en loop.
-            //      Fail-safe: si el JWT expiró, el user irá a login screen y
-            //      no queremos gastar red/CPU intentando pings inválidos.
-            //
-            // Samsung / high-end: en operación normal (FGS vivo) NUNCA entra
-            // aquí. Solo dispara si algo mató el FGS previamente → mejora
-            // universal, cero degradación.
-            console.log("[GPS] Hydration: flag=true but FGS dead → autorevive queued.");
-            setGpsActive(true);           // UX: mostrar intent inmediatamente
-            gpsActiveRef.current = true;
-            setTimeout(() => {
-              (async () => {
-                try {
-                  // Guard 1: JWT válido. Si no hay token, no arriesgamos revive
-                  // con auth muerta (evita spam de 401 pings).
-                  let hasToken = false;
-                  try {
-                    const { storage } = await import("@/src/utils/storage");
-                    const { TOKEN_KEY } = await import("@/src/api/client");
-                    const t = await storage.secureGet<string>(TOKEN_KEY, "");
-                    hasToken = typeof t === "string" && t.length > 20;
-                  } catch { /* fail-safe → hasToken=false */ }
-                  if (!hasToken) {
-                    console.log("[GPS] Hydration autorevive skipped: no JWT.");
-                    logEvent("HYDRATION_AUTOREVIVE", {
-                      source: "mount",
-                      success: false,
-                      reason: "no_jwt",
-                    }).catch(() => {});
-                    return;
-                  }
-                  // Guard 2: puede que AppState listener ya haya revivido.
-                  const stillRunning = await bg.isBackgroundGpsRunning().catch(() => false);
-                  if (stillRunning) {
-                    console.log("[GPS] Hydration autorevive: FGS already alive → skip.");
-                    logEvent("HYDRATION_AUTOREVIVE", {
-                      source: "mount",
-                      success: true,
-                      reason: "already_alive",
-                    }).catch(() => {});
-                    return;
-                  }
-                  // Revive real. Timeout 12s — HyperOS puede tardar en spawn
-                  // del FGS tras un kill fresco. runGuardedRevive aplica la
-                  // Regla de Oro (try/catch/finally + escalación UX amarillo→
-                  // rojo) y emite HYDRATION_AUTOREVIVE con reason granular
-                  // (success | post_voip_deferred | timeout_12s | exception).
-                  await runGuardedRevive(bg, "mount", 12000, "hydration-revive");
-                } catch (e: any) {
-                  console.warn("[GPS] Hydration autorevive failed:", e?.message);
-                  logEvent("HYDRATION_AUTOREVIVE", {
-                    source: "mount",
-                    success: false,
-                    reason: "exception",
-                    err: (e?.message || String(e)).slice(0, 120),
-                  }).catch(() => {});
-                }
-              })();
-            }, 3000); // Debounce 3s (Iter 44 Fase 1B) — antes 1.5s
-          } else if (!active && running) {
+          } else {
             // SIX SIGMA — Servicio huérfano: FGS vivo pero flag=false (sesión
             // previa no limpió). Detener limpiamente para NO mostrar la
             // notificación "Compartiendo ubicación" sin consentimiento
@@ -709,7 +390,6 @@ const loadTurno = useCallback(async () => {
               console.warn("[GPS] Mount orphan stop failed:", e?.message);
             }
           }
-          // Caso !active && !running → no-op (guardia no ha activado GPS aún).
         } catch (e: any) {
           console.warn("[GPS] Hydration skipped:", e?.message);
         }
@@ -854,75 +534,16 @@ const loadTurno = useCallback(async () => {
           try {
             const voip = await import("@/src/gps/voipStateReader");
             const endedRecently = await voip.voipEndedRecently(30_000);
-            if (endedRecently) {
-              // SIX SIGMA Sprint 1 (Enmienda 2) — armar ventana post-VoIP.
-              // TTL preciso = ended_at + 10s: si la llamada terminó hace >10s
-              // el módem ya está estable y markPostVoipRecovery es no-op.
-              try {
-                const v = await voip.readVoipState();
-                await bg.markPostVoipRecovery(v?.ended_at);
-              } catch { /* nunca bloquear el listener */ }
-            }
             if (endedRecently && gpsActiveRef.current && running && gapMs > 15_000) {
               const rlTime = Date.now() - lastZombieResetAtRef.current;
               if (rlTime >= ZOMBIE_RESET_COOLDOWN_MS) {
                 lastZombieResetAtRef.current = Date.now();
-                console.log(`[GPS] VoIP end detected (gap=${Math.round(gapMs/1000)}s). Surgical restart.`);
-                // ══════════════════════════════════════════════════════════
-                // SPRINT 1.4 · P0-B (REGRESIÓN CONTROLADA Six Sigma) — SIMPLE STOP+START.
-                // ══════════════════════════════════════════════════════════
-                // ANTES (Sprint 1.1): restartBackgroundGpsSurgical con withTimeout(16s).
-                // EVIDENCIA DE CAMPO (log 18-jul-2026): 6/8 revives con reason=exception.
-                // La causa raíz era withHardTimeout(5s) dentro del surgical abortando
-                // llamadas nativas válidas post-VoIP en Samsung.
-                // AHORA: patrón simple pre-1.0.10 que funcionaba 95%. El .txt fallback
-                // (Sprint 1.3 Fase C) + AlarmManager Kotlin (Sprint 2) son las redes
-                // de seguridad ortogonales para el edge case de kill durante el stop.
-                let outcome: "ok" | "exception" = "exception";
-                let _capturedErrNameVoip: string | null = null;
-                let _capturedErrMsgVoip: string | null = null;
-                try {
-                  setGpsRecovery("reviving");
-                  await withTimeout(bg.stopBackgroundGps(), 3000, "voip-end-stop").catch(() => {});
-                  await bg.startBackgroundGps();
-                  outcome = "ok";
-                } catch (e: any) {
-                  outcome = "exception";
-                  _capturedErrNameVoip = String(e?.name || e?.code || "UnknownError").slice(0, 60);
-                  _capturedErrMsgVoip = String(e?.message || e || "").slice(0, 240);
-                } finally {
-                  setGpsRecovery(outcome === "ok" ? "none" : "error");
-                }
-                logEvent("VOIP_END_RECOVERY", {
-                  branch: "simple_stop_start",
-                  outcome,
-                  gap_ms: gapMs,
-                  cooldown_remaining_ms: 0,
-                err_name: _capturedErrNameVoip,
-                  err_msg: _capturedErrMsgVoip,
-                  }).catch(() => {});
+                console.log(`[GPS] VoIP end detected (gap=${Math.round(gapMs/1000)}s). Force revive.`);
+                await withTimeout(bg.stopBackgroundGps(), 3000, "voip-end-stop").catch(() => {});
+                await guardedReviveGps(bg, 3000, "voip-end-start", withTimeout);
               } else {
                 console.log(`[GPS] VoIP end detected but rate-limited (${Math.round(rlTime/1000)}s < 300s).`);
-                logEvent("VOIP_END_RECOVERY", {
-                  branch: "skipped_rate_limited",
-                  outcome: "n/a",
-                  gap_ms: gapMs,
-                  cooldown_remaining_ms: Math.max(0, ZOMBIE_RESET_COOLDOWN_MS - rlTime),
-                }).catch(() => {});
               }
-            } else if (endedRecently) {
-              // Rama de auditoría: llamada terminó pero no cumplió condiciones
-              // para restart (GPS no activo, task no corriendo, o gap<15s).
-              // Sin este log no sabemos POR QUÉ el AppState listener se abstuvo.
-              logEvent("VOIP_END_RECOVERY", {
-                branch: gpsActiveRef.current
-                  ? (running ? "skipped_gap_below_threshold" : "skipped_not_running")
-                  : "skipped_no_gps_intent",
-                outcome: "n/a",
-                gap_ms: gapMs,
-                gps_active: gpsActiveRef.current,
-                running,
-              }).catch(() => {});
             }
           } catch (e: any) {
             console.warn("[GPS] voip check failed:", e?.message);
@@ -941,64 +562,18 @@ const loadTurno = useCallback(async () => {
           // → guardias quedaban con FGS zombie tras llamada corta. Con 45s
           // cubrimos ese caso sin aumentar falsos positivos (rate-limit
           // sigue siendo el gatekeeper real).
-          const pausedByCall = gpsActiveRef.current && running && gapMs > 90_000; // ROLLBACK Iter 43
+          const pausedByCall = gpsActiveRef.current && running && gapMs > 45_000;
           const stale = gapMs > 2 * 60_000;
           const timeSinceLastReset = Date.now() - lastZombieResetAtRef.current;
           const canReset = timeSinceLastReset >= ZOMBIE_RESET_COOLDOWN_MS;
 
           if ((pausedByCall || (running && stale)) && canReset) {
             lastZombieResetAtRef.current = Date.now();
-            console.log(`[GPS] Zombie detected (gap=${Math.round(gapMs/1000)}s). Surgical restart (rate-limited 5min).`);
-            // SPRINT 1.7 (P0.2) — GATE DE PERMISOS PRE-REVIVE.
-            // Root cause Samsung One UI (jul-2026): revoca ACCESS_BACKGROUND_LOCATION
-            // al swipe-up. Sin gate, startBackgroundGps lanza excepcion en loop
-            // (15+ excepciones/10s medidas en campo). Regla v1.0.9: si permisos
-            // revocados NO intentar (imposible por definicion), 1 solo evento,
-            // esperar proximo AppState=active (usuario abrio Settings).
-            let permsOkWake = true;
-            try {
-              const [bgP, fgP] = await Promise.all([
-                Location.getBackgroundPermissionsAsync().catch(() => ({ granted: false } as any)),
-                Location.getForegroundPermissionsAsync().catch(() => ({ granted: false } as any)),
-              ]);
-              permsOkWake = (bgP?.granted === true) && (fgP?.granted === true);
-              if (!permsOkWake) {
-                logEvent("HYDRATION_AUTOREVIVE", {
-                  source: "wake_zombie_simple",
-                  success: false,
-                  reason: "permission_revoked",
-                  hasBackgroundPermission: !!bgP?.granted,
-                  hasForegroundPermission: !!fgP?.granted,
-                }).catch(() => {});
-                setGpsRecovery("error");
-              }
-            } catch { /* fail-open: si el check falla, intentamos igual */ }
-            if (permsOkWake) {
-              // SPRINT 1.4 P0-B (REGRESION CONTROLADA) - simple stop+start pre-1.0.10.
-              let outcomeWake: "ok" | "exception" = "exception";
-              let _capturedErrNameWake: string | null = null;
-              let _capturedErrMsgWake: string | null = null;
-              try {
-                setGpsRecovery("reviving");
-                await withTimeout(bg.stopBackgroundGps(), 3000, "wake-stop").catch(() => {});
-                await bg.startBackgroundGps();
-                outcomeWake = "ok";
-              } catch (e: any) {
-                outcomeWake = "exception";
-                _capturedErrNameWake = String(e?.name || e?.code || "UnknownError").slice(0, 60);
-                _capturedErrMsgWake = String(e?.message || e || "").slice(0, 240);
-              } finally {
-                setGpsRecovery(outcomeWake === "ok" ? "none" : "error");
-              }
-              logEvent("HYDRATION_AUTOREVIVE", {
-                source: "wake_zombie_simple",
-                success: outcomeWake === "ok",
-                reason: outcomeWake === "ok" ? "success" : "exception",
-                err_name: _capturedErrNameWake,
-                err_msg: _capturedErrMsgWake,
-              }).catch(() => {});
-            }
-          } else if ((pausedByCall || (running && stale)) && !canReset) {
+            console.log(`[GPS] Zombie detected (gap=${Math.round(gapMs/1000)}s). Reset (rate-limited 5min).`);
+            await withTimeout(bg.stopBackgroundGps(), 3000, "wake-stop").catch(() => {});
+            // SIX SIGMA v6 GAP-5 — usar guardedReviveGps para deduplicar.
+            await guardedReviveGps(bg, 3000, "wake-start", withTimeout);
+          } else if ((pausedByCall || (running && stale)) && !canReset) {
             console.log(`[GPS] Zombie detected but rate-limited (${Math.round(timeSinceLastReset/1000)}s < 300s).`);
           }
 
@@ -1052,49 +627,41 @@ const loadTurno = useCallback(async () => {
 
             console.log("[GPS] FGS muerto detectado. Intentando revivir post-VoIP...");
 
-            // SIX SIGMA Sprint 1 — Regla de Oro en ambos intentos.
-            // ─────────────────────────────────────────────────────
-            // T1: 12s. Si falla, 3s de gracia (handoff LTE/VoLTE) y T2: 12s.
-            // Si AMBOS fallan: NO bajamos gpsActive a false — el flag
-            // persistido `sentinelx_gps_active=true` mantiene vivo el
-            // watchdog Kotlin (vida-critico: seguira intentando revivir).
-            // La UI ya no miente: runGuardedRevive la deja en "error"
-            // (rojo, "Toque para reintentar") en vez del gris ambiguo.
-            // SPRINT 1.7 (P0.1) — RETRY-LOOP ELIMINADO (restauracion v1.0.9).
-            // Root cause: 15+ HYDRATION_AUTOREVIVE con reason=exception en <10s
-            // (Miguel Espinoza jul-2026). El retry2 inline duplicaba fallas si
-            // el primero fallaba por permisos revocados o task-in-flight.
-            // v1.0.9: UN solo intento por transicion AppState=active. El watchdog
-            // Kotlin + el proximo ciclo AppState cubren el reintento natural.
-            // SPRINT 1.7 (P0.2) — GATE DE PERMISOS pre-revive.
-            let permsOkFgs = true;
-            try {
-              const [bgP2, fgP2] = await Promise.all([
-                Location.getBackgroundPermissionsAsync().catch(() => ({ granted: false } as any)),
-                Location.getForegroundPermissionsAsync().catch(() => ({ granted: false } as any)),
-              ]);
-              permsOkFgs = (bgP2?.granted === true) && (fgP2?.granted === true);
-              if (!permsOkFgs) {
-                logEvent("HYDRATION_AUTOREVIVE", {
-                  source: "appstate_fgs_dead",
-                  success: false,
-                  reason: "permission_revoked",
-                  hasBackgroundPermission: !!bgP2?.granted,
-                  hasForegroundPermission: !!fgP2?.granted,
-                }).catch(() => {});
-                setGpsRecovery("error");
-              }
-            } catch { /* fail-open */ }
+            // SIX SIGMA F2 — Revive con retry defensivo.
+            // ────────────────────────────────
+            // Post-VoIP el módem tarda 5-15s en estabilizarse. Un solo
+            // timeout de 5s fallaba con alta probabilidad → veneno del
+            // flag → watchdog Kotlin ya no revivía. Ahora: T1 con 5s;
+            // si falla, espera 3s (handoff LTE/VoLTE) y T2 con 10s.
+            // Sólo si AMBOS fallan sincronizamos UI a false.
+            const t1Start = Date.now();
+            let revived = await guardedReviveGps(bg, 5000, "revive-fgs-1", withTimeout);
+            if (!revived) {
+              logEvent("REVIVE_FGS_TIMEOUT_1", {
+                elapsed_ms: Date.now() - t1Start,
+              }).catch(() => {});
+            }
 
-            const revived = permsOkFgs
-              ? await runGuardedRevive(bg, "appstate_fgs_dead", 12000, "revive-fgs-1")
-              : false;
+            if (!revived) {
+              // Esperar 3s a que el módem/GPS terminen de estabilizar
+              // antes del segundo intento.
+              await new Promise((r) => setTimeout(r, 3000));
+              const t2Start = Date.now();
+            revived = await guardedReviveGps(bg, 10000, "revive-fgs-2", withTimeout);
+            if (!revived) {
+              logEvent("REVIVE_FGS_TIMEOUT_2", {
+                elapsed_ms: Date.now() - t2Start,
+              }).catch(() => {});
+            }
+            }
 
-            if (!revived) {
-              console.warn("[GPS] FGS no pudo revivir. UI en estado error (retry manual disponible).");
-            } else {
-              console.log("[GPS] FGS revivido OK post-VoIP.");
-            }
+            if (!revived) {
+              console.warn("[GPS] FGS no pudo revivir tras 2 intentos. Sincronizando UI a false.");
+              setGpsActive(false);
+              gpsActiveRef.current = false; // SIX SIGMA v6 — sync inmediata
+            } else {
+              console.log("[GPS] FGS revivido OK post-VoIP.");
+            }
 
           }
 
@@ -1113,14 +680,6 @@ const loadTurno = useCallback(async () => {
           if (gpsActiveRef.current) {
 
             try {
-
-              // SIX SIGMA Sprint 1 (Enmienda 2) — durante la ventana post-VoIP
-              // (TTL 10s tras colgar) NO tocamos GNSS ni red: el modem esta
-              // renegociando (Samsung X70 stall). El wake-ping se omite y el
-              // pipeline background retoma al expirar la ventana.
-              if (await bg.isPostVoipRecoveryActive().catch(() => false)) {
-                console.log("[GPS] Wake-ping omitido: ventana post-VoIP activa.");
-              } else {
 
               // Timeout 5s sobre GNSS — en Samsung S24 al colgar WhatsApp el
               // receptor GPS recién se re-activa y puede no responder. Sin esto,
@@ -1154,8 +713,6 @@ const loadTurno = useCallback(async () => {
 
               }), 5000, "wake-ping");
 
-
-              } // fin else post-VoIP gate
             } catch {}
 
           }
@@ -1259,7 +816,6 @@ const loadTurno = useCallback(async () => {
   if (gpsActive) {
     setGpsActive(false);
     gpsActiveRef.current = false; // SIX SIGMA v6 — sync inmediata (evita race con AppState listener)
-    setGpsRecovery("none"); // Sprint 1 — apagado manual limpia la escalacion UX
     lastSentRef.current = null;
     firstStaticAtRef.current = null;
     currentRegimeRef.current = "vehicle";
@@ -1380,17 +936,15 @@ const loadTurno = useCallback(async () => {
 
             const PEDESTRIAN_DELAY_MS = 10_000;   // peatón: cadencia 10 s
 
-            const STATIC_INIT_MS = 30_000;        // estático inicial (0-5 min)
+            const STATIC_INIT_MS = 30_000;        // estático inicial (0-5 min)
 
-            const STATIC_MID_MS = 60_000;         // 5-30 min estático
+            const STATIC_MID_MS = 60_000;         // 5-30 min estático
 
-            // SPRINT 1.8 T2 — Cap static heartbeat a 90s (antes 5 min).
-            // Congela bucket Samsung One UI 6.1 en 10/20 evitando degradación a 5.
-            const STATIC_HB_MS = 90_000;          // >30 min: heartbeat 90 s
+            const STATIC_HB_MS = 5 * 60_000;      // >30 min: heartbeat 5 min
 
-            const STATIC_ESCALATE_1_MS = 5 * 60_000;   // umbral 1 → 60 s
+            const STATIC_ESCALATE_1_MS = 5 * 60_000;   // umbral 1 → 60 s
 
-            const STATIC_ESCALATE_2_MS = 30 * 60_000;  // umbral 2 → heartbeat
+            const STATIC_ESCALATE_2_MS = 30 * 60_000;  // umbral 2 → heartbeat
 
             const ERROR_BACKOFF_MS = 30_000;
 
@@ -1793,7 +1347,6 @@ if (shouldSend) {
 
             setGpsActive(true);
             gpsActiveRef.current = true; // SIX SIGMA v6 — sync inmediata (AppState listener necesita ver true YA)
-            setGpsRecovery("none"); // Sprint 1 — encendido manual resetea la escalacion UX
 
             // Kick off the loop immediately (first ping ASAP).
 
@@ -1923,15 +1476,7 @@ if (shouldSend) {
                     // el proceso murió por Doze y el prompt estaba en throttle. Al detectar
                     // la evidencia, forzamos el prompt aunque el user haya dismissado antes.
                     let forcedByKill = false;
-                    let battStatusForGate: "granted" | "denied" | "unknown" = "unknown";
-                    try {
-                      const oem = await import("@/src/gps/oemBatteryHelper");
-                      battStatusForGate = await oem.getBatteryOptimizationStatus();
-                    } catch { /* fail-open */ }
-                    // SIX SIGMA Iter 44 (Fase 1B) — Skip prompt si el usuario ya tiene
-                    // la exención concedida (Miguel Samsung Unrestricted). Solo forzamos
-                    // ante kill Y sin exención — para no molestar tras cada upgrade.
-                    if (!shouldPrompt && battStatusForGate !== "granted") {
+                    if (!shouldPrompt) {
                       try {
                         const raw = await AsyncStorage.getItem("sentinelx_gps_event_log");
                         if (raw) {
@@ -1958,12 +1503,6 @@ if (shouldSend) {
                           }
                         }
                       } catch { /* silent — fallback al throttle normal */ }
-                    } else if (!shouldPrompt && battStatusForGate === "granted") {
-                      // Iter 44 Fase 1B — hubo kill pero el usuario ya tiene la exención;
-                      // dejamos huella y NO mostramos el prompt (no molestarlo tras upgrade).
-                      logEvent("BATTERY_OPT_PROMPT_SKIPPED", {
-                        reason: "already_granted_despite_kill",
-                      }).catch(() => {});
                     }
 
                     const promptNow = shouldPrompt || forcedByKill;
@@ -2106,18 +1645,15 @@ if (shouldSend) {
     <View style={styles.container} testID="guard-screen">
 
       <NetStatusBar pending={pending} online={online} />
-
-     <AuthExpiredBanner />
-      <OemOnboardingModal />
       
 
       {gpsActive && (
 
         <View style={styles.gpsBar} testID="gps-active-banner">
 
-          <MapPin size={14} color={gpsRecovery === "error" ? colors.tactical.panic : gpsRecovery === "reviving" ? colors.tactical.warning : colors.tactical.safe} />
+          <MapPin size={14} color={colors.tactical.safe} />
 
-          <Text style={styles.gpsBarText}>{gpsRecovery === "reviving" ? "Reactivando GPS en segundo plano..." : gpsRecovery === "error" ? "GPS con error · Reintente desde Inicio" : "Ubicación compartiéndose en tiempo real"}</Text>
+          <Text style={styles.gpsBarText}>Ubicación compartiéndose en tiempo real</Text>
 
           <TouchableOpacity onPress={toggleGps} style={{ marginLeft: "auto" }}>
 
@@ -2127,37 +1663,6 @@ if (shouldSend) {
 
         </View>
 
-      )}
-
-      {/* SPRINT 1.3 (Fase B) — Banner persistente ambar cuando la exclusion */}
-      {/* Doze esta denegada. Visible SIEMPRE (independiente de gpsActive) para */}
-      {/* que el usuario sepa que el sistema NO esta protegido. */}
-      {batteryOptGranted !== true && ( /* Sprint 1.6 P0-4: aparece con false Y null - fix Samsung One UI */
-        <TouchableOpacity
-          onPress={onOpenBatteryOptFromBanner}
-          testID="battery-opt-warning-banner"
-          activeOpacity={0.7}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            paddingVertical: 10,
-            paddingHorizontal: 14,
-            backgroundColor: "rgba(255, 176, 32, 0.14)",
-            borderBottomWidth: 1,
-            borderBottomColor: "rgba(255, 176, 32, 0.35)",
-          }}
-        >
-          <MapPin size={14} color={colors.tactical.warning} />
-          <Text style={{
-            marginLeft: 8,
-            flex: 1,
-            color: colors.tactical.warning,
-            fontSize: 13,
-            fontWeight: "600",
-          }} numberOfLines={2}>
-            Proteccion OEM incompleta - Samsung/Xiaomi pueden cerrar SentinelX tras llamadas VoIP. Toque para configurar.
-          </Text>
-        </TouchableOpacity>
       )}
 
       <View style={{ flex: 1 }}>
@@ -2175,10 +1680,6 @@ if (shouldSend) {
             gpsActive={gpsActive}
 
             onToggleGps={toggleGps}
-
-            gpsRecovery={gpsRecovery}
-
-            onRetryGps={retryGpsRevive}
 
             confirmPanic={confirmPanic}
 
@@ -2394,10 +1895,6 @@ function HomeTab({
 
   onToggleGps,
 
-  gpsRecovery,
-
-  onRetryGps,
-
   confirmPanic,
 
   setConfirmPanic,
@@ -2409,10 +1906,6 @@ function HomeTab({
   gpsActive: boolean;
 
   onToggleGps: () => void;
-
-  gpsRecovery: "none" | "reviving" | "error";
-
-  onRetryGps: () => void;
 
   confirmPanic: boolean;
 
@@ -2612,25 +2105,21 @@ function HomeTab({
 
       <TouchableOpacity
 
-        style={[styles.gpsToggle, gpsActive && gpsRecovery === "none" && { backgroundColor: colors.tactical.safe + "20", borderColor: colors.tactical.safe }, gpsActive && gpsRecovery === "reviving" && { backgroundColor: colors.tactical.warning + "20", borderColor: colors.tactical.warning }, gpsActive && gpsRecovery === "error" && { backgroundColor: colors.tactical.panic + "20", borderColor: colors.tactical.panic }]}
+        style={[styles.gpsToggle, gpsActive && { backgroundColor: colors.tactical.safe + "20", borderColor: colors.tactical.safe }]}
 
-        onPress={gpsActive && gpsRecovery === "error" ? onRetryGps : onToggleGps}
+        onPress={onToggleGps}
 
         testID="gps-toggle"
 
       >
 
-        {gpsActive && gpsRecovery === "reviving" ? (
-          <ActivityIndicator size="small" color={colors.tactical.warning} />
-        ) : (
-          <MapPin size={20} color={gpsActive ? (gpsRecovery === "error" ? colors.tactical.panic : colors.tactical.safe) : colors.text.secondary} />
-        )}
+        <MapPin size={20} color={gpsActive ? colors.tactical.safe : colors.text.secondary} />
 
         <View style={{ flex: 1 }}>
 
-          <Text style={styles.gpsToggleTitle}>{!gpsActive ? "Compartir ubicación" : gpsRecovery === "reviving" ? "Reactivando GPS..." : gpsRecovery === "error" ? "Error de GPS" : "Ubicación COMPARTIENDO"}</Text>
+          <Text style={styles.gpsToggleTitle}>{gpsActive ? "Ubicación COMPARTIENDO" : "Compartir ubicación"}</Text>
 
-          <Text style={styles.gpsToggleSub}>{!gpsActive ? "Solo durante turno activo · Consentimiento requerido" : gpsRecovery === "reviving" ? "Restaurando servicio en segundo plano..." : gpsRecovery === "error" ? "No se pudo reactivar · Toque para reintentar" : "Enviando cada 30s · Toque para detener"}</Text>
+          <Text style={styles.gpsToggleSub}>{gpsActive ? "Enviando cada 30s · Toque para detener" : "Solo durante turno activo · Consentimiento requerido"}</Text>
 
         </View>
 
