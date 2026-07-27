@@ -1637,30 +1637,17 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   await ensureGpsChannel();
 
   // SIX SIGMA D1 — Sonda de causa de muerte del proceso previo.
-  // ─────────────────────────────────────────────────────────────
-  // Corre en modo fire-and-forget: si Kotlin persistió un exit reason
-  // desde la última muerte del proceso, lo reportamos como
-  // logEvent("PROCESS_EXIT_REASON", ...) sin bloquear el arranque de
-  // GPS. Sólo Android >= API 30; iOS/web NO-OP.
   import("./processExitReasonProbe")
     .then((m) => m.probeAndReportLastExitReason())
     .catch(() => {});
 
   const already = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
   if (already) {
-    // OPCIÓN C (4): ZOMBIE STATE DETECTION (Android 14 + One UI 6.1)
-    // La task está REGISTRADA según TaskManager (devuelve true), pero el proceso nativo
-    // LocationTaskService pudo haber sido TERMINADO por Android durante una llamada VoIP
-    // (WhatsApp/Telegram/Meet) por arbitración de recursos entre foreground services.
-    // El registro queda "huérfano" y los callbacks ya no se ejecutan → pings se detienen.
-    // Aquí lo detectamos en < 60s vía el timestamp del último ping ok y forzamos un
-    // re-registro limpio (unregister + register).
     const lastOkStr = await AsyncStorage.getItem("sentinelx_gps_bg_lastOk").catch(() => null);
     const lastOk = parseInt(lastOkStr || "0", 10);
     const ageMs = lastOk > 0 ? Date.now() - lastOk : Infinity;
 
     if (ageMs < 60_000) {
-      // Estado sano: ping reciente, no tocar (idempotente).
       return;
     }
 
@@ -1672,9 +1659,7 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
       source: "startBackgroundGps_zombie_detection",
     }).catch(() => {});
     await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
-    // 500ms de gracia para que Android desmonte el service nativo antes de re-registrar.
     await new Promise((r) => setTimeout(r, 500));
-    // Continuamos con el flujo normal de start.
   }
 
   await AsyncStorage.removeItem(LAST_KEY);
@@ -1683,10 +1668,6 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
 
   const initialAcc = Location.Accuracy.High;
 
-  // SIX SIGMA Iter 39 R1 — Leer target timeInterval persistido por adaptive.
-  // Si es la primera vez o el flag adaptive está OFF, usa default 5000.
-  // Este bloque hace que un guardedReviveGps (post-VoIP o watchdog) aplique
-  // el timeInterval óptimo sin blink adicional.
   let targetTi = 5000;
   let targetDi = 5;
   try {
@@ -1705,38 +1686,45 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
     /* fallback a defaults */
   }
 
+  // ✅ ARQUITECTURA SINGLE NATIVE FGS (Anti-Dual-FGS Kill a las 12h)
+  // En Android, si el flag nativo está activo, NO iniciamos expo-location en background.
+  // Esto evita que Samsung/Xiaomi detecten dos servicios de ubicación simultáneos y maten la app.
+  // GuardScreen se encargará de iniciar expo-location SOLO cuando la app esté en primer plano (AppState === 'active').
+  const useNativeFgs = Platform.OS === "android" && (await isNativeFgsEnabled());
+
+  if (useNativeFgs) {
+    console.log("[GPS] Modo Single Native FGS activado. Expo-location omitido en background para evitar Dual-FGS.");
+    
+    // El Watchdog Kotlin iniciará SentinelxLocationService automáticamente al leer este flag.
+    await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true));
+    await AsyncStorage.setItem("sentinelx_use_native_fgs", "true");
+    
+    // FASE C: activar listener event-driven de recuperación de red.
+    await subscribeNetInfoForFlush();
+    
+    // Salimos aquí. NO llamamos a Location.startLocationUpdatesAsync
+    return; 
+  }
+
+  // FALLBACK: Comportamiento original (iOS o si el flag nativo está desactivado)
   await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc, targetTi, targetDi));
   await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
   await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now()));
   logEvent("FGS_START", { accuracy: "High", time_interval: targetTi, distance_interval: targetDi, platform: Platform.OS }).catch(() => {});
-  // FIX #4 (Fragmento 1): Sincronizar flag para el watchdog nativo Kotlin.
-  // GpsReviverWorker lee "sentinelx_gps_active" desde SQLite (RKStorage) para
-  // decidir si revivir el FGS tras kill del sistema. Este write elimina la race
-  // con el useEffect de GuardScreen (que corre post-render, ~50-500ms después).
-  // Formato: JSON.stringify(true) → "true" (4 chars, coincide con GuardScreen).
+  
   await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true));
-  // ✅ ACTIVAR REVIVE NATIVO SEGURO (CAPA 0)
-  // Esto le dice al Watchdog Kotlin que, si detecta que el FGS muere, 
-  // use SentinelxLocationService (que es seguro) en lugar de quedarse 
-  // solo "observando" o intentar revivir el path de expo-location directamente.
-  await AsyncStorage.setItem("sentinelx_use_native_fgs", "true");
+  // Mantenemos el flag por compatibilidad, aunque en este branch no se usará el servicio nativo.
+  await AsyncStorage.setItem("sentinelx_use_native_fgs", "false"); 
 
   if (Platform.OS === "android") {
     try {
-      // SIX SIGMA Iter 36 — Verificar estado REAL antes de preguntar:
-      // si el bridge nativo dice que ya estamos exempt, ni siquiera
-      // pedimos el prompt (evita nagging al usuario que ya configuró).
       const oem = await import("@/src/gps/oemBatteryHelper");
       const alreadyIgnoring = await oem.isIgnoringBatteryOptimizations();
       if (alreadyIgnoring === true) {
-        // Persist compat flag for legacy code paths.
         await AsyncStorage.setItem("sentinelx_battery_opt_ok", "1");
       } else {
         const alreadyOpt = await AsyncStorage.getItem("sentinelx_battery_opt_ok");
         if (!alreadyOpt) {
-          // OEM-specific deep-link con fallback progresivo. Solo se
-          // ejecuta si el estado REAL no es "already ignoring" o si el
-          // bridge no está disponible aún (fail-open).
           const ok = await oem.openBatteryOptimizationSettings();
           if (ok) {
             await AsyncStorage.setItem("sentinelx_battery_opt_ok", "1");
@@ -1747,9 +1735,6 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   }
 
   await startGpsWatchdog();
-  // FASE C: activar listener event-driven de recuperación de red. Idempotente.
-  // Se dispara al detectar transición offline→online (post-VoIP, cambio de tower,
-  // recuperación de zona muerta) y flushea la cola sin esperar el próximo ping.
   await subscribeNetInfoForFlush();
 }
 
