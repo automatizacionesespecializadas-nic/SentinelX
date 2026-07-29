@@ -6,13 +6,7 @@
  *  ✅ Self-heal mejorado con limpieza de estados y validación de recovery
  *  ✅ Watchdog con ping forzado post-recovery
  *  ✅ Arquitectura Single Native FGS: Evita Dual-FGS y la muerte a las 12h por pérdida de Jobs de Expo.
- *
- * OPCIÓN C (parche estabilidad post-VoIP):
- *  (1) fetchWithTimeout: captura ambos timeout IDs y los limpia en finally (fix memory leak).
- *  (2) flushQueue: retorna el estado REAL (allSuccess), no siempre true.
- *  (3) Watchdog: valida accuracy <= MAX_ACCURACY_M ANTES de actualizar lastOk.
- *  (4) startBackgroundGps: mantiene el delay protector de 500ms (zombie detection).
- *  (5) Watchdog: timeout duro sobre getCurrentPositionAsync para evitar cuelgue nativo.
+ *  ✅ FIX CRÍTICO: isNativeFgsEnabled() ahora devuelve true si el flag es null en Android, rompiendo el Catch-22.
  *
  * REQUIERE development build / production build — Expo Go NO soporta esto.
  */
@@ -228,6 +222,16 @@ export async function setNativeFgsEnabled(enabled: boolean): Promise<void> {
 export async function isNativeFgsEnabled(): Promise<boolean> {
   try {
     const raw = await AsyncStorage.getItem(NATIVE_FGS_FLAG_KEY);
+    
+    // ══════════════════════════════════════════════════════════════════════
+    // FIX CRÍTICO: Romper el Catch-22.
+    // En Android, si el flag es null (primera instalación o datos borrados), 
+    // asumimos true para activar el modo nativo por defecto.
+    // ══════════════════════════════════════════════════════════════════════
+    if (Platform.OS === "android" && raw === null) {
+      return true;
+    }
+
     if (!raw) return false;
     return raw === "true" || raw === '"true"' || raw === "1";
   } catch {
@@ -960,12 +964,12 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   await AsyncStorage.setItem(TOKEN_KEY, token);
   await ensureGpsChannel();
 
-  // SIX SIGMA D1 — Sonda de causa de muerte del proceso previo.
-  import("./processExitReasonProbe")
-    .then((m) => m.probeAndReportLastExitReason())
-    .catch(() => {});
+  import("./processExitReasonProbe").then((m) => m.probeAndReportLastExitReason()).catch(() => {});
 
-  // 1. Verificamos si el modo nativo está activado
+  // ══════════════════════════════════════════════════════════════════════
+  // DECISIÓN CRÍTICA: ¿Usamos Expo o el Servicio Nativo Personalizado?
+  // La función isNativeFgsEnabled() ahora maneja el caso null correctamente.
+  // ══════════════════════════════════════════════════════════════════════
   const useNativeFgs = Platform.OS === "android" && (await isNativeFgsEnabled());
 
   const already = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
@@ -975,25 +979,19 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
     const ageMs = lastOk > 0 ? Date.now() - lastOk : Infinity;
 
     if (ageMs < 60_000) {
-      // Estado sano: ping reciente, no tocar (idempotente).
-      // PERO, si estamos en modo nativo, nos aseguramos de que expo-location NO esté interfiriendo.
       if (useNativeFgs) {
         await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
       }
       return;
     }
 
-    console.log(
-      `[GPS] Zombie state detectado (${Math.round(ageMs / 1000)}s sin ping). Re-registrando task.`
-    );
+    console.log(`[GPS] Zombie state detectado (${Math.round(ageMs / 1000)}s sin ping). Re-registrando task.`);
     logEvent("FGS_ZOMBIE_RESET", {
       age_seconds: Math.round(ageMs / 1000),
       source: "startBackgroundGps_zombie_detection",
     }).catch(() => {});
     
-    // Detenemos expo-location para liberar el FGS
     await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
-    // 500ms de gracia para que Android desmonte el service nativo antes de re-registrar.
     await new Promise((r) => setTimeout(r, 500));
   }
 
@@ -1002,7 +1000,6 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   await AsyncStorage.removeItem(ACCURACY_KEY);
 
   const initialAcc = Location.Accuracy.High;
-
   let targetTi = 5000;
   let targetDi = 5;
   try {
@@ -1021,20 +1018,17 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
     /* fallback a defaults */
   }
 
-  // ══════════════════════════════════════════════════════════════════════
-  // DECISIÓN CRÍTICA: ¿Usamos Expo o el Servicio Nativo Personalizado?
-  // ══════════════════════════════════════════════════════════════════════
   if (useNativeFgs) {
-    console.log("[GPS] Modo Nativo Activo: Omitiendo registro de expo-location para evitar Dual-FGS y zombies a las 12h.");
+    console.log("[GPS] ✅ Modo Nativo Activo: Omitiendo registro de expo-location para evitar Dual-FGS y zombies a las 12h.");
     
-    // Establecemos las banderas para que el Watchdog Kotlin inicie SentinelxLocationService
     await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true));
     await AsyncStorage.setItem("sentinelx_use_native_fgs", "true");
     
-    // No llamamos a Location.startLocationUpdatesAsync. 
-    // El plugin nativo (v21) leerá estas banderas y gestionará el FGS de forma independiente y segura.
+    // NO llamamos a Location.startLocationUpdatesAsync. 
+    // El plugin nativo (v21) leerá estas banderas y gestionará el FGS de forma independiente.
   } else {
-    // Fallback: Comportamiento original con expo-location
+    console.log("[GPS] ⚠️ Modo Expo Fallback: Usando expo-location (solo iOS o si se desactivó manualmente).");
+    
     await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc, targetTi, targetDi));
     await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
     await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now()));
