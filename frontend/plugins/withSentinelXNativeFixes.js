@@ -166,6 +166,26 @@ function withGpsServiceHardening(config) {
     if (!app.service) app.service = [];
     if (!Array.isArray(app.service)) app.service = [app.service];
 
+    // ═════════════════════════════════════════════════════════════════════
+    // MODO NUCLEAR: Escanear TODOS los servicios y eliminar "connectedDevice"
+    // Esto previene que expo-location u otros plugins reintroduzcan el tipo
+    // que causa el SecurityException en Android 14/15.
+    // ═════════════════════════════════════════════════════════════════════
+    app.service.forEach((s) => {
+      if (s.$ && s.$["android:foregroundServiceType"]) {
+        let types = s.$["android:foregroundServiceType"].split("|").map((t) => t.trim());
+        // Filtrar y eliminar cualquier rastro de connectedDevice
+        types = types.filter((t) => t !== "connectedDevice");
+        
+        // Si quedó vacío, forzar "location" como fallback seguro
+        if (types.length === 0) {
+          types = ["location"];
+        }
+        
+        s.$["android:foregroundServiceType"] = types.join("|");
+      }
+    });
+
     const desiredAttrs = {
       "android:name": LOCATION_SERVICE_NAME,
       // ─────────────────────────────────────────────────────────────
@@ -181,12 +201,8 @@ function withGpsServiceHardening(config) {
       // el FGS y crash instantáneo del proceso en Samsung/Xiaomi.
       //
       // Solución quirúrgica: declarar SOLO "location" (que sí honramos
-      // con ACCESS_FINE_LOCATION + ACCESS_BACKGROUND_LOCATION). El
-      // permiso FOREGROUND_SERVICE_CONNECTED_DEVICE queda huérfano
-      // (no requerido) y se elimina de app.json.
-      // se removio porque es mas estable  connectedDevices 
-      //android:foregroundServiceType": "location",
-      "android:foregroundServiceType": "location|connectedDevice",
+      // con ACCESS_FINE_LOCATION + ACCESS_BACKGROUND_LOCATION).
+      "android:foregroundServiceType": "location",
       "android:exported": "false",
       "android:stopWithTask": "false",
     };
@@ -264,12 +280,6 @@ function withRequiredPermissions(config) {
 
     // Redundancia intencional con app.json — defensa contra plugins que
     // filtren la sección android.permissions durante el prebuild.
-    //
-    // SIX SIGMA Iter 30 — FOREGROUND_SERVICE_CONNECTED_DEVICE removido
-    // porque el service ya no declara type "connectedDevice" (era la
-    // raíz del SecurityException en Android 15). El único type usado
-    // ahora es "location", ya cubierto por FOREGROUND_SERVICE_LOCATION
-    // que se declara en app.json.
     const requiredPerms = [
       "android.permission.READ_PHONE_STATE",
       "android.permission.RECEIVE_BOOT_COMPLETED",
@@ -639,8 +649,6 @@ function withNativeKotlinSources(config) {
       // handler mismo (o su SQLite write) tiraba excepción no capturable
       // antes que el proceso terminara de instalarse.
 
-      // ─── PhoneStateReceiver.kt (CAPA 2) ─────────────────────────────
-      
       // ─── PhoneStateReceiver.kt (CAPA 2) ─────────────────────────────
       const phoneStateKt = `package ${packageName}
 
