@@ -960,11 +960,12 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   await AsyncStorage.setItem(TOKEN_KEY, token);
   await ensureGpsChannel();
 
-  import("./processExitReasonProbe").then((m) => m.probeAndReportLastExitReason()).catch(() => {});
+  // SIX SIGMA D1 — Sonda de causa de muerte del proceso previo.
+  import("./processExitReasonProbe")
+    .then((m) => m.probeAndReportLastExitReason())
+    .catch(() => {});
 
-  // ══════════════════════════════════════════════════════════════════════
-  // ARQUITECTURA SINGLE NATIVE FGS: Decisión Crítica de Enrutamiento
-  // ══════════════════════════════════════════════════════════════════════
+  // 1. Verificamos si el modo nativo está activado
   const useNativeFgs = Platform.OS === "android" && (await isNativeFgsEnabled());
 
   const already = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
@@ -974,13 +975,25 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
     const ageMs = lastOk > 0 ? Date.now() - lastOk : Infinity;
 
     if (ageMs < 60_000) {
-      if (useNativeFgs) await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
+      // Estado sano: ping reciente, no tocar (idempotente).
+      // PERO, si estamos en modo nativo, nos aseguramos de que expo-location NO esté interfiriendo.
+      if (useNativeFgs) {
+        await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
+      }
       return;
     }
 
-    console.log(`[GPS] Zombie state detectado (${Math.round(ageMs / 1000)}s sin ping). Re-registrando task.`);
-    logEvent("FGS_ZOMBIE_RESET", { age_seconds: Math.round(ageMs / 1000), source: "startBackgroundGps_zombie_detection" }).catch(() => {});
+    console.log(
+      `[GPS] Zombie state detectado (${Math.round(ageMs / 1000)}s sin ping). Re-registrando task.`
+    );
+    logEvent("FGS_ZOMBIE_RESET", {
+      age_seconds: Math.round(ageMs / 1000),
+      source: "startBackgroundGps_zombie_detection",
+    }).catch(() => {});
+    
+    // Detenemos expo-location para liberar el FGS
     await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
+    // 500ms de gracia para que Android desmonte el service nativo antes de re-registrar.
     await new Promise((r) => setTimeout(r, 500));
   }
 
@@ -989,6 +1002,7 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
   await AsyncStorage.removeItem(ACCURACY_KEY);
 
   const initialAcc = Location.Accuracy.High;
+
   let targetTi = 5000;
   let targetDi = 5;
   try {
@@ -1003,20 +1017,37 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
         }
       }
     }
-  } catch { /* fallback a defaults */ }
+  } catch {
+    /* fallback a defaults */
+  }
 
+  // ══════════════════════════════════════════════════════════════════════
+  // DECISIÓN CRÍTICA: ¿Usamos Expo o el Servicio Nativo Personalizado?
+  // ══════════════════════════════════════════════════════════════════════
   if (useNativeFgs) {
     console.log("[GPS] Modo Nativo Activo: Omitiendo registro de expo-location para evitar Dual-FGS y zombies a las 12h.");
+    
+    // Establecemos las banderas para que el Watchdog Kotlin inicie SentinelxLocationService
     await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true));
     await AsyncStorage.setItem("sentinelx_use_native_fgs", "true");
-    // NO llamamos a Location.startLocationUpdatesAsync. El plugin nativo (v21) leerá estas banderas y gestionará el FGS de forma independiente.
+    
+    // No llamamos a Location.startLocationUpdatesAsync. 
+    // El plugin nativo (v21) leerá estas banderas y gestionará el FGS de forma independiente y segura.
   } else {
+    // Fallback: Comportamiento original con expo-location
     await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc, targetTi, targetDi));
     await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
     await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now()));
-    logEvent("FGS_START", { accuracy: "High", time_interval: targetTi, distance_interval: targetDi, platform: Platform.OS }).catch(() => {});
+    
+    logEvent("FGS_START", { 
+      accuracy: "High", 
+      time_interval: targetTi, 
+      distance_interval: targetDi, 
+      platform: Platform.OS 
+    }).catch(() => {});
+    
     await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true));
-    await AsyncStorage.setItem("sentinelx_use_native_fgs", "false");
+    await AsyncStorage.setItem("sentinelx_use_native_fgs", "false"); 
   }
 
   if (Platform.OS === "android") {
@@ -1029,7 +1060,9 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
         const alreadyOpt = await AsyncStorage.getItem("sentinelx_battery_opt_ok");
         if (!alreadyOpt) {
           const ok = await oem.openBatteryOptimizationSettings();
-          if (ok) await AsyncStorage.setItem("sentinelx_battery_opt_ok", "1");
+          if (ok) {
+            await AsyncStorage.setItem("sentinelx_battery_opt_ok", "1");
+          }
         }
       }
     } catch {}

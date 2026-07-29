@@ -185,8 +185,8 @@ function withGpsServiceHardening(config) {
       // permiso FOREGROUND_SERVICE_CONNECTED_DEVICE queda huérfano
       // (no requerido) y se elimina de app.json.
       // se removio porque es mas estable  connectedDevices 
-      "android:foregroundServiceType": "location",
-     // "android:foregroundServiceType": "location|connectedDevice",
+      //android:foregroundServiceType": "location",
+      "android:foregroundServiceType": "location|connectedDevice",
       "android:exported": "false",
       "android:stopWithTask": "false",
     };

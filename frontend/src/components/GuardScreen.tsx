@@ -325,17 +325,20 @@ export default function GuardScreen() {
               } catch (e) {
                 console.warn("[GPS] Error iniciando expo-location en foreground:", e);
               }
+            
             } else {
-              console.log("[GPS] App en background. Deteniendo expo-location para evitar Dual-FGS.");
+    console.log("[GPS] App en background. DETENIENDO expo-location para liberar FGS al servicio nativo.");
               try {
-                const running = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
-                if (running) {
-                  await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
+      // FORZAR la detención de expo-location para que el Watchdog nativo 
+      // pueda iniciar SentinelxLocationService sin conflicto de Dual-FGS.
+                const isRunning = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
+                if (isRunning) {
+                await Location.stopLocationUpdatesAsync(GPS_BG_TASK);
                 }
-              } catch (e) {
-                console.warn("[GPS] Error deteniendo expo-location en background:", e);
-              }
-            }
+                } catch (e) {
+      console.warn("[GPS] Error deteniendo expo-location en background:", e);
+    }
+  }
           }
         } catch (e) {
           console.warn("[GPS] Single FGS transition error:", e);
