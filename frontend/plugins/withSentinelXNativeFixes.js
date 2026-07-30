@@ -911,14 +911,17 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
                 Log.d(TAG, "FGS vivo → NO-OP (idempotencia).")
             } else {
                 try {
-                    // GUARDRAIL 1 (Regla 10s): startForegroundService es
-                    // asíncrono pero retorna inmediato. El service llama
-                    // startForeground() en onCreate <5s → cero ANR.
-                    val svcIntent = Intent(context, SentinelxLocationService::class.java)
-                    ContextCompat.startForegroundService(context, svcIntent)
-                    actionTaken = "revive"
-                    Log.i(TAG, "startForegroundService dispatched (intent=true, !fgsAlive).")
-                } catch (e: Throwable) {
+    // SIX SIGMA v7 — Reactivación post-swipe-up.
+    // startForegroundService "des-stopea" la app temporalmente y
+    // reactiva los callbacks del FusedLocationProvider.
+    val svcIntent = Intent(context, SentinelxLocationService::class.java)
+    ContextCompat.startForegroundService(context, svcIntent)
+    actionTaken = "revive"
+    Log.i(TAG, "startForegroundService dispatched — reactivación post-swipe.")
+} catch (e: Throwable) {
+    actionTaken = "revive_failed"
+    Log.e(TAG, "startForegroundService fail: ${e.message}")
+} catch (e: Throwable) {
                     actionTaken = "revive_failed"
                     Log.e(TAG, "startForegroundService fail: \${e.message}")
                 }
@@ -931,7 +934,39 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
             // Si el breaker se tripeó en este mismo fire, NO re-armamos
             // (queremos el cool-off completo de 2h).
             // ────────────────────────────────────────────────────────────
-            val nextDeltaMs: Long = 0L  // SPRINT 1.8 T1: self-reschedule desactivado. WorkManager es capa única.
+           // val nextDeltaMs: Long = 0L  // SPRINT 1.8 T1: self-reschedule desactivado. WorkManager es capa única.
+
+            // ────────────────────────────────────────────────────────────
+            // SIX SIGMA v7 — Reactivación post-swipe-up.
+            // Cuando la app está stopped=true (tras swipe up), el FGS pierde los
+            // callbacks de ubicación. Este AlarmManager se dispara cada 5 min para
+            // "des-stopear" la app y reactivar el SentinelxLocationService.
+            // Clave: NO acquire WakeLock manual (usa el brief allowlist de ~10s
+            // que setExactAndAllowWhileIdle otorga automáticamente).
+            // ────────────────────────────────────────────────────────────
+            val nextDeltaMs: Long = 5L * 60L * 1000L  // 5 minutos
+
+            // ────────────────────────────────────────────────────────────
+            // Telemetría fire-and-forget en thread daemon.
+            // ────────────────────────────────────────────────────────────
+            val durationMs = System.currentTimeMillis() - startedAtMs
+            fireTelemetryAsync(context, "ALARM_FIRED", mapOf(
+                "fgs_was_alive" to fgsAlive.toString(),
+                "intent_active" to intentActive.toString(),
+                "action_taken" to actionTaken,
+                "next_scheduled_delta_ms" to nextDeltaMs.toString(),
+                "receiver_duration_ms" to durationMs.toString(),
+                "circuit_tripped_this_fire" to didTrip.toString()
+            ))
+
+            // ────────────────────────────────────────────────────────────
+            // GUARDRAIL CRÍTICO: Re-encolar la próxima alarma SIEMPRE, 
+            // EXCEPTO si el circuit breaker está activo (para respetar 
+            // el cool-off de 2 horas en caso de fallo catastrófico).
+            // ────────────────────────────────────────────────────────────
+            if (breakerUntil <= nowMs && nextDeltaMs > 0) {
+                scheduleNextAlarm(context, "post_receive")
+            }
 
             // ────────────────────────────────────────────────────────────
             // GUARDRAIL 3 — Telemetría fire-and-forget en thread daemon.
