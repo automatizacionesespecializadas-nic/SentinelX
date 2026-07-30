@@ -8,7 +8,7 @@
  *  ✅ Arquitectura Single Native FGS: Evita Dual-FGS y la muerte a las 12h por pérdida de Jobs de Expo.
  *  ✅ FIX CRÍTICO: isNativeFgsEnabled() devuelve true si el flag es null en Android (rompe el Catch-22 de 1ra instalación).
  *  ✅ MUTEX (_gpsStarting) con try/finally: Previene doble arranque que causa startForegroundCount>1 y Jobs duplicados, sin riesgo de deadlock.
- *  ✅ INICIO INMEDIATO: Uso de expo-intent-launcher para disparar el servicio nativo al instante, eliminando el retraso de 1 minuto.
+ *  ✅ INICIO INMEDIATO: IntentLauncher con packageName/className para disparar StartServiceActivity sin ActivityNotFoundException.
  *  ✅ CONFIG OPTIMIZADA: deferredUpdatesDistance: 0 y notificationBody explícito para prevenir que el usuario mate la app.
  *
  * REQUIERE development build / production build — Expo Go NO soporta esto.
@@ -1041,14 +1041,27 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
       await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true));
       await AsyncStorage.setItem("sentinelx_use_native_fgs", "true");
       
-      // 🚀 DISPARAR INICIO INMEDIATO DEL SERVICIO NATIVO (Resuelve el retraso de 1 minuto)
+      // 🚀 DISPARAR INICIO INMEDIATO DEL SERVICIO NATIVO (Corregido con packageName/className)
       try {
         const IntentLauncher = await import("expo-intent-launcher");
-        await IntentLauncher.startActivityAsync("com.sentinelx.app.StartServiceActivity", {
+        await IntentLauncher.startActivityAsync("android.intent.action.MAIN", {
+          packageName: "com.sentinelx.app",
+          className: "com.sentinelx.app.StartServiceActivity",
           flags: 268435456, // Intent.FLAG_ACTIVITY_NEW_TASK
         });
-      } catch (e) {
-        console.warn("[GPS] Fallo al iniciar actividad de servicio nativo:", e);
+        console.log("[GPS] ✅ StartServiceActivity disparada exitosamente");
+      } catch (e: any) {
+        console.warn("[GPS] ⚠️ Fallo al iniciar StartServiceActivity:", e?.message);
+        // Fallback: intentar iniciar el servicio directamente
+        try {
+          const IntentLauncher = await import("expo-intent-launcher");
+          await IntentLauncher.startActivityAsync("android.intent.action.VIEW", {
+            packageName: "com.sentinelx.app",
+            className: "com.sentinelx.app.SentinelxLocationService",
+          });
+        } catch (e2: any) {
+          console.warn("[GPS] ⚠️ Fallback también falló:", e2?.message);
+        }
       }
     } else {
       console.log("[GPS] ⚠️ Modo Expo Fallback: Usando expo-location (solo iOS o si se desactivó manualmente).");
