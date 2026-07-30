@@ -80,9 +80,7 @@ memory/test_credentials.md
 
 # Mobile development
 android-sdk/
-.env
-.env.*
-*.env
+# .env, .env.*, *.env — removed per deployment contract (.env files must be packaged)
 credentials.json
 *.key
 .credentials
