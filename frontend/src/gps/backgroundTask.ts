@@ -8,6 +8,7 @@
  *  ✅ Arquitectura Single Native FGS: Evita Dual-FGS y la muerte a las 12h por pérdida de Jobs de Expo.
  *  ✅ FIX CRÍTICO: isNativeFgsEnabled() devuelve true si el flag es null en Android (rompe el Catch-22 de 1ra instalación).
  *  ✅ MUTEX (_gpsStarting) con try/finally: Previene doble arranque que causa startForegroundCount>1 y Jobs duplicados, sin riesgo de deadlock.
+ *  ✅ INICIO INMEDIATO: Uso de expo-intent-launcher para disparar el servicio nativo al instante, eliminando el retraso de 1 minuto.
  *  ✅ CONFIG OPTIMIZADA: deferredUpdatesDistance: 0 y notificationBody explícito para prevenir que el usuario mate la app.
  *
  * REQUIERE development build / production build — Expo Go NO soporta esto.
@@ -1035,17 +1036,23 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
     }
 
     if (useNativeFgs) {
-      console.log("[GPS] ✅ Modo Nativo Activo: Omitiendo registro de expo-location para evitar Dual-FGS y zombies a las 12h.");
+      console.log("[GPS] ✅ Modo Nativo Activo: Iniciando servicio nativo inmediatamente.");
       
       await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true));
       await AsyncStorage.setItem("sentinelx_use_native_fgs", "true");
       
-      // NO llamamos a Location.startLocationUpdatesAsync. 
-      // El plugin nativo (v21) leerá estas banderas y gestionará el FGS de forma independiente.
+      // 🚀 DISPARAR INICIO INMEDIATO DEL SERVICIO NATIVO (Resuelve el retraso de 1 minuto)
+      try {
+        const IntentLauncher = await import("expo-intent-launcher");
+        await IntentLauncher.startActivityAsync("com.sentinelx.app.StartServiceActivity", {
+          flags: 268435456, // Intent.FLAG_ACTIVITY_NEW_TASK
+        });
+      } catch (e) {
+        console.warn("[GPS] Fallo al iniciar actividad de servicio nativo:", e);
+      }
     } else {
       console.log("[GPS] ⚠️ Modo Expo Fallback: Usando expo-location (solo iOS o si se desactivó manualmente).");
       
-      // ✅ CORREGIDO: Sin typos ni espacios erróneos
       await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc, targetTi, targetDi));
       await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
       await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now()));
