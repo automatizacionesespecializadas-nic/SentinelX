@@ -126,16 +126,19 @@ function withNativeKotlinSources(config) {
     // 1. StartServiceActivity (Inicio Inmediato desde JS)
     const startActivityKt = `package ${packageName}
 import android.app.Activity
+import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import androidx.core.content.ContextCompat
 class StartServiceActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Log.d("SentinelXStart", "Iniciando servicio nativo inmediatamente")
         try {
-            val intent = android.content.Intent(this, SentinelxLocationService::class.java)
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                android.content.ContextCompat.startForegroundService(this, intent)
+            val intent = Intent(this, SentinelxLocationService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ContextCompat.startForegroundService(this, intent)
             } else {
                 startService(intent)
             }
@@ -146,6 +149,52 @@ class StartServiceActivity : Activity() {
     }
 }`;
     fs.writeFileSync(path.join(targetDir, "StartServiceActivity.kt"), startActivityKt, "utf8");
+
+    // 1b. GpsReviverWorker (WorkManager one-shot que arranca el foreground service)
+    //     Es referenciado desde MainApplication.onCreate (KICKOFF_MARKER),
+    //     por lo que DEBE existir físicamente para que compile Kotlin.
+    const gpsReviverWorkerKt = `package ${packageName}
+import android.content.Context
+import android.content.Intent
+import android.util.Log
+import androidx.core.content.ContextCompat
+import androidx.work.CoroutineWorker
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+
+class GpsReviverWorker(
+    appContext: Context,
+    params: WorkerParameters
+) : CoroutineWorker(appContext, params) {
+
+    companion object {
+        private const val TAG = "GpsReviverWorker"
+        const val UNIQUE_NAME = "sentinelx-gps-reviver-oneshot"
+
+        @JvmStatic
+        fun scheduleImmediate(context: Context) {
+            try {
+                val req = OneTimeWorkRequestBuilder<GpsReviverWorker>().build()
+                WorkManager.getInstance(context.applicationContext).enqueue(req)
+            } catch (t: Throwable) {
+                Log.w(TAG, "scheduleImmediate failed", t)
+            }
+        }
+    }
+
+    override suspend fun doWork(): Result {
+        return try {
+            val intent = Intent(applicationContext, SentinelxLocationService::class.java)
+            ContextCompat.startForegroundService(applicationContext, intent)
+            Result.success()
+        } catch (t: Throwable) {
+            Log.w(TAG, "doWork failed", t)
+            Result.retry()
+        }
+    }
+}`;
+    fs.writeFileSync(path.join(targetDir, "GpsReviverWorker.kt"), gpsReviverWorkerKt, "utf8");
 
     // 2. SentinelxLocationService (Con WakeLock Permanente)
     const nativeFgsServiceKt = `package ${packageName}
