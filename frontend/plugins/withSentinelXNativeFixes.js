@@ -18,10 +18,32 @@ const KICKOFF_MARKER = "// SentinelX-watchdog-kickoff v1";
 const BATT_OPT_MARKER = "// SentinelX-batt-opt-dialog v1";
 const EXIT_REASON_MARKER = "// SentinelX-exit-reason-probe v1";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// Helper defensivo: getMainApplicationOrThrow falla en builds Expo SDK 54+
+// con New Architecture cuando el nodo <application> aún no tiene 
+// android:name definido. Devolvemos el nodo <application> creándolo si falta.
+// ═══════════════════════════════════════════════════════════════════════════
+function _safeGetOrCreateApplication(manifest) {
+  try {
+    return AndroidConfig.Manifest.getMainApplicationOrThrow(manifest);
+  } catch (_e) {
+    // Fallback: buscar cualquier <application> presente
+    if (!manifest.manifest) manifest.manifest = { $: { "xmlns:android": "http://schemas.android.com/apk/res/android" } };
+    if (!manifest.manifest.application) manifest.manifest.application = [];
+    if (!Array.isArray(manifest.manifest.application)) manifest.manifest.application = [manifest.manifest.application];
+    if (manifest.manifest.application.length === 0) {
+      manifest.manifest.application.push({ $: {} });
+    }
+    // Retornamos el primer <application>. En Expo SDK 54+ New Architecture
+    // este es el único nodo, y Expo asignará android:name (.MainApplication) más adelante.
+    return manifest.manifest.application[0];
+  }
+}
+
 function withGpsServiceHardening(config) {
   return withAndroidManifest(config, (cfg) => {
     const manifest = cfg.modResults;
-    const app = AndroidConfig.Manifest.getMainApplicationOrThrow(manifest);
+    const app = _safeGetOrCreateApplication(manifest);
     if (!app.service) app.service = [];
     if (!Array.isArray(app.service)) app.service = [app.service];
 
@@ -366,7 +388,7 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
 
     // Registrar AlarmReceiver en Manifest
     const manifest = cfg.modResults;
-    const app = AndroidConfig.Manifest.getMainApplicationOrThrow(manifest);
+    const app = _safeGetOrCreateApplication(manifest);
     if (!app.receiver) app.receiver = [];
     if (!Array.isArray(app.receiver)) app.receiver = [app.receiver];
     if (!app.receiver.find((r) => r.$?.["android:name"] === ".SentinelXAlarmReceiver")) {
