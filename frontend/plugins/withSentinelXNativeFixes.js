@@ -6,32 +6,15 @@
  * ═══════════════════════════════════════════════════════════════════════════
  * 
  * CAPA 1 — WATCHDOG SELF-PERPETUANTE (WorkManager)
- *   GpsReviverWorker se re-encola a sí mismo cada 90-180s (adaptativo).
- * 
  * CAPA 2 — PHONE STATE RECEIVER (llamadas SIM)
- *   Reduce el gap del watchdog a 0 tras colgar una llamada celular.
- * 
  * CAPA 3 — BOOT COMPLETED RECEIVER
- *   Re-arma el watchdog tras reinicio del dispositivo.
- * 
  * CAPA 4 — MAIN APPLICATION KICKOFF
- *   Al arrancar el proceso, enqueue inmediato del watchdog.
- * 
  * CAPA 5 — ALARM MANAGER DE REACTIVACIÓN (5 min)
  *   Cuando la app está stopped=true (tras swipe up), el FGS pierde los
  *   callbacks de ubicación. Este AlarmManager se dispara cada 5 min para
  *   "des-stopear" la app temporalmente y reactivar el SentinelxLocationService.
  *   Clave: NO acquire WakeLock manual (usa el brief allowlist de ~10s
  *   que setExactAndAllowWhileIdle otorga automáticamente).
- * 
- * ────────────────────────────────────────────────────────────────────────────
- * CORRECCIONES ANTI-Iter 21 (arquitectura acordada):
- *   1. ZERO WakeLock manual en AlarmReceiver.
- *   2. SINGLE re-arm source — sólo SentinelXAlarmReceiver.onReceive() llama
- *      a scheduleNextAlarm. GpsReviverWorker NO re-arma alarms.
- *   3. IDEMPOTENCIA total — si intent=false OR fgsAlive=true, NO-OP completo.
- *   4. CIRCUIT BREAKER — max 10 fires/hora. Al exceder, auto-freeze 2h.
- *   5. USE_EXACT_ALARM permission (no revocable) para apps de seguridad.
  * ═══════════════════════════════════════════════════════════════════════════
  */
 
@@ -58,7 +41,6 @@ function withGpsServiceHardening(config) {
     if (!app.service) app.service = [];
     if (!Array.isArray(app.service)) app.service = [app.service];
 
-    // MODO NUCLEAR: Escanear TODOS los servicios y eliminar "connectedDevice"
     app.service.forEach((s) => {
       if (s.$ && s.$["android:foregroundServiceType"]) {
         let types = s.$["android:foregroundServiceType"].split("|").map((t) => t.trim());
@@ -503,7 +485,6 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
                 }
             }
 
-            // SIX SIGMA v7: Reactivación cada 5 min para "des-stopear" la app tras swipe up
             val nextDeltaMs: Long = 5L * 60L * 1000L
 
             val durationMs = System.currentTimeMillis() - startedAtMs
@@ -516,7 +497,6 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
                 "circuit_tripped_this_fire" to didTrip.toString()
             ))
 
-            // Re-encolar la próxima alarma SIEMPRE, EXCEPTO si el circuit breaker está activo
             if (breakerUntil <= nowMs && nextDeltaMs > 0) {
                 scheduleNextAlarm(context, "post_receive", nextDeltaMs)
             }
@@ -712,6 +692,7 @@ import android.location.Location
 import android.os.Build
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -741,6 +722,8 @@ class SentinelxLocationService : Service() {
     private var fusedClient: FusedLocationProviderClient? = null
     private var locationCallback: LocationCallback? = null
     private var started = false
+    private var wakeLock: PowerManager.WakeLock? = null
+
     @Volatile private var lastPingAt: Long = 0L
     @Volatile private var startedAt: Long = 0L
 
@@ -749,6 +732,9 @@ class SentinelxLocationService : Service() {
     override fun onCreate() {
         super.onCreate()
         try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SentinelX:LocationWakeLock")
+            
             ensureChannel()
             promoteToForeground()
             fusedClient = LocationServices.getFusedLocationProviderClient(this)
@@ -786,6 +772,9 @@ class SentinelxLocationService : Service() {
     override fun onDestroy() {
         try {
             locationCallback?.let { fusedClient?.removeLocationUpdates(it) }
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
         } catch (_: Throwable) {}
         fusedClient = null
         locationCallback = null
@@ -851,8 +840,15 @@ class SentinelxLocationService : Service() {
             val cb = object : LocationCallback() {
                 override fun onLocationResult(result: LocationResult) {
                     try {
+                        wakeLock?.acquire(5000)
                         for (loc in result.locations) persistPing(loc)
-                    } catch (e: Throwable) {}
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "onLocationResult persist fail: \${e.message}")
+                    } finally {
+                        if (wakeLock?.isHeld == true) {
+                            wakeLock?.release()
+                        }
+                    }
                 }
             }
             locationCallback = cb
