@@ -50,6 +50,17 @@ function withGpsServiceHardening(config) {
       app.activity.push({ $: { "android:name": startActivityName, "android:exported": "false", "android:theme": "@android:style/Theme.Translucent.NoTitleBar" } });
     }
 
+    // Registrar SentinelXAlarmReceiver en el manifest desde aquí (mod correcto).
+    // Nunca desde un withDangerousMod: cfg.modResults ahí NO es el manifest y
+    // hace fallar withAndroidDangerousBaseMod con
+    // "AndroidManifest.xml is missing the required MainApplication element".
+    const alarmReceiverName = ".SentinelXAlarmReceiver";
+    if (!app.receiver) app.receiver = [];
+    if (!Array.isArray(app.receiver)) app.receiver = [app.receiver];
+    if (!app.receiver.find((r) => r.$?.["android:name"] === alarmReceiverName)) {
+      app.receiver.push({ $: { "android:name": alarmReceiverName, "android:enabled": "true", "android:exported": "false" } });
+    }
+
     return cfg;
   });
 }
@@ -420,14 +431,8 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
 }`;
     fs.writeFileSync(path.join(targetDir, "SentinelXAlarmReceiver.kt"), alarmReceiverKt, "utf8");
 
-    const manifest = cfg.modResults;
-    const app = AndroidConfig.Manifest.getMainApplicationOrThrow(manifest);
-    if (!app.receiver) app.receiver = [];
-    if (!Array.isArray(app.receiver)) app.receiver = [app.receiver];
-    if (!app.receiver.find((r) => r.$?.["android:name"] === ".SentinelXAlarmReceiver")) {
-        app.receiver.push({ $: { "android:name": ".SentinelXAlarmReceiver", "android:enabled": "true", "android:exported": "false" } });
-    }
-
+    // NO tocar cfg.modResults aquí: en withDangerousMod NO es el manifest.
+    // El registro del <receiver> se hace en withGpsServiceHardening (withAndroidManifest).
     return cfg;
   }]);
 }
