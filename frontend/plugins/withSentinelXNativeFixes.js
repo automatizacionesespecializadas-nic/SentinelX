@@ -1,10 +1,11 @@
 /**
- * SentinelX — Expo Config Plugin (SOLUCIÓN UNIFICADA v8)
+ * SentinelX — Expo Config Plugin (SOLUCIÓN FINAL INMUNE A SWIPE-UP)
  * 
- * 1. StartServiceActivity: Permite a JS iniciar el servicio nativo INMEDIATAMENTE.
- * 2. Modo Nuclear: Elimina "connectedDevice" del manifiesto para evitar SecurityException.
- * 3. WakeLock Permanente: Evita que el CPU se duerma tras el swipe-up.
- * 4. AlarmManager (5 min): Ciclo de rescate si el servicio pierde callbacks.
+ * 1. StartServiceActivity: Inicio inmediato del servicio.
+ * 2. Modo Nuclear: Elimina "connectedDevice" del manifiesto.
+ * 3. WakeLock Permanente: Evita que el CPU se duerma.
+ * 4. Native HTTP Ping: El servicio de Kotlin envía los pings por HTTP directamente, 
+ *    haciéndolo 100% inmune a la muerte de JavaScript por "swipe up".
  */
 
 const fs = require("fs");
@@ -15,8 +16,6 @@ const LOCATION_SERVICE_NAME = "expo.modules.location.services.LocationTaskServic
 const WORKMANAGER_DEP = 'implementation("androidx.work:work-runtime:2.9.1")';
 const WORKMANAGER_MARKER = "// SentinelX-workmanager-dep v4";
 const KICKOFF_MARKER = "// SentinelX-watchdog-kickoff v1";
-const BATT_OPT_MARKER = "// SentinelX-batt-opt-dialog v1";
-const EXIT_REASON_MARKER = "// SentinelX-exit-reason-probe v1";
 
 function withGpsServiceHardening(config) {
   return withAndroidManifest(config, (cfg) => {
@@ -25,14 +24,12 @@ function withGpsServiceHardening(config) {
     if (!app.service) app.service = [];
     if (!Array.isArray(app.service)) app.service = [app.service];
 
-    // MODO NUCLEAR: Eliminar connectedDevice de todos los servicios
     app.service.forEach((s) => {
       if (s.$ && s.$["android:foregroundServiceType"]) {
         let types = s.$["android:foregroundServiceType"].split("|").map((t) => t.trim());
         types = types.filter((t) => t !== "connectedDevice");
         if (types.length === 0) types = ["location"];
         s.$["android:foregroundServiceType"] = types.join("|");
-        
         if (s.$["android:name"] === LOCATION_SERVICE_NAME || s.$["android:name"]?.endsWith(".LocationTaskService")) {
             s.$["android:exported"] = "false";
             s.$["android:stopWithTask"] = "false";
@@ -40,32 +37,17 @@ function withGpsServiceHardening(config) {
       }
     });
 
-    // Asegurar servicio nativo personalizado
     const nativeSvcName = ".SentinelxLocationService";
     const existingNative = app.service.find((s) => s.$?.["android:name"] === nativeSvcName || s.$?.["android:name"]?.endsWith(".SentinelxLocationService"));
     if (!existingNative) {
-      app.service.push({ 
-        $: { 
-          "android:name": nativeSvcName, 
-          "android:foregroundServiceType": "location", 
-          "android:exported": "false", 
-          "android:stopWithTask": "false" 
-        } 
-      });
+      app.service.push({ $: { "android:name": nativeSvcName, "android:foregroundServiceType": "location", "android:exported": "false", "android:stopWithTask": "false" } });
     }
 
-    // INYECCIÓN DE ACTIVIDAD DE INICIO INMEDIATO (Corregido para IntentLauncher)
     const startActivityName = ".StartServiceActivity";
     if (!app.activity) app.activity = [];
     if (!Array.isArray(app.activity)) app.activity = [app.activity];
     if (!app.activity.find((a) => a.$?.["android:name"] === startActivityName)) {
-      app.activity.push({
-        $: { 
-          "android:name": startActivityName, 
-          "android:exported": "false", 
-          "android:theme": "@android:style/Theme.Translucent.NoTitleBar" 
-        },
-      });
+      app.activity.push({ $: { "android:name": startActivityName, "android:exported": "false", "android:theme": "@android:style/Theme.Translucent.NoTitleBar" } });
     }
 
     return cfg;
@@ -77,8 +59,7 @@ function withRequiredPermissions(config) {
     const manifest = cfg.modResults;
     if (!manifest.manifest["uses-permission"]) manifest.manifest["uses-permission"] = [];
     if (!Array.isArray(manifest.manifest["uses-permission"])) manifest.manifest["uses-permission"] = [manifest.manifest["uses-permission"]];
-
-    ["android.permission.READ_PHONE_STATE", "android.permission.RECEIVE_BOOT_COMPLETED", "android.permission.WAKE_LOCK", "android.permission.USE_EXACT_ALARM", "android.permission.SCHEDULE_EXACT_ALARM"].forEach(permName => {
+    ["android.permission.READ_PHONE_STATE", "android.permission.RECEIVE_BOOT_COMPLETED", "android.permission.WAKE_LOCK", "android.permission.USE_EXACT_ALARM", "android.permission.SCHEDULE_EXACT_ALARM", "android.permission.INTERNET"].forEach(permName => {
       if (!manifest.manifest["uses-permission"].some(p => p.$?.["android:name"] === permName)) {
         manifest.manifest["uses-permission"].push({ $: { "android:name": permName } });
       }
@@ -87,146 +68,17 @@ function withRequiredPermissions(config) {
   });
 }
 
-function withReceiversManifest(config) {
-  return withAndroidManifest(config, (cfg) => {
-    const manifest = cfg.modResults;
-    const app = AndroidConfig.Manifest.getMainApplicationOrThrow(manifest);
-    if (!app.receiver) app.receiver = [];
-    if (!Array.isArray(app.receiver)) app.receiver = [app.receiver];
-
-    const receivers = [
-      { name: ".PhoneStateReceiver", exported: "true", actions: ["android.intent.action.PHONE_STATE"] },
-      { name: ".BootCompletedReceiver", exported: "true", actions: ["android.intent.action.BOOT_COMPLETED", "android.intent.action.QUICKBOOT_POWERON", "com.htc.intent.action.QUICKBOOT_POWERON", "android.intent.action.MY_PACKAGE_REPLACED"] },
-      { name: ".SentinelXAlarmReceiver", exported: "false", actions: [] }
-    ];
-
-    receivers.forEach(rec => {
-      if (!app.receiver.find((r) => r.$?.["android:name"] === rec.name)) {
-        const receiverObj = {
-          $: { "android:name": rec.name, "android:enabled": "true", "android:exported": rec.exported, "android:directBootAware": "false" }
-        };
-        if (rec.actions.length > 0) {
-          receiverObj["intent-filter"] = [{
-            $: { "android:priority": "999" },
-            action: rec.actions.map(action => ({ $: { "android:name": action } }))
-          }];
-        }
-        app.receiver.push(receiverObj);
-      }
-    });
-
-    return cfg;
-  });
-}
-
-const MAIN_APP_IMPORTS = [
-  "import android.content.Context",
-  "import android.content.Intent",
-  "import android.content.SharedPreferences",
-  "import android.net.Uri",
-  "import android.os.PowerManager",
-  "import android.provider.Settings",
-];
-
-const BATT_OPT_BLOCK = `${BATT_OPT_MARKER}
-try {
-  val prefs: SharedPreferences = applicationContext.getSharedPreferences("sentinelx_native_prefs", Context.MODE_PRIVATE)
-  val lastAskedAt = prefs.getLong("battery_opt_asked_at", 0L)
-  val now = System.currentTimeMillis()
-  val REPROMPT_INTERVAL_MS = 6L * 60L * 60L * 1000L
-  val RECENT_KILL_WINDOW_MS = 4L * 60L * 60L * 1000L
-  val lastKillAt = prefs.getLong("last_fgs_kill_at", 0L)
-  val recentKill = (now - lastKillAt) < RECENT_KILL_WINDOW_MS
-  val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
-  val pkg = applicationContext.packageName
-  val isIgnoring = pm.isIgnoringBatteryOptimizations(pkg)
-
-  try {
-    val stateFile = java.io.File(applicationContext.filesDir, "battery_opt_state.txt")
-    stateFile.writeText("{\\\"is_ignoring\\\":" + isIgnoring + ",\\\"checked_at\\\":" + now + "}")
-    android.util.Log.i("SentinelX", "battery_opt_state.txt written (onCreate): path=" + stateFile.absolutePath + " isIgnoring=" + isIgnoring)
-  } catch (_: Throwable) { }
-
-  val shouldPrompt = !isIgnoring && (recentKill || (now - lastAskedAt) >= REPROMPT_INTERVAL_MS)
-  if (shouldPrompt) {
-    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-      data = Uri.parse("package:" + pkg)
-      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    try { applicationContext.startActivity(intent) } catch (_: Throwable) { }
-    prefs.edit().putLong("battery_opt_asked_at", now).apply()
-  }
-} catch (_: Throwable) { }
-`;
-
-const KICKOFF_BLOCK = ` ${KICKOFF_MARKER}
-try {
-  GpsReviverWorker.scheduleImmediate(applicationContext)
-} catch (_: Throwable) { }
-`;
-
-const VOIP_INIT_MARKER = "// SentinelX-voip-init v1";
-const VOIP_INIT_BLOCK = ` ${VOIP_INIT_MARKER}
-try {
-  VoipStateManager.init(applicationContext)
-} catch (_: Throwable) { }
-`;
-
-const EXIT_REASON_BLOCK = `${EXIT_REASON_MARKER}
-try {
-  if (android.os.Build.VERSION.SDK_INT >= 30) {
-    val am = applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
-    val reasons = am.getHistoricalProcessExitReasons(applicationContext.packageName, 0, 1)
-    if (reasons.isNotEmpty()) {
-      val r = reasons[0]
-      val reasonName = when (r.reason) {
-        android.app.ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY"
-        android.app.ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED"
-        android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE_RESOURCE_USAGE"
-        else -> "OTHER"
-      }
-      val json = org.json.JSONObject().apply {
-        put("reason", r.reason); put("reason_name", reasonName); put("importance", r.importance); put("timestamp", r.timestamp)
-      }.toString()
-      val dbFile = applicationContext.getDatabasePath("RKStorage")
-      if (dbFile.exists()) {
-        val db = android.database.sqlite.SQLiteDatabase.openDatabase(dbFile.absolutePath, null, android.database.sqlite.SQLiteDatabase.OPEN_READWRITE)
-        try {
-          db.execSQL("CREATE TABLE IF NOT EXISTS catalystLocalStorage(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-          val stmt = db.compileStatement("INSERT OR REPLACE INTO catalystLocalStorage(key,value) VALUES(?,?)")
-          try { stmt.bindString(1, "sentinelx_last_exit_reason"); stmt.bindString(2, json); stmt.executeInsert() } finally { stmt.close() }
-        } finally { db.close() }
-      }
-      if (r.reason == android.app.ApplicationExitInfo.REASON_SIGNALED && r.importance <= 230) {
-        try { applicationContext.getSharedPreferences("sentinelx_native_prefs", Context.MODE_PRIVATE).edit().putLong("last_fgs_kill_at", System.currentTimeMillis()).apply() } catch (_: Throwable) { }
-      }
-    }
-  }
-} catch (_: Throwable) { }
-`;
-
 function withMainApplicationHooks(config) {
   return withMainApplication(config, (cfg) => {
     let src = cfg.modResults.contents;
-    const needsBattery = !src.includes(BATT_OPT_MARKER);
-    const needsKickoff = !src.includes(KICKOFF_MARKER);
-    const needsExitReason = !src.includes(EXIT_REASON_MARKER);
-    const needsVoipInit = !src.includes(VOIP_INIT_MARKER);
-    if (!needsBattery && !needsKickoff && !needsExitReason && !needsVoipInit) return cfg;
-
-    MAIN_APP_IMPORTS.forEach(imp => { if (!src.includes(imp)) src = src.replace(/(package [^\n]+\n)/, `$1${imp}\n`); });
-    
-    let injection = "";
-    if (needsExitReason) injection += EXIT_REASON_BLOCK;
-    if (needsBattery) injection += BATT_OPT_BLOCK;
-    if (needsVoipInit) injection += VOIP_INIT_BLOCK;
-    if (needsKickoff) injection += KICKOFF_BLOCK;
-    
-    src = src.replace(/(override\s+fun\s+onCreate\s*\(\s*\)\s*\{[^}]*?super\.onCreate\s*\(\s*\)\s*;?\s*(?:\/\/[^\n]*)?\n)/s, `$1${injection}\n`);
-    if (src === cfg.modResults.contents) {
-      src = src.replace(/(super\.onCreate\s*\(\s*\)\s*;?\s*\n)/, `$1${injection}\n`);
+    if (!src.includes(KICKOFF_MARKER)) {
+      const imports = ["import android.content.Context", "import android.content.Intent"];
+      imports.forEach(imp => { if (!src.includes(imp)) src = src.replace(/(package [^\n]+\n)/, `$1${imp}\n`); });
+      const injection = `\n ${KICKOFF_MARKER}\ntry {\n  val intent = Intent(applicationContext, com.sentinelx.app.SentinelxLocationService::class.java)\n  androidx.core.content.ContextCompat.startForegroundService(applicationContext, intent)\n} catch (_: Throwable) { }\n`;
+      src = src.replace(/(override\s+fun\s+onCreate\s*\(\s*\)\s*\{[^}]*?super\.onCreate\s*\(\s*\)\s*;?\s*(?:\/\/[^\n]*)?\n)/s, `$1${injection}\n`);
+      if (src === cfg.modResults.contents) src = src.replace(/(super\.onCreate\s*\(\s*\)\s*;?\s*\n)/, `$1${injection}\n`);
+      cfg.modResults.contents = src;
     }
-    cfg.modResults.contents = src;
     return cfg;
   });
 }
@@ -238,7 +90,6 @@ function withNativeKotlinSources(config) {
     const targetDir = path.join(cfg.modRequest.platformProjectRoot, "app/src/main/java", packagePath);
     fs.mkdirSync(targetDir, { recursive: true });
 
-    // 1. StartServiceActivity (Inicio Inmediato desde JS)
     const startActivityKt = `package ${packageName}
 import android.app.Activity
 import android.os.Bundle
@@ -261,12 +112,11 @@ class StartServiceActivity : Activity() {
         } catch (e: Exception) {
             Log.e("SentinelXStart", "Fallo al iniciar servicio", e)
         }
-        finish() // Cerrar actividad inmediatamente
+        finish()
     }
 }`;
     fs.writeFileSync(path.join(targetDir, "StartServiceActivity.kt"), startActivityKt, "utf8");
 
-    // 2. SentinelxLocationService (Con WakeLock Permanente)
     const nativeFgsServiceKt = `package ${packageName}
 import android.Manifest
 import android.app.Notification
@@ -290,6 +140,8 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStreamWriter
+import java.net.URL
+import java.net.HttpURLConnection
 
 class SentinelxLocationService : Service() {
     companion object {
@@ -306,19 +158,25 @@ class SentinelxLocationService : Service() {
     private var fusedClient: FusedLocationProviderClient? = null
     private var locationCallback: LocationCallback? = null
     private var started = false
-    private var wakeLock: PowerManager.WakeLock? = null // WAKELOCK PERMANENTE
+    private var wakeLock: PowerManager.WakeLock? = null
 
     @Volatile private var lastPingAt: Long = 0L
     @Volatile private var startedAt: Long = 0L
+    
+    // Credenciales en caché para envíos nativos (Inmune a muerte de JS)
+    private var cachedToken: String? = null
+    private var cachedBaseUrl: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         try {
+            loadCredentials() // Cargar token y baseUrl de RKStorage
+            
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SentinelX:LocationWakeLock")
-            wakeLock?.acquire() // MANTENER CPU DESPIERTO MIENTRAS EL SERVICIO VIVA
+            wakeLock?.acquire() // MANTENER CPU DESPIERTO
             
             ensureChannel()
             promoteToForeground()
@@ -350,7 +208,7 @@ class SentinelxLocationService : Service() {
     override fun onDestroy() {
         try {
             locationCallback?.let { fusedClient?.removeLocationUpdates(it) }
-            if (wakeLock?.isHeld == true) wakeLock?.release() // LIBERAR AL DESTRUIR
+            if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Throwable) {}
         fusedClient = null; locationCallback = null; started = false
         writeStatusAtomic(alive = false, endedAt = System.currentTimeMillis())
@@ -377,7 +235,7 @@ class SentinelxLocationService : Service() {
         val notif = NotificationCompat.Builder(this, CHANNEL_ID_NATIVE)
             .setContentTitle("SentinelX en patrullaje")
             .setContentText("Ubicación protegida (modo nativo).")
-            .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+            .setSmallIcon(applicationContext.applicationInfo.icon) // Usa el logo de la app
             .setOngoing(true).setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE).build()
@@ -386,6 +244,25 @@ class SentinelxLocationService : Service() {
                 startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
             } else { startForeground(NOTIF_ID, notif) }
         } catch (e: Throwable) { throw e }
+    }
+
+    private fun loadCredentials() {
+        try {
+            val dbFile = getDatabasePath("RKStorage")
+            if (dbFile.exists()) {
+                val db = android.database.sqlite.SQLiteDatabase.openDatabase(dbFile.absolutePath, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY)
+                try {
+                    val cursor = db.rawQuery("SELECT key, value FROM catalystLocalStorage WHERE key IN ('sentinelx_token', 'sentinelx_base_url')", null)
+                    while (cursor.moveToNext()) {
+                        val key = cursor.getString(0)
+                        val value = cursor.getString(1)
+                        if (key == "sentinelx_token") cachedToken = value
+                        if (key == "sentinelx_base_url") cachedBaseUrl = value
+                    }
+                    cursor.close()
+                } finally { db.close() }
+            }
+        } catch (e: Throwable) { Log.e(TAG, "Error cargando credenciales nativas", e) }
     }
 
     private fun registerLocationUpdates() {
@@ -409,6 +286,7 @@ class SentinelxLocationService : Service() {
     @Synchronized
     private fun persistPing(loc: Location) {
         try {
+            // 1. Guardar en archivo (para respaldo y drenado JS si la app está abierta)
             val file = File(filesDir, PING_QUEUE_FILE)
             if (file.exists() && file.length() > 512 * 1024L) { try { file.delete() } catch (_: Throwable) {} }
             val json = JSONObject().apply {
@@ -422,9 +300,62 @@ class SentinelxLocationService : Service() {
             FileOutputStream(file, true).use { fos ->
                 OutputStreamWriter(fos, Charsets.UTF_8).use { osw -> osw.write(json.toString() + "\\n"); osw.flush() }
             }
+            
+            // 2. ENVIAR PING NATIVAMENTE POR HTTP (Inmune a muerte de JS por swipe up)
+            sendPingNative(loc)
+
             lastPingAt = System.currentTimeMillis()
             writeStatusAtomic(alive = true, endedAt = null)
         } catch (e: Throwable) {}
+    }
+
+    private fun sendPingNative(loc: Location) {
+        val token = cachedToken
+        val baseUrl = cachedBaseUrl
+        if (token.isNullOrEmpty() || baseUrl.isNullOrEmpty()) {
+            Log.w(TAG, "Credenciales no disponibles para ping nativo")
+            return
+        }
+
+        Thread {
+            try {
+                val json = JSONObject().apply {
+                    put("lat", loc.latitude)
+                    put("lng", loc.longitude)
+                    put("precision", loc.accuracy.toDouble())
+                    put("velocidad", if (loc.hasSpeed()) loc.speed.toDouble() else JSONObject.NULL)
+                    put("heading", if (loc.hasBearing()) loc.bearing.toDouble() else JSONObject.NULL)
+                    put("altitude", if (loc.hasAltitude()) loc.altitude else JSONObject.NULL)
+                    put("provider", "fused-native")
+                    put("regime", "native")
+                    put("ts", System.currentTimeMillis())
+                    @Suppress("DEPRECATION") put("mocked", loc.isFromMockProvider)
+                }
+
+                val url = URL("$baseUrl/api/v1/gps/ping")
+                val connection = url.openConnection() as HttpURLConnection
+                connection.requestMethod = "POST"
+                connection.setRequestProperty("Content-Type", "application/json")
+                connection.setRequestProperty("Authorization", "Bearer $token")
+                connection.doOutput = true
+                connection.connectTimeout = 8000
+                connection.readTimeout = 8000
+
+                connection.outputStream.use { os ->
+                    os.write(json.toString().toByteArray(Charsets.UTF_8))
+                }
+
+                val responseCode = connection.responseCode
+                if (responseCode == 200 || responseCode == 201) {
+                    Log.d(TAG, "Ping nativo HTTP enviado con éxito")
+                } else {
+                    Log.w(TAG, "Ping nativo HTTP falló con código: $responseCode")
+                }
+                connection.disconnect()
+            } catch (e: Throwable) {
+                Log.e(TAG, "Error enviando ping nativo HTTP", e)
+            }
+        }.start()
     }
 
     @Synchronized
@@ -443,7 +374,7 @@ class SentinelxLocationService : Service() {
 }`;
     fs.writeFileSync(path.join(targetDir, "SentinelxLocationService.kt"), nativeFgsServiceKt, "utf8");
 
-    // 3. SentinelXAlarmReceiver (Rescate cada 5 min)
+    // Alarm Receiver simplificado (red de seguridad)
     const alarmReceiverKt = `package ${packageName}
 import android.app.AlarmManager
 import android.app.PendingIntent
@@ -467,104 +398,35 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
         val nowMs = System.currentTimeMillis()
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val breakerUntil = prefs.getLong(KEY_CIRCUIT_UNTIL, 0L)
-        
-        if (breakerUntil > nowMs) return // Circuit breaker activo
+        if (breakerUntil > nowMs) return
 
-        // Re-encolar alarma (5 minutos)
-        scheduleNextAlarm(context, 5L * 60L * 1000L)
+        try {
+            val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val alarmIntent = Intent(context, SentinelXAlarmReceiver::class.java).apply { action = ACTION }
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            val pi = PendingIntent.getBroadcast(context, REQ_CODE, alarmIntent, flags)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && alarmMgr.canScheduleExactAlarms()) {
+                alarmMgr.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 5L * 60L * 1000L, pi)
+            } else {
+                alarmMgr.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 5L * 60L * 1000L, pi)
+            }
+        } catch (e: Throwable) {}
 
-        // Intentar reactivar el servicio para "des-stopear" la app
         try {
             val svcIntent = Intent(context, SentinelxLocationService::class.java)
             ContextCompat.startForegroundService(context, svcIntent)
-            Log.i("SentinelXAlarm", "Reactivación post-swipe ejecutada")
-        } catch (e: Throwable) {
-            Log.e("SentinelXAlarm", "Fallo en reactivación", e)
-        }
-    }
-
-    private fun scheduleNextAlarm(context: Context, deltaMs: Long) {
-        try {
-            val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-            val intent = Intent(context, SentinelXAlarmReceiver::class.java).apply { action = ACTION }
-            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            val pi = PendingIntent.getBroadcast(context, REQ_CODE, intent, flags)
-            
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && alarmMgr.canScheduleExactAlarms()) {
-                alarmMgr.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + deltaMs, pi)
-            } else {
-                alarmMgr.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + deltaMs, pi)
-            }
         } catch (e: Throwable) {}
     }
 }`;
     fs.writeFileSync(path.join(targetDir, "SentinelXAlarmReceiver.kt"), alarmReceiverKt, "utf8");
 
-    // 4. GpsReviverWorker (Simplificado y robusto)
-    const workerKt = `package ${packageName}
-import android.content.Context
-import androidx.work.BackoffPolicy
-import androidx.work.ExistingWorkPolicy
-import androidx.work.OneTimeWorkRequest
-import androidx.work.OutOfQuotaPolicy
-import androidx.work.WorkManager
-import androidx.work.Worker
-import androidx.work.WorkerParameters
-import java.util.concurrent.TimeUnit
-
-class GpsReviverWorker(appContext: Context, workerParams: WorkerParameters) : Worker(appContext, workerParams) {
-    override fun doWork(): Result {
-        val ctx = applicationContext
-        try {
-            val prefs = ctx.getSharedPreferences("sentinelx_native_prefs", Context.MODE_PRIVATE)
-            val useNative = prefs.getBoolean("sentinelx_use_native_fgs", false)
-            
-            if (useNative) {
-                val intent = android.content.Intent(ctx, SentinelxLocationService::class.java)
-                androidx.core.content.ContextCompat.startForegroundService(ctx, intent)
-            }
-        } catch (e: Throwable) {}
-        
-        // Re-encolar
-        try {
-            val wm = WorkManager.getInstance(ctx)
-            val builder = OneTimeWorkRequest.Builder(GpsReviverWorker::class.java)
-                .setBackoffCriteria(BackoffPolicy.LINEAR, 60, TimeUnit.SECONDS)
-                .setInitialDelay(180_000L, TimeUnit.MILLISECONDS)
-            wm.enqueueUniqueWork("sentinelx_gps_watchdog", ExistingWorkPolicy.REPLACE, builder.build())
-        } catch (e: Throwable) {}
-        
-        return Result.success()
+    const manifest = cfg.modResults;
+    const app = AndroidConfig.Manifest.getMainApplicationOrThrow(manifest);
+    if (!app.receiver) app.receiver = [];
+    if (!Array.isArray(app.receiver)) app.receiver = [app.receiver];
+    if (!app.receiver.find((r) => r.$?.["android:name"] === ".SentinelXAlarmReceiver")) {
+        app.receiver.push({ $: { "android:name": ".SentinelXAlarmReceiver", "android:enabled": "true", "android:exported": "false" } });
     }
-
-    companion object {
-        @JvmStatic
-        fun scheduleImmediate(ctx: Context) {
-            try {
-                val wm = WorkManager.getInstance(ctx)
-                val builder = OneTimeWorkRequest.Builder(GpsReviverWorker::class.java)
-                    .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-                wm.enqueueUniqueWork("sentinelx_gps_watchdog", ExistingWorkPolicy.REPLACE, builder.build())
-            } catch (e: Throwable) {}
-        }
-    }
-}`;
-    fs.writeFileSync(path.join(targetDir, "GpsReviverWorker.kt"), workerKt, "utf8");
-
-    // 5. VoipStateManager (Placeholder funcional)
-    const voipStateKt = `package ${packageName}
-import android.content.Context
-import java.util.concurrent.atomic.AtomicBoolean
-
-object VoipStateManager {
-    private val initialized = AtomicBoolean(false)
-    fun init(ctx: Context) {
-        if (initialized.getAndSet(true)) return
-        // Lógica de detección de VoIP simplificada para evitar crashes
-    }
-    fun pollAndReconcile(ctx: Context): Boolean = false
-}`;
-    fs.writeFileSync(path.join(targetDir, "VoipStateManager.kt"), voipStateKt, "utf8");
 
     return cfg;
   }]);
@@ -586,21 +448,9 @@ function withWorkManagerDependency(config) {
   }]);
 }
 
-function withLargeHeap(config) {
-  return withAndroidManifest(config, (cfg) => {
-    const manifest = cfg.modResults;
-    const app = AndroidConfig.Manifest.getMainApplicationOrThrow(manifest);
-    if (!app.$) app.$ = {};
-    app.$["android:largeHeap"] = "true";
-    return cfg;
-  });
-}
-
 module.exports = function withSentinelXNativeFixes(config) {
   config = withGpsServiceHardening(config);
   config = withRequiredPermissions(config);
-  config = withReceiversManifest(config);
-  config = withLargeHeap(config);
   config = withMainApplicationHooks(config);
   config = withNativeKotlinSources(config);
   config = withWorkManagerDependency(config);
