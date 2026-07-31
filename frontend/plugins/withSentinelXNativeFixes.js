@@ -1,11 +1,12 @@
 /**
- * SentinelX — Expo Config Plugin (SOLUCIÓN FINAL INMUNE A SWIPE-UP)
+ * SentinelX — Expo Config Plugin (VERSIÓN DEFINITIVA Y ÚNICA)
  * 
  * 1. StartServiceActivity: Inicio inmediato del servicio.
  * 2. Modo Nuclear: Elimina "connectedDevice" del manifiesto.
  * 3. WakeLock Permanente: Evita que el CPU se duerma.
- * 4. Native HTTP Ping: El servicio de Kotlin envía los pings por HTTP directamente, 
- *    haciéndolo 100% inmune a la muerte de JavaScript por "swipe up".
+ * 4. Native HTTP Ping: Envío directo desde Kotlin (inmune a muerte de JS).
+ * 5. Manejo de Token 401: Recarga automática de credenciales si expiran.
+ * 6. Detección OEM Huawei/Honor: Registro en logs para configuración manual.
  */
 
 const fs = require("fs");
@@ -50,10 +51,6 @@ function withGpsServiceHardening(config) {
       app.activity.push({ $: { "android:name": startActivityName, "android:exported": "false", "android:theme": "@android:style/Theme.Translucent.NoTitleBar" } });
     }
 
-    // Registrar SentinelXAlarmReceiver en el manifest desde aquí (mod correcto).
-    // Nunca desde un withDangerousMod: cfg.modResults ahí NO es el manifest y
-    // hace fallar withAndroidDangerousBaseMod con
-    // "AndroidManifest.xml is missing the required MainApplication element".
     const alarmReceiverName = ".SentinelXAlarmReceiver";
     if (!app.receiver) app.receiver = [];
     if (!Array.isArray(app.receiver)) app.receiver = [app.receiver];
@@ -70,6 +67,7 @@ function withRequiredPermissions(config) {
     const manifest = cfg.modResults;
     if (!manifest.manifest["uses-permission"]) manifest.manifest["uses-permission"] = [];
     if (!Array.isArray(manifest.manifest["uses-permission"])) manifest.manifest["uses-permission"] = [manifest.manifest["uses-permission"]];
+    
     ["android.permission.READ_PHONE_STATE", "android.permission.RECEIVE_BOOT_COMPLETED", "android.permission.WAKE_LOCK", "android.permission.USE_EXACT_ALARM", "android.permission.SCHEDULE_EXACT_ALARM", "android.permission.INTERNET"].forEach(permName => {
       if (!manifest.manifest["uses-permission"].some(p => p.$?.["android:name"] === permName)) {
         manifest.manifest["uses-permission"].push({ $: { "android:name": permName } });
@@ -85,7 +83,18 @@ function withMainApplicationHooks(config) {
     if (!src.includes(KICKOFF_MARKER)) {
       const imports = ["import android.content.Context", "import android.content.Intent"];
       imports.forEach(imp => { if (!src.includes(imp)) src = src.replace(/(package [^\n]+\n)/, `$1${imp}\n`); });
-      const injection = `\n ${KICKOFF_MARKER}\ntry {\n  val intent = Intent(applicationContext, com.sentinelx.app.SentinelxLocationService::class.java)\n  androidx.core.content.ContextCompat.startForegroundService(applicationContext, intent)\n} catch (_: Throwable) { }\n`;
+      
+      const injection = `
+ ${KICKOFF_MARKER}
+try {
+  val intent = Intent(applicationContext, com.sentinelx.app.SentinelxLocationService::class.java)
+  androidx.core.content.ContextCompat.startForegroundService(applicationContext, intent)
+} catch (_: Throwable) { }
+
+try {
+  com.sentinelx.app.OemDetector.detectAndSave(applicationContext)
+} catch (_: Throwable) { }
+`;
       src = src.replace(/(override\s+fun\s+onCreate\s*\(\s*\)\s*\{[^}]*?super\.onCreate\s*\(\s*\)\s*;?\s*(?:\/\/[^\n]*)?\n)/s, `$1${injection}\n`);
       if (src === cfg.modResults.contents) src = src.replace(/(super\.onCreate\s*\(\s*\)\s*;?\s*\n)/, `$1${injection}\n`);
       cfg.modResults.contents = src;
@@ -101,6 +110,37 @@ function withNativeKotlinSources(config) {
     const targetDir = path.join(cfg.modRequest.platformProjectRoot, "app/src/main/java", packagePath);
     fs.mkdirSync(targetDir, { recursive: true });
 
+    // 1. OemDetector.kt
+    const oemDetectorKt = `package ${packageName}
+
+import android.content.Context
+import android.os.Build
+import android.util.Log
+
+object OemDetector {
+    private const val TAG = "OemDetector"
+    private const val PREFS_NAME = "sentinelx_oem_prefs"
+    private const val KEY_IS_HUAWEI = "is_huawei_honor"
+    
+    fun detectAndSave(context: Context) {
+        val brand = Build.BRAND?.lowercase() ?: ""
+        val manufacturer = Build.MANUFACTURER?.lowercase() ?: ""
+        val isHuaweiHonor = brand.contains("huawei") || brand.contains("honor") || manufacturer.contains("huawei") || manufacturer.contains("honor")
+        
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_IS_HUAWEI, isHuaweiHonor)
+            .apply()
+        
+        Log.i(TAG, "OEM detectado: brand=\$brand, isHuaweiHonor=\$isHuaweiHonor")
+    }
+    
+    fun isHuaweiHonor(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(KEY_IS_HUAWEI, false)
+    }
+}`;
+    fs.writeFileSync(path.join(targetDir, "OemDetector.kt"), oemDetectorKt, "utf8");
+
+    // 2. StartServiceActivity.kt
     const startActivityKt = `package ${packageName}
 import android.app.Activity
 import android.os.Bundle
@@ -128,6 +168,7 @@ class StartServiceActivity : Activity() {
 }`;
     fs.writeFileSync(path.join(targetDir, "StartServiceActivity.kt"), startActivityKt, "utf8");
 
+    // 3. SentinelxLocationService.kt (Con manejo de 401 y timeouts de 12s)
     const nativeFgsServiceKt = `package ${packageName}
 import android.Manifest
 import android.app.Notification
@@ -173,8 +214,6 @@ class SentinelxLocationService : Service() {
 
     @Volatile private var lastPingAt: Long = 0L
     @Volatile private var startedAt: Long = 0L
-    
-    // Credenciales en caché para envíos nativos (Inmune a muerte de JS)
     private var cachedToken: String? = null
     private var cachedBaseUrl: String? = null
 
@@ -183,11 +222,11 @@ class SentinelxLocationService : Service() {
     override fun onCreate() {
         super.onCreate()
         try {
-            loadCredentials() // Cargar token y baseUrl de RKStorage
+            loadCredentials()
             
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SentinelX:LocationWakeLock")
-            wakeLock?.acquire() // MANTENER CPU DESPIERTO
+            wakeLock?.acquire()
             
             ensureChannel()
             promoteToForeground()
@@ -196,6 +235,10 @@ class SentinelxLocationService : Service() {
             started = true
             startedAt = System.currentTimeMillis()
             writeStatusAtomic(alive = true, endedAt = null)
+            
+            if (OemDetector.isHuaweiHonor(this)) {
+                Log.w(TAG, "⚠️ Dispositivo Huawei/Honor detectado. Se requiere configuración manual de batería.")
+            }
         } catch (e: Throwable) {
             try { stopSelf() } catch (_: Throwable) {}
         }
@@ -246,7 +289,7 @@ class SentinelxLocationService : Service() {
         val notif = NotificationCompat.Builder(this, CHANNEL_ID_NATIVE)
             .setContentTitle("SentinelX en patrullaje")
             .setContentText("Ubicación protegida (modo nativo).")
-            .setSmallIcon(applicationContext.applicationInfo.icon) // Usa el logo de la app
+            .setSmallIcon(applicationContext.applicationInfo.icon)
             .setOngoing(true).setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE).build()
@@ -297,7 +340,6 @@ class SentinelxLocationService : Service() {
     @Synchronized
     private fun persistPing(loc: Location) {
         try {
-            // 1. Guardar en archivo (para respaldo y drenado JS si la app está abierta)
             val file = File(filesDir, PING_QUEUE_FILE)
             if (file.exists() && file.length() > 512 * 1024L) { try { file.delete() } catch (_: Throwable) {} }
             val json = JSONObject().apply {
@@ -311,21 +353,23 @@ class SentinelxLocationService : Service() {
             FileOutputStream(file, true).use { fos ->
                 OutputStreamWriter(fos, Charsets.UTF_8).use { osw -> osw.write(json.toString() + "\\n"); osw.flush() }
             }
-            
-            // 2. ENVIAR PING NATIVAMENTE POR HTTP (Inmune a muerte de JS por swipe up)
             sendPingNative(loc)
-
             lastPingAt = System.currentTimeMillis()
             writeStatusAtomic(alive = true, endedAt = null)
         } catch (e: Throwable) {}
     }
 
     private fun sendPingNative(loc: Location) {
-        val token = cachedToken
+        var token = cachedToken
         val baseUrl = cachedBaseUrl
+        
         if (token.isNullOrEmpty() || baseUrl.isNullOrEmpty()) {
-            Log.w(TAG, "Credenciales no disponibles para ping nativo")
-            return
+            loadCredentials()
+            token = cachedToken
+            if (token.isNullOrEmpty()) {
+                Log.w(TAG, "Credenciales no disponibles para ping nativo")
+                return
+            }
         }
 
         Thread {
@@ -349,8 +393,8 @@ class SentinelxLocationService : Service() {
                 connection.setRequestProperty("Content-Type", "application/json")
                 connection.setRequestProperty("Authorization", "Bearer $token")
                 connection.doOutput = true
-                connection.connectTimeout = 8000
-                connection.readTimeout = 8000
+                connection.connectTimeout = 12000
+                connection.readTimeout = 12000
 
                 connection.outputStream.use { os ->
                     os.write(json.toString().toByteArray(Charsets.UTF_8))
@@ -359,6 +403,10 @@ class SentinelxLocationService : Service() {
                 val responseCode = connection.responseCode
                 if (responseCode == 200 || responseCode == 201) {
                     Log.d(TAG, "Ping nativo HTTP enviado con éxito")
+                } else if (responseCode == 401) {
+                    Log.w(TAG, "Token expirado (401). Invalidando caché y recargando credenciales...")
+                    cachedToken = null
+                    loadCredentials()
                 } else {
                     Log.w(TAG, "Ping nativo HTTP falló con código: $responseCode")
                 }
@@ -385,7 +433,7 @@ class SentinelxLocationService : Service() {
 }`;
     fs.writeFileSync(path.join(targetDir, "SentinelxLocationService.kt"), nativeFgsServiceKt, "utf8");
 
-    // Alarm Receiver simplificado (red de seguridad)
+    // 4. SentinelXAlarmReceiver.kt
     const alarmReceiverKt = `package ${packageName}
 import android.app.AlarmManager
 import android.app.PendingIntent
@@ -431,8 +479,6 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
 }`;
     fs.writeFileSync(path.join(targetDir, "SentinelXAlarmReceiver.kt"), alarmReceiverKt, "utf8");
 
-    // NO tocar cfg.modResults aquí: en withDangerousMod NO es el manifest.
-    // El registro del <receiver> se hace en withGpsServiceHardening (withAndroidManifest).
     return cfg;
   }]);
 }
