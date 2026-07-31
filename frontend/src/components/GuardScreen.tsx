@@ -85,7 +85,8 @@ import IncidenciasTab from "./guard/IncidenciasTab";
 import SectionHeader, { Empty, Disabled } from "./guard/SectionHeader";
 
 // Helper: take a raw base64 from ImagePicker and return a resized raw
-// base64 (no data: prefix) using the activity preset (~800 px, 55% quality).
+// base64 (no data: prefix) using the activity preset (~800 px, 55%
+// quality). Keeps the caller signature unchanged.
 async function resizeRawBase64(raw: string): Promise<string> {
   const dataUri = await resizeBase64(raw, "activity");
   const i = dataUri.indexOf(",");
@@ -180,9 +181,15 @@ function PermissionGuideBanner() {
   );
 }
 
-// ══════════════════════════════════════════════════════════════════════════
-// PROMESA CON TIMEOUT DURO (Defensa profunda anti-deadlock)
-// ══════════════════════════════════════════════════════════════════════════
+/**
+ * Promesa con timeout duro. Previene Hermes Freeze en Samsung S24 cuando
+ * el módem GNSS/celular queda inestable 2-3 s al colgar WhatsApp y los
+ * `await` nativos (getCurrentPositionAsync, fetch, SDK Location) quedan
+ * pendientes sin resolve/reject. Si supera `ms`, rechaza con
+ * `TIMEOUT:<label>` que el try/catch caller absorbe limpiamente, dejando
+ * el watchdog encargarse del rescate. Defensa profunda anti-deadlock.
+ */
+// ✅ CORREGIDO — Cleanup garantizado
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
   
@@ -198,6 +205,8 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   ]);
 }
 
+// SIX SIGMA rate-limit cooldown para stop/start de zombie detection en
+// AppState listener. Ver comentario del useRef `lastZombieResetAtRef`.
 const ZOMBIE_RESET_COOLDOWN_MS = 5 * 60_000;
 
 export default function GuardScreen() {
@@ -208,9 +217,44 @@ export default function GuardScreen() {
   const [online, setOnline] = useState(true);
   const [gpsActive, setGpsActive] = useState(false);
 
+  // Espejo sincronizado de `gpsActive` para lecturas dentro de
+  // callbacks de larga vida (AppState listener) que se montan UNA
+  // sola vez y por tanto cierran sobre el valor inicial del state
+  // (closure stale).
+  //
+  // SIX SIGMA v6 — sincronía INSTANTÁNEA junto a cada setGpsActive.
+  // El patrón anterior (useEffect [gpsActive] → ref.current = ...) dejaba
+  // 1 frame de vulnerabilidad: el AppState listener podía leer el ref
+  // viejo entre el setState y el flush del efecto (crítico al colgar
+  // VoIP). Ahora .current se actualiza en el MISMO tick sincrónicamente
+  // en las 4 sedes que llaman setGpsActive(true|false).
+  //
+  // SIX SIGMA Iter 41 — useRef(false) explícito (NO useRef(gpsActive)).
+  // React solo evalúa el initialValue de useRef en el PRIMER RENDER; después
+  // .current no se re-sincroniza con el state. `useRef(gpsActive)` es una
+  // trampa semántica que da falsa impresión de auto-sync. `useRef(false)`
+  // es honesto por construcción y previene bugs futuros si alguien agrega
+  // una nueva ruta setGpsActive(true) sin recordar el sync manual del ref.
   const gpsActiveRef = useRef(false);
+
+  // SIX SIGMA rate-limit: previene loops de stop/start cuando el zombie
+  // state es persistente (ej: FGS repetidamente killed por Doze). Solo
+  // permitimos 1 reset cada 5 min desde el AppState listener. Si el
+  // problema es persistente, el WorkManager nativo (≤90s) se encarga.
   const lastZombieResetAtRef = useRef<number>(0);
 
+  // SIX SIGMA v6 GAP-5 — Guard contra doble startBackgroundGps concurrente.
+  // ────────────────────────────────────────────────────────────────────
+  // Empíricamente observado en Build 68 (logs 05/07/2026 17:36:45):
+  // 2 FGS_START disparados en el MISMO timestamp. Root cause: al reabrir
+  // la app tras un LMK kill, el AppState listener detecta zombie Y el
+  // MainApplication kickoff (CAPA 4) también dispara scheduleImmediate
+  // en paralelo → doble startForegroundService. Android lo maneja
+  // idempotentemente, pero es ruido de log + potencial race en JS.
+  //
+  // Fix: promise-cache singleton. Si ya hay un revive en curso, las
+  // llamadas subsecuentes ESPERAN la misma promise en vez de disparar
+  // otra. Resultado: 1 sola invocación efectiva por ventana de tiempo.
   const reviveInProgressRef = useRef<Promise<any> | null>(null);
   const guardedReviveGps = async (
     bg: any,
@@ -229,8 +273,15 @@ export default function GuardScreen() {
     finally { reviveInProgressRef.current = null; }
   };
 
+  // SIX SIGMA -- Diagnostics session poller. Solo actua cuando super_admin
+  // habilita el flag para este guardia. Cero costo si esta apagado.
   useDiagnosticsSession(true);
 
+  // Sync flag "sentinelx_gps_active" a AsyncStorage.
+  // El Config Plugin nativo (GpsReviverWorker.kt) lee este flag desde
+  // el SQLite de AsyncStorage para decidir si revivir el FGS tras un
+  // kill del sistema (WhatsApp VoIP, Doze, LMK, etc.). Sin este write,
+  // el watchdog nativo NUNCA sabe que el GPS estuvo activo y no revive.
   useEffect(() => {
     (async () => {
       try {
@@ -241,11 +292,26 @@ export default function GuardScreen() {
   }, [gpsActive]);
 
   const [confirmPanic, setConfirmPanic] = useState(false);
+
+  // Holds the active setTimeout handle for the adaptive GPS loop.
+  // Setting this to `null` is the signal for the loop to terminate.
   const gpsIntervalRef = useRef<any>(null);
+
+  // Last position we ACTUALLY uploaded (incluye accuracy para el filtro
+  // anti-drift en static: no contamos como movimiento real si la dist
+  // está dentro del margen de error del GPS).
   const lastSentRef = useRef<{ lat: number; lng: number; t: number; acc: number } | null>(null);
+
+  // Timestamp en que el guarda entró en régimen static (null si está
+  // en movimiento). Usado para escalonar la cadencia: 30 s → 60 s → 5 min.
   const firstStaticAtRef = useRef<number | null>(null);
+
+  // Régimen vigente — alimenta la precisión solicitada al GNSS en el
+  // siguiente tick (vehicle→BestForNavigation, pedestrian→High,
+  // static/static_heartbeat→Balanced). Arranca alto por defecto.
   const currentRegimeRef = useRef<"vehicle" | "pedestrian" | "static" | "static_heartbeat">("vehicle");
 
+  // Haversine — meters between two lat/lng pairs.
   const haversineMeters = useCallback((a: { lat: number; lng: number }, b: { lat: number; lng: number }) => {
     const R = 6371000;
     const toRad = (d: number) => (d * Math.PI) / 180;
@@ -257,6 +323,7 @@ export default function GuardScreen() {
     return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
   }, []);
 
+  // ✅ CORREGIDO — Timeout 6s (< 10s auto-refresh)
   const loadTurno = useCallback(async () => {
     setLoading(true);
     try {
@@ -272,6 +339,21 @@ export default function GuardScreen() {
   useEffect(() => {
     loadTurno();
 
+    // ════════════════════════════════════════════════════════════════
+    // SIX SIGMA — HIDRATACIÓN DE ESTADO GPS AL MONTAR
+    // ════════════════════════════════════════════════════════════════
+    // Bug: al hacer slide-up y reabrir SentinelX (o al re-abrir tras
+    // kill del proceso), el botón "Compartir ubicación" arrancaba en
+    // gris aunque el servicio nativo estuviera vivo. Root cause: el
+    // state React se inicializa siempre en `false`, y ningún efecto lo
+    // sincronizaba con el estado REAL del servicio background.
+    //
+    // Fix: al montar, si (a) TaskManager reporta la tarea GPS activa Y
+    // (b) AsyncStorage tiene `sentinelx_gps_active=true`, sincronizar
+    // UI a `gpsActive=true` (botón verde). Idempotente: solo SUBE el
+    // switch cuando el servicio nativo real está activo — nunca lo
+    // baja. Cero side-effects: no arranca ni detiene servicios, solo
+    // espeja el estado real.
     if (Platform.OS !== "web") {
       (async () => {
         try {
@@ -286,10 +368,20 @@ export default function GuardScreen() {
             setGpsActive(true);
             gpsActiveRef.current = true;
           } else {
+            // SIX SIGMA — Servicio huérfano: FGS vivo pero flag=false (sesión
+            // previa no limpió). Detener limpiamente para NO mostrar la
+            // notificación "Compartiendo ubicación" sin consentimiento
+            // explícito del guardia en esta sesión.
             console.log("[GPS] Mount: FGS orphan (flag=false) → stopping.");
-            try { await bg.stopBackgroundGps(); } catch (e: any) { console.warn("[GPS] Mount orphan stop failed:", e?.message); }
+            try {
+              await bg.stopBackgroundGps();
+            } catch (e: any) {
+              console.warn("[GPS] Mount orphan stop failed:", e?.message);
+            }
           }
-        } catch (e: any) { console.warn("[GPS] Hydration skipped:", e?.message); }
+        } catch (e: any) {
+          console.warn("[GPS] Hydration skipped:", e?.message);
+        }
       })();
     }
 
@@ -298,29 +390,61 @@ export default function GuardScreen() {
       setOnline(isOnline);
     });
 
+    // ════════════════════════════════════════════════════════════════
+    // AppState listener — GPS RESILIENCE estilo Geotracker + SINGLE NATIVE FGS
+    // ════════════════════════════════════════════════════════════════
     let appStateSub: any = null;
+
     if (Platform.OS !== "web") {
       appStateSub = AppState.addEventListener("change", async (state: string) => {
+        
+        // ════════════════════════════════════════════════════════════════
+        // ARQUITECTURA SINGLE NATIVE FGS: Manejo de transiciones Foreground/Background
+        // ════════════════════════════════════════════════════════════════
+        // Evita el "Dual-FGS" que mata la app a las 7-12h en Samsung/Xiaomi.
         try {
           const useNativeFgs = await isNativeFgsEnabled().catch(() => false);
+
           if (useNativeFgs) {
             if (state === "active") {
-              try { await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(Location.Accuracy.High, 5000, 5)); } catch (e) { console.warn("[GPS] Error iniciando expo-location en foreground:", e); }
-            } else {
+              console.log("[GPS] App en foreground. Iniciando expo-location para UI.");
               try {
+                await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(Location.Accuracy.High, 5000, 5));
+              } catch (e) {
+                console.warn("[GPS] Error iniciando expo-location en foreground:", e);
+              }
+            
+            } else {
+              console.log("[GPS] App en background. DETENIENDO expo-location para liberar FGS al servicio nativo.");
+              try {
+                // FORZAR la detención de expo-location para que el Watchdog nativo 
+                // pueda iniciar SentinelxLocationService sin conflicto de Dual-FGS.
                 const isRunning = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
-                if (isRunning) await Location.stopLocationUpdatesAsync(GPS_BG_TASK);
-              } catch (e) { console.warn("[GPS] Error deteniendo expo-location en background:", e); }
+                if (isRunning) {
+                  await Location.stopLocationUpdatesAsync(GPS_BG_TASK);
+                }
+              } catch (e) {
+                console.warn("[GPS] Error deteniendo expo-location en background:", e);
+              }
             }
           }
-        } catch (e) { console.warn("[GPS] Single FGS transition error:", e); }
+        } catch (e) {
+          console.warn("[GPS] Single FGS transition error:", e);
+        }
 
+        // La lógica de recuperación post-VoIP y zombie detection SOLO aplica cuando la app vuelve a 'active'
         if (state !== "active") return;
 
         try {
           const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
           const bg = await import("@/src/gps/backgroundTask");
 
+          // ── RETRY OFF-SIGNAL pendiente (tablets chinas / sin red al apagar) ──
+          // Si en un toggleGps previo el doble aviso /gps/off + /gps/ping
+          // (regime offline) FALLÓ por timeout o red caída (módem MTK lento,
+          // sin WiFi), persistimos el flag `sentinelx_pending_off`. Aquí lo
+          // reintentamos cada vez que la app vuelve a foreground con red.
+          // Idempotente: si el flag no existe, no hacemos nada.
           try {
             const pendingOff = await AsyncStorage.getItem("sentinelx_pending_off");
             if (pendingOff === "1") {
@@ -330,9 +454,16 @@ export default function GuardScreen() {
                 const offHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${offToken}` };
                 const offRes = await Promise.allSettled([
                   withTimeout(fetch(`${offBaseUrl}/api/v1/gps/off`, { method: "POST", headers: offHeaders }), 8000, "off-retry-marker"),
-                  withTimeout(fetch(`${offBaseUrl}/api/v1/gps/ping`, { method: "POST", headers: offHeaders, body: JSON.stringify({ regime: "offline", lat: 0, lng: 0, precision: 0, velocidad: 0 }) }), 8000, "off-retry-ping")
+                  withTimeout(
+                    fetch(`${offBaseUrl}/api/v1/gps/ping`, {
+                      method: "POST", headers: offHeaders,
+                      body: JSON.stringify({ regime: "offline", lat: 0, lng: 0, precision: 0, velocidad: 0 }),
+                    }),
+                    8000, "off-retry-ping"
+                  ),
                 ]);
-                if (offRes.some((r) => r.status === "fulfilled" && (r.value as Response).ok)) {
+                const offAnyOk = offRes.some((r) => r.status === "fulfilled" && (r.value as Response).ok);
+                if (offAnyOk) {
                   await AsyncStorage.removeItem("sentinelx_pending_off").catch(() => {});
                 }
               }
@@ -340,14 +471,38 @@ export default function GuardScreen() {
           } catch { /* defensive */ }
 
           const running = await bg.isBackgroundGpsRunning();
+
+          // ── POST-LLAMADA: recuperación inmediata del GPS ──────────────────
+          // Al volver de una llamada WhatsApp/teléfono, One UI congela el
+          // scheduler de GPS. No esperamos el threshold de 2 min ni el
+          // watchdog de 15 min — si lastOk lleva >45s sin actualizarse
+          // mientras el toggle GPS está ON, reiniciamos inmediatamente.
+          // BONUS SIX SIGMA: timeout 1500ms sobre AsyncStorage. Si SQLite queda
+          // bloqueado post-VoIP (raro pero visto en Samsung), no colgamos el hilo.
           let lastOk = 0;
           try {
-            const rawLastOk = await withTimeout(AsyncStorage.getItem("sentinelx_gps_bg_lastOk"), 1500, "read-lastok");
+            const rawLastOk = await withTimeout(
+              AsyncStorage.getItem("sentinelx_gps_bg_lastOk"),
+              1500,
+              "read-lastok"
+            );
             lastOk = parseInt(rawLastOk || "0", 10);
-          } catch (e: any) { console.warn("[GuardScreen] AsyncStorage lastOk timeout:", e?.message); }
+          } catch (e: any) {
+            console.warn("[GuardScreen] AsyncStorage lastOk timeout:", e?.message);
+          }
 
           const gapMs = Date.now() - lastOk;
 
+          // ══════════════════════════════════════════════════════════════
+          // SIX SIGMA Iter 38 Fase 2 — Señal precisa post-VoIP.
+          // ══════════════════════════════════════════════════════════════
+          // El VoipStateManager nativo (AudioMode + Telephony callback)
+          // escribe voip_state.txt en la transición IN_COMMUNICATION →
+          // NORMAL. Aquí leemos ese archivo: si terminó en los últimos
+          // 30s Y el GPS está activo Y el FGS no está reportando pings
+          // recientes, disparamos guardedReviveGps INMEDIATO en vez de
+          // esperar el gate de 90s del bloque zombie. Latencia de
+          // recuperación: 500ms en el mejor caso.
           try {
             const voip = await import("@/src/gps/voipStateReader");
             const endedRecently = await voip.voipEndedRecently(30_000);
@@ -358,10 +513,26 @@ export default function GuardScreen() {
                 console.log(`[GPS] VoIP end detected (gap=${Math.round(gapMs/1000)}s). Force revive.`);
                 await withTimeout(bg.stopBackgroundGps(), 3000, "voip-end-stop").catch(() => {});
                 await guardedReviveGps(bg, 3000, "voip-end-start", withTimeout);
+              } else {
+                console.log(`[GPS] VoIP end detected but rate-limited (${Math.round(rlTime/1000)}s < 300s).`);
               }
             }
-          } catch (e: any) { console.warn("[GPS] voip check failed:", e?.message); }
+          } catch (e: any) {
+            console.warn("[GPS] voip check failed:", e?.message);
+          }
 
+          // SIX SIGMA REFINADO: threshold 45s→90s (alineado con ciclo WorkManager
+          // nativo v5) + rate-limit 5min para evitar loops de reset si el problema
+          // es persistente. Preservamos la detección zombie (running=true pero FGS
+          // muerto) porque es EL bug histórico post-VoIP. NO downgradear a "!running".
+          // ✅ CORREGIDO — Threshold 90s + rate-limit 5min (usa refs del scope del componente)
+          // SIX SIGMA Iter 41 — threshold 90s → 45s.
+          // El rate-limit de 5 min (ZOMBIE_RESET_COOLDOWN_MS) ya presente
+          // en el bloque de canReset previene loops de reset. Con 90s las
+          // llamadas WhatsApp cortas (30-60s) no disparaban recuperación
+          // → guardias quedaban con FGS zombie tras llamada corta. Con 45s
+          // cubrimos ese caso sin aumentar falsos positivos (rate-limit
+          // sigue siendo el gatekeeper real).
           const pausedByCall = gpsActiveRef.current && running && gapMs > 45_000;
           const stale = gapMs > 2 * 60_000;
           const timeSinceLastReset = Date.now() - lastZombieResetAtRef.current;
@@ -371,48 +542,125 @@ export default function GuardScreen() {
             lastZombieResetAtRef.current = Date.now();
             console.log(`[GPS] Zombie detected (gap=${Math.round(gapMs/1000)}s). Reset (rate-limited 5min).`);
             await withTimeout(bg.stopBackgroundGps(), 3000, "wake-stop").catch(() => {});
+            // SIX SIGMA v6 GAP-5 — usar guardedReviveGps para deduplicar.
             await guardedReviveGps(bg, 3000, "wake-start", withTimeout);
+          } else if ((pausedByCall || (running && stale)) && !canReset) {
+            console.log(`[GPS] Zombie detected but rate-limited (${Math.round(timeSinceLastReset/1000)}s < 300s).`);
           }
 
+          // ══════════════════════════════════════════════════════════
+          // SIX SIGMA Iter 31 — BRANCH SIMÉTRICO: UI perdió estado
+          // ══════════════════════════════════════════════════════════
+          // Bug reportado: al hacer slide-up y regresar a SentinelX tras
+          // un rato, el botón "Compartir ubicación" volvía a gris aunque
+          // el FGS SEGUÍA vivo (pings continuaban llegando al backend).
+          // Root cause: cuando Android pausa el JS runtime en background
+          // por tiempo prolongado, la instancia de React se hidrata con
+          // el default `useState(false)` PERO AsyncStorage sigue con
+          // `sentinelx_gps_active=true` y el FGS nativo sigue corriendo.
+          // El AppState listener sólo tenía branch para "JS cree que
+          // corre pero servicio murió" (revive). Faltaba el simétrico:
+          // "servicio corre pero JS-UI cree que no" → sincronizar UI.
+          //
+          // Fix: si el servicio nativo está vivo Y el flag persistido
+          // dice active=true, promover UI a gpsActive=true en lugar de
+          // dejarla en gris. NUNCA baja el estado — sólo lo restaura.
+          // El único camino a false sigue siendo el toggleGps() explícito
+          // (o el fallback si el revive falla, más abajo).
           if (!gpsActiveRef.current && running) {
             try {
               const rawFlag = await AsyncStorage.getItem("sentinelx_gps_active");
-              if (rawFlag === JSON.stringify(true) || rawFlag === "true") {
+              const persistedActive = rawFlag === JSON.stringify(true) || rawFlag === "true";
+              if (persistedActive) {
                 console.log("[GPS] AppState: FGS alive + flag=true → hydrating UI to green.");
                 setGpsActive(true);
                 gpsActiveRef.current = true;
               } else {
+                // Caso zombie: FGS corriendo sin que el user haya iniciado
+                // (flag=false). Sesión previa dejó el servicio huérfano.
+                // Detener limpiamente para no mostrar la notificación
+                // "Compartiendo ubicación" sin consentimiento del guardia.
                 console.log("[GPS] AppState: FGS zombie (flag=false) → stopping.");
                 await withTimeout(bg.stopBackgroundGps(), 3000, "orphan-stop").catch(() => {});
               }
-            } catch (e: any) { console.warn("[GPS] AppState symmetric branch failed:", e?.message); }
-          } else if (gpsActiveRef.current && !running) {
-            console.log("[GPS] FGS muerto detectado. Intentando revivir post-VoIP...");
-            const t1Start = Date.now();
-            let revived = await guardedReviveGps(bg, 5000, "revive-fgs-1", withTimeout);
-            if (!revived) {
-              logEvent("REVIVE_FGS_TIMEOUT_1", { elapsed_ms: Date.now() - t1Start }).catch(() => {});
-              await new Promise((r) => setTimeout(r, 3000));
-              const t2Start = Date.now();
-              revived = await guardedReviveGps(bg, 10000, "revive-fgs-2", withTimeout);
-              if (!revived) logEvent("REVIVE_FGS_TIMEOUT_2", { elapsed_ms: Date.now() - t2Start }).catch(() => {});
-            }
-            if (!revived) {
-              console.warn("[GPS] FGS no pudo revivir tras 2 intentos. Sincronizando UI a false.");
-              setGpsActive(false);
-              gpsActiveRef.current = false;
+            } catch (e: any) {
+              console.warn("[GPS] AppState symmetric branch failed:", e?.message);
             }
           }
 
+          // ── FGS MURIÓ silenciosamente (Samsung One UI post-VoIP WhatsApp) ──
+          // Escenario: JS-land tiene gpsActive=true, pero Location.hasStartedLocationUpdatesAsync
+          // devuelve false Y no hay notificación en el shade. La OS mató el FGS
+          // pero el proceso JS sobrevivió (banner verde stale). Intentamos revivir
+          // el FGS; si falla, sincronizamos gpsActive=false para no mentir en la UI.
+          else if (gpsActiveRef.current && !running) {
+            console.log("[GPS] FGS muerto detectado. Intentando revivir post-VoIP...");
+
+            // SIX SIGMA F2 — Revive con retry defensivo.
+            // ────────────────────────────────
+            // Post-VoIP el módem tarda 5-15s en estabilizarse. Un solo
+            // timeout de 5s fallaba con alta probabilidad → veneno del
+            // flag → watchdog Kotlin ya no revivía. Ahora: T1 con 5s;
+            // si falla, espera 3s (handoff LTE/VoLTE) y T2 con 10s.
+            // Sólo si AMBOS fallan sincronizamos UI a false.
+            const t1Start = Date.now();
+            let revived = await guardedReviveGps(bg, 5000, "revive-fgs-1", withTimeout);
+            if (!revived) {
+              logEvent("REVIVE_FGS_TIMEOUT_1", {
+                elapsed_ms: Date.now() - t1Start,
+              }).catch(() => {});
+            }
+
+            if (!revived) {
+              // Esperar 3s a que el módem/GPS terminen de estabilizar
+              // antes del segundo intento.
+              await new Promise((r) => setTimeout(r, 3000));
+              const t2Start = Date.now();
+              revived = await guardedReviveGps(bg, 10000, "revive-fgs-2", withTimeout);
+              if (!revived) {
+                logEvent("REVIVE_FGS_TIMEOUT_2", {
+                  elapsed_ms: Date.now() - t2Start,
+                }).catch(() => {});
+              }
+            }
+
+            if (!revived) {
+              console.warn("[GPS] FGS no pudo revivir tras 2 intentos. Sincronizando UI a false.");
+              setGpsActive(false);
+              gpsActiveRef.current = false; // SIX SIGMA v6 — sync inmediata
+            } else {
+              console.log("[GPS] FGS revivido OK post-VoIP.");
+            }
+          }
+
+          // Refrescar foreground: en vez de un no-op setTimeout (que NO
+          // dispara el loop porque `tick` está cerrado en otro scope),
+          // emitimos UN ping inmediato con la posición actual. El loop
+          // background ya fue reiniciado arriba si estaba stale. La
+          // combinación garantiza que al desbloquear el mapa muestre
+          // posición fresca al instante, sin esperar al próximo tick.
           if (gpsActiveRef.current) {
             try {
-              const loc = await withTimeout(Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }), 5000, "wake-fix");
+              // Timeout 5s sobre GNSS — en Samsung S24 al colgar WhatsApp el
+              // receptor GPS recién se re-activa y puede no responder. Sin esto,
+              // la promesa queda colgada > 30s y bloquea el handler entero
+              // (Hermes Freeze documentado por el usuario).
+              const loc = await withTimeout(
+                Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }),
+                5000,
+                "wake-fix"
+              );
+
               await withTimeout(api.gpsPing(loc.coords.latitude, loc.coords.longitude, {
-                precision: loc.coords.accuracy ?? 30, velocidad: loc.coords.speed ?? 0,
+                precision: loc.coords.accuracy ?? 30,
+                velocidad: loc.coords.speed ?? 0,
                 heading: loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null,
-                altitude: loc.coords.altitude, altitude_accuracy: loc.coords.altitudeAccuracy,
-                mocked: (loc as any).mocked === true, provider: Platform.OS === "ios" ? "ios-corelocation" : "android-fused",
-                heading_source: loc.coords.heading != null && loc.coords.heading >= 0 ? "gnss" : null, regime: "wake",
+                altitude: loc.coords.altitude,
+                altitude_accuracy: loc.coords.altitudeAccuracy,
+                mocked: (loc as any).mocked === true,
+                provider: Platform.OS === "ios" ? "ios-corelocation" : "android-fused",
+                heading_source: loc.coords.heading != null && loc.coords.heading >= 0 ? "gnss" : null,
+                regime: "wake",
               }), 5000, "wake-ping");
             } catch {}
           }
@@ -422,6 +670,8 @@ export default function GuardScreen() {
 
     (async () => {
       if (Platform.OS === "web" || !Device.isDevice) return;
+      // Expo Go on SDK 53+ no longer supports remote push notifications.
+      // appOwnership === "expo" means running inside Expo Go.
       if ((Constants as any)?.appOwnership === "expo") return;
       try {
         const perm = await Notifications.getPermissionsAsync();
@@ -431,7 +681,8 @@ export default function GuardScreen() {
           status = ask.status;
         }
         if (status !== "granted") return;
-        const projectId = (Constants?.expoConfig as any)?.extra?.eas?.projectId || (Constants as any)?.easConfig?.projectId;
+        const projectId = (Constants?.expoConfig as any)?.extra?.eas?.projectId
+          || (Constants as any)?.easConfig?.projectId;
         const t = await Notifications.getExpoPushTokenAsync(projectId ? { projectId } : undefined);
         if (t?.data) await api.pushRegister(t.data, Platform.OS);
       } catch {}
@@ -440,18 +691,36 @@ export default function GuardScreen() {
     return () => {
       unsub();
       if (appStateSub) try { appStateSub.remove(); } catch {}
-      if (gpsIntervalRef.current) { clearTimeout(gpsIntervalRef.current); gpsIntervalRef.current = null; }
+      if (gpsIntervalRef.current) {
+        clearTimeout(gpsIntervalRef.current);
+        gpsIntervalRef.current = null;
+      }
     };
   }, [loadTurno]);
 
+  // Auto-refresh asignación every 10s on iOS/Android, but ONLY when on the
+  // Inicio (home) tab AND the panic confirmation modal is not open.
   useMobileAutoRefresh(loadTurno, 10_000, tab === "home" && !confirmPanic);
 
+  // GPS tracking toggle — ADAPTIVE rate based on movement regime:
+  //   • Vehicle (≥6 km/h): ping every 7 s          (range 5–10 s)
+  //   • On foot (moved ≥10 m, <6 km/h): every 22 s (range 15–30 s)
+  //   • Static (<10 m since last upload): pause uploads; heartbeat every 5 min
+  // We sample location every ~5 s (cheap, foreground) and decide per tick.
   const toggleGps = async () => {
-    if (gpsIntervalRef.current) { clearTimeout(gpsIntervalRef.current); gpsIntervalRef.current = null; }
+    // ALWAYS clear any pending timeout first, regardless of state.
+    // This protects against orphan handles that can accumulate
+    // if the toggle fires twice in quick succession or after a hot reload —
+    // exactly the bug that kept pings flowing after the user had tapped OFF.
+    if (gpsIntervalRef.current) {
+      clearTimeout(gpsIntervalRef.current);
+      gpsIntervalRef.current = null;
+    }
     
+    // ✅ NUEVO BLOQUE BLINDADO DE ALTA DISPONIBILIDAD (PÁGINAS 10-11)
     if (gpsActive) {
       setGpsActive(false);
-      gpsActiveRef.current = false;
+      gpsActiveRef.current = false; // SIX SIGMA v6 — sync inmediata (evita race con AppState listener)
       lastSentRef.current = null;
       firstStaticAtRef.current = null;
       currentRegimeRef.current = "vehicle";
@@ -463,20 +732,61 @@ export default function GuardScreen() {
           const baseUrl = await AsyncStorage.getItem("sentinelx_base_url");
 
           if (token && baseUrl) {
+            // 1) Vaciar cola pendiente con timeout 5s. Si la red parpadea
+            //    al colgar (S24 reinicia módem 2-3s), abortamos sin colgar Hermes.
             await withTimeout(bg.flushQueue(baseUrl, token), 5000, "off-flush").catch(() => {});
-            const headers = { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
+
+            // 2) DOBLE AVISO en paralelo — defensa profunda para tablets
+            //    chinas (Mediatek/Spreadtrum). Disparamos SIMULTÁNEAMENTE el
+            //    endpoint dedicado /gps/off y el ping con regime:"offline".
+            //    Si CUALQUIERA de los dos llega al backend, /gps/active filtra
+            //    al guarda y el marker desaparece instantáneamente del mapa.
+            //    Timeout 8s c/u (los módems MTK necesitan más margen que
+            //    Snapdragon; el S24 completa en <500ms, la tablet china tarda
+            //    3-7s para el handshake TLS + auth Bearer).
+            const headers = {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${token}`,
+            };
             const results = await Promise.allSettled([
-              withTimeout(fetch(`${baseUrl}/api/v1/gps/off`, { method: "POST", headers }), 8000, "off-marker"),
-              withTimeout(fetch(`${baseUrl}/api/v1/gps/ping`, { method: "POST", headers, body: JSON.stringify({ regime: "offline", lat: 0, lng: 0, precision: 0, velocidad: 0 }) }), 8000, "off-ping")
+              withTimeout(
+                fetch(`${baseUrl}/api/v1/gps/off`, { method: "POST", headers }),
+                8000,
+                "off-marker"
+              ),
+              withTimeout(
+                fetch(`${baseUrl}/api/v1/gps/ping`, {
+                  method: "POST",
+                  headers,
+                  body: JSON.stringify({ regime: "offline", lat: 0, lng: 0, precision: 0, velocidad: 0 }),
+                }),
+                8000,
+                "off-ping"
+              ),
             ]);
-            const anyOk = results.some((r) => r.status === "fulfilled" && (r.value as Response).ok);
-            if (!anyOk) await AsyncStorage.setItem("sentinelx_pending_off", "1").catch(() => {});
-            else await AsyncStorage.removeItem("sentinelx_pending_off").catch(() => {});
+
+            // Capa B — persistencia: si AMBOS fallaron (sin red / timeout),
+            //   marcamos un flag para reintentar al próximo AppState=active.
+            //   Una respuesta HTTP 2xx en cualquiera limpia el flag.
+            const anyOk = results.some(
+              (r) => r.status === "fulfilled" && (r.value as Response).ok
+            );
+            if (!anyOk) {
+              await AsyncStorage.setItem("sentinelx_pending_off", "1").catch(() => {});
+            } else {
+              await AsyncStorage.removeItem("sentinelx_pending_off").catch(() => {});
+            }
           }
+
+          // 3) Apagar motores nativos con timeout 3s. Si el SDK queda en
+          //    deadlock por One UI, abortamos y dejamos el cierre al SO.
           await withTimeout(bg.stopBackgroundGps(), 3000, "off-stop").catch(() => {});
           await withTimeout(bg.stopGpsWatchdog(), 3000, "off-stop-wd").catch(() => {});
         } catch {}
       }
+
+      // CORTAFUEGOS VISUAL: Retornamos de inmediato. Sin api.gpsOff() ni llamadas síncronas bloqueantes.
+      // Si la red parpadea post-llamada, la pantalla no se congela con círculos azules.
       return;
     }
 
@@ -494,41 +804,83 @@ export default function GuardScreen() {
         {
           text: "Aceptar",
           onPress: async () => {
-            const VEHICLE_SPEED_MS = 1.67;
-            const PEDESTRIAN_DIST_M = 7;
-            const VEHICLE_DELAY_MS = 5_000;
-            const PEDESTRIAN_DELAY_MS = 10_000;
-            const STATIC_INIT_MS = 30_000;
-            const STATIC_MID_MS = 60_000;
-            const STATIC_HB_MS = 5 * 60_000;
-            const STATIC_ESCALATE_1_MS = 5 * 60_000;
-            const STATIC_ESCALATE_2_MS = 30 * 60_000;
+            // Movement thresholds — cadencias adaptativas por régimen
+            // (validado con el usuario, jun-2026):
+            //   Vehículo:  5 s / 10 m
+            //   Peatón:    10 s / 7 m
+            //   Static escalonado (continuidad de ruta > ahorro extremo):
+            //     0–5 min : tick cada 30 s
+            //     5–30 min: tick cada 60 s
+            //     >30 min : heartbeat cada 5 min
+            const VEHICLE_SPEED_MS = 1.67;        // 6 km/h
+            const PEDESTRIAN_DIST_M = 7;          // peatón: >=7 m considerado movimiento
+            const VEHICLE_DELAY_MS = 5_000;       // vehículo: cadencia 5 s
+            const PEDESTRIAN_DELAY_MS = 10_000;   // peatón: cadencia 10 s
+            const STATIC_INIT_MS = 30_000;        // estático inicial (0-5 min)
+            const STATIC_MID_MS = 60_000;         // 5-30 min estático
+            const STATIC_HB_MS = 5 * 60_000;      // >30 min: heartbeat 5 min
+            const STATIC_ESCALATE_1_MS = 5 * 60_000;   // umbral 1 → 60 s
+            const STATIC_ESCALATE_2_MS = 30 * 60_000;  // umbral 2 → heartbeat
             const ERROR_BACKOFF_MS = 30_000;
-            const GPS_MAX_ACCURACY_M = 30;
-            const GPS_MAX_VEHICLE_KMH = 160;
+
+            // -------- GPS DRIFT MITIGATION (Six Sigma, defense-in-depth) --------
+            // CAPA 1 (hardware): Accuracy.High abajo → mejor precisión nativa (~5–10 m).
+            // CAPA 2A (filtro precisión): descartar fix con accuracy > 30 m.
+            //   30 m es balance entre estrictez (20 m descarta demasiado en
+            //   urbe densa) y laxitud (50 m deja pasar drift). Cobertura típica
+            //   A-GPS en buen entorno: 5–15 m; en cañón urbano: 20–35 m; en
+            //   indoor: 50+ m → descartado.
+            // CAPA 2B (filtro velocidad adaptativo): descartar "teleports" cuya
+            //   velocidad implícita > umbral del régimen actual:
+            //     - vehículo: 160 km/h (autopista + margen)
+            //     - peatón:    25 km/h (trote/carrera + margen)
+            // CAPA 3 (renderizado): OSRM map-matching con `radiuses` dinámicos
+            //   basados en `precision` (ya implementado en HistorialGpsPanel).
+            const GPS_MAX_ACCURACY_M = 30;        // Filtro A
+            const GPS_MAX_VEHICLE_KMH = 160;      // Filtro B - régimen vehículo
+            const GPS_MAX_PEDESTRIAN_KMH = 25;    // Filtro B - régimen peatón
 
             const tick = async () => {
+              // Loop terminator: nulled ref = user toggled OFF.
               if (!gpsIntervalRef.current) return;
               let nextDelay = STATIC_INIT_MS;
               try {
+                // CAPA 1: Precisión ADAPTATIVA por régimen vigente.
+                //   vehicle           → BestForNavigation (máxima)
+                //   pedestrian        → High
+                //   static / heartbeat→ Balanced (ahorro batería)
+                // Mantiene el GNSS encendido en todos los casos; solo
+                // baja el modo cuando no se necesita precisión sub-10 m.
                 const reg = currentRegimeRef.current;
-                const acc = reg === "vehicle" ? Location.Accuracy.BestForNavigation : reg === "pedestrian" ? Location.Accuracy.High : Location.Accuracy.Balanced;
+                const acc = reg === "vehicle"
+                  ? Location.Accuracy.BestForNavigation
+                  : reg === "pedestrian"
+                    ? Location.Accuracy.High
+                    : Location.Accuracy.Balanced;
                 const loc = await Location.getCurrentPositionAsync({ accuracy: acc });
-                if (!gpsIntervalRef.current) return;
+                if (!gpsIntervalRef.current) return; // race-check after await
                 const lat = loc.coords.latitude;
                 const lng = loc.coords.longitude;
-                const speed = loc.coords.speed ?? 0;
+                const speed = loc.coords.speed ?? 0; // m/s
                 const accuracy = loc.coords.accuracy ?? 9999;
 
+                // Fase 1 — telemetría GNSS adicional para reconstrucción
+                // precisa de ruta y auditoría forense. expo-location
+                // devuelve `-1` cuando el dato no está disponible.
                 const headingRaw = loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null;
                 const altitude = loc.coords.altitude ?? null;
                 const altitudeAccuracy = loc.coords.altitudeAccuracy ?? null;
-                const mocked = (loc as any).mocked === true;
+                const mocked = (loc as any).mocked === true; // Android-only
                 const provider = Platform.OS === "ios" ? "ios-corelocation" : "android-fused";
                 const now = Date.now();
                 const last = lastSentRef.current;
                 const dist = last ? haversineMeters({ lat: last.lat, lng: last.lng }, { lat, lng }) : Infinity;
 
+                // -------- DERIVED HEADING (heading_source = "derived") -----
+                // Si el chip no entregó rumbo válido pero tenemos un punto
+                // anterior con desplazamiento >=5 m, derivamos el bearing
+                // por geometría (haversine inversa). El render OSRM puede
+                // usar este heading como input al parámetro `bearings`.
                 let heading: number | null = headingRaw;
                 let headingSource: "gnss" | "derived" | null = headingRaw != null ? "gnss" : null;
                 if (heading == null && last && dist >= 5) {
@@ -541,16 +893,32 @@ export default function GuardScreen() {
                   headingSource = "derived";
                 }
 
+                // -------- CAPA 2A: Filtro de PRECISIÓN ----------------------
+                // Si el fix viene con margen de error > 30 m, lo descartamos
+                // SIN actualizar `lastSentRef` (para que la próxima compare
+                // contra el último punto FIABLE, no contra un punto sucio).
                 if (accuracy > GPS_MAX_ACCURACY_M) {
                   nextDelay = STATIC_INIT_MS;
                   if (gpsIntervalRef.current) gpsIntervalRef.current = setTimeout(tick, nextDelay);
                   return;
                 }
 
+                // -------- CAPA 2B: Filtro de VELOCIDAD REALISTA -------------
+                // Detecta "teleports" (A-GPS reconectando, multipath en
+                // cañones urbanos) midiendo velocidad implícita entre el
+                // último punto confirmado y el actual. Umbral UNIVERSAL
+                // 160 km/h — independiente del `speed` del sensor (que es
+                // errático al inicio del fix y devuelve 0 para vehículos
+                // arrancando, lo que antes causaba descartar TODOS los pings
+                // al clasificar erróneamente como "peatón" con umbral 25 km/h).
+                // Cualquier vehículo terrestre real cabe en 160; un peatón
+                // moviéndose a >100 km/h es un teleport igual que un vehículo
+                // a 200, así que el umbral único no degrada protección.
                 if (last) {
                   const dtSec = Math.max(0.5, (now - last.t) / 1000);
                   const impliedKmH = (dist / 1000) / (dtSec / 3600);
                   if (impliedKmH > GPS_MAX_VEHICLE_KMH) {
+                    // Salto físicamente imposible → descartar.
                     nextDelay = STATIC_INIT_MS;
                     if (gpsIntervalRef.current) gpsIntervalRef.current = setTimeout(tick, nextDelay);
                     return;
@@ -561,11 +929,20 @@ export default function GuardScreen() {
                 let shouldSend = false;
                 let staticGap = STATIC_INIT_MS;
 
+                // Filtro ANTI-DRIFT (solo aplica si actualmente estamos en
+                // static). No considerar movimiento real si:
+                //   - accuracy > 25 m (señal demasiado ruidosa), o
+                //   - dist <= max(lastAcc, currAcc) (dentro del margen de error)
+                // Esto evita falsos positivos donde el GPS "salta" 8–15 m
+                // estando el guarda quieto y clasifica como peatón.
                 const inStatic = firstStaticAtRef.current != null;
                 const lastAcc = last?.acc ?? Infinity;
-                const antiDrift = inStatic && (accuracy > 25 || dist <= Math.max(lastAcc, accuracy));
+                const antiDrift = inStatic && (
+                  accuracy > 25 || dist <= Math.max(lastAcc, accuracy)
+                );
 
                 if (!last) {
+                  // Primer ping siempre se sube (mapa de admin ve al oficial inmediatamente).
                   regime = speed >= VEHICLE_SPEED_MS ? "vehicle" : "pedestrian";
                   shouldSend = true;
                   firstStaticAtRef.current = null;
@@ -578,9 +955,17 @@ export default function GuardScreen() {
                   shouldSend = true;
                   firstStaticAtRef.current = null;
                 } else {
+                  // STATIC con cadencia ESCALONADA (30 s → 60 s → 5 min hb).
+                  // Continuidad de la ruta > ahorro extremo de batería: el
+                  // GNSS sigue muestreando, solo bajamos la cadencia de
+                  // upload conforme se prolonga el estado quieto.
                   if (firstStaticAtRef.current == null) firstStaticAtRef.current = now;
                   const staticAge = now - firstStaticAtRef.current;
-                  staticGap = staticAge < STATIC_ESCALATE_1_MS ? STATIC_INIT_MS : staticAge < STATIC_ESCALATE_2_MS ? STATIC_MID_MS : STATIC_HB_MS;
+                  staticGap = staticAge < STATIC_ESCALATE_1_MS
+                    ? STATIC_INIT_MS
+                    : staticAge < STATIC_ESCALATE_2_MS
+                      ? STATIC_MID_MS
+                      : STATIC_HB_MS;
 
                   if (now - last.t >= staticGap) {
                     regime = staticAge >= STATIC_ESCALATE_2_MS ? "static_heartbeat" : "static";
@@ -591,59 +976,162 @@ export default function GuardScreen() {
                   }
                 }
 
+                // Persistir régimen actual para la precisión adaptativa del siguiente tick.
                 currentRegimeRef.current = regime;
 
+                // ✅ CORREGIDO — Timeout 8s
                 if (shouldSend) {
-                  const res = await withTimeout(api.gpsPing(lat, lng, { precision: accuracy, velocidad: speed, heading, altitude, altitude_accuracy: altitudeAccuracy, mocked, provider, heading_source: headingSource, regime }), 8000, "fg-ping");
+                  const res = await withTimeout(
+                    api.gpsPing(lat, lng, {
+                      precision: accuracy,
+                      velocidad: speed,
+                      heading,
+                      altitude,
+                      altitude_accuracy: altitudeAccuracy,
+                      mocked,
+                      provider,
+                      heading_source: headingSource,
+                      regime,
+                    }),
+                    8000,
+                    "fg-ping"
+                  );
+
                   if (!res.ok) {
+                    // El backend devuelve 403 con `code: "GPS_LIMIT_REACHED"`
+                    // cuando el tenant ya saturó su cuota de GPS en vivo. En
+                    // ese caso desactivamos el toggle automáticamente para
+                    // que el oficial no siga reintentando indefinidamente y
+                    // le mostramos el mensaje (incluye el nombre del tenant).
                     if ((res as any).code === "GPS_LIMIT_REACHED") {
-                      logEvent("FG_TICK_403_TOLERATED", { source: "fg_tick_ping", regime, gap_since_lastsent_ms: last ? now - last.t : null }).catch(() => {});
-                      if (gpsIntervalRef.current) gpsIntervalRef.current = setTimeout(tick, ERROR_BACKOFF_MS);
+                      // SIX SIGMA F1 — Fase 403 replicada en foreground.
+                      // ────────────────────────────────────────────────
+                      // 403 GPS_LIMIT_REACHED es TRANSITORIO: el guardia
+                      // perdió su slot por VoIP/Doze/handoff, o el pool
+                      // del tenant está momentáneamente saturado. NO es
+                      // sesión invalidada. Antes: apagábamos toggle +
+                      // Alert modal + veneno del flag → watchdog Kotlin
+                      // no revivía tras cualquier kill del proceso.
+                      // Ahora: backoff 30s y reintento, sin tocar UI.
+                      // El BACKEND (Fase 403 en bg_task_ping) ya tolera
+                      // esto correctamente; replicamos aquí para paridad.
+                      logEvent("FG_TICK_403_TOLERATED", {
+                        source: "fg_tick_ping",
+                        regime,
+                        gap_since_lastsent_ms: last ? now - last.t : null,
+                      }).catch(() => {});
+
+                      // Reagendar próximo tick con backoff. NO tocamos
+                      // gpsIntervalRef, gpsActive, ni ninguno de los refs
+                      // de trayectoria — el loop debe seguir vivo para
+                      // recuperar cuando el pool vuelva a tener slot.
+                      if (gpsIntervalRef.current) {
+                        gpsIntervalRef.current = setTimeout(
+                          tick,
+                          ERROR_BACKOFF_MS,
+                        );
+                      }
                       return;
                     }
+
+                    // Otros errores: dejar que el siguiente tick reintente
+                    // (mantiene el backoff implícito por STATIC_SAMPLE_MS).
                   } else {
                     lastSentRef.current = { lat, lng, t: now, acc: accuracy };
                   }
                 }
 
-                nextDelay = regime === "vehicle" ? VEHICLE_DELAY_MS : regime === "pedestrian" ? PEDESTRIAN_DELAY_MS : staticGap;
+                nextDelay = regime === "vehicle"
+                  ? VEHICLE_DELAY_MS
+                  : regime === "pedestrian"
+                    ? PEDESTRIAN_DELAY_MS
+                    : staticGap;
               } catch {
                 nextDelay = ERROR_BACKOFF_MS;
               }
 
-              if (gpsIntervalRef.current) gpsIntervalRef.current = setTimeout(tick, nextDelay);
+              // Schedule next tick (still active?)
+              if (gpsIntervalRef.current) {
+                gpsIntervalRef.current = setTimeout(tick, nextDelay);
+              }
             };
 
+            // Sentinel value so the first tick's race-check passes and the
+            // toggleGps OFF branch can recognise an active loop.
             gpsIntervalRef.current = setTimeout(() => {}, 0);
             setGpsActive(true);
-            gpsActiveRef.current = true;
+            gpsActiveRef.current = true; // SIX SIGMA v6 — sync inmediata (AppState listener necesita ver true YA)
+
+            // Kick off the loop immediately (first ping ASAP).
             tick();
 
+            // Background GPS — sigue trackeando incluso con la app cerrada
+            // o la pantalla bloqueada. Pide permiso BACKGROUND y arranca
+            // la TaskManager-task. Si el permiso se niega, el foreground
+            // sigue funcionando (degrada elegantemente).
+            // ============================================================
+            // BACKGROUND GPS — funciona con app cerrada y pantalla bloqueada.
+            // Requiere build nativo (NO Expo Go). Diagnóstico verboso para
+            // que si el guarda no ve la notificación de "patrullaje" sepa
+            // exactamente qué paso fue el problema.
+            // ============================================================
             if (Platform.OS !== "web") {
               (async () => {
                 try {
+                  // 1) Pedir BACKGROUND_LOCATION. Android 11+ ya NO permite
+                  //    el diálogo directo: requestBackgroundPermissionsAsync
+                  //    devuelve un estado y abre el "panel" del SO para que
+                  //    el usuario elija "Permitir todo el tiempo". Si está
+                  //    bloqueado, redirigimos a Ajustes de la app.
                   const bgPerm = await Location.requestBackgroundPermissionsAsync();
                   if (bgPerm.status !== "granted") {
-                    Alert.alert("Ubicación en segundo plano", "Para que la app rastree con la pantalla bloqueada debes elegir \"Permitir todo el tiempo\". Te llevamos a los ajustes.", [
-                      { text: "Más tarde", style: "cancel" },
-                      { text: "Abrir ajustes", onPress: () => { try { Linking.openSettings(); } catch {} } }
-                    ]);
+                    Alert.alert(
+                      "Ubicación en segundo plano",
+                      "Para que la app rastree con la pantalla bloqueada debes elegir \"Permitir todo el tiempo\". Te llevamos a los ajustes.",
+                      [
+                        { text: "Más tarde", style: "cancel" },
+                        {
+                          text: "Abrir ajustes",
+                          onPress: () => { try { Linking.openSettings(); } catch {} },
+                        },
+                      ],
+                    );
                     return;
                   }
 
+                  // 2) Encender la TaskManager-task con foreground-service.
+                  //    `startBackgroundGps()` ahora resuelve token (SecureStore)
+                  //    y baseUrl (getBaseUrl) internamente — un solo punto de
+                  //    verdad, sin riesgo de leer del storage equivocado.
                   try {
                     await startBackgroundGps();
+                    // Canal redundante (watchdog cada ~15 min via
+                    // BackgroundTask/WorkManager). Si startLocationUpdates
+                    // se congela, este sigue mandando pings.
                     await startGpsWatchdog();
                   } catch (e: any) {
                     Alert.alert("GPS background falló", String(e?.message || e));
                     return;
                   }
 
+                  // 4) Android: pedir excluir de optimización de batería
+                  //    (causa raíz del corte a los 5–10 min en Doze).
                   if (Platform.OS === "android") {
+                    // Reprompt si el último intento fue hace >12h. Esto
+                    // garantiza que si el usuario eligió "Más tarde"
+                    // antes O si Android revirtió la exclusión (algunos
+                    // OEMs lo hacen tras updates), volvamos a recordarle.
+                    // BATT_ASKED_KEY guarda el timestamp del último prompt;
+                    // antes solo era un flag boolean que silenciaba todo.
                     const BATT_ASKED_KEY = "sentinelx_batt_opt_asked_at";
                     const last = parseInt((await AsyncStorage.getItem(BATT_ASKED_KEY)) || "0", 10);
                     const shouldPrompt = Date.now() - last > 12 * 60 * 60 * 1000;
 
+                    // SIX SIGMA Iter 27 — Override del throttle si detectamos un kill del OS
+                    // (SIGNALED / LOW_MEMORY / EXCESSIVE_RESOURCE_USAGE) en las últimas 48h.
+                    // Este es el patrón EXACTO del incidente de Pepe Aguilar (jul-2026):
+                    // el proceso murió por Doze y el prompt estaba en throttle. Al detectar
+                    // la evidencia, forzamos el prompt aunque el user haya dismissado antes.
                     let forcedByKill = false;
                     if (!shouldPrompt) {
                       try {
@@ -653,47 +1141,80 @@ export default function GuardScreen() {
                           const cutoff = Date.now() - 48 * 60 * 60 * 1000;
                           const events = Array.isArray(parsed?.events) ? parsed.events : [];
                           const kill = events.find((e: any) =>
-                            e?.event_type === "PROCESS_EXIT_REASON" && typeof e?.event_ts === "number" && e.event_ts > cutoff &&
-                            (e?.event_data?.reason_name === "SIGNALED" || e?.event_data?.reason_name === "LOW_MEMORY" || e?.event_data?.reason_name === "EXCESSIVE_RESOURCE_USAGE")
+                            e?.event_type === "PROCESS_EXIT_REASON" &&
+                            typeof e?.event_ts === "number" &&
+                            e.event_ts > cutoff &&
+                            (
+                              e?.event_data?.reason_name === "SIGNALED" ||
+                              e?.event_data?.reason_name === "LOW_MEMORY" ||
+                              e?.event_data?.reason_name === "EXCESSIVE_RESOURCE_USAGE"
+                            )
                           );
                           if (kill) {
                             forcedByKill = true;
-                            logEvent("BATTERY_OPT_PROMPT_SHOWN", { reason: "forced_by_recent_kill", kill_reason: kill.event_data?.reason_name, kill_age_ms: Date.now() - kill.event_ts }).catch(() => {});
+                            logEvent("BATTERY_OPT_PROMPT_SHOWN", {
+                              reason: "forced_by_recent_kill",
+                              kill_reason: kill.event_data?.reason_name,
+                              kill_age_ms: Date.now() - kill.event_ts,
+                            }).catch(() => {});
                           }
                         }
-                      } catch { /* silent */ }
+                      } catch { /* silent — fallback al throttle normal */ }
                     }
 
                     const promptNow = shouldPrompt || forcedByKill;
+
                     if (promptNow) {
                       await AsyncStorage.setItem(BATT_ASKED_KEY, String(Date.now()));
-                      if (!forcedByKill) logEvent("BATTERY_OPT_PROMPT_SHOWN", { reason: "throttle_elapsed" }).catch(() => {});
+                      if (!forcedByKill) {
+                        logEvent("BATTERY_OPT_PROMPT_SHOWN", { reason: "throttle_elapsed" }).catch(() => {});
+                      }
 
                       setTimeout(() => {
                         Alert.alert(
                           "Configuración obligatoria para turnos largos",
-                          "Para que SentinelX rastree tu ubicación durante TODO el turno (12-24 h) con la pantalla apagada, Android exige marcar la app como \"No optimizada\".\n\nSin esta configuración, Android puede cerrar la app tras 2-3 h de inactividad.",
+                          "Para que SentinelX rastree tu ubicación durante TODO el turno (12-24 h) con la pantalla apagada, Android exige marcar la app como \"No optimizada\".\n\nSin esta configuración, Android puede cerrar la app tras 2-3 h de inactividad — perdiendo el registro de tu ronda nocturna.\n\nToca \"Abrir ajustes\" y selecciona \"No optimizada\" para SentinelX.",
                           [
-                            { text: "Más tarde", style: "cancel", onPress: () => { logEvent("BATTERY_OPT_PROMPT_DISMISSED").catch(() => {}); } },
+                            {
+                              text: "Más tarde",
+                              style: "cancel",
+                              onPress: () => { logEvent("BATTERY_OPT_PROMPT_DISMISSED").catch(() => {}); },
+                            },
                             {
                               text: "Abrir ajustes",
                               onPress: async () => {
+                                // SIX SIGMA Iter 35 (Fase 1) — Deep-link OEM-específico.
+                                // `openBatteryOptimizationSettings()` detecta la marca (Samsung/
+                                // Xiaomi/MIUI/Huawei/OPPO/Vivo) y abre el panel exacto; hace
+                                // cadena de fallback progresivo hasta el intent genérico Android
+                                // y por último Linking.openSettings(). Todos los intentos se
+                                // loguean como BATTERY_OPT_OEM_DEEPLINK_{OPENED|FAILED} para
+                                // auditar tasa de éxito por OEM.
                                 const oem = await import("@/src/gps/oemBatteryHelper");
                                 const opened = await oem.openBatteryOptimizationSettings();
                                 logEvent("BATTERY_OPT_SETTINGS_OPENED", { opened, brand: oem.getOemBrand() }).catch(() => {});
+
+                                // MIUI/EMUI/ColorOS/FuntouchOS también requieren habilitar
+                                // Autostart. Encadenamos un segundo prompt si el OEM lo demanda.
                                 if (opened && oem.needsAutostartFlow()) {
                                   setTimeout(() => {
-                                    Alert.alert("Un paso más", "Tu dispositivo también necesita habilitar el inicio automático (Autostart) para SentinelX.", [
-                                      { text: "Ahora no", style: "cancel" },
-                                      { text: "Configurar", onPress: async () => { await oem.openAutostartSettings(); } }
-                                    ]);
+                                    Alert.alert(
+                                      "Un paso más",
+                                      "Tu dispositivo también necesita habilitar el inicio automático (Autostart) para SentinelX. Sin esto, el sistema puede cerrar la app aunque hayas concedido la exención de batería.",
+                                      [
+                                        { text: "Ahora no", style: "cancel" },
+                                        { text: "Configurar", onPress: async () => { await oem.openAutostartSettings(); } },
+                                      ],
+                                    );
                                   }, 2500);
                                 }
                               },
                             },
-                          ]
+                          ],
                         );
                       }, 1500);
+                    } else {
+                      logEvent("BATTERY_OPT_PROMPT_SKIPPED", { last_prompt_age_ms: Date.now() - last }).catch(() => {});
                     }
                   }
                 } catch (e: any) {
@@ -703,12 +1224,17 @@ export default function GuardScreen() {
             }
           },
         },
-      ]
+      ],
     );
   };
 
   const objetivo = turno?.objetivo;
   const puesto = (turno as any)?.puesto;
+
+  // Operational flags live ONLY on Puesto (source of truth). The legacy
+  // Objetivo-level flags were retired — relying on them caused old
+  // objetivos (e.g. PLANTEL SAN ANTONIO with `requiere_produccion=true`)
+  // to override the explicit OFF setting on a specific puesto.
   const showProduccion = !!puesto?.reporta_produccion;
   const showMortandad = !!puesto?.reporta_mortandad;
   const showRondinQr = !!puesto?.realiza_rondin;
@@ -734,7 +1260,13 @@ export default function GuardScreen() {
         {loading ? (
           <ActivityIndicator color={colors.tactical.telemetry} style={{ marginTop: 60 }} />
         ) : tab === "home" ? (
-          <HomeTab turno={turno} gpsActive={gpsActive} onToggleGps={toggleGps} confirmPanic={confirmPanic} setConfirmPanic={setConfirmPanic} />
+          <HomeTab
+            turno={turno}
+            gpsActive={gpsActive}
+            onToggleGps={toggleGps}
+            confirmPanic={confirmPanic}
+            setConfirmPanic={setConfirmPanic}
+          />
         ) : tab === "bitacora" ? (
           <BitacoraTab turno={turno} />
         ) : tab === "incidencias" ? (
@@ -748,13 +1280,22 @@ export default function GuardScreen() {
         )}
       </View>
 
-      <BottomTabs tab={tab} setTab={setTab} showRondin={showRondinQr} showProduccion={showProduccion} showMortandad={showMortandad} />
+      <BottomTabs
+        tab={tab}
+        setTab={setTab}
+        showRondin={showRondinQr}
+        showProduccion={showProduccion}
+        showMortandad={showMortandad}
+      />
     </View>
   );
 }
 
 // ============== Bottom Tabs ==============
 function BottomTabs({ tab, setTab, showRondin, showProduccion, showMortandad }: any) {
+  // All operational tabs are ALWAYS visible, but they become "disabled" (greyed,
+  // not clickable) when the assigned puesto doesn't have the corresponding flag.
+  // This gives the guard a clear visual map of their responsibilities.
   const items: any[] = [
     { key: "home", label: "Inicio", icon: Home, enabled: true },
     { key: "bitacora", label: "Bitácora", icon: ClipboardList, enabled: true },
@@ -808,6 +1349,7 @@ function BottomTabs({ tab, setTab, showRondin, showProduccion, showMortandad }: 
   );
 }
 
+// ============== Network status ==============
 // =============== Net status bar ===============
 function NetStatusBar({ pending, online }: { pending: number; online: boolean }) {
   if (online && pending === 0) return null;
@@ -847,6 +1389,7 @@ function HomeTab({
 }) {
   const [sendingPanic, setSendingPanic] = useState(false);
 
+  // Operational flag — sourced ONLY from the assigned puesto.
   const _puesto = (turno as any)?.puesto;
   const showRondinQr = !!_puesto?.realiza_rondin;
 
@@ -901,6 +1444,8 @@ function HomeTab({
         <Text style={styles.heroLabel}>OBJETIVO</Text>
         <Text style={styles.heroValue}>{turno.objetivo?.nombre || "—"}</Text>
         <Text style={styles.heroSmall}>{(() => {
+          // Anti-UUID: si `objetivo.tipo` quedó cargado con un id (legacy),
+          // mostramos solo el cliente. Un UUID v4 nunca debe leakear a la UI.
           const tipo = turno.objetivo?.tipo || "";
           const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(tipo);
           const cliente = turno.cliente?.nombre || "—";
@@ -908,8 +1453,10 @@ function HomeTab({
         })()}</Text>
       </View>
 
+      {/* Mi Turno — schedule + puesto + relevo */}
       {(turno.turno || turno.puesto || turno.relevo) ? (
         <View style={[styles.shiftCard, { padding: 10, gap: 0 }]}>
+          {/* Fila TURNO */}
           <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 3 }}>
             <Clock size={14} color={colors.tactical.telemetry} />
             <Text style={[styles.shiftLabel, { width: 60, marginLeft: 8 }]}>TURNO</Text>
@@ -920,6 +1467,7 @@ function HomeTab({
             </Text>
           </View>
 
+          {/* Fila PUESTO */}
           <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 3 }}>
             <MapPin size={14} color={colors.tactical.telemetry} />
             <Text style={[styles.shiftLabel, { width: 60, marginLeft: 8 }]}>PUESTO</Text>
@@ -928,6 +1476,7 @@ function HomeTab({
             </Text>
           </View>
 
+          {/* Fila RELEVO */}
           <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: 3 }}>
             <UserIcon size={14} color={colors.tactical.telemetry} />
             <Text style={[styles.shiftLabel, { width: 60, marginLeft: 8 }]}>RELEVO</Text>
@@ -940,6 +1489,7 @@ function HomeTab({
         </View>
       ) : null}
 
+      {/* GPS toggle */}
       <TouchableOpacity
         style={[styles.gpsToggle, gpsActive && { backgroundColor: colors.tactical.safe + "20", borderColor: colors.tactical.safe }]}
         onPress={onToggleGps}
@@ -952,6 +1502,7 @@ function HomeTab({
         </View>
       </TouchableOpacity>
 
+      {/* Panic button — single tap → confirmation modal */}
       <TouchableOpacity
         style={styles.panicBtn}
         onPress={() => setConfirmPanic(true)}
@@ -963,6 +1514,7 @@ function HomeTab({
         <Text style={styles.panicSubtext}>Toque para activar alerta</Text>
       </TouchableOpacity>
 
+      {/* Confirmation Modal */}
       <Modal visible={confirmPanic} transparent animationType="fade" onRequestClose={() => !sendingPanic && setConfirmPanic(false)}>
         <View style={styles.confirmOverlay}>
           <View style={styles.confirmCard}>
@@ -1005,6 +1557,10 @@ function HomeTab({
 
 // ============== Rondines QR ==============
 function RondinesTab({ turno, enabled }: { turno: Turno | null; enabled: boolean }) {
+  // New session-based rondín flow. The RondinSession component handles:
+  //  - idle state with "INICIAR RONDÍN" button
+  //  - active state with QR scan, photo capture, finalize
+  //  - persistence via /rondines/sesion/activa
   if (!enabled) return <Disabled text="Su puesto no realiza rondines." />;
   if (!turno?.asignacion) return <Disabled text="Sin asignación activa." />;
   const puestoName = (turno as any)?.puesto?.nombre;
