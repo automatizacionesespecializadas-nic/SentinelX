@@ -71,6 +71,7 @@ import {
 } from "@/src/gps/backgroundTask";
 import { logEvent } from "@/src/gps/diagnosticsLogger";
 import { useDiagnosticsSession } from "@/src/gps/useDiagnosticsSession";
+import { AuthExpiredBanner } from "@/src/components/AuthExpiredBanner";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as IntentLauncher from "expo-intent-launcher";
 import * as Application from "expo-application";
@@ -95,6 +96,7 @@ async function resizeRawBase64(raw: string): Promise<string> {
 
 // ══════════════════════════════════════════════════════════════════════════
 // PERMISSION GUIDE BANNER — Guía visual no intrusiva (Six Sigma Poka-yoke)
+// Lee dinámicamente Device.brand y Device.modelName para mensajes personalizados.
 // ══════════════════════════════════════════════════════════════════════════
 function PermissionGuideBanner() {
   const [showBanner, setShowBanner] = useState(false);
@@ -104,8 +106,8 @@ function PermissionGuideBanner() {
     if (Platform.OS !== "android") return;
     (async () => {
       try {
-        const bgPerm = await Location.getBackgroundPermissionsAsync();
-        const hasBgPerm = bgPerm.status === "granted";
+        const bgPerm = await Location.hasBackgroundPermissionsAsync();
+        const hasBgPerm = bgPerm.status === "granted" || (bgPerm as any).granted === true;
         const battOptOk = await AsyncStorage.getItem("sentinelx_battery_opt_ok");
         
         if (!hasBgPerm || battOptOk !== "1") {
@@ -159,8 +161,8 @@ function PermissionGuideBanner() {
             if (!opened) {
               Linking.openSettings();
             }
-            const bgPerm = await Location.getBackgroundPermissionsAsync();
-            if (bgPerm.status !== "granted") {
+            const bgPerm = await Location.hasBackgroundPermissionsAsync();
+            if (bgPerm.status !== "granted" && !(bgPerm as any).granted) {
               await Location.requestBackgroundPermissionsAsync();
             }
             setShowBanner(false);
@@ -1245,6 +1247,9 @@ export default function GuardScreen() {
       
       {/* 🚀 BANNER DE PERMISOS INTEGRADO AQUÍ */}
       <PermissionGuideBanner />
+      
+      {/* Banner de sesión expirada (si aplica) */}
+      <AuthExpiredBanner />
 
       {gpsActive && (
         <View style={styles.gpsBar} testID="gps-active-banner">
