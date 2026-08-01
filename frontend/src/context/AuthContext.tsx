@@ -126,6 +126,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     await storage.setItem(TENANT_KEY, JSON.stringify(e));
     try { await AsyncStorage.removeItem("sentinelx_auth_expired"); } catch {}
+    // Persistir BASE_URL para backgroundTask (contexto JS aislado sin acceso a getBaseUrl)
+    if (Platform.OS !== "web") {
+      try {
+        const { getBaseUrl } = await import("@/src/api/client");
+        await AsyncStorage.setItem("sentinelx_base_url", getBaseUrl());
+      } catch {}
+    }
     setUser(u);
     setEmpresa(e);
     setPermisos(p || {});
@@ -168,7 +175,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         "sentinelx_use_native_fgs",
         "sentinelx_gps_bg_lastOk",
         "sentinelx_pending_off",
-        "sentinelx_auth_expired"
+        "sentinelx_auth_expired",
+        "sentinelx_gps_retry_urgent",  // evita flush stale en el próximo login
+        "sentinelx_gps_bg_selfheal",   // limpiar contador de self-heals previos
+        "sentinelx_gps_bg_lastErr",    // limpiar errores de sesión anterior
+        "sentinelx_base_url"           // evitar URL stale de tenant anterior
       ]);
     } catch (e: any) {
       console.warn("[AuthContext] Error limpiando flags de GPS en logout:", e?.message);

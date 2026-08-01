@@ -1064,8 +1064,18 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
       await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true));
       await AsyncStorage.setItem("sentinelx_use_native_fgs", "true");
 
-      // NO llamamos a Location.startLocationUpdatesAsync.
-      // El plugin nativo (v21) leerá estas banderas y gestionará el FGS de forma independiente.
+      // 🚀 INSERCIÓN QUIRÚRGICA: Despertar inmediato del servicio nativo
+      try {
+        const IntentLauncher = await import("expo-intent-launcher");
+        await IntentLauncher.startActivityAsync("android.intent.action.MAIN", {
+          packageName: "com.sentinelx.app",
+          className: "com.sentinelx.app.StartServiceActivity",
+          flags: 268435456, // Intent.FLAG_ACTIVITY_NEW_TASK
+        });
+        console.log("[GPS] ✅ StartServiceActivity disparada exitosamente");
+      } catch (e: any) {
+        console.warn("[GPS] ⚠️ Fallo al iniciar StartServiceActivity:", e?.message);
+      }
     } else {
       console.log("[GPS] ⚠️ Modo Expo Fallback: Usando expo-location (solo iOS o si se desactivó manualmente).");
 
