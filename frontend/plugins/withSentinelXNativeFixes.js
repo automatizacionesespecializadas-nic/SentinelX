@@ -2,14 +2,16 @@
  * SentinelX — Expo Config Plugin (VERSIÓN DEFINITIVA, CORREGIDA Y ÚNICA)
  * 
  * Mejoras aplicadas en esta versión corregida:
- * ✅ FIX P0: Agregada la función writeNeedsRefreshFlag() que faltaba y causaba error de compilación Kotlin.
- * ✅ FIX P1: Sincronización explícita del packageName para evitar ActivityNotFoundException en el Intent.
+ * ✅ FIX P0: Agregada la función writeNeedsRefreshFlag() que faltaba.
+ * ✅ FIX P1: Sincronización explícita del packageName para evitar ActivityNotFoundException.
+ * ✅ FIX P0 (NUEVO): Poka-yoke en sendPingNative. Si baseUrl es null tras loadCredentials, 
+ *    aborta graciosamente en lugar de lanzar MalformedURLException ("no protocol: null/...").
  * 
  * StartServiceActivity: Inicio inmediato del servicio.
  * Modo Nuclear: Elimina "connectedDevice" del manifiesto.
  * WakeLock Permanente: Evita que el CPU se duerma.
  * Native HTTP Ping: Envío directo desde Kotlin (inmune a muerte de JS).
- * Manejo de Token 401: Recarga automática de credenciales si expiran (escribe flag para JS).
+ * Manejo de Token 401: Recarga automática de credenciales si expiran.
  * Detección OEM Huawei/Honor: Registro en logs para configuración manual.
  */
 const fs = require("fs");
@@ -200,7 +202,7 @@ class StartServiceActivity : Activity() {
 }`;
     fs.writeFileSync(path.join(targetDir, "StartServiceActivity.kt"), startActivityKt, "utf8");
 
-    // 3. SentinelxLocationService.kt (CON FIX P0: writeNeedsRefreshFlag agregada)
+    // 3. SentinelxLocationService.kt (CON FIX P0: writeNeedsRefreshFlag + Poka-yoke de URL nula)
     const nativeFgsServiceKt = `package ${packageName}
 
 import android.Manifest
@@ -407,13 +409,18 @@ class SentinelxLocationService : Service() {
 
     private fun sendPingNative(loc: Location) {
         var token = cachedToken
-        val baseUrl = cachedBaseUrl
+        var baseUrl = cachedBaseUrl
         
         if (token.isNullOrEmpty() || baseUrl.isNullOrEmpty()) {
             loadCredentials()
             token = cachedToken
-            if (token.isNullOrEmpty()) {
-                Log.w(TAG, "Credenciales no disponibles para ping nativo")
+            baseUrl = cachedBaseUrl // ✅ Actualizar también la URL tras la recarga
+            
+            // ✅ POKA-YOKE SIX SIGMA: Si después de recargar, la URL o el token siguen siendo nulos,
+            // abortamos GRACIOSAMENTE. El JS está dormido (Doze/LMK) y no ha refrescado las credenciales aún.
+            // Esto evita el crash loop infinito: "MalformedURLException: no protocol: null/..."
+            if (token.isNullOrEmpty() || baseUrl.isNullOrEmpty()) {
+                Log.w(TAG, "Credenciales o BASE_URL aún no disponibles (JS inactivo). Reintentando en el próximo ciclo.")
                 return
             }
         }
@@ -451,7 +458,6 @@ class SentinelxLocationService : Service() {
                 } else if (responseCode == 401) {
                     cachedToken = null
                     cachedBaseUrl = null
-                    // ✅ FIX P0: Función ahora existe y escribe el flag que el JS espera.
                     writeNeedsRefreshFlag()
                     Log.w(TAG, "Token expirado (401). Flag de refresh escrito. Esperando JS...")
                 } else {
@@ -470,7 +476,7 @@ class SentinelxLocationService : Service() {
         try {
             val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             prefs.edit().putBoolean(KEY_NEEDS_REFRESH, true).apply()
-            Log.d(TAG, "Flag sentinex_token_needs_refresh escrito en SharedPreferences")
+            Log.d(TAG, "Flag sentinelx_token_needs_refresh escrito en SharedPreferences")
         } catch (e: Throwable) {
             Log.e(TAG, "Error escribiendo flag de refresh", e)
         }
