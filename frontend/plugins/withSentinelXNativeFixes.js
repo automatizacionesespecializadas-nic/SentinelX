@@ -1,17 +1,16 @@
 /**
- * SentinelX — Expo Config Plugin (VERSIÓN DEFINITIVA, CORREGIDA Y ÚNICA)
+ * SentinelX — Expo Config Plugin (VERSIÓN DEFINITIVA CON AUTO-REFRESH NATIVO)
  * 
- * Mejoras aplicadas en esta versión corregida:
- * ✅ FIX P0: Agregada la función writeNeedsRefreshFlag() que faltaba.
- * ✅ FIX P1: Sincronización explícita del packageName para evitar ActivityNotFoundException.
- * ✅ FIX P0 (NUEVO): Poka-yoke en sendPingNative. Si baseUrl es null tras loadCredentials, 
- *    aborta graciosamente en lugar de lanzar MalformedURLException ("no protocol: null/...").
+ * Mejoras aplicadas para CERO intervención del usuario:
+ * ✅ FIX P0: Poka-yoke contra MalformedURLException si baseUrl es nulo.
+ * ✅ FIX P0 (NUEVO): Auto-Refresh Nativo Silencioso. Si el token expira (401), 
+ *    el servicio Kotlin usa el refresh_token para obtener uno nuevo y reintentar 
+ *    el ping automáticamente, sin depender de que el usuario abra la app.
  * 
  * StartServiceActivity: Inicio inmediato del servicio.
  * Modo Nuclear: Elimina "connectedDevice" del manifiesto.
  * WakeLock Permanente: Evita que el CPU se duerma.
  * Native HTTP Ping: Envío directo desde Kotlin (inmune a muerte de JS).
- * Manejo de Token 401: Recarga automática de credenciales si expiran.
  * Detección OEM Huawei/Honor: Registro en logs para configuración manual.
  */
 const fs = require("fs");
@@ -202,7 +201,7 @@ class StartServiceActivity : Activity() {
 }`;
     fs.writeFileSync(path.join(targetDir, "StartServiceActivity.kt"), startActivityKt, "utf8");
 
-    // 3. SentinelxLocationService.kt (CON FIX P0: writeNeedsRefreshFlag + Poka-yoke de URL nula)
+    // 3. SentinelxLocationService.kt (CON AUTO-REFRESH NATIVO Y POKA-YOKE DE URL NULA)
     const nativeFgsServiceKt = `package ${packageName}
 
 import android.Manifest
@@ -240,8 +239,6 @@ class SentinelxLocationService : Service() {
         const val PING_QUEUE_FILE = "sentinelx_native_pings.jsonl"
         const val STATUS_FILE = "native_fgs_alive.txt"
         const val STATUS_TMP_FILE = "native_fgs_alive.tmp"
-        const val PREFS_NAME = "sentinelx_alarm_prefs"
-        const val KEY_NEEDS_REFRESH = "sentinelx_token_needs_refresh"
     }
 
     private var fusedClient: FusedLocationProviderClient? = null
@@ -250,8 +247,11 @@ class SentinelxLocationService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     @Volatile private var lastPingAt: Long = 0L
     @Volatile private var startedAt: Long = 0L
+    
+    // Credenciales volátiles en memoria
     private var cachedToken: String? = null
     private var cachedBaseUrl: String? = null
+    private var cachedRefreshToken: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -346,12 +346,18 @@ class SentinelxLocationService : Service() {
             if (dbFile.exists()) {
                 val db = android.database.sqlite.SQLiteDatabase.openDatabase(dbFile.absolutePath, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY)
                 try {
-                    val cursor = db.rawQuery("SELECT key, value FROM catalystLocalStorage WHERE key IN ('sentinelx_token', 'sentinelx_base_url')", null)
+                    val cursor = db.rawQuery(
+                        "SELECT key, value FROM catalystLocalStorage WHERE key IN ('sentinelx_token', 'sentinelx_base_url', 'sentinelx_refresh_token')", 
+                        null
+                    )
                     while (cursor.moveToNext()) {
                         val key = cursor.getString(0)
                         val value = cursor.getString(1)
-                        if (key == "sentinelx_token") cachedToken = value
-                        if (key == "sentinelx_base_url") cachedBaseUrl = value
+                        when (key) {
+                            "sentinelx_token" -> cachedToken = value
+                            "sentinelx_base_url" -> cachedBaseUrl = value
+                            "sentinelx_refresh_token" -> cachedRefreshToken = value
+                        }
                     }
                     cursor.close()
                 } finally { 
@@ -407,22 +413,54 @@ class SentinelxLocationService : Service() {
         } catch (e: Throwable) {}
     }
 
+    // ✅ NUEVO: Función para refrescar el token de forma nativa y silenciosa
+    private fun refreshTokenNative(baseUrl: String, refreshToken: String): String? {
+        return try {
+            // ⚠️ AJUSTA ESTA RUTA SI TU ENDPOINT DE REFRESH ES DIFERENTE (ej: /api/v1/auth/refresh)
+            val url = URL("$baseUrl/api/v1/auth/refresh")
+            val connection = url.openConnection() as HttpURLConnection
+            connection.requestMethod = "POST"
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.doOutput = true
+            connection.connectTimeout = 10000
+            connection.readTimeout = 10000
+            
+            val body = JSONObject().apply { put("refreshToken", refreshToken) }
+            connection.outputStream.use { os ->
+                os.write(body.toString().toByteArray(Charsets.UTF_8))
+            }
+            
+            if (connection.responseCode == 200 || connection.responseCode == 201) {
+                val response = connection.inputStream.bufferedReader().use { it.readText() }
+                val jsonResponse = JSONObject(response)
+                // Asumimos que el backend devuelve { "token": "nuevo_jwt..." } o { "accessToken": "..." }
+                jsonResponse.optString("token", jsonResponse.optString("accessToken", null))
+            } else {
+                Log.w(TAG, "Refresh falló con código: ${connection.responseCode}")
+                null
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "Error de red al refrescar token", e)
+            null
+        }
+    }
+
     private fun sendPingNative(loc: Location) {
         var token = cachedToken
         var baseUrl = cachedBaseUrl
         
+        // ✅ POKA-YOKE 1: Si faltan credenciales, intentar recargarlas de la DB
         if (token.isNullOrEmpty() || baseUrl.isNullOrEmpty()) {
             loadCredentials()
             token = cachedToken
-            baseUrl = cachedBaseUrl // ✅ Actualizar también la URL tras la recarga
-            
-            // ✅ POKA-YOKE SIX SIGMA: Si después de recargar, la URL o el token siguen siendo nulos,
-            // abortamos GRACIOSAMENTE. El JS está dormido (Doze/LMK) y no ha refrescado las credenciales aún.
-            // Esto evita el crash loop infinito: "MalformedURLException: no protocol: null/..."
-            if (token.isNullOrEmpty() || baseUrl.isNullOrEmpty()) {
-                Log.w(TAG, "Credenciales o BASE_URL aún no disponibles (JS inactivo). Reintentando en el próximo ciclo.")
-                return
-            }
+            baseUrl = cachedBaseUrl
+        }
+        
+        // ✅ POKA-YOKE 2: Si siguen siendo nulas, abortar graciosamente. 
+        // El JS está dormido y no ha provisionado las credenciales aún.
+        if (token.isNullOrEmpty() || baseUrl.isNullOrEmpty()) {
+            Log.w(TAG, "Credenciales o BASE_URL no disponibles (JS inactivo). Reintentando en el próximo ciclo.")
+            return
         }
         
         Thread {
@@ -439,47 +477,68 @@ class SentinelxLocationService : Service() {
                     put("ts", System.currentTimeMillis())
                     @Suppress("DEPRECATION") put("mocked", loc.isFromMockProvider)
                 }
-                val url = URL("$baseUrl/api/v1/gps/ping")
-                val connection = url.openConnection() as HttpURLConnection
-                connection.requestMethod = "POST"
-                connection.setRequestProperty("Content-Type", "application/json")
-                connection.setRequestProperty("Authorization", "Bearer $token")
-                connection.doOutput = true
-                connection.connectTimeout = 12000
-                connection.readTimeout = 12000
                 
-                connection.outputStream.use { os ->
-                    os.write(json.toString().toByteArray(Charsets.UTF_8))
+                var connection: HttpURLConnection? = null
+                try {
+                    val url = URL("$baseUrl/api/v1/gps/ping")
+                    connection = url.openConnection() as HttpURLConnection
+                    connection.requestMethod = "POST"
+                    connection.setRequestProperty("Content-Type", "application/json")
+                    connection.setRequestProperty("Authorization", "Bearer $token")
+                    connection.doOutput = true
+                    connection.connectTimeout = 12000
+                    connection.readTimeout = 12000
+                    
+                    connection.outputStream.use { os ->
+                        os.write(json.toString().toByteArray(Charsets.UTF_8))
+                    }
+                    
+                    val responseCode = connection.responseCode
+                    if (responseCode == 200 || responseCode == 201) {
+                        Log.d(TAG, "Ping nativo HTTP enviado con éxito")
+                    } else if (responseCode == 401) {
+                        Log.w(TAG, "Token expirado (401). Intentando Auto-Refresh Nativo...")
+                        
+                        // 🚀 AUTO-REFRESH SILENCIOSO
+                        val refreshToken = cachedRefreshToken
+                        if (!refreshToken.isNullOrEmpty()) {
+                            val newToken = refreshTokenNative(baseUrl, refreshToken)
+                            if (!newToken.isNullOrEmpty()) {
+                                Log.i(TAG, "Auto-Refresh exitoso. Actualizando credenciales en DB...")
+                                cachedToken = newToken
+                                
+                                // Actualizar en RKStorage para que JS esté en sync cuando despierte
+                                try {
+                                    val dbFile = getDatabasePath("RKStorage")
+                                    if (dbFile.exists()) {
+                                        val db = android.database.sqlite.SQLiteDatabase.openDatabase(dbFile.absolutePath, null, android.database.sqlite.SQLiteDatabase.OPEN_READWRITE)
+                                        db.execSQL("INSERT OR REPLACE INTO catalystLocalStorage (key, value) VALUES ('sentinelx_token', ?)", arrayOf(newToken))
+                                        db.close()
+                                    }
+                                } catch (e: Throwable) {
+                                    Log.e(TAG, "Error actualizando token en DB", e)
+                                }
+                                
+                                // Reintentar el ping inmediatamente con el nuevo token
+                                Log.i(TAG, "Reintentando ping con nuevo token...")
+                                sendPingNative(loc) // Llamada recursiva controlada (solo 1 nivel de profundidad)
+                                return@Thread
+                            } else {
+                                Log.e(TAG, "Auto-Refresh falló. El guardia deberá abrir la app para reautenticar.")
+                            }
+                        } else {
+                            Log.e(TAG, "No hay refresh_token disponible. El guardia deberá abrir la app.")
+                        }
+                    } else {
+                        Log.w(TAG, "Ping nativo HTTP falló con código: $responseCode")
+                    }
+                } finally {
+                    connection?.disconnect()
                 }
-                
-                val responseCode = connection.responseCode
-                if (responseCode == 200 || responseCode == 201) {
-                    Log.d(TAG, "Ping nativo HTTP enviado con éxito")
-                } else if (responseCode == 401) {
-                    cachedToken = null
-                    cachedBaseUrl = null
-                    writeNeedsRefreshFlag()
-                    Log.w(TAG, "Token expirado (401). Flag de refresh escrito. Esperando JS...")
-                } else {
-                    Log.w(TAG, "Ping nativo HTTP falló con código: $responseCode")
-                }
-                connection.disconnect()
             } catch (e: Throwable) {
                 Log.e(TAG, "Error enviando ping nativo HTTP", e)
             }
         }.start()
-    }
-
-    // ✅ FIX P0: Implementación de la función que faltaba
-    @Synchronized
-    private fun writeNeedsRefreshFlag() {
-        try {
-            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            prefs.edit().putBoolean(KEY_NEEDS_REFRESH, true).apply()
-            Log.d(TAG, "Flag sentinelx_token_needs_refresh escrito en SharedPreferences")
-        } catch (e: Throwable) {
-            Log.e(TAG, "Error escribiendo flag de refresh", e)
-        }
     }
 
     @Synchronized

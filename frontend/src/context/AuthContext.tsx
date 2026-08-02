@@ -187,14 +187,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // ✅ CRÍTICO: Persistir BASE_URL para backgroundTask (contexto JS aislado
     // sin acceso a getBaseUrl). El FGS nativo lee esta key tras un restart
     // del proceso (Doze mode, OOM killer, reboot).
+    // 🆕 PATCH SIX SIGMA: Validación de integridad antes de persistir.
     if (Platform.OS !== "web") {
       try {
         const { getBaseUrl } = await import("@/src/api/client");
         const baseUrl = getBaseUrl();
-
-        // ✅ POKA-YOKE SIX SIGMA: Validar integridad de la URL antes de persistir.
-        // Si getBaseUrl() retorna undefined/null/"" por un bug de .env, NO persistimos
-        // basura que el backgroundTask usaría ciegamente.
+        
+        // ✅ POKA-YOKE: Solo persistir si es una URL válida (http/https).
+        // Si getBaseUrl() retorna undefined/null/"" por un bug de .env,
+        // NO persistimos basura que el backgroundTask usaría ciegamente.
         if (baseUrl && (baseUrl.startsWith("http://") || baseUrl.startsWith("https://"))) {
           await AsyncStorage.setItem("sentinelx_base_url", baseUrl);
         } else {
