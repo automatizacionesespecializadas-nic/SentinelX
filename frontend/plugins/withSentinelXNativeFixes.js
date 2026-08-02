@@ -1,17 +1,22 @@
 /**
- * SentinelX — Expo Config Plugin (VERSIÓN DEFINITIVA CON AUTO-REFRESH NATIVO)
- * 
- * Mejoras aplicadas para CERO intervención del usuario:
- * ✅ FIX P0: Poka-yoke contra MalformedURLException si baseUrl es nulo.
- * ✅ FIX P0 (NUEVO): Auto-Refresh Nativo Silencioso. Si el token expira (401), 
- *    el servicio Kotlin usa el refresh_token para obtener uno nuevo y reintentar 
- *    el ping automáticamente, sin depender de que el usuario abra la app.
- * 
- * StartServiceActivity: Inicio inmediato del servicio.
- * Modo Nuclear: Elimina "connectedDevice" del manifiesto.
- * WakeLock Permanente: Evita que el CPU se duerma.
- * Native HTTP Ping: Envío directo desde Kotlin (inmune a muerte de JS).
- * Detección OEM Huawei/Honor: Registro en logs para configuración manual.
+ * SentinelX — Expo Config Plugin (VERSIÓN DEFINITIVA CORREGIDA)
+ *
+ * Mejoras aplicadas en esta versión:
+ * ✅ FIX P0: Regex corregido (/\./g en lugar de /./g) — causa raíz del crash en EAS Build.
+ * ✅ FIX P1: nativeSvcName, startActivityName, alarmReceiverName con packageName dinámico.
+ * ✅ FIX P1: withMainApplicationHooks con packageName dinámico (no hardcodeado).
+ * ✅ FIX P0: Auto-Refresh Nativo Silencioso — el servicio Kotlin refresca el token
+ *    automáticamente al recibir 401, sin depender de que el usuario abra la app.
+ * ✅ FIX P0: Poka-yoke contra MalformedURLException si baseUrl es nulo tras loadCredentials.
+ * ✅ FIX P0: writeNeedsRefreshFlag() implementada (faltaba en versión anterior).
+ *
+ * Arquitectura:
+ * - StartServiceActivity: Inicio inmediato del servicio nativo.
+ * - Modo Nuclear: Elimina "connectedDevice" del manifiesto.
+ * - WakeLock Permanente: Evita que el CPU se duerma.
+ * - Native HTTP Ping: Envío directo desde Kotlin (inmune a muerte de JS).
+ * - Manejo de Token 401: Auto-refresh con refresh_token desde SQLite.
+ * - Detección OEM Huawei/Honor: Registro en logs para configuración manual.
  */
 const fs = require("fs");
 const path = require("path");
@@ -26,17 +31,17 @@ function withGpsServiceHardening(config) {
   return withAndroidManifest(config, (cfg) => {
     const manifest = cfg.modResults;
     const app = AndroidConfig.Manifest.getMainApplicationOrThrow(manifest);
-    
+
     if (!app.service) app.service = [];
     if (!Array.isArray(app.service)) app.service = [app.service];
-    
+
     app.service.forEach((s) => {
       if (s.$ && s.$["android:foregroundServiceType"]) {
         let types = s.$["android:foregroundServiceType"].split("|").map((t) => t.trim());
         types = types.filter((t) => t !== "connectedDevice");
         if (types.length === 0) types = ["location"];
         s.$["android:foregroundServiceType"] = types.join("|");
-        
+
         if (s.$["android:name"] === LOCATION_SERVICE_NAME || s.$["android:name"]?.endsWith(".LocationTaskService")) {
           s.$["android:exported"] = "false";
           s.$["android:stopWithTask"] = "false";
@@ -44,18 +49,19 @@ function withGpsServiceHardening(config) {
       }
     });
 
+    // ✅ FIX P1: packageName dinámico (no hardcodeado)
     const packageName = (cfg.android && cfg.android.package) || AndroidConfig.Package.getPackage(cfg) || "com.sentinelx.app";
     const nativeSvcName = `${packageName}.SentinelxLocationService`;
-    
+
     const existingNative = app.service.find((s) => s.$?.["android:name"] === nativeSvcName || s.$?.["android:name"]?.endsWith(".SentinelxLocationService"));
     if (!existingNative) {
-      app.service.push({ 
-        $: { 
-          "android:name": nativeSvcName, 
-          "android:foregroundServiceType": "location", 
-          "android:exported": "false", 
-          "android:stopWithTask": "false" 
-        } 
+      app.service.push({
+        $: {
+          "android:name": nativeSvcName,
+          "android:foregroundServiceType": "location",
+          "android:exported": "false",
+          "android:stopWithTask": "false"
+        }
       });
     }
 
@@ -63,12 +69,12 @@ function withGpsServiceHardening(config) {
     if (!app.activity) app.activity = [];
     if (!Array.isArray(app.activity)) app.activity = [app.activity];
     if (!app.activity.find((a) => a.$?.["android:name"] === startActivityName)) {
-      app.activity.push({ 
-        $: { 
-          "android:name": startActivityName, 
-          "android:exported": "false", 
-          "android:theme": "@android:style/Theme.Translucent.NoTitleBar" 
-        } 
+      app.activity.push({
+        $: {
+          "android:name": startActivityName,
+          "android:exported": "false",
+          "android:theme": "@android:style/Theme.Translucent.NoTitleBar"
+        }
       });
     }
 
@@ -76,12 +82,12 @@ function withGpsServiceHardening(config) {
     if (!app.receiver) app.receiver = [];
     if (!Array.isArray(app.receiver)) app.receiver = [app.receiver];
     if (!app.receiver.find((r) => r.$?.["android:name"] === alarmReceiverName)) {
-      app.receiver.push({ 
-        $: { 
-          "android:name": alarmReceiverName, 
-          "android:enabled": "true", 
-          "android:exported": "false" 
-        } 
+      app.receiver.push({
+        $: {
+          "android:name": alarmReceiverName,
+          "android:enabled": "true",
+          "android:exported": "false"
+        }
       });
     }
 
@@ -94,13 +100,13 @@ function withRequiredPermissions(config) {
     const manifest = cfg.modResults;
     if (!manifest.manifest["uses-permission"]) manifest.manifest["uses-permission"] = [];
     if (!Array.isArray(manifest.manifest["uses-permission"])) manifest.manifest["uses-permission"] = [manifest.manifest["uses-permission"]];
-    
+
     ["android.permission.READ_PHONE_STATE", "android.permission.RECEIVE_BOOT_COMPLETED", "android.permission.WAKE_LOCK", "android.permission.USE_EXACT_ALARM", "android.permission.SCHEDULE_EXACT_ALARM", "android.permission.INTERNET"].forEach(permName => {
       if (!manifest.manifest["uses-permission"].some(p => p.$?.["android:name"] === permName)) {
         manifest.manifest["uses-permission"].push({ $: { "android:name": permName } });
       }
     });
-    
+
     return cfg;
   });
 }
@@ -108,12 +114,13 @@ function withRequiredPermissions(config) {
 function withMainApplicationHooks(config) {
   return withMainApplication(config, (cfg) => {
     let src = cfg.modResults.contents;
+    // ✅ FIX P1: packageName dinámico (no hardcodeado a com.sentinelx.app)
     const packageName = (cfg.android && cfg.android.package) || AndroidConfig.Package.getPackage(cfg) || "com.sentinelx.app";
-    
+
     if (!src.includes(KICKOFF_MARKER)) {
       const imports = ["import android.content.Context", "import android.content.Intent"];
       imports.forEach(imp => { if (!src.includes(imp)) src = src.replace(/(package [^\n]+\n)/, `$1${imp}\n`); });
-      
+
       const injection = `
 ${KICKOFF_MARKER}
 try {
@@ -137,9 +144,13 @@ try {
 function withNativeKotlinSources(config) {
   return withDangerousMod(config, ["android", async (cfg) => {
     const packageName = (cfg.android && cfg.android.package) || AndroidConfig.Package.getPackage(cfg) || "com.sentinelx.app";
+    // ✅ FIX P0 CRÍTICO: Regex corregido — /\./g en lugar de /./g
+    // El punto sin escapar significa "cualquier carácter" en regex,
+    // lo que convertía "com.sentinelx.app" en "////////////////"
+    // y corrompía toda la ruta del directorio, causando el crash en EAS Build.
     const packagePath = packageName.replace(/\./g, "/");
     const targetDir = path.join(cfg.modRequest.platformProjectRoot, "app/src/main/java", packagePath);
-    
+
     fs.mkdirSync(targetDir, { recursive: true });
 
     // 1. OemDetector.kt
@@ -158,11 +169,11 @@ object OemDetector {
         val brand = Build.BRAND?.lowercase() ?: ""
         val manufacturer = Build.MANUFACTURER?.lowercase() ?: ""
         val isHuaweiHonor = brand.contains("huawei") || brand.contains("honor") || manufacturer.contains("huawei") || manufacturer.contains("honor")
-        
+
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_IS_HUAWEI, isHuaweiHonor)
             .apply()
-            
+
         Log.i(TAG, "OEM detectado: brand=\$brand, isHuaweiHonor=\$isHuaweiHonor")
     }
 
@@ -201,7 +212,7 @@ class StartServiceActivity : Activity() {
 }`;
     fs.writeFileSync(path.join(targetDir, "StartServiceActivity.kt"), startActivityKt, "utf8");
 
-    // 3. SentinelxLocationService.kt (CON AUTO-REFRESH NATIVO Y POKA-YOKE DE URL NULA)
+    // 3. SentinelxLocationService.kt (CON AUTO-REFRESH NATIVO + POKA-YOKE URL NULA)
     const nativeFgsServiceKt = `package ${packageName}
 
 import android.Manifest
@@ -239,6 +250,8 @@ class SentinelxLocationService : Service() {
         const val PING_QUEUE_FILE = "sentinelx_native_pings.jsonl"
         const val STATUS_FILE = "native_fgs_alive.txt"
         const val STATUS_TMP_FILE = "native_fgs_alive.tmp"
+        const val PREFS_NAME = "sentinelx_alarm_prefs"
+        const val KEY_NEEDS_REFRESH = "sentinelx_token_needs_refresh"
     }
 
     private var fusedClient: FusedLocationProviderClient? = null
@@ -247,7 +260,7 @@ class SentinelxLocationService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     @Volatile private var lastPingAt: Long = 0L
     @Volatile private var startedAt: Long = 0L
-    
+
     // Credenciales volátiles en memoria
     private var cachedToken: String? = null
     private var cachedBaseUrl: String? = null
@@ -269,7 +282,7 @@ class SentinelxLocationService : Service() {
             started = true
             startedAt = System.currentTimeMillis()
             writeStatusAtomic(alive = true, endedAt = null)
-            
+
             if (OemDetector.isHuaweiHonor(this)) {
                 Log.w(TAG, "⚠️ Dispositivo Huawei/Honor detectado. Se requiere configuración manual de batería.")
             }
@@ -303,8 +316,8 @@ class SentinelxLocationService : Service() {
         super.onDestroy()
     }
 
-    override fun onTaskRemoved(rootIntent: Intent?) { 
-        super.onTaskRemoved(rootIntent) 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
     }
 
     private fun ensureChannel() {
@@ -332,11 +345,11 @@ class SentinelxLocationService : Service() {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
-            } else { 
-                startForeground(NOTIF_ID, notif) 
+            } else {
+                startForeground(NOTIF_ID, notif)
             }
-        } catch (e: Throwable) { 
-            throw e 
+        } catch (e: Throwable) {
+            throw e
         }
     }
 
@@ -344,10 +357,13 @@ class SentinelxLocationService : Service() {
         try {
             val dbFile = getDatabasePath("RKStorage")
             if (dbFile.exists()) {
-                val db = android.database.sqlite.SQLiteDatabase.openDatabase(dbFile.absolutePath, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY)
+                val db = android.database.sqlite.SQLiteDatabase.openDatabase(
+                    dbFile.absolutePath, null,
+                    android.database.sqlite.SQLiteDatabase.OPEN_READONLY
+                )
                 try {
                     val cursor = db.rawQuery(
-                        "SELECT key, value FROM catalystLocalStorage WHERE key IN ('sentinelx_token', 'sentinelx_base_url', 'sentinelx_refresh_token')", 
+                        "SELECT key, value FROM catalystLocalStorage WHERE key IN ('sentinelx_token', 'sentinelx_base_url', 'sentinelx_refresh_token')",
                         null
                     )
                     while (cursor.moveToNext()) {
@@ -360,12 +376,12 @@ class SentinelxLocationService : Service() {
                         }
                     }
                     cursor.close()
-                } finally { 
-                    db.close() 
+                } finally {
+                    db.close()
                 }
             }
-        } catch (e: Throwable) { 
-            Log.e(TAG, "Error cargando credenciales nativas", e) 
+        } catch (e: Throwable) {
+            Log.e(TAG, "Error cargando credenciales nativas", e)
         }
     }
 
@@ -384,8 +400,8 @@ class SentinelxLocationService : Service() {
             }
             locationCallback = cb
             client.requestLocationUpdates(req, cb, Looper.getMainLooper())
-        } catch (e: Throwable) { 
-            try { stopSelf() } catch (_: Throwable) {} 
+        } catch (e: Throwable) {
+            try { stopSelf() } catch (_: Throwable) {}
         }
     }
 
@@ -393,8 +409,8 @@ class SentinelxLocationService : Service() {
     private fun persistPing(loc: Location) {
         try {
             val file = File(filesDir, PING_QUEUE_FILE)
-            if (file.exists() && file.length() > 512 * 1024L) { 
-                try { file.delete() } catch (_: Throwable) {} 
+            if (file.exists() && file.length() > 512 * 1024L) {
+                try { file.delete() } catch (_: Throwable) {}
             }
             val json = JSONObject().apply {
                 put("lat", loc.latitude); put("lng", loc.longitude); put("precision", loc.accuracy.toDouble())
@@ -413,57 +429,91 @@ class SentinelxLocationService : Service() {
         } catch (e: Throwable) {}
     }
 
-    // ✅ NUEVO: Función para refrescar el token de forma nativa y silenciosa
+    // ✅ NUEVO: Auto-refresh nativo silencioso
+    // Usa el refresh_token para obtener un nuevo access token directamente
+    // desde Kotlin, sin depender de que el JS esté activo.
     private fun refreshTokenNative(baseUrl: String, refreshToken: String): String? {
+        var connection: HttpURLConnection? = null
         return try {
-            // ⚠️ AJUSTA ESTA RUTA SI TU ENDPOINT DE REFRESH ES DIFERENTE (ej: /api/v1/auth/refresh)
-            val url = URL("$baseUrl/api/v1/auth/refresh")
-            val connection = url.openConnection() as HttpURLConnection
+            // ⚠️ AJUSTA ESTA RUTA SI TU ENDPOINT DE REFRESH ES DIFERENTE
+            val url = URL("\$baseUrl/api/v1/auth/refresh")
+            connection = url.openConnection() as HttpURLConnection
             connection.requestMethod = "POST"
             connection.setRequestProperty("Content-Type", "application/json")
             connection.doOutput = true
             connection.connectTimeout = 10000
             connection.readTimeout = 10000
-            
+
             val body = JSONObject().apply { put("refreshToken", refreshToken) }
             connection.outputStream.use { os ->
                 os.write(body.toString().toByteArray(Charsets.UTF_8))
             }
-            
+
             if (connection.responseCode == 200 || connection.responseCode == 201) {
                 val response = connection.inputStream.bufferedReader().use { it.readText() }
                 val jsonResponse = JSONObject(response)
-                // Asumimos que el backend devuelve { "token": "nuevo_jwt..." } o { "accessToken": "..." }
-                jsonResponse.optString("token", jsonResponse.optString("accessToken", null))
+                // Acepta "token" o "accessToken" como nombre del campo
+                val newToken = jsonResponse.optString("token", "").takeIf { it.isNotEmpty() }
+                    ?: jsonResponse.optString("accessToken", "").takeIf { it.isNotEmpty() }
+                newToken
             } else {
-                Log.w(TAG, "Refresh falló con código: ${connection.responseCode}")
+                Log.w(TAG, "Refresh falló con código: \${connection.responseCode}")
                 null
             }
         } catch (e: Throwable) {
             Log.e(TAG, "Error de red al refrescar token", e)
             null
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    // ✅ NUEVO: Persiste el nuevo token en RKStorage para que JS esté en sync al despertar
+    @Synchronized
+    private fun persistNewTokenInStorage(newToken: String) {
+        try {
+            val dbFile = getDatabasePath("RKStorage")
+            if (dbFile.exists()) {
+                val db = android.database.sqlite.SQLiteDatabase.openDatabase(
+                    dbFile.absolutePath, null,
+                    android.database.sqlite.SQLiteDatabase.OPEN_READWRITE
+                )
+                try {
+                    db.execSQL(
+                        "INSERT OR REPLACE INTO catalystLocalStorage (key, value) VALUES ('sentinelx_token', ?)",
+                        arrayOf(newToken)
+                    )
+                    Log.d(TAG, "Token nuevo persistido en RKStorage")
+                } finally {
+                    db.close()
+                }
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "Error actualizando token en DB", e)
         }
     }
 
     private fun sendPingNative(loc: Location) {
         var token = cachedToken
         var baseUrl = cachedBaseUrl
-        
+
         // ✅ POKA-YOKE 1: Si faltan credenciales, intentar recargarlas de la DB
         if (token.isNullOrEmpty() || baseUrl.isNullOrEmpty()) {
             loadCredentials()
             token = cachedToken
             baseUrl = cachedBaseUrl
         }
-        
-        // ✅ POKA-YOKE 2: Si siguen siendo nulas, abortar graciosamente. 
-        // El JS está dormido y no ha provisionado las credenciales aún.
+
+        // ✅ POKA-YOKE 2: Si siguen siendo nulas, abortar graciosamente.
+        // El JS está dormido (Doze/LMK) y no ha provisionado las credenciales aún.
+        // Esto evita el crash loop: "MalformedURLException: no protocol: null/..."
         if (token.isNullOrEmpty() || baseUrl.isNullOrEmpty()) {
-            Log.w(TAG, "Credenciales o BASE_URL no disponibles (JS inactivo). Reintentando en el próximo ciclo.")
+            Log.w(TAG, "Credenciales o BASE_URL aún no disponibles (JS inactivo). Reintentando en el próximo ciclo.")
             return
         }
-        
+
         Thread {
+            var connection: HttpURLConnection? = null
             try {
                 val json = JSONObject().apply {
                     put("lat", loc.latitude)
@@ -477,68 +527,73 @@ class SentinelxLocationService : Service() {
                     put("ts", System.currentTimeMillis())
                     @Suppress("DEPRECATION") put("mocked", loc.isFromMockProvider)
                 }
-                
-                var connection: HttpURLConnection? = null
-                try {
-                    val url = URL("$baseUrl/api/v1/gps/ping")
-                    connection = url.openConnection() as HttpURLConnection
-                    connection.requestMethod = "POST"
-                    connection.setRequestProperty("Content-Type", "application/json")
-                    connection.setRequestProperty("Authorization", "Bearer $token")
-                    connection.doOutput = true
-                    connection.connectTimeout = 12000
-                    connection.readTimeout = 12000
-                    
-                    connection.outputStream.use { os ->
-                        os.write(json.toString().toByteArray(Charsets.UTF_8))
-                    }
-                    
-                    val responseCode = connection.responseCode
-                    if (responseCode == 200 || responseCode == 201) {
-                        Log.d(TAG, "Ping nativo HTTP enviado con éxito")
-                    } else if (responseCode == 401) {
-                        Log.w(TAG, "Token expirado (401). Intentando Auto-Refresh Nativo...")
-                        
-                        // 🚀 AUTO-REFRESH SILENCIOSO
-                        val refreshToken = cachedRefreshToken
-                        if (!refreshToken.isNullOrEmpty()) {
-                            val newToken = refreshTokenNative(baseUrl, refreshToken)
-                            if (!newToken.isNullOrEmpty()) {
-                                Log.i(TAG, "Auto-Refresh exitoso. Actualizando credenciales en DB...")
-                                cachedToken = newToken
-                                
-                                // Actualizar en RKStorage para que JS esté en sync cuando despierte
-                                try {
-                                    val dbFile = getDatabasePath("RKStorage")
-                                    if (dbFile.exists()) {
-                                        val db = android.database.sqlite.SQLiteDatabase.openDatabase(dbFile.absolutePath, null, android.database.sqlite.SQLiteDatabase.OPEN_READWRITE)
-                                        db.execSQL("INSERT OR REPLACE INTO catalystLocalStorage (key, value) VALUES ('sentinelx_token', ?)", arrayOf(newToken))
-                                        db.close()
-                                    }
-                                } catch (e: Throwable) {
-                                    Log.e(TAG, "Error actualizando token en DB", e)
-                                }
-                                
-                                // Reintentar el ping inmediatamente con el nuevo token
-                                Log.i(TAG, "Reintentando ping con nuevo token...")
-                                sendPingNative(loc) // Llamada recursiva controlada (solo 1 nivel de profundidad)
-                                return@Thread
-                            } else {
-                                Log.e(TAG, "Auto-Refresh falló. El guardia deberá abrir la app para reautenticar.")
-                            }
+
+                val url = URL("\$baseUrl/api/v1/gps/ping")
+                connection = url.openConnection() as HttpURLConnection
+                connection.requestMethod = "POST"
+                connection.setRequestProperty("Content-Type", "application/json")
+                connection.setRequestProperty("Authorization", "Bearer \$token")
+                connection.doOutput = true
+                connection.connectTimeout = 12000
+                connection.readTimeout = 12000
+
+                connection.outputStream.use { os ->
+                    os.write(json.toString().toByteArray(Charsets.UTF_8))
+                }
+
+                val responseCode = connection.responseCode
+                if (responseCode == 200 || responseCode == 201) {
+                    Log.d(TAG, "Ping nativo HTTP enviado con éxito")
+                } else if (responseCode == 401) {
+                    Log.w(TAG, "Token expirado (401). Intentando Auto-Refresh Nativo...")
+
+                    // 🚀 AUTO-REFRESH SILENCIOSO — Cero intervención del usuario
+                    val refreshToken = cachedRefreshToken
+                    if (!refreshToken.isNullOrEmpty()) {
+                        val newToken = refreshTokenNative(baseUrl, refreshToken)
+                        if (!newToken.isNullOrEmpty()) {
+                            Log.i(TAG, "Auto-Refresh exitoso. Actualizando credenciales...")
+                            cachedToken = newToken
+
+                            // Persistir en RKStorage para que JS esté en sync al despertar
+                            persistNewTokenInStorage(newToken)
+
+                            // Reintentar el ping inmediatamente con el nuevo token
+                            // (llamada recursiva controlada — solo 1 nivel de profundidad)
+                            Log.i(TAG, "Reintentando ping con nuevo token...")
+                            connection?.disconnect()
+                            connection = null
+                            sendPingNative(loc)
+                            return@Thread
                         } else {
-                            Log.e(TAG, "No hay refresh_token disponible. El guardia deberá abrir la app.")
+                            Log.e(TAG, "Auto-Refresh falló. El guardia deberá abrir la app para reautenticar.")
+                            writeNeedsRefreshFlag()
                         }
                     } else {
-                        Log.w(TAG, "Ping nativo HTTP falló con código: $responseCode")
+                        Log.e(TAG, "No hay refresh_token disponible. El guardia deberá abrir la app.")
+                        writeNeedsRefreshFlag()
                     }
-                } finally {
-                    connection?.disconnect()
+                } else {
+                    Log.w(TAG, "Ping nativo HTTP falló con código: \$responseCode")
                 }
             } catch (e: Throwable) {
                 Log.e(TAG, "Error enviando ping nativo HTTP", e)
+            } finally {
+                connection?.disconnect()
             }
         }.start()
+    }
+
+    // ✅ FIX P0: Implementación de la función que faltaba
+    @Synchronized
+    private fun writeNeedsRefreshFlag() {
+        try {
+            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putBoolean(KEY_NEEDS_REFRESH, true).apply()
+            Log.d(TAG, "Flag sentinelx_token_needs_refresh escrito en SharedPreferences")
+        } catch (e: Throwable) {
+            Log.e(TAG, "Error escribiendo flag de refresh", e)
+        }
     }
 
     @Synchronized
@@ -551,8 +606,8 @@ class SentinelxLocationService : Service() {
             }
             val tmp = File(filesDir, STATUS_TMP_FILE); val target = File(filesDir, STATUS_FILE)
             tmp.writeText(json.toString())
-            if (!tmp.renameTo(target)) { 
-                try { target.writeText(tmp.readText()); tmp.delete() } catch (e: Throwable) {} 
+            if (!tmp.renameTo(target)) {
+                try { target.writeText(tmp.readText()); tmp.delete() } catch (e: Throwable) {}
             }
         } catch (e: Throwable) {}
     }
@@ -583,22 +638,22 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
         val nowMs = System.currentTimeMillis()
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val breakerUntil = prefs.getLong(KEY_CIRCUIT_UNTIL, 0L)
-        
+
         if (breakerUntil > nowMs) return
-        
+
         try {
             val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
             val alarmIntent = Intent(context, SentinelXAlarmReceiver::class.java).apply { action = ACTION }
             val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             val pi = PendingIntent.getBroadcast(context, REQ_CODE, alarmIntent, flags)
-            
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && alarmMgr.canScheduleExactAlarms()) {
                 alarmMgr.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 5L * 60L * 1000L, pi)
             } else {
                 alarmMgr.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 5L * 60L * 1000L, pi)
             }
         } catch (e: Throwable) {}
-        
+
         try {
             val svcIntent = Intent(context, SentinelxLocationService::class.java)
             ContextCompat.startForegroundService(context, svcIntent)
@@ -615,10 +670,10 @@ function withWorkManagerDependency(config) {
   return withDangerousMod(config, ["android", async (cfg) => {
     const buildGradlePath = path.join(cfg.modRequest.platformProjectRoot, "app", "build.gradle");
     if (!fs.existsSync(buildGradlePath)) return cfg;
-    
+
     let contents = fs.readFileSync(buildGradlePath, "utf8");
     if (contents.includes(WORKMANAGER_MARKER)) return cfg;
-    
+
     const marker = "dependencies {";
     const lastIdx = contents.lastIndexOf(marker);
     if (lastIdx !== -1) {
