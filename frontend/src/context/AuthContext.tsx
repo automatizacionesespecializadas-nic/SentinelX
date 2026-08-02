@@ -1,5 +1,6 @@
 /**
  * Sentinel X — Auth context with token persistence.
+ * Propuesta 010826 (Ganador Six Sigma) + Patch de validación de BASE_URL.
  */
 import React, { createContext, useContext, useEffect, useState, ReactNode } from "react";
 import AsyncStorage from "@react-native-async-storage/async-storage";
@@ -28,6 +29,8 @@ const AuthCtx = createContext<AuthState | null>(null);
 // First-launch marker — lives in AsyncStorage which IS wiped on app
 // uninstall (unlike SecureStore/Keychain on iOS, which can survive a
 // reinstall and silently log the user back into a stale tenant).
+// If this key is missing on boot we treat it as a fresh install and
+// proactively wipe any orphaned token sitting in the OS keychain.
 const INSTALL_MARKER_KEY = "sentinelx_install_marker";
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -39,6 +42,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // bootstrap: read token, hydrate session
   useEffect(() => {
     (async () => {
+      // Detect fresh installs (iOS Keychain can survive uninstall). If the
+      // install marker is missing, this is the first boot after a reinstall
+      // or a profile reset — wipe any token that may have leaked through
+      // the OS keychain so the user starts clean.
       try {
         const marker = await AsyncStorage.getItem(INSTALL_MARKER_KEY);
         if (!marker) {
@@ -52,6 +59,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       const token = await storage.secureGet<string>(TOKEN_KEY, "");
       if (token) {
+        // Optimistic hydration: a valid token implies the cached tenant
+        // belongs to that session, so we can safely paint the splash with
+        // its branding (logo + name) BEFORE the /auth/me network call
+        // returns. This makes the tab favicon and BootSplash show the
+        // tenant identity instantly on refresh instead of a generic shield.
         try {
           const cached = await storage.getItem(TENANT_KEY);
           if (cached) {
@@ -59,7 +71,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             if (parsed && parsed.id) setEmpresa(parsed);
           }
         } catch { /* ignore corrupt cache */ }
-        
+
+        // Active session — load empresa from the server (source of truth),
+        // never from local cache to prevent showing stale/cross-tenant data.
         const res = await api.me();
         if (res.ok) {
           setUser(res.data.user);
@@ -67,11 +81,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setPermisos((res.data as any).permisos || {});
           await storage.setItem(TENANT_KEY, JSON.stringify(res.data.empresa));
         } else if (res.status === 401 || res.status === 403) {
+          // SIX SIGMA Iter 36 (P0) — Discriminar entre token INVALIDADO
+          // (401/403 servidor rechaza) y error TRANSITORIO (status=0 red
+          // caída, timeout OkHttp zombie, doze mode post-relaunch).
+          //
+          // ANTES: cualquier `!res.ok` borraba el token, causando forced
+          // re-login cuando el device relanzaba la app con red flaky
+          // (WiFi handshake, cellular attach). El usuario reportaba
+          // "cerró sesión sola" 3-4h después del login.
+          //
+          // AHORA: solo borramos si el servidor RESPONDIÓ y dijo "no auth".
+          // En cualquier otro caso (network error, timeout, 5xx transitorio)
+          // preservamos el token + tenant cache y dejamos que refreshUser()
+          // reintente en foreground events. La UI hidrata con el cache
+          // optimista ya pintado, y el usuario NO ve login.
           await storage.secureRemove(TOKEN_KEY);
           try { await AsyncStorage.removeItem(TOKEN_KEY); } catch {}
           await storage.removeItem(TENANT_KEY);
           setEmpresa(null);
         } else {
+          // status === 0 (network / timeout) o 5xx transitorio → hidratar
+          // sesión desde /me caché local (user/empresa/permisos previos)
+          // para NO botar al usuario al login. La sig. llamada real a
+          // cualquier endpoint reintentará y devolverá datos frescos.
           try {
             const cachedUserRaw = await storage.getItem("sentinelx_me_cache");
             if (cachedUserRaw) {
@@ -83,10 +115,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           } catch { /* si el cache está corrupto, seguimos con sólo tenant */ }
         }
       } else {
+        // CRITICAL multi-tenant safety: with NO active session, never load the
+        // cached tenant. Otherwise the splash/login would expose one tenant's
+        // branding (logo, name, colors) to a user about to log into a DIFFERENT
+        // tenant on the same device. The user must re-enter the domain.
         await storage.removeItem(TENANT_KEY);
         setEmpresa(null);
       }
-      
+
+      // CRITICAL multi-tenant safety — subdomain check.
+      // If the URL host is `<tenant>.sentinelx-app.com` and there is a
+      // cached session, ensure the cached tenant matches that subdomain.
+      // Otherwise the user might land on tenant B's URL while still
+      // carrying tenant A's token — which would let them see tenant A's
+      // data on tenant B's domain. Force a logout to remove that path.
       try {
         if (typeof window !== "undefined" && window.location) {
           const host = (window.location.hostname || "").toLowerCase();
@@ -97,6 +139,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             if (sub && !sub.includes(".") && !RESERVED.has(sub)) {
               const token2 = await storage.secureGet<string>(TOKEN_KEY, "");
               if (token2) {
+                // Pull the freshly-hydrated tenant code from /me (already
+                // set above). If it doesn't match the URL subdomain, hard
+                // reset the session before any UI renders.
                 const currentDom = (
                   await storage.getItem(TENANT_KEY).then(c => (c ? JSON.parse(c).dominio_empresa : ""))
                 ).toString().toLowerCase();
@@ -114,25 +159,52 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       setLoading(false);
     })();
-    
+
+    // start offline queue monitor (NetInfo + auto-sync)
     const unsub = offlineQueue.startMonitor();
     return () => { unsub(); };
   }, []);
 
   const setSession = async (token: string, u: UsuarioPublic, e: EmpresaPublic, p?: PermisosMap) => {
     await storage.secureSet(TOKEN_KEY, token);
+    // Mirror del token a AsyncStorage SOLO en native. La tarea GPS
+    // background corre en un runtime nativo distinto y no puede leer
+    // SecureStore (Keychain/Keystore). En web NO hacemos mirror porque
+    // `secureSet` ya usa AsyncStorage internamente y `JSON.stringify`a el
+    // valor — duplicar el setItem aquí (sin stringify) sobreescribe la
+    // misma key con un valor inválido para JSON.parse → token se pierde
+    // → todas las APIs devuelven 401 → dashboard sale vacío.
     if (Platform.OS !== "web") {
       try { await AsyncStorage.setItem(TOKEN_KEY, token); } catch {}
     }
     await storage.setItem(TENANT_KEY, JSON.stringify(e));
+    // SIX SIGMA Iter 41 — Al re-autenticarse, limpiar el flag de sesión
+    // expirada (escrito por el GPS pipeline en `backgroundTask.ts` cuando
+    // detecta HTTP 401). Sin esto, el banner de "Sesión expirada" persistiría
+    // en la UI aunque el user ya haya vuelto a iniciar sesión.
     try { await AsyncStorage.removeItem("sentinelx_auth_expired"); } catch {}
-    // Persistir BASE_URL para backgroundTask (contexto JS aislado sin acceso a getBaseUrl)
+
+    // ✅ CRÍTICO: Persistir BASE_URL para backgroundTask (contexto JS aislado
+    // sin acceso a getBaseUrl). El FGS nativo lee esta key tras un restart
+    // del proceso (Doze mode, OOM killer, reboot).
     if (Platform.OS !== "web") {
       try {
         const { getBaseUrl } = await import("@/src/api/client");
-        await AsyncStorage.setItem("sentinelx_base_url", getBaseUrl());
-      } catch {}
+        const baseUrl = getBaseUrl();
+
+        // ✅ POKA-YOKE SIX SIGMA: Validar integridad de la URL antes de persistir.
+        // Si getBaseUrl() retorna undefined/null/"" por un bug de .env, NO persistimos
+        // basura que el backgroundTask usaría ciegamente.
+        if (baseUrl && (baseUrl.startsWith("http://") || baseUrl.startsWith("https://"))) {
+          await AsyncStorage.setItem("sentinelx_base_url", baseUrl);
+        } else {
+          console.warn("[AuthContext] ⚠️ BASE_URL inválida detectada, no se persistirá:", baseUrl);
+        }
+      } catch (e) {
+        console.warn("[AuthContext] Fallo al persistir BASE_URL:", e);
+      }
     }
+
     setUser(u);
     setEmpresa(e);
     setPermisos(p || {});
@@ -164,22 +236,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     // 2. Multi-tenant: limpiamos el TOKEN, pero PRESERVAMOS el cache de tenant
+    // (TENANT_KEY) para que cuando el usuario reabra la app no tenga que
+    // volver a teclear el dominio de su empresa. La pantalla de tenant-access
+    // detecta el cache y va directo a login. Si quiere cambiar de empresa,
+    // hay un botón explícito "Cambiar empresa" que llama a clearTenant().
     await storage.secureRemove(TOKEN_KEY);
     try { await AsyncStorage.removeItem(TOKEN_KEY); } catch {}
     try { await storage.removeItem("sentinelx_me_cache"); } catch {}
-    
+
     // 3. Limpieza de seguridad de flags de GPS (Defensa en profundidad)
+    // Esto garantiza que al iniciar sesión de nuevo, el sistema parta de
+    // un estado limpio y evalúe correctamente si debe usar el modo nativo.
     try {
       await AsyncStorage.multiRemove([
-        "sentinelx_gps_active",
-        "sentinelx_use_native_fgs",
-        "sentinelx_gps_bg_lastOk",
-        "sentinelx_pending_off",
-        "sentinelx_auth_expired",
-        "sentinelx_gps_retry_urgent",  // evita flush stale en el próximo login
-        "sentinelx_gps_bg_selfheal",   // limpiar contador de self-heals previos
-        "sentinelx_gps_bg_lastErr",    // limpiar errores de sesión anterior
-        "sentinelx_base_url"           // evitar URL stale de tenant anterior
+        "sentinelx_gps_active",          // Resetear estado visual del botón
+        "sentinelx_use_native_fgs",      // Forzar re-evaluación del modo nativo en el próximo login
+        "sentinelx_gps_bg_lastOk",       // Limpiar timestamp de último ping
+        "sentinelx_pending_off",         // Evitar flush stale en el próximo login
+        "sentinelx_auth_expired",        // Limpiar banner de expiración
+        "sentinelx_gps_retry_urgent",    // Evitar reintentos de sesión anterior
+        "sentinelx_gps_bg_selfheal",     // Limpiar contador de self-heals previos
+        "sentinelx_gps_bg_lastErr",      // Limpiar errores de sesión anterior
+        "sentinelx_base_url"             // ✅ CRÍTICO: Evitar URL stale de tenant anterior
       ]);
     } catch (e: any) {
       console.warn("[AuthContext] Error limpiando flags de GPS en logout:", e?.message);
@@ -188,7 +266,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // 4. Resetear estado de React
     setUser(null);
     setPermisos({});
-    // Conservamos `empresa` y `TENANT_KEY` intactos.
+    // Conservamos `empresa` y `TENANT_KEY` intactos para UX multi-tenant.
   };
 
   /** Olvida el tenant cacheado (usado desde la pantalla de domain entry). */
@@ -198,11 +276,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const refreshUser = async () => {
+    // Re-pull /auth/me so any server-side flag changes (must_change_password
+    // toggled off, etc.) propagate to the rest of the UI immediately.
     const res = await api.me();
     if (res.ok) {
       setUser(res.data.user);
       setEmpresa(res.data.empresa);
       setPermisos((res.data as any).permisos || {});
+      // SIX SIGMA Iter 36 (P0) — Actualiza cache offline de /me.
       try {
         await storage.setItem("sentinelx_me_cache", JSON.stringify({
           user: res.data.user,
@@ -228,6 +309,14 @@ export function useAuth(): AuthState {
 
 /**
  * Check whether the current user is allowed to perform an action on a resource.
+ *
+ * Resolution order:
+ *   1. super_admin and admin_empresa always allowed (full bypass).
+ *   2. If the permisos map contains the resource, use the cell value.
+ *   3. Default DENY (safer than allow when the backend was bumped but the user
+ *      hasn't logged out/in yet).
+ *
+ * Example:  if (can("empleados", "create")) { ...show button... }
  */
 export function useCan(resource: string, action: CrudAction = "view"): boolean {
   const { user, permisos } = useAuth();

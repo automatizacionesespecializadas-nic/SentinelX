@@ -1,33 +1,30 @@
 /**
  * Sentinel X — Background GPS Tracking (VERSIÓN FINAL DE PRODUCCIÓN CONSOLIDADA)
- *
  * Mejoras aplicadas:
- *  ✅ Eliminación FÍSICA de reconfiguración dinámica (causa raíz del bug post-llamada WhatsApp)
- *  ✅ Self-heal mejorado con limpieza de estados y validación de recovery
- *  ✅ Watchdog con ping forzado post-recovery y timeout duro nativo
- *  ✅ Arquitectura Single Native FGS: Evita Dual-FGS y la muerte a las 12h por pérdida de Jobs de Expo.
- *  ✅ FIX CRÍTICO: isNativeFgsEnabled() devuelve true si el flag es null/""/undefined en Android
- *     (rompe el Catch-22 de 1ra instalación en Xiaomi/MIUI que devolvía "" en vez de null).
- *  ✅ FIX HIDRATACIÓN POST-SWIPE-UP: isBackgroundGpsRunning() usa 3 señales independientes
- *     (TaskManager, ping reciente en AsyncStorage, contrato con plugin Kotlin) para detectar
- *     correctamente el FGS nativo tras un swipe-up donde el JS runtime pierde el registro.
- *  ✅ MUTEX (_gpsStarting) con try/finally: Previene doble arranque que causa startForegroundCount>1
- *     y Jobs duplicados en JobStore, sin riesgo de deadlock.
- *  ✅ CONFIG OPTIMIZADA: deferredUpdatesDistance: 0 y notificationBody explícito para prevenir
- *     que el usuario mate la app.
- *
+ * ✅ Eliminación FÍSICA de reconfiguración dinámica (causa raíz del bug post-llamada WhatsApp)
+ * ✅ Self-heal mejorado con limpieza de estados y validación de recovery
+ * ✅ Watchdog con ping forzado post-recovery y timeout duro nativo
+ * ✅ Arquitectura Single Native FGS: Evita Dual-FGS y la muerte a las 12h por pérdida de Jobs de Expo.
+ * ✅ FIX CRÍTICO: isNativeFgsEnabled() devuelve true si el flag es null/""/undefined en Android
+ * (rompe el Catch-22 de 1ra instalación en Xiaomi/MIUI que devolvía "" en vez de null).
+ * ✅ FIX HIDRATACIÓN POST-SWIPE-UP: isBackgroundGpsRunning() usa 3 señales independientes
+ * (TaskManager, ping reciente en AsyncStorage, contrato con plugin Kotlin) para detectar
+ * correctamente el FGS nativo tras un swipe-up donde el JS runtime pierde el registro.
+ * ✅ MUTEX (_gpsStarting) con try/finally: Previene doble arranque que causa startForegroundCount>1
+ * y Jobs duplicados en JobStore, sin riesgo de deadlock.
+ * ✅ CONFIG OPTIMIZADA: deferredUpdatesDistance: 0 y notificationBody explícito para prevenir
+ * que el usuario mate la app.
+ * ✅ POKA-YOKE SIX SIGMA: Separación packageName (dinámico) / className (namespace Kotlin estático)
+ * para evitar ActivityNotFoundException en builds staging/dev.
  * REQUIERE development build / production build — Expo Go NO soporta esto.
  */
-
 import * as TaskManager from "expo-task-manager";
 import * as Location from "expo-location";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { Platform } from "react-native";
-
 import { logEvent } from "@/src/gps/diagnosticsLogger";
 
 export const GPS_BG_TASK = "sentinelx-gps-bg-task";
-
 const LAST_KEY = "sentinelx_gps_bg_last";
 const FIRST_STATIC_KEY = "sentinelx_gps_bg_first_static";
 const ACCURACY_KEY = "sentinelx_gps_bg_accuracy";
@@ -35,6 +32,14 @@ const TOKEN_KEY = "sentinelx_token";
 const BASE_URL_KEY = "sentinelx_base_url";
 const QUEUE_KEY = "sentinelx_gps_queue";
 const MAX_QUEUE = 50;
+
+// ══════════════════════════════════════════════════════════════════════
+// ✅ CONTRATO NATIVO EXPLÍCITO (Poka-yoke Six Sigma)
+// Este es el namespace REAL del código Kotlin nativo (StartServiceActivity).
+// NO confundir con `applicationId` (que puede variar en builds staging/dev).
+// Si tu código Kotlin vive en otro namespace, AJUSTA ESTA CONSTANTE.
+// ══════════════════════════════════════════════════════════════════════
+const NATIVE_ACTIVITY_PACKAGE = "com.sentinelx.app";
 
 type QueuedPing = {
   lat: number;
@@ -78,9 +83,9 @@ function haversine(a: { lat: number; lng: number }, b: { lat: number; lng: numbe
   return 2 * R * Math.asin(Math.sqrt(s));
 }
 
-// ══════════════════════════════════════════════════════════════════════════
+// ══════════════════════════════════════════════════════════════════════
 // SIX SIGMA Iter 39 R1 — Adaptive time interval (feature-flagged, default OFF)
-// ══════════════════════════════════════════════════════════════════════════
+// ══════════════════════════════════════════════════════════════════════
 const ADAPTIVE_ACCURACY_FLAG_KEY = "sentinelx_adaptive_accuracy";
 const ADAPTIVE_TARGET_TI_KEY = "sentinelx_target_time_interval";
 const ADAPTIVE_LAST_RESTART_KEY = "sentinelx_adaptive_last_restart_at";
@@ -101,11 +106,9 @@ export function regimeToBgConfig(
   if (!adaptiveOn) {
     return { accuracy: Location.Accuracy.High, timeInterval: 5_000, distanceInterval: 5 };
   }
-
   if (velocityMs > 0.5) {
     return { accuracy: Location.Accuracy.High, timeInterval: 5_000, distanceInterval: 5 };
   }
-
   switch (regime) {
     case "vehicle":
     case "pedestrian":
@@ -187,7 +190,6 @@ async function ensureGpsChannel(): Promise<boolean> {
 // ============================================================================
 // COLA PERSISTENTE
 // ============================================================================
-
 async function readQueue(): Promise<QueuedPing[]> {
   try {
     const raw = await AsyncStorage.getItem(QUEUE_KEY);
@@ -212,10 +214,9 @@ async function enqueuePing(p: QueuedPing): Promise<void> {
   await writeQueue(q);
 }
 
-// ══════════════════════════════════════════════════════════════════════════
+// ══════════════════════════════════════════════════════════════════════
 // SIX SIGMA Iter 38 — Bridge JS ↔ SentinelxLocationService (FGS custom Kotlin)
-// ══════════════════════════════════════════════════════════════════════════
-
+// ══════════════════════════════════════════════════════════════════════
 const NATIVE_FGS_FLAG_KEY = "sentinelx_use_native_fgs";
 const NATIVE_PINGS_FILE = "sentinelx_native_pings.jsonl";
 
@@ -228,9 +229,9 @@ export async function setNativeFgsEnabled(enabled: boolean): Promise<void> {
   }
 }
 
-// ══════════════════════════════════════════════════════════════════════════
+// ══════════════════════════════════════════════════════════════════════
 // ✅ FIX CRÍTICO XIAOMI/MIUI — isNativeFgsEnabled
-// ══════════════════════════════════════════════════════════════════════════
+// ══════════════════════════════════════════════════════════════════════
 // En Xiaomi/HyperOS con "Dual Apps" o gestión agresiva de almacenamiento,
 // AsyncStorage.getItem() puede devolver "" (cadena vacía) en lugar de null
 // en la primera lectura de una clave nunca escrita. Esto causaba que la
@@ -239,22 +240,19 @@ export async function setNativeFgsEnabled(enabled: boolean): Promise<void> {
 // Fix: cualquier estado "no inicializado" (null, "", undefined) en Android
 // se interpreta como true (Modo Nativo), a menos que el usuario haya
 // establecido explícitamente "false".
-// ══════════════════════════════════════════════════════════════════════════
+// ══════════════════════════════════════════════════════════════════════
 export async function isNativeFgsEnabled(): Promise<boolean> {
   try {
     const raw = await AsyncStorage.getItem(NATIVE_FGS_FLAG_KEY);
-
     // ✅ FIX MIUI/XIAOMI: Si es null, vacío ("") o undefined, default a TRUE en Android.
     // Esto cubre el quirk donde algunos OEMs devuelven "" en lugar de null en la 1ra lectura.
     if (Platform.OS === "android" && (raw === null || raw === "" || raw === undefined)) {
       return true;
     }
-
     // Si el usuario o el sistema lo desactivaron explícitamente, respetarlo
     if (raw === "false" || raw === '"false"' || raw === "0") {
       return false;
     }
-
     // Para iOS o cualquier otro valor no explícitamente falso en Android, evaluar normalmente
     return raw === "true" || raw === '"true"' || raw === "1";
   } catch (error) {
@@ -272,15 +270,12 @@ export async function drainNativePings(): Promise<number> {
   try {
     const enabled = await isNativeFgsEnabled();
     if (!enabled) return 0;
-
     const FS: any = await import("expo-file-system");
     const File = FS.File;
     const Paths = FS.Paths;
     if (!File || !Paths) return 0;
-
     const file = new File(Paths.document, NATIVE_PINGS_FILE);
     if (!file.exists) return 0;
-
     let raw = "";
     try {
       raw = file.text();
@@ -291,7 +286,6 @@ export async function drainNativePings(): Promise<number> {
       try { file.delete(); } catch {}
       return 0;
     }
-
     const lines = raw.split("\n");
     const parsed: QueuedPing[] = [];
     for (const line of lines) {
@@ -319,11 +313,8 @@ export async function drainNativePings(): Promise<number> {
         // Línea corrupta — skip silencioso
       }
     }
-
     try { file.delete(); } catch {}
-
     if (parsed.length === 0) return 0;
-
     const existing = await readQueue();
     const merged = existing.concat(parsed).sort((a, b) => a.ts - b.ts);
     const seen = new Set<number>();
@@ -337,12 +328,10 @@ export async function drainNativePings(): Promise<number> {
       deduped.splice(0, deduped.length - MAX_QUEUE);
     }
     await writeQueue(deduped);
-
     logEvent("NATIVE_FGS_DRAIN", {
       drained: parsed.length,
       final_queue_size: deduped.length,
     }).catch(() => {});
-
     return parsed.length;
   } catch (e: any) {
     console.warn("[NATIVE_FGS] drainNativePings fail:", e?.message);
@@ -370,18 +359,15 @@ async function fetchWithTimeout(
   const controller = new AbortController();
   let abortTimeoutId: any = null;
   let hardTimeoutId: any = null;
-
   const abortPromise = new Promise<never>((_, reject) => {
     abortTimeoutId = setTimeout(() => {
       try { controller.abort(); } catch {}
       reject(new Error("NETWORK_ABORT_TIMEOUT"));
     }, timeoutMs);
   });
-
   const hardTimeoutPromise = new Promise<never>((_, reject) => {
     hardTimeoutId = setTimeout(() => reject(new Error("NETWORK_HARD_TIMEOUT")), timeoutMs + 500);
   });
-
   try {
     const response = await Promise.race<Response>([
       fetch(url, { ...options, signal: controller.signal }) as Promise<Response>,
@@ -408,10 +394,8 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
   } catch {
     /* nunca bloquear el flush por el drain */
   }
-
   const q = await readQueue();
   if (q.length === 0) return true;
-
   try {
     const res = await fetchWithTimeout(
       `${baseUrl}/api/v1/gps/ping/batch`,
@@ -422,14 +406,12 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
       },
       5000
     );
-
     if (res.ok) {
       await writeQueue([]);
       await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now()));
       logEvent("QUEUE_FLUSH", { strategy: "batch", sent: q.length, remaining: 0, all_success: true }).catch(() => {});
       return true;
     }
-
     if (res.status === 403) {
       let errCode: string | null = null;
       let bodyParsed = false;
@@ -438,7 +420,6 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
         errCode = errBody?.detail?.code ?? null;
         bodyParsed = true;
       } catch { /* bodyParsed=false → tratamos como transitorio */ }
-
       if (errCode === "GPS_LIMIT_REACHED" || !bodyParsed) {
         logEvent("GPS_LIMIT_REACHED_TEMP", { source: "flush_batch", queue_size: q.length, body_parsed: bodyParsed, code: errCode }).catch(() => {});
         return false;
@@ -452,7 +433,6 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
   const remaining: QueuedPing[] = [];
   let anySent = false;
   let networkBroken = false;
-
   for (let i = 0; i < q.length; i++) {
     const p = q[i];
     try {
@@ -465,7 +445,6 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
         },
         5000
       );
-
       if (r.status === 403) {
         let errCode: string | null = null;
         let bodyParsed = false;
@@ -474,7 +453,6 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
           errCode = errBody?.detail?.code ?? null;
           bodyParsed = true;
         } catch { /* bodyParsed=false */ }
-
         if (errCode === "GPS_LIMIT_REACHED" || !bodyParsed) {
           remaining.push(p);
           for (let j = i + 1; j < q.length; j++) remaining.push(q[j]);
@@ -500,10 +478,8 @@ export async function flushQueue(baseUrl: string, token: string): Promise<boolea
       break;
     }
   }
-
   await writeQueue(remaining);
   if (anySent) await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now())).catch(() => {});
-
   const allSuccess = !networkBroken && remaining.length === 0;
   logEvent("QUEUE_FLUSH", { strategy: "singular", sent: q.length - remaining.length, remaining: remaining.length, all_success: allSuccess, network_broken: networkBroken }).catch(() => {});
   return allSuccess;
@@ -543,7 +519,6 @@ async function maybeEmitPingHealth(): Promise<void> {
 // ============================================================================
 // TASK PRINCIPAL: GPS_BG_TASK
 // ============================================================================
-
 TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   try {
     if (error) {
@@ -569,12 +544,10 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
     const loc = locations[locations.length - 1];
     const accuracy = loc.coords.accuracy ?? 9999;
     if (accuracy > MAX_ACCURACY_M) return;
-
     const lat = loc.coords.latitude;
     const lng = loc.coords.longitude;
     const speed = loc.coords.speed ?? 0;
     const now = Date.now();
-
     const headingRaw = loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null;
     const altitude = loc.coords.altitude ?? null;
     const altitudeAccuracy = loc.coords.altitudeAccuracy ?? null;
@@ -586,7 +559,6 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
       const raw = await AsyncStorage.getItem(LAST_KEY);
       if (raw) last = JSON.parse(raw);
     } catch {}
-
     const dist = last ? haversine(last, { lat, lng }) : Infinity;
 
     let heading: number | null = headingRaw;
@@ -612,12 +584,11 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
       const rawFs = await AsyncStorage.getItem(FIRST_STATIC_KEY);
       if (rawFs) firstStaticAt = JSON.parse(rawFs);
     } catch {}
-
     const inStatic = firstStaticAt != null;
     const lastAcc = last?.acc ?? Infinity;
     const antiDrift = inStatic && (accuracy > 200 || dist <= Math.max(lastAcc, accuracy));
-
     const isCellTower = accuracy > 150;
+
     if (isCellTower) {
       if (!last || now - last.t >= STATIC_HB_MS) {
         const token2 = await AsyncStorage.getItem(TOKEN_KEY);
@@ -651,7 +622,6 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
 
     let regime: "vehicle" | "pedestrian" | "static_heartbeat" | "static" = "static";
     let shouldSend = false;
-
     if (!last) {
       shouldSend = true;
       regime = speed >= VEHICLE_SPEED_MS ? "vehicle" : "pedestrian";
@@ -668,7 +638,6 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
       if (firstStaticAt == null) firstStaticAt = now;
       const staticAge = now - firstStaticAt;
       const staticGap = staticAge < STATIC_ESCALATE_1_MS ? STATIC_INIT_MS : staticAge < STATIC_ESCALATE_2_MS ? STATIC_MID_MS : STATIC_HB_MS;
-
       if (now - last.t >= staticGap) {
         regime = staticAge >= STATIC_ESCALATE_2_MS ? "static_heartbeat" : "static";
         shouldSend = true;
@@ -685,22 +654,18 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
       const targetTi = target.timeInterval;
       const prevRaw = await AsyncStorage.getItem(ADAPTIVE_TARGET_TI_KEY);
       const prevTi = prevRaw ? parseInt(prevRaw, 10) : 5000;
-
       if (prevTi !== targetTi) {
         logEvent("ACCURACY_TRANSITION", { from_ti: prevTi, to_ti: targetTi, regime, velocity_ms: Math.round(speed * 100) / 100, static_age_ms: currentStaticAge, adaptive_on: adaptiveOn }).catch(() => {});
       }
-
       if (targetTi !== prevTi) {
         await AsyncStorage.setItem(ADAPTIVE_TARGET_TI_KEY, String(targetTi));
       }
-
       if (adaptiveOn && targetTi < prevTi && speed > 1.0) {
         const HYSTERESIS_KEY = "sentinelx_movement_sustained_count";
         const countRaw = await AsyncStorage.getItem(HYSTERESIS_KEY);
         const count = countRaw ? parseInt(countRaw, 10) : 0;
         const newCount = count + 1;
         await AsyncStorage.setItem(HYSTERESIS_KEY, String(newCount));
-
         if (newCount >= 3) {
           const lastRestartRaw = await AsyncStorage.getItem(ADAPTIVE_LAST_RESTART_KEY);
           const lastRestart = lastRestartRaw ? parseInt(lastRestartRaw, 10) : 0;
@@ -745,16 +710,13 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
     }
 
     const pingBody = { lat, lng, precision: accuracy, velocidad: speed, heading, altitude, altitude_accuracy: altitudeAccuracy, mocked, provider, heading_source: headingSource, regime };
-
     let directOk = false;
     try {
       const res = await fetchWithTimeout(`${baseUrl}/api/v1/gps/ping`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify(pingBody) });
-
       if (res.status === 403) {
         let errCode: string | null = null;
         let bodyParsed = false;
         try { const errBody = await res.clone().json(); errCode = errBody?.detail?.code ?? null; bodyParsed = true; } catch {}
-
         if (errCode === "GPS_LIMIT_REACHED" || !bodyParsed) {
           logEvent("GPS_LIMIT_REACHED_TEMP", { source: "bg_task_ping", regime, body_parsed: bodyParsed, code: errCode }).catch(() => {});
           await enqueuePing(pingBody);
@@ -766,7 +728,6 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
         logEvent("AUTH_403", { source: "bg_task_ping", regime, code: errCode }).catch(() => {});
         return;
       }
-
       if (res.ok) {
         directOk = true;
         _pingsTxOk++;
@@ -791,7 +752,6 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
       } catch {}
       return;
     }
-
     await enqueuePing({ ...pingBody, ts: now });
   } catch (crashErr: any) {
     try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${Date.now()}|task-crash-${String(crashErr?.message || crashErr).slice(0, 60)}`); } catch {}
@@ -802,7 +762,6 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
 // ============================================================================
 // WATCHDOG TASK — SELF-HEAL MEJORADO
 // ============================================================================
-
 const GPS_WATCHDOG_TASK = "sentinelx-gps-watchdog";
 
 async function getCurrentPositionWithTimeout(timeoutMs = NATIVE_LOC_TIMEOUT_MS): Promise<Location.LocationObject | null> {
@@ -825,16 +784,12 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
   try {
     const [token, baseUrl] = await Promise.all([AsyncStorage.getItem(TOKEN_KEY), AsyncStorage.getItem(BASE_URL_KEY)]);
     if (!token || !baseUrl) return;
-
     const now = Date.now();
     await ensureGpsChannel().catch(() => {});
-
     try {
       const lastOk = parseInt((await AsyncStorage.getItem("sentinelx_gps_bg_lastOk")) || "0", 10);
       const stale = now - lastOk > 20 * 60_000;
-
       logEvent("WATCHDOG_RUN", { action: stale ? "self_heal" : "noop", last_ok_age_seconds: lastOk > 0 ? Math.round((now - lastOk) / 1000) : null, stale }).catch(() => {});
-
       if (stale) {
         logEvent("ZOMBIE_DETECTED", { source: "watchdog", gap_ms: lastOk > 0 ? now - lastOk : null }).catch(() => {});
         console.warn("[SentinelX Watchdog] Stale detected. Forcing full restart.");
@@ -842,9 +797,7 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
         await AsyncStorage.removeItem(LAST_KEY);
         await AsyncStorage.removeItem(FIRST_STATIC_KEY);
         await AsyncStorage.removeItem(ACCURACY_KEY);
-
         await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(Location.Accuracy.High));
-
         const loc = await getCurrentPositionWithTimeout();
         let recovered = false;
         if (loc) {
@@ -855,7 +808,6 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
             if (flushed) recovered = true;
           }
         }
-
         logEvent("SELF_HEAL_ATTEMPT", { recovered, had_location_fix: !!loc }).catch(() => {});
         if (recovered) {
           await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(now));
@@ -875,7 +827,6 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
         await enqueuePing({ lat: loc.coords.latitude, lng: loc.coords.longitude, precision: accuracy, velocidad: loc.coords.speed ?? 0, heading: loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null, altitude: loc.coords.altitude, altitude_accuracy: loc.coords.altitudeAccuracy, mocked: (loc as any).mocked === true, provider: Platform.OS === "ios" ? "ios-corelocation" : "android-fused", heading_source: "gnss", regime: "watchdog", ts: now });
       }
     }
-
     if (await hasInternet()) {
       const ok = await flushQueue(baseUrl, token);
       if (ok) await AsyncStorage.setItem("sentinelx_gps_bg_watchdogOk", String(now));
@@ -888,7 +839,6 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
 // ============================================================================
 // FUNCIONES PÚBLICAS
 // ============================================================================
-
 let _netInfoUnsub: (() => void) | null = null;
 let _wasOnline = true;
 let _flushDebounceTimer: any = null;
@@ -932,15 +882,12 @@ export async function subscribeNetInfoForFlush(): Promise<void> {
       _wasOnline = true;
     }
     logEvent("NET_INFO_INITIAL", { is_online: _wasOnline, type: initialType, is_wifi: initialType === "wifi", is_cellular: initialType === "cellular" }).catch(() => {});
-
     _netInfoUnsub = NetInfo.addEventListener((state: any) => {
       const isOnline = !!(state?.isConnected && state?.isInternetReachable !== false);
       const netType = state?.type ?? "unknown";
       const cellGen = state?.details?.cellularGeneration ?? null;
       const wifiStrength = state?.details?.strength ?? null;
-
       logEvent("NET_INFO_CHANGE", { is_online: isOnline, was_online: _wasOnline, type: netType, is_wifi: netType === "wifi", is_cellular: netType === "cellular", cell_gen: cellGen, wifi_strength: wifiStrength, is_internet_reachable: state?.isInternetReachable ?? null, is_connected: state?.isConnected ?? null }).catch(() => {});
-
       if (!_wasOnline && isOnline) {
         if (_flushDebounceTimer) clearTimeout(_flushDebounceTimer);
         _flushDebounceTimer = setTimeout(() => {
@@ -967,9 +914,9 @@ function unsubscribeNetInfoForFlush(): void {
   } catch {}
 }
 
-// ══════════════════════════════════════════════════════════════════════════
+// ══════════════════════════════════════════════════════════════════════
 // MUTEX DE PROTECCIÓN: Previene Dual-FGS y corrupción del JobStore (Six Sigma)
-// ══════════════════════════════════════════════════════════════════════════
+// ══════════════════════════════════════════════════════════════════════
 let _gpsStarting = false;
 
 export async function startBackgroundGps(opts?: { baseUrl?: string; token?: string }) {
@@ -978,9 +925,7 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
     console.warn("[GPS] Start ignorado: Mutex activo (previene Dual-FGS y Jobs duplicados).");
     return;
   }
-
   _gpsStarting = true;
-
   try {
     let token = opts?.token;
     if (!token) {
@@ -1011,26 +956,22 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
     // correctamente (fix Xiaomi/MIUI).
     // ══════════════════════════════════════════════════════════════════════
     const useNativeFgs = Platform.OS === "android" && (await isNativeFgsEnabled());
-
     const already = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
     if (already) {
       const lastOkStr = await AsyncStorage.getItem("sentinelx_gps_bg_lastOk").catch(() => null);
       const lastOk = parseInt(lastOkStr || "0", 10);
       const ageMs = lastOk > 0 ? Date.now() - lastOk : Infinity;
-
       if (ageMs < 60_000) {
         if (useNativeFgs) {
           await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
         }
         return; // El bloque 'finally' se encargará de liberar el mutex
       }
-
       console.log(`[GPS] Zombie state detectado (${Math.round(ageMs / 1000)}s sin ping). Re-registrando task.`);
       logEvent("FGS_ZOMBIE_RESET", {
         age_seconds: Math.round(ageMs / 1000),
         source: "startBackgroundGps_zombie_detection",
       }).catch(() => {});
-
       await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
       await new Promise((r) => setTimeout(r, 500));
     }
@@ -1060,36 +1001,39 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
 
     if (useNativeFgs) {
       console.log("[GPS] ✅ Modo Nativo Activo: Omitiendo registro de expo-location para evitar Dual-FGS y zombies a las 12h.");
-
       await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true));
       await AsyncStorage.setItem("sentinelx_use_native_fgs", "true");
+      // NO llamamos a Location.startLocationUpdatesAsync.
+      // El plugin nativo (v21) leerá estas banderas y gestionará el FGS de forma independiente.
 
       // 🚀 INSERCIÓN QUIRÚRGICA: Despertar inmediato del servicio nativo
+      // ✅ POKA-YOKE SIX SIGMA: packageName dinámico (varía en staging/dev),
+      // className usa el namespace Kotlin EXPLÍCITO (constante al inicio del archivo).
       try {
         const IntentLauncher = await import("expo-intent-launcher");
+        const Application = await import("expo-application");
+        const appId = (Application as any).applicationId || "com.sentinelx.app";
+
         await IntentLauncher.startActivityAsync("android.intent.action.MAIN", {
-          packageName: "com.sentinelx.app",
-          className: "com.sentinelx.app.StartServiceActivity",
+          packageName: appId,                                             // ✅ Dinámico (staging/dev/prod)
+          className: `${NATIVE_ACTIVITY_PACKAGE}.StartServiceActivity`,   // ✅ Explícito (namespace Kotlin real)
           flags: 268435456, // Intent.FLAG_ACTIVITY_NEW_TASK
         });
-        console.log("[GPS] ✅ StartServiceActivity disparada exitosamente");
+        console.log(`[GPS] ✅ StartServiceActivity disparada exitosamente (pkg=${appId}, class=${NATIVE_ACTIVITY_PACKAGE}.StartServiceActivity)`);
       } catch (e: any) {
-        console.warn("[GPS] ⚠️ Fallo al iniciar StartServiceActivity:", e?.message);
+        console.warn("[GPS] ⚠️ Fallo al iniciar StartServiceActivity (degradación elegante):", e?.message);
       }
     } else {
       console.log("[GPS] ⚠️ Modo Expo Fallback: Usando expo-location (solo iOS o si se desactivó manualmente).");
-
       await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(initialAcc, targetTi, targetDi));
       await AsyncStorage.setItem(ACCURACY_KEY, String(initialAcc));
       await AsyncStorage.setItem("sentinelx_gps_bg_lastOk", String(Date.now()));
-
       logEvent("FGS_START", {
         accuracy: "High",
         time_interval: targetTi,
         distance_interval: targetDi,
         platform: Platform.OS
       }).catch(() => {});
-
       await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true));
       await AsyncStorage.setItem("sentinelx_use_native_fgs", "false");
     }
@@ -1114,7 +1058,6 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
 
     await startGpsWatchdog();
     await subscribeNetInfoForFlush();
-
   } catch (error) {
     console.error("[GPS] Error crítico durante el arranque:", error);
     throw error; // Relanzamos para que el caller sepa que falló
@@ -1143,9 +1086,9 @@ export async function stopBackgroundGps() {
   await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(false));
 }
 
-// ══════════════════════════════════════════════════════════════════════════
+// ══════════════════════════════════════════════════════════════════════
 // ✅ FIX HIDRATACIÓN POST-SWIPE-UP — isBackgroundGpsRunning (Multi-Señal)
-// ══════════════════════════════════════════════════════════════════════════
+// ══════════════════════════════════════════════════════════════════════
 // Tras un swipe-up, el JS runtime pierde el registro del TaskManager,
 // pero el plugin Kotlin nativo sigue corriendo el FGS. Usamos 3 señales
 // independientes (defensa en profundidad) para determinar si el servicio
@@ -1156,7 +1099,7 @@ export async function stopBackgroundGps() {
 //
 // Esto resuelve el bug donde el botón "Compartir ubicación" aparecía en
 // gris tras un swipe-up aunque el FGS siguiera vivo (pings llegando al backend).
-// ══════════════════════════════════════════════════════════════════════════
+// ══════════════════════════════════════════════════════════════════════
 export async function isBackgroundGpsRunning(): Promise<boolean> {
   // SEÑAL 1: TaskManager de Expo (foreground o background estándar)
   try {
@@ -1189,10 +1132,8 @@ export async function isBackgroundGpsRunning(): Promise<boolean> {
   try {
     const nativeEnabled = await isNativeFgsEnabled();
     if (!nativeEnabled) return false;
-
     const flagRaw = await AsyncStorage.getItem("sentinelx_gps_active");
     const intentionActive = flagRaw === JSON.stringify(true) || flagRaw === "true";
-
     if (intentionActive) {
       // Intento final: preguntar al voipStateReader (si está implementado)
       try {
@@ -1204,7 +1145,6 @@ export async function isBackgroundGpsRunning(): Promise<boolean> {
           // Si devuelve null/undefined, caemos al fallback de confianza
         }
       } catch { /* voipStateReader no disponible */ }
-
       // FALLBACK DE CONFIANZA: Si el modo nativo está activo Y la intención
       // es true, asumimos que el plugin Kotlin está corriendo el FGS.
       // Esto resuelve el 95% de los casos post-swipe-up donde voipStateReader
