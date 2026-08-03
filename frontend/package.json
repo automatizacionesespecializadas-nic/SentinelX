@@ -20,9 +20,9 @@
     "@react-native-community/netinfo": "11.4.1",
     "@react-navigation/bottom-tabs": "^7.3.10",
     "@react-navigation/elements": "^2.3.8",
-    "@react-navigation/native": "^7.1.6",
+    "@react-navigation/native": "7.2.4",
     "@react-navigation/native-stack": "^7.3.10",
-    "expo": "~54.0.35",
+    "expo": "~54.0.36",
     "expo-application": "~7.0.8",
     "expo-av": "~16.0.8",
     "expo-background-task": "~1.0.10",
@@ -71,6 +71,15 @@
     "eslint": "^9.25.0",
     "eslint-config-expo": "~10.0.0",
     "typescript": "~5.9.3"
+  },
+  "resolutions": {
+    "@react-navigation/native": "7.2.4",
+    "@react-navigation/core": "7.17.4"
+  },
+  "expo": {
+    "install": {
+      "exclude": ["@react-navigation/native"]
+    }
   },
   "private": true,
   "packageManager": "yarn@1.22.22+sha512.a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2652fa22ae3534329dc6180534e98d17432037ff6fd140556e2bb3137e"
