@@ -1,6 +1,7 @@
 /**
  * Sentinel X — Auth context with token persistence.
- * Propuesta 010826 (Ganador Six Sigma) + Patch de validación de BASE_URL.
+ * Propuesta 010826 (Ganador Six Sigma) + Patch de validación de BASE_URL 
+ * + Patch de persistencia defensiva de refresh_token para auto-refresh nativo.
  */
 import React, { createContext, useContext, useEffect, useState, ReactNode } from "react";
 import AsyncStorage from "@react-native-async-storage/async-storage";
@@ -17,7 +18,7 @@ type AuthState = {
   empresa: EmpresaPublic | null;
   permisos: PermisosMap;
   loading: boolean;
-  setSession: (token: string, user: UsuarioPublic, empresa: EmpresaPublic, permisos?: PermisosMap) => Promise<void>;
+  setSession: (token: string, user: UsuarioPublic, empresa: EmpresaPublic, permisos?: PermisosMap, refreshToken?: string) => Promise<void>;
   setTenant: (empresa: EmpresaPublic) => Promise<void>;
   clearTenant: () => Promise<void>;
   logout: () => Promise<void>;
@@ -165,7 +166,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => { unsub(); };
   }, []);
 
-  const setSession = async (token: string, u: UsuarioPublic, e: EmpresaPublic, p?: PermisosMap) => {
+  const setSession = async (token: string, u: UsuarioPublic, e: EmpresaPublic, p?: PermisosMap, refreshToken?: string) => {
     await storage.secureSet(TOKEN_KEY, token);
     // Mirror del token a AsyncStorage SOLO en native. La tarea GPS
     // background corre en un runtime nativo distinto y no puede leer
@@ -204,6 +205,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       } catch (e) {
         console.warn("[AuthContext] Fallo al persistir BASE_URL:", e);
       }
+    }
+
+    // ✅ NUEVO PATCH SIX SIGMA: Persistir refresh_token para auto-refresh nativo.
+    // El servicio Kotlin (SentinelxLocationService) lee esta key desde RKStorage
+    // cuando detecta HTTP 401 y usa el refresh_token para obtener un nuevo
+    // access_token SIN intervención del usuario.
+    //
+    // 🛡️ POKA-YOKE DEFENSIVO: Solo persistir si:
+    //   1. Estamos en native (no web).
+    //   2. refreshToken existe y es una cadena no vacía.
+    //   3. Tiene longitud razonable (>20 chars, típicamente JWT).
+    // Si el backend NO devuelve refresh_token, este bloque se salta
+    // silenciosamente y el auto-refresh nativo no funcionará (comportamiento
+    // actual, sin romper nada).
+    if (Platform.OS !== "web" && refreshToken && typeof refreshToken === "string" && refreshToken.length > 20) {
+      try {
+        await AsyncStorage.setItem("sentinelx_refresh_token", refreshToken);
+        console.log("[AuthContext] ✅ refresh_token persistido para auto-refresh nativo");
+      } catch (e) {
+        console.warn("[AuthContext] ⚠️ Fallo al persistir refresh_token:", e);
+      }
+    } else if (Platform.OS !== "web" && !refreshToken) {
+      console.warn("[AuthContext] ⚠️ Backend no devolvió refresh_token. Auto-refresh nativo no funcionará.");
     }
 
     setUser(u);
@@ -258,7 +282,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         "sentinelx_gps_retry_urgent",    // Evitar reintentos de sesión anterior
         "sentinelx_gps_bg_selfheal",     // Limpiar contador de self-heals previos
         "sentinelx_gps_bg_lastErr",      // Limpiar errores de sesión anterior
-        "sentinelx_base_url"             // ✅ CRÍTICO: Evitar URL stale de tenant anterior
+        "sentinelx_base_url",            // ✅ CRÍTICO: Evitar URL stale de tenant anterior
+        "sentinelx_refresh_token"        // ✅ NUEVO: Evitar fuga de refresh_token entre sesiones
       ]);
     } catch (e: any) {
       console.warn("[AuthContext] Error limpiando flags de GPS en logout:", e?.message);

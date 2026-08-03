@@ -1,7 +1,7 @@
 /**
  * Sentinel X — Differentiated login.
- * - Web (desktop): institutional admin login (tenant + email + password).
- * - Mobile (iOS/Android): officer PIN login (codigo_empleado + PIN).
+ * Web (desktop): institutional admin login (tenant + email + password).
+ * Mobile (iOS/Android): officer PIN login (codigo_empleado + PIN).
  * On mobile, an "Acceso administrativo" link allows admins to use email/password too.
  */
 import React, { useEffect, useState } from "react";
@@ -48,6 +48,7 @@ export default function Login() {
       </SafeAreaView>
     );
   }
+
   if (!empresa) {
     return <Redirect href="/tenant-access" />;
   }
@@ -65,8 +66,8 @@ export default function Login() {
           <AdminLoginForm
             empresa={empresa}
             onBack={isWeb ? () => router.replace("/tenant-access") : () => setMobileAdminMode(false)}
-            onSuccess={async (token, user, emp, permisos) => {
-              await setSession(token, user, emp, permisos);
+            onSuccess={async (token, user, emp, permisos, refreshToken) => {
+              await setSession(token, user, emp, permisos, refreshToken);
               router.replace("/dashboard");
             }}
           />
@@ -75,8 +76,8 @@ export default function Login() {
             empresa={empresa}
             onAdminMode={() => setMobileAdminMode(true)}
             onChangeTenant={() => router.replace("/tenant-access")}
-            onSuccess={async (token, user, emp, permisos) => {
-              await setSession(token, user, emp, permisos);
+            onSuccess={async (token, user, emp, permisos, refreshToken) => {
+              await setSession(token, user, emp, permisos, refreshToken);
               router.replace("/dashboard");
             }}
           />
@@ -94,7 +95,7 @@ function AdminLoginForm({
 }: {
   empresa: any;
   onBack: () => void;
-  onSuccess: (token: string, user: any, emp: any, permisos?: any) => void;
+  onSuccess: (token: string, user: any, emp: any, permisos?: any, refreshToken?: string) => void;
 }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -107,22 +108,33 @@ function AdminLoginForm({
       setError("Complete todos los campos");
       return;
     }
+
     setLoading(true);
     setError("");
     const res = await api.adminLogin(empresa.dominio_empresa, email.trim(), password);
     setLoading(false);
+
     if (!res.ok) {
       setError(res.error);
       return;
     }
-    onSuccess(res.data.access_token, res.data.user, res.data.empresa, (res.data as any).permisos);
+
+    // ✅ PATCH SIX SIGMA: Captura defensiva de refresh_token si el backend lo devuelve.
+    // Si no existe, undefined se pasa y AuthContext lo ignora (no rompe nada).
+    const refreshToken = (res.data as any).refresh_token;
+    onSuccess(
+      res.data.access_token,
+      res.data.user,
+      res.data.empresa,
+      (res.data as any).permisos,
+      refreshToken
+    );
   };
 
   return (
     <View style={[styles.flex1, isWeb && stylesWeb.webContainer]}>
       {isWeb && <Image source={{ uri: media.webLoginBg }} style={stylesWeb.webBg} pointerEvents="none" />}
       {isWeb && <View style={stylesWeb.webOverlay} pointerEvents="none" />}
-
       <ScrollView
         contentContainerStyle={[styles.scrollContent, isWeb && stylesWeb.webCard]}
         keyboardShouldPersistTaps="handled"
@@ -131,7 +143,6 @@ function AdminLoginForm({
           <ArrowLeft size={20} color={colors.text.secondary} />
           <Text style={styles.backText}>Cambiar empresa</Text>
         </TouchableOpacity>
-
         <View style={styles.brandRow}>
           {empresa.logo_url ? (
             <Image source={{ uri: empresa.logo_url }} style={{ width: 72, height: 72, borderRadius: 12 }} resizeMode="contain" />
@@ -141,9 +152,7 @@ function AdminLoginForm({
           <Text style={styles.tenantName}>{empresa.nombre}</Text>
           <Text style={styles.tenantDomain}>{empresa.dominio_empresa}.sentinelx.app</Text>
         </View>
-
         <Text style={styles.bigTitle}>Acceso Institucional</Text>
-
         <Text style={styles.label}>CORREO ELECTRÓNICO</Text>
         <View style={styles.inputContainer}>
           <Mail size={18} color={colors.text.muted} />
@@ -164,7 +173,6 @@ function AdminLoginForm({
             testID="admin-email-input"
           />
         </View>
-
         <Text style={styles.label}>CONTRASEÑA</Text>
         <View style={styles.inputContainer}>
           <Lock size={18} color={colors.text.muted} />
@@ -185,13 +193,11 @@ function AdminLoginForm({
             testID="admin-password-input"
           />
         </View>
-
         {error ? (
           <Text style={styles.errorText} testID="admin-login-error">
             {error}
           </Text>
         ) : null}
-
         <TouchableOpacity
           style={[styles.primaryBtn, (!email || !password) && styles.btnDisabled]}
           onPress={submit}
@@ -208,7 +214,6 @@ function AdminLoginForm({
             </>
           )}
         </TouchableOpacity>
-
         <TouchableOpacity
           style={styles.changePwdLink}
           onPress={() => setShowChangePwd(true)}
@@ -216,12 +221,10 @@ function AdminLoginForm({
         >
           <Text style={styles.changePwdLinkText}>¿Cambiar contraseña?</Text>
         </TouchableOpacity>
-
         <Text style={styles.footerSmall}>
           Transformando la operación tradicional de seguridad en una operación totalmente digital
         </Text>
       </ScrollView>
-
       <ChangePasswordModal
         visible={showChangePwd}
         tenantCode={empresa.dominio_empresa}
@@ -285,14 +288,17 @@ function ChangePasswordModal({
       setError("La nueva contraseña debe contener al menos un número");
       return;
     }
+
     setBusy(true);
     setError("");
     const res = await api.changePasswordPublic(tenantCode, email.trim(), currentPwd, newPwd);
     setBusy(false);
+
     if (!res.ok) {
       setError(res.error);
       return;
     }
+
     setSuccess(true);
   };
 
@@ -307,7 +313,6 @@ function ChangePasswordModal({
             <ArrowLeft size={20} color={colors.text.secondary} />
           </TouchableOpacity>
         </View>
-
         {success ? (
           <View style={{ alignItems: "center", paddingVertical: spacing.xl }}>
             <Text style={changePwdStyles.successTitle}>¡Contraseña actualizada!</Text>
@@ -328,7 +333,6 @@ function ChangePasswordModal({
               Confirme su correo, ingrese la contraseña actual y elija una nueva.
               Mínimo 8 caracteres, al menos 1 mayúscula y 1 número.
             </Text>
-
             <Text style={changePwdStyles.label}>CORREO</Text>
             <TextInput
               style={changePwdStyles.input}
@@ -342,7 +346,6 @@ function ChangePasswordModal({
               autoComplete="email"
               testID="change-pwd-email"
             />
-
             <Text style={changePwdStyles.label}>CONTRASEÑA ACTUAL</Text>
             <TextInput
               style={changePwdStyles.input}
@@ -354,7 +357,6 @@ function ChangePasswordModal({
               autoComplete="current-password"
               testID="change-pwd-current"
             />
-
             <Text style={changePwdStyles.label}>NUEVA CONTRASEÑA</Text>
             <TextInput
               style={changePwdStyles.input}
@@ -366,7 +368,6 @@ function ChangePasswordModal({
               autoComplete="new-password"
               testID="change-pwd-new"
             />
-
             <Text style={changePwdStyles.label}>REPETIR NUEVA CONTRASEÑA</Text>
             <TextInput
               style={changePwdStyles.input}
@@ -380,9 +381,7 @@ function ChangePasswordModal({
               returnKeyType="go"
               testID="change-pwd-confirm"
             />
-
             {error ? <Text style={changePwdStyles.error} testID="change-pwd-error">{error}</Text> : null}
-
             <TouchableOpacity
               style={[styles.primaryBtn, busy && styles.btnDisabled, { marginTop: spacing.lg }]}
               onPress={submit}
@@ -412,7 +411,7 @@ function MobilePinForm({
   empresa: any;
   onAdminMode: () => void;
   onChangeTenant: () => void;
-  onSuccess: (token: string, user: any, emp: any, permisos?: any) => void;
+  onSuccess: (token: string, user: any, emp: any, permisos?: any, refreshToken?: string) => void;
 }) {
   const [codigo, setCodigo] = useState("");
   const [pin, setPin] = useState("");
@@ -427,6 +426,7 @@ function MobilePinForm({
   const submit = async (finalPin: string) => {
     setLoading(true);
     setError("");
+
     // Capture device fingerprint (best-effort, non-blocking on failure).
     let deviceInfo: Record<string, any> | undefined;
     try {
@@ -439,6 +439,7 @@ function MobilePinForm({
     } catch {
       deviceInfo = undefined;
     }
+
     const res = await api.fieldLogin(
       empresa.dominio_empresa,
       codigo.trim(),
@@ -446,16 +447,28 @@ function MobilePinForm({
       deviceInfo,
       selfieBase64 || undefined,
     );
+
     setLoading(false);
+
     if (!res.ok) {
       setError(res.error);
       setPin("");
       return;
     }
+
     // Clear selfie from memory after successful upload (defensive: no
     // long-lived base64 sitting in state after we're done with it).
     setSelfieBase64(null);
-    onSuccess(res.data.access_token, res.data.user, res.data.empresa, (res.data as any).permisos);
+
+    // ✅ PATCH SIX SIGMA: Captura defensiva de refresh_token si el backend lo devuelve.
+    const refreshToken = (res.data as any).refresh_token;
+    onSuccess(
+      res.data.access_token,
+      res.data.user,
+      res.data.empresa,
+      (res.data as any).permisos,
+      refreshToken
+    );
   };
 
   const onDigit = (d: string) => {
@@ -488,6 +501,7 @@ function MobilePinForm({
       setError("Ingrese su código de empleado");
       return;
     }
+
     // Validate código exists in this tenant BEFORE asking for the PIN.
     // Avoids the user typing the PIN only to be told "credenciales inválidas"
     // because of a typo or wrong tenant.
@@ -495,14 +509,17 @@ function MobilePinForm({
     setError("");
     const res = await api.fieldPrecheck(empresa.dominio_empresa, codigo.trim());
     setLoading(false);
+
     if (!res.ok) {
       setError(res.error || "Código de empleado no válido");
       return;
     }
+
     setGuardName(res.data.nombre || "");
+
     // Native: capture identity selfie BEFORE PIN. Web: skip (no camera flow,
     // web guard login is a dev/QA affordance only).
-    // ─────────────────────────────────────────────────────────────────
+    // ───────────────────────────────────────────────────────────────────
     // SIX SIGMA Iter 29+ — Selfie DIARIA: se solicita en el PRIMER login
     // del día calendario local del dispositivo. Persistimos la fecha
     // (YYYY-MM-DD) de la última captura por (tenant, código). Si coincide
@@ -512,7 +529,7 @@ function MobilePinForm({
     // Ventaja UX: en Samsung One UI con `canAskAgain=false`, el permiso
     // solo se pide 1 vez por día (no en cada login) — reduce fricción
     // sin comprometer la verificación de identidad diaria.
-    // ─────────────────────────────────────────────────────────────────
+    // ───────────────────────────────────────────────────────────────────
     if (Platform.OS !== "web") {
       try {
         const selfieKey = `sentinelx_selfie_done_${empresa.dominio_empresa}_${codigo.trim()}`;
@@ -674,11 +691,11 @@ function MobilePinForm({
 }
 
 function NumPad({ onDigit, onDelete }: { onDigit: (d: string) => void; onDelete: () => void }) {
-  const keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
+  const keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", " ", "0", "del"];
   return (
     <View style={styles.numpad} testID="numpad">
       {keys.map((k, idx) => {
-        if (k === "")
+        if (k === " ")
           return <View key={idx} style={styles.numKey} />;
         if (k === "del")
           return (
@@ -774,6 +791,7 @@ function SelfieCapture({
         // manipulated result. Avoids holding the full-res base64 in RAM.
       });
       if (!photo?.uri) throw new Error("Sin URI de captura");
+
       // Resize to a small thumbnail (~480x640) + moderate JPEG compression.
       // Result is a base64 string ~25-45 KB — small enough for the bitácora
       // evidencia_base64 field without bloating requests.
@@ -784,8 +802,10 @@ function SelfieCapture({
       );
       const b64 = manipulated.base64 || "";
       if (!b64) throw new Error("Sin base64 tras procesar");
+
       previewBase64Ref.current = b64;
       setPreview(manipulated.uri);
+
       // 2s auto-advance
       previewTimerRef.current = setTimeout(() => {
         if (previewBase64Ref.current) {
@@ -854,9 +874,9 @@ function SelfieCapture({
                 Alert.alert(
                   "Activa la cámara en Ajustes",
                   "En la pantalla que se abre, sigue estos pasos:\n\n" +
-                  "1️⃣  Toca \"Permisos\"\n" +
-                  "2️⃣  Toca \"Cámara\"\n" +
-                  "3️⃣  Selecciona \"Permitir\"\n\n" +
+                  "1️⃣ Toca \"Permisos\"\n" +
+                  "2️⃣ Toca \"Cámara\"\n" +
+                  "3️⃣ Selecciona \"Permitir\"\n\n" +
                   "Luego regresa a SentinelX y podrás tomar la selfie.",
                   [
                     { text: "Cancelar", style: "cancel" },
@@ -969,7 +989,6 @@ function SelfieCapture({
   );
 }
 
-
 // ====================== STYLES ======================
 const styles: any = createThemedStyles(() => StyleSheet.create({
   container: { flex: 1, backgroundColor: colors.bg.obsidian },
@@ -1010,7 +1029,6 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
   btnDisabled: { opacity: 0.4 },
   primaryBtnText: { color: colors.bg.obsidian, fontSize: 16, fontWeight: "700", letterSpacing: 0.5 },
   footerSmall: { color: colors.text.muted, fontSize: 11, textAlign: "center", marginTop: spacing.lg, lineHeight: 16 },
-
   // PIN
   pinContainer: { flex: 1, paddingBottom: spacing.md },
   pinHeader: { paddingHorizontal: spacing.lg, paddingTop: spacing.sm, alignItems: "flex-start" },
@@ -1062,10 +1080,8 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
   numKeyText: { color: colors.text.primary, fontSize: 28, fontWeight: "600" },
   adminLink: { alignSelf: "center", padding: spacing.md, marginTop: spacing.sm },
   adminLinkText: { color: colors.tactical.telemetry, fontSize: 13, fontWeight: "600" },
-
   changePwdLink: { alignSelf: "center", paddingVertical: spacing.sm, marginTop: spacing.xs },
   changePwdLinkText: { color: colors.tactical.telemetry, fontSize: 13, fontWeight: "600", textDecorationLine: "underline" },
-
   // ── Selfie capture styles ──
   selfieContainer: {
     flex: 1,
