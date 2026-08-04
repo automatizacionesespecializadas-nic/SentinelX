@@ -105,13 +105,13 @@ function PermissionGuideBanner() {
     if (Platform.OS !== "android") return;
     (async () => {
       try {
-        const bgPerm = await Location.hasBackgroundPermissionsAsync();
+        const bgPerm = await Location.getBackgroundPermissionsAsync();
         const hasBgPerm = bgPerm.status === "granted" || (bgPerm as any).granted === true;
         const battOptOk = await AsyncStorage.getItem("sentinelx_battery_opt_ok");
 
         if (!hasBgPerm || battOptOk !== "1") {
           const deviceBrand = Device.brand || "Android";
-          const deviceModel = Device.modelName || Device.model || "dispositivo";
+          const deviceModel = Device.modelName || "dispositivo";
           const deviceStr = `${deviceBrand} ${deviceModel}`;
           setMessage(!hasBgPerm 
             ? `Permite "Ubicación todo el tiempo" en tu ${deviceStr} para rastreo con pantalla apagada.` 
@@ -158,7 +158,7 @@ function PermissionGuideBanner() {
             if (!opened) {
               Linking.openSettings();
             }
-            const bgPerm = await Location.hasBackgroundPermissionsAsync();
+            const bgPerm = await Location.getBackgroundPermissionsAsync();
             if (bgPerm.status !== "granted" && !(bgPerm as any).granted) {
               await Location.requestBackgroundPermissionsAsync();
             }

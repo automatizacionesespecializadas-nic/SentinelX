@@ -143,7 +143,7 @@ export async function isAdaptiveAccuracyEnabled(): Promise<boolean> {
   }
 }
 
-function bgConfig(accuracy: Location.LocationAccuracy, timeInterval: number = 5_000, distanceInterval: number = 5) {
+export function bgConfig(accuracy: Location.LocationAccuracy, timeInterval: number = 5_000, distanceInterval: number = 5) {
   return {
     accuracy,
     timeInterval,
