@@ -1,3 +1,9 @@
+// ⚠️ CRASH GUARD — DEBE SER LO PRIMERO EN EJECUTARSE.
+// Captura excepciones JS ANTES de que caigan al pipeline C++ de RN 0.81
+// New Architecture (que aborta el proceso vía SIGABRT / std::terminate).
+import { installCrashGuard } from "@/src/utils/crashGuard";
+installCrashGuard();
+
 import React from "react";
 import { View, ActivityIndicator, Text, StyleSheet, Image } from "react-native";
 import { Stack } from "expo-router";
@@ -11,6 +17,7 @@ import { SafeAreaProvider } from "react-native-safe-area-context";
 import { ShieldCheck } from "lucide-react-native";
 import { AuthProvider, useAuth } from "@/src/context/AuthContext";
 import { ThemeProvider, useTheme } from "@/src/context/ThemeContext";
+import { RootErrorBoundary } from "@/src/components/RootErrorBoundary";
 import { colors, spacing, typography, media } from "@/src/theme";
 import { useTenantBranding } from "@/src/utils/useTenantBranding";
 
@@ -69,14 +76,16 @@ function ThemedStatusBar() {
 
 export default function RootLayout() {
   return (
-    <SafeAreaProvider>
-      <ThemeProvider>
-        <AuthProvider>
-          <ThemedStatusBar />
-          <RouterTree />
-        </AuthProvider>
-      </ThemeProvider>
-    </SafeAreaProvider>
+    <RootErrorBoundary>
+      <SafeAreaProvider>
+        <ThemeProvider>
+          <AuthProvider>
+            <ThemedStatusBar />
+            <RouterTree />
+          </AuthProvider>
+        </ThemeProvider>
+      </SafeAreaProvider>
+    </RootErrorBoundary>
   );
 }
 

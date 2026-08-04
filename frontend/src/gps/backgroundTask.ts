@@ -519,6 +519,10 @@ async function maybeEmitPingHealth(): Promise<void> {
 // ============================================================================
 // TASK PRINCIPAL: GPS_BG_TASK
 // ============================================================================
+// ✅ Poka-yoke: envolvemos defineTask en try/catch. Bajo RN 0.81 New Arch,
+// una excepción síncrona a nivel de módulo aborta el proceso vía SIGABRT
+// antes de que cualquier ErrorBoundary pueda intervenir.
+try {
 TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
   try {
     if (error) {
@@ -758,6 +762,11 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
     logEvent("TASK_MANAGER_CRASH", { source: "bg_task_defineTask", message: String(crashErr?.message || crashErr).slice(0, 200), stack: String(crashErr?.stack || "").slice(0, 300) }).catch(() => {});
   }
 });
+} catch (defineErr: any) {
+  // TaskManager.defineTask nunca debería throwear, pero si lo hace (por
+  // TurboModule mal linkeado bajo New Arch) preferimos no derribar el proceso.
+  console.warn("[SentinelX] defineTask(GPS_BG_TASK) failed:", defineErr?.message);
+}
 
 // ============================================================================
 // WATCHDOG TASK — SELF-HEAL MEJORADO
@@ -780,6 +789,7 @@ async function getCurrentPositionWithTimeout(timeoutMs = NATIVE_LOC_TIMEOUT_MS):
   }
 }
 
+try {
 TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
   try {
     const [token, baseUrl] = await Promise.all([AsyncStorage.getItem(TOKEN_KEY), AsyncStorage.getItem(BASE_URL_KEY)]);
@@ -835,6 +845,9 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
     try { await AsyncStorage.setItem("sentinelx_gps_bg_lastErr", `${Date.now()}|wd-crash-${String(e?.message).slice(0, 30)}`); } catch {}
   }
 });
+} catch (defineErr: any) {
+  console.warn("[SentinelX] defineTask(GPS_WATCHDOG_TASK) failed:", defineErr?.message);
+}
 
 // ============================================================================
 // FUNCIONES PÚBLICAS
