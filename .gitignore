@@ -84,6 +84,4 @@ android-sdk/
 credentials.json
 *.key
 .credentials
-.env
-.env.*
-*.env
+# .env / .env.* / *.env — MUST NOT be ignored per deployment contract
