@@ -489,6 +489,7 @@ export type UsuarioPublic = {
 
 export type TokenResponse = {
   access_token: string;
+  refresh_token?: string; // ✅ AGREGAR ESTA LÍNEA
   token_type: string;
   user: UsuarioPublic;
   empresa: EmpresaPublic;

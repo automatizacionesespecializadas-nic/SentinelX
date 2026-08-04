@@ -1,4 +1,7 @@
-"""Auth utilities: bcrypt, JWT, dependencies, RBAC, rate limiting for PIN."""
+"""
+Auth utilities: bcrypt, JWT, dependencies, RBAC, rate limiting for PIN.
+Six Sigma Iter 42: Native Auto-Refresh Architecture Support.
+"""
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -10,17 +13,17 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 
 
+# ---------------- JWT Configuration ----------------
 JWT_SECRET = os.environ["JWT_SECRET_KEY"]
 JWT_ALG = os.environ.get("JWT_ALGORITHM", "HS256")
-# Iter 41 (13-Jul-2026) — extended 720 → 2880 min (12h → 48h).
-# Root cause de "corte a las 12h" en logs GPS de guardias: JWT expiraba
-# durante turnos largos y todos los pings subsiguientes eran rechazados con
-# HTTP 401. Turnos de contingencia (24h) o cobertura de doble turno (24h+)
-# quedaban sin tracking desde el minuto 720. Con 2880 min (48h) cubrimos
-# turnos extremos con margen de seguridad. Se acompaña de:
-#   - Frontend: detección explícita de 401 en el GPS pipeline (evento
-#     AUTH_EXPIRED + banner UI para re-login manual).
-TOKEN_EXP_MIN = int(os.environ.get("ACCESS_TOKEN_EXPIRE_MINUTES", "2880"))
+
+# Iter 42 (Aug-2026) — REDUCED to 60 min (1 hour).
+# Root cause mitigation: With the new Native Auto-Refresh architecture,
+# access tokens SHOULD be short-lived. The refresh token (30 days) handles
+# seamless background renewal without user intervention.
+# This drastically reduces the blast radius if a device is compromised,
+# while maintaining zero-friction UX for the guard.
+TOKEN_EXP_MIN = int(os.environ.get("ACCESS_TOKEN_EXPIRE_MINUTES", "60"))
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/admin-login", auto_error=False)
 
@@ -37,13 +40,30 @@ def verify_secret(plain: str, hashed: str) -> bool:
         return False
 
 
-# ---------------- JWT ----------------
+# ---------------- JWT Generation ----------------
 def create_access_token(user_id: str, empresa_id: str, role: str) -> str:
+    """Generates a short-lived access token for API requests."""
     payload = {
         "sub": user_id,
         "empresa_id": empresa_id,
         "role": role,
         "exp": datetime.now(timezone.utc) + timedelta(minutes=TOKEN_EXP_MIN),
+        "iat": datetime.now(timezone.utc),
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALG)
+
+
+def create_refresh_token(user_id: str, empresa_id: str) -> str:
+    """
+    Generates a long-lived refresh token (30 days).
+    Includes a 'type': 'refresh' claim as a Poka-yoke to prevent 
+    this token from being misused as an access token.
+    """
+    payload = {
+        "sub": user_id,
+        "empresa_id": empresa_id,
+        "type": "refresh",  # Critical for validation in /api/v1/auth/refresh
+        "exp": datetime.now(timezone.utc) + timedelta(days=30),
         "iat": datetime.now(timezone.utc),
     }
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALG)
@@ -110,10 +130,12 @@ async def get_current_user(
         token = request.query_params.get("token") or request.query_params.get("access_token")
     if not token:
         raise HTTPException(status_code=401, detail="No autenticado")
+    
     payload = decode_token(token)
     user_id = payload.get("sub")
     empresa_id = payload.get("empresa_id")
     role = payload.get("role")
+    
     if not user_id or not empresa_id or not role:
         raise HTTPException(status_code=401, detail="Token incompleto")
 
@@ -131,8 +153,11 @@ async def get_current_user(
     )
     if user is None:
         raise HTTPException(status_code=401, detail="Usuario inactivo")
+        
     return CurrentUser(
-        user_id=user_id, empresa_id=empresa_id, role=role,
+        user_id=user_id, 
+        empresa_id=empresa_id, 
+        role=role,
         cliente_id=user.get("cliente_id"),
     )
 
@@ -142,7 +167,6 @@ def require_roles(*allowed_roles: str):
         if user.role not in allowed_roles:
             raise HTTPException(status_code=403, detail="Permisos insuficientes")
         return user
-
     return checker
 
 

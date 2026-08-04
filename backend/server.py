@@ -1,4 +1,5 @@
-"""Sentinel X — Multi-tenant SaaS API.
+"""
+Sentinel X — Multi-tenant SaaS API.
 All routes versioned at /api/v1.
 """
 from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request
@@ -9,6 +10,8 @@ from pathlib import Path
 import os
 import logging
 from datetime import datetime, timezone
+from pydantic import BaseModel
+import jwt
 
 ROOT = Path(__file__).parent
 load_dotenv(ROOT / ".env")
@@ -25,10 +28,13 @@ from models import (  # noqa: E402
 from auth import (  # noqa: E402
     verify_secret,
     create_access_token,
+    create_refresh_token,  # ✅ NUEVO
     pin_rate_check,
     pin_rate_reset,
     get_current_user,
     CurrentUser,
+    JWT_SECRET,            # ✅ NUEVO (para validar el refresh token)
+    JWT_ALG,               # ✅ NUEVO
 )
 from seed import ensure_seed  # noqa: E402
 from audit import audit, audit_anonymous  # noqa: E402
@@ -51,8 +57,6 @@ async def startup_event():
     await ensure_seed(app.state.db)
     await _ensure_indexes(app.state.db)
     # SIX SIGMA Iter 33 — seed idempotente de roles del sistema.
-    # Garantiza que los 9 roles-sistema existan en cada tenant (nuevo o
-    # legacy) al arrancar. Nunca sobreescribe ediciones del usuario.
     try:
         from roles_routes import seed_system_roles as _seed_roles
         metrics = await _seed_roles(app.state.db)
@@ -63,15 +67,8 @@ async def startup_event():
 
 
 async def _ensure_indexes(db) -> None:
-    """Idempotent index creation. Safe to run on every startup — MongoDB
-    will skip if the index already exists. Add new indexes here as the
-    app grows; do NOT create them ad-hoc in route handlers."""
+    """Idempotent index creation. Safe to run on every startup."""
     try:
-        # historial_gps: long-term, audit-ready GPS track for the
-        # provider/legal trail. Compound index makes "track of user X
-        # between dates A and B" an O(log n) range scan, and the
-        # 2dsphere index lets us run geospatial queries (within a polygon,
-        # near a point, etc.) without scanning the whole collection.
         await db.historial_gps.create_index(
             [("usuario_id", 1), ("fecha_hora", -1)],
             name="ix_user_fecha",
@@ -80,18 +77,13 @@ async def _ensure_indexes(db) -> None:
             [("ubicacion", "2dsphere")],
             name="ix_ubicacion_2dsphere",
         )
-        # Bitácora: acelera el enriquecimiento de /gps/active (últ. selfie
-        # de "Inicia turno" por oficial en ventana 24h). Compuesto por
-        # (oficial_id, created_at desc) para hacer $first eficiente.
         await db.bitacora.create_index(
             [("oficial_id", 1), ("created_at", -1)],
             name="ix_bitacora_oficial_fecha",
         )
-        # Diagnostic logs: TTL 30d + query indexes
         from diagnostics_routes import ensure_diagnostics_indexes
         await ensure_diagnostics_indexes(db)
     except Exception as ex:
-        # Never block startup over an index issue — just log it.
         logging.warning("ensure_indexes: %s", ex)
 
 
@@ -101,10 +93,6 @@ async def shutdown_event():
 
 
 # ---------------- Lightweight health probes ----------------
-# These are deliberately registered on the APP (not under /api/v1) so that
-# Kubernetes liveness/readiness probes succeed immediately without depending
-# on DB connectivity. Hitting `/api/health` or `/health` returns 200 even
-# before MongoDB is reachable, preventing restart loops in production.
 @app.get("/health")
 @app.get("/api/health")
 async def health_probe():
@@ -146,7 +134,6 @@ async def health():
 # ---------------- Tenant resolution (public) ----------------
 @api.get("/tenants/resolve/{dominio}", response_model=EmpresaPublic)
 async def resolve_tenant(dominio: str, request: Request):
-    """Resolve tenant by domain. Used by QR scan or manual entry. Public endpoint."""
     db = request.app.state.db
     emp = await db.empresas.find_one(
         {"dominio_empresa": dominio.lower().strip(), "estado": "activo", "deleted_at": None},
@@ -185,9 +172,6 @@ async def admin_login(payload: AdminLoginRequest, request: Request):
     if not user.get("is_active", True):
         raise HTTPException(status_code=403, detail="Usuario inactivo")
 
-    # PWA / Web access: only "office" roles can authenticate here.
-    # Oficiales (agente_seguridad) MUST use the iOS / Android app via PIN
-    # field-login. All other roles get web-first priority.
     if user["role"] == "agente_seguridad":
         raise HTTPException(
             status_code=403,
@@ -199,32 +183,28 @@ async def admin_login(payload: AdminLoginRequest, request: Request):
     ):
         raise HTTPException(status_code=403, detail="Rol no autorizado para acceso web")
 
+    # ✅ GENERAR AMBOS TOKENS
     token = create_access_token(user["id"], user["empresa_id"], user["role"])
+    refresh_token = create_refresh_token(user["id"], user["empresa_id"])
+
     await audit(db, type("U", (), {"user_id": user["id"], "empresa_id": user["empresa_id"], "role": user["role"]})(),
                 action="login", resource="auth",
                 user_nombre=user.get("nombre"),
                 ip=request.client.host if request.client else None,
                 extra={"channel": "admin"})
+    
     return TokenResponse(
         access_token=token,
+        refresh_token=refresh_token,  # ✅ NUEVO
         user=_user_public(user),
         empresa=_empresa_public(emp),
         permisos=await get_user_permissions(db, user["empresa_id"], user["role"]),
     )
 
 
-# ---------------- Officer code precheck (validate código exists in tenant) ----------------
+# ---------------- Officer code precheck ----------------
 @api.post("/auth/field-precheck", response_model=FieldPrecheckResponse)
 async def field_precheck(payload: FieldPrecheckRequest, request: Request):
-    """Validate that `codigo_empleado` exists, is active, and belongs to an
-    `agente_seguridad` inside the given tenant — BEFORE the PIN step. Lets
-    the mobile UI reject typos / wrong-tenant codes immediately instead of
-    forcing the user through the PIN entry just to see a generic error.
-
-    Rate-limited by (tenant, code) to prevent enumeration. Returns the
-    guard's display name on success so the UI can show "Hola, X" before
-    the PIN keypad.
-    """
     db = request.app.state.db
     emp = await db.empresas.find_one(
         {"dominio_empresa": payload.tenant_code.lower().strip(), "deleted_at": None},
@@ -278,9 +258,6 @@ async def field_login(payload: FieldLoginRequest, request: Request):
             status_code=429, detail="Demasiados intentos. Intente en 5 minutos."
         )
 
-    # Match codigo_empleado after trimming to be symmetric with how it's
-    # stored (CRUD endpoints trim on save). Prevents login failures caused
-    # by accidental leading/trailing whitespace in the input field.
     codigo_input = (payload.codigo_empleado or "").strip()
     user = await db.usuarios.find_one(
         {
@@ -303,9 +280,11 @@ async def field_login(payload: FieldLoginRequest, request: Request):
         raise HTTPException(status_code=403, detail="Use el acceso web institucional")
 
     pin_rate_reset(rate_key)
+    
+    # ✅ GENERAR AMBOS TOKENS
     token = create_access_token(user["id"], user["empresa_id"], user["role"])
-    # Persist device fingerprint (super_admin will see it on the LiveGPS panel).
-    # Non-blocking: never fails the login if the write bumps into an issue.
+    refresh_token = create_refresh_token(user["id"], user["empresa_id"])
+
     if payload.device is not None:
         try:
             dev = payload.device.model_dump(exclude_none=True)
@@ -317,35 +296,34 @@ async def field_login(payload: FieldLoginRequest, request: Request):
                 )
         except Exception:
             pass
+            
     await audit(db, type("U", (), {"user_id": user["id"], "empresa_id": user["empresa_id"], "role": user["role"]})(),
                 action="login", resource="auth",
                 user_nombre=user.get("nombre"),
                 ip=request.client.host if request.client else None,
                 extra={"channel": "field"})
-    # Auto-attendance: write "Inicia turno …" once per asignación.
-    # Attaches the login selfie (if provided) as evidencia_base64 so
-    # admins can verify identity in the Bitácora thumbnail.
+                
     try:
         from attendance import mark_shift_start
         await mark_shift_start(db, user, foto_login_base64=payload.foto_login_base64)
     except Exception:
-        pass  # never block login on auxiliary failures
+        pass
+        
     return TokenResponse(
         access_token=token,
+        refresh_token=refresh_token,  # ✅ NUEVO
         user=_user_public(user),
         empresa=_empresa_public(emp),
         permisos=await get_user_permissions(db, user["empresa_id"], user["role"]),
     )
 
 
-# ---------------- Officer logout (writes "Finaliza turno") ----------------
+# ---------------- Officer logout ----------------
 @api.post("/auth/field-logout")
 async def field_logout(request: Request, current: CurrentUser = Depends(get_current_user)):
-    """Called by the mobile app when the guard taps Cerrar sesión so the
-    attendance line "Finaliza turno …" is recorded once per asignación."""
     db = request.app.state.db
     if current.role != "agente_seguridad":
-        return {"ok": True}  # no-op for non-guards
+        return {"ok": True}
     user = await db.usuarios.find_one({"id": current.user_id, "deleted_at": None}, {"_id": 0})
     if not user:
         return {"ok": True}
@@ -369,10 +347,58 @@ async def me(request: Request, current: CurrentUser = Depends(get_current_user))
         raise HTTPException(status_code=404, detail="Datos no encontrados")
     return TokenResponse(
         access_token="",  # not re-issued
+        refresh_token="", # placeholder to satisfy model
         user=_user_public(user),
         empresa=_empresa_public(emp),
         permisos=await get_user_permissions(db, user["empresa_id"], user["role"]),
     )
+
+
+# ---------------- Refresh Token Endpoint (NUEVO) ----------------
+class RefreshRequest(BaseModel):
+    refreshToken: str
+
+class RefreshResponse(BaseModel):
+    token: str
+
+@api.post("/auth/refresh", response_model=RefreshResponse)
+async def refresh_access_token(payload: RefreshRequest, request: Request):
+    """
+    Genera un nuevo access_token a partir de un refresh_token válido.
+    El plugin Kotlin nativo busca explícitamente la clave "token" en la respuesta.
+    """
+    db = request.app.state.db
+    refresh_token_str = payload.refreshToken
+    
+    if not refresh_token_str:
+        raise HTTPException(status_code=400, detail="refreshToken es requerido")
+    
+    try:
+        # 1. Validar el token
+        decoded = jwt.decode(refresh_token_str, JWT_SECRET, algorithms=[JWT_ALG])
+        
+        # 2. Verificar que sea efectivamente un refresh token
+        if decoded.get("type") != "refresh":
+            raise HTTPException(status_code=401, detail="Token no es un refresh token válido")
+            
+        user_id = decoded.get("sub")
+        empresa_id = decoded.get("empresa_id")
+        
+        # 3. Verificar que el usuario siga activo en la BD
+        user = await db.usuarios.find_one(
+            {"id": user_id, "is_active": True, "deleted_at": None},
+            {"_id": 0, "role": 1}
+        )
+        if not user:
+            raise HTTPException(status_code=401, detail="Usuario inactivo o eliminado")
+            
+        # 4. Generar y devolver el nuevo access token
+        new_access_token = create_access_token(user_id, empresa_id, user["role"])
+        
+        return {"token": new_access_token}
+        
+    except jwt.PyJWTError:
+        raise HTTPException(status_code=401, detail="Refresh token inválido o expirado")
 
 
 # ---------------- Mount ----------------
@@ -423,14 +449,12 @@ app.include_router(permisos_router, prefix="/api/v1")
 from camaras_routes import router as camaras_router, count_camaras_danadas  # noqa: E402
 app.include_router(camaras_router, prefix="/api/v1")
 
-# SIX SIGMA Iter 40 — DB Admin dashboard (super_admin only)
 from db_admin_routes import db_admin_router  # noqa: E402
 app.include_router(db_admin_router)
 
 from diagnostics_routes import diagnostics_router  # noqa: E402
 app.include_router(diagnostics_router)
 
-# SIX SIGMA Iter 33 — Dynamic Role CRUD
 from roles_routes import router as roles_router, seed_system_roles  # noqa: E402
 app.include_router(roles_router, prefix="/api/v1")
 
@@ -445,4 +469,4 @@ app.add_middleware(
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-)
+)   

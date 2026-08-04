@@ -1,7 +1,6 @@
 /**
  * Sentinel X — Auth context with token persistence.
- * Propuesta 010826 (Ganador Six Sigma) + Patch de validación de BASE_URL 
- * + Patch de persistencia defensiva de refresh_token para auto-refresh nativo.
+ * Versión Final Six Sigma: Con validación de BASE_URL y persistencia defensiva de refresh_token.
  */
 import React, { createContext, useContext, useEffect, useState, ReactNode } from "react";
 import AsyncStorage from "@react-native-async-storage/async-storage";

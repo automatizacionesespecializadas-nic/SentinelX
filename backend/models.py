@@ -1,4 +1,5 @@
-"""Pydantic models for Sentinel X SaaS multi-tenant.
+"""
+Pydantic models for Sentinel X SaaS multi-tenant.
 All IDs are UUID strings stored as `id` field (not _id) to avoid ObjectId serialization.
 Soft delete: `deleted_at` field; never hard delete.
 """
@@ -141,6 +142,7 @@ class FieldPrecheckResponse(BaseModel):
 
 class TokenResponse(BaseModel):
     access_token: str
+    refresh_token: str  # ✅ NUEVO: Requerido para el Auto-Refresh Nativo del servicio Kotlin
     token_type: str = "bearer"
     user: UsuarioPublic
     empresa: EmpresaPublic
@@ -154,7 +156,6 @@ class TokenResponse(BaseModel):
 # ======================== TENANT RESOLUTION ========================
 class TenantResolveRequest(BaseModel):
     dominio_empresa: str
-
 
 
 # ======================== FASE 2 — CRUD models ========================
@@ -243,10 +244,6 @@ class TipoObjetivo(BaseModel):
     deleted_at: Optional[datetime] = None
 
 
-# NOTE: Empleado uses the existing Usuario collection (role=agente_seguridad / supervisor / admin_empresa)
-# This avoids duplication. CRUD on /empleados queries usuarios with role filter.
-
-
 class Puesto(BaseModel):
     """Catalog of named positions/posts under an Objetivo (ej. "Garita Norte").
     Per-objetivo scope: each plantel has its own posts.
@@ -310,7 +307,6 @@ class Asignacion(BaseModel):
     habilitado: bool = True
     created_at: datetime = Field(default_factory=_now)
     deleted_at: Optional[datetime] = None
-
 
 
 # ======================== FASE 4 — Activos y Custodia ========================
