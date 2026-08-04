@@ -49,7 +49,8 @@ import {
 import { useRouter } from "expo-router";
 import * as ImagePicker from "expo-image-picker";
 import { resizeBase64 } from "@/src/utils/imageResize";
-import { Audio } from "expo-av";
+// expo-av eliminado del import top-level (deprecado en SDK 54, crasheaba bajo New Arch).
+// Si en el futuro este archivo necesita grabar audio, usar getAudio() de expoAvLazy.
 import { CameraView, useCameraPermissions } from "expo-camera";
 import * as Device from "expo-device";
 import * as Notifications from "expo-notifications";
@@ -326,7 +327,7 @@ export default function GuardScreen() {
     try {
       const res = await withTimeout(api.turnoActual(), 6000, "load-turno");
       if (res.ok) setTurno(res.data);
-    } catch (e) {
+    } catch (e: any) {
       console.warn('[GuardScreen] loadTurno timeout:', e?.message);
     } finally {
       setLoading(false);

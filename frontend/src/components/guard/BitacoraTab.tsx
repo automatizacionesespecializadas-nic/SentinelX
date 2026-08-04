@@ -10,7 +10,9 @@ import {
   ActivityIndicator, Alert, Image, KeyboardAvoidingView, Platform,
 } from "react-native";
 import { ClipboardList, Mic, MicOff, Camera as CameraIcon, X, Pencil } from "lucide-react-native";
-import { Audio } from "expo-av";
+// ⚠️ expo-av se carga LAZY para evitar un crash "TypeError: undefined is not a function"
+// en [runtime not ready] al iniciar bajo New Architecture (SDK 54).
+import { getAudio } from "@/src/utils/expoAvLazy";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 import { formatDateTime } from "@/src/utils/datetime";
@@ -103,7 +105,7 @@ function BitacoraForm({ turno, onClose }: { turno: Turno | null; onClose: () => 
   const [photos, setPhotos] = useState<string[]>([]);
   const [origen, setOrigen] = useState<"texto" | "voz">("texto");
   const [submitting, setSubmitting] = useState(false);
-  const [recording, setRecording] = useState<Audio.Recording | null>(null);
+  const [recording, setRecording] = useState<any | null>(null); // Audio.Recording (lazy)
   const [transcribing, setTranscribing] = useState(false);
   const allowModificarHora = !!turno?.puesto?.modificar_hora;
   const [manualTime, setManualTime] = useState<string>(() => new Date().toISOString());
@@ -117,11 +119,12 @@ function BitacoraForm({ turno, onClose }: { turno: Turno | null; onClose: () => 
 
   const startRec = async () => {
     try {
+      const Audio: any = getAudio();
       const perm = await Audio.requestPermissionsAsync();
       if (!perm.granted) { Alert.alert("Permiso requerido", "Habilite acceso al micrófono en Ajustes."); return; }
       await Audio.setAudioModeAsync({ allowsRecordingIOS: true, playsInSilentModeIOS: true });
       const rec = new Audio.Recording();
-      const speechOptimized: Audio.RecordingOptions = {
+      const speechOptimized: any = {
         android: { extension: ".m4a", outputFormat: Audio.AndroidOutputFormat.MPEG_4, audioEncoder: Audio.AndroidAudioEncoder.AAC, sampleRate: 16000, numberOfChannels: 1, bitRate: 32000 },
         ios: { extension: ".m4a", outputFormat: Audio.IOSOutputFormat.MPEG4AAC, audioQuality: Audio.IOSAudioQuality.LOW, sampleRate: 16000, numberOfChannels: 1, bitRate: 32000, linearPCMBitDepth: 16, linearPCMIsBigEndian: false, linearPCMIsFloat: false },
         web: { mimeType: "audio/webm", bitsPerSecond: 32000 },

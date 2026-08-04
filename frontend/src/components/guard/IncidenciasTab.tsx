@@ -13,7 +13,8 @@ import {
   Mic, MicOff, Camera as CameraIcon, X, AlertTriangle, MapPin,
   Building2, Phone, Clock, User as UserIcon, Pencil,
 } from "lucide-react-native";
-import { Audio } from "expo-av";
+// ⚠️ expo-av se carga LAZY para evitar un crash en [runtime not ready] bajo New Architecture (SDK 54).
+import { getAudio } from "@/src/utils/expoAvLazy";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 import { formatDateTime } from "@/src/utils/datetime";
@@ -126,7 +127,7 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
   const removePhoto = (idx: number) => setPhotos((arr) => arr.filter((_, i) => i !== idx));
   const [origen, setOrigen] = useState<"texto" | "voz">("texto");
   const [submitting, setSubmitting] = useState(false);
-  const [recording, setRecording] = useState<Audio.Recording | null>(null);
+  const [recording, setRecording] = useState<any | null>(null); // Audio.Recording (lazy)
   const [transcribing, setTranscribing] = useState(false);
   const [now, setNow] = useState(() => new Date());
   const [tipos, setTipos] = useState<Array<{ id: string; nombre: string }>>([]);
@@ -154,11 +155,12 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
 
   const startRec = async () => {
     try {
+      const Audio: any = getAudio();
       const perm = await Audio.requestPermissionsAsync();
       if (!perm.granted) { Alert.alert("Permiso requerido", "Habilite acceso al micrófono en Ajustes."); return; }
       await Audio.setAudioModeAsync({ allowsRecordingIOS: true, playsInSilentModeIOS: true });
       const rec = new Audio.Recording();
-      const speechOptimized: Audio.RecordingOptions = {
+      const speechOptimized: any = {
         android: { extension: ".m4a", outputFormat: Audio.AndroidOutputFormat.MPEG_4, audioEncoder: Audio.AndroidAudioEncoder.AAC, sampleRate: 16000, numberOfChannels: 1, bitRate: 32000 },
         ios: { extension: ".m4a", outputFormat: Audio.IOSOutputFormat.MPEG4AAC, audioQuality: Audio.IOSAudioQuality.LOW, sampleRate: 16000, numberOfChannels: 1, bitRate: 32000, linearPCMBitDepth: 16, linearPCMIsBigEndian: false, linearPCMIsFloat: false },
         web: { mimeType: "audio/webm", bitsPerSecond: 32000 },
