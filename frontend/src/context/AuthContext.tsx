@@ -65,7 +65,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // returns. This makes the tab favicon and BootSplash show the
         // tenant identity instantly on refresh instead of a generic shield.
         try {
-          const cached = await storage.getItem(TENANT_KEY);
+          const cached = await storage.getItem(TENANT_KEY, "");
           if (cached) {
             const parsed = JSON.parse(cached) as EmpresaPublic;
             if (parsed && parsed.id) setEmpresa(parsed);
@@ -105,7 +105,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           // para NO botar al usuario al login. La sig. llamada real a
           // cualquier endpoint reintentará y devolverá datos frescos.
           try {
-            const cachedUserRaw = await storage.getItem("sentinelx_me_cache");
+            const cachedUserRaw = await storage.getItem("sentinelx_me_cache", "");
             if (cachedUserRaw) {
               const cachedMe = JSON.parse(cachedUserRaw);
               if (cachedMe?.user) setUser(cachedMe.user);
@@ -143,7 +143,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                 // set above). If it doesn't match the URL subdomain, hard
                 // reset the session before any UI renders.
                 const currentDom = (
-                  await storage.getItem(TENANT_KEY).then(c => (c ? JSON.parse(c).dominio_empresa : ""))
+                  await storage.getItem(TENANT_KEY, "").then(c => (c ? JSON.parse(c).dominio_empresa : ""))
                 ).toString().toLowerCase();
                 if (currentDom && currentDom !== sub) {
                   await storage.secureRemove(TOKEN_KEY);

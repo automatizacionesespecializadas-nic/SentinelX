@@ -3,7 +3,7 @@
  * Each resource maps a key to the backend `/api/v1/{resource}` endpoint and
  * a list of fields rendered by <CrudPanel>.
  */
-export type FieldType = "text" | "password" | "number" | "boolean" | "select" | "ref" | "image" | "datetime" | "date" | "timezone";
+export type FieldType = "text" | "password" | "number" | "boolean" | "select" | "ref" | "image" | "datetime" | "date" | "time" | "timezone";
 
 export type FieldDef = {
   key: string;

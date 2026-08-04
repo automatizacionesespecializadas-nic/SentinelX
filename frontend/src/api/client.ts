@@ -408,7 +408,7 @@ export const api = {
   // FASE 6 — Exports (returns URL with token for window.open)
   exportUrl: async (path: string): Promise<string> => {
     const token = await storage.secureGet<string>(TOKEN_KEY, "");
-    return `${BASE_URL}${API_PREFIX}${path}${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
+    return `${BASE_URL}${API_PREFIX}${path}${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(token ?? "")}`;
   },
 
   /** Bulk-import employees from an XLSX file (FormData upload). */

@@ -595,7 +595,7 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
   // otros roles: sin toggle; se muestra sólo "hybrid".
   // ═══════════════════════════════════════════════════════════════════════
   const isSuperAdmin = user?.role === "super_admin";
-  const defaultMode: "raw" | "snap" | "compare" | "hybrid" = "hybrid";
+  const defaultMode = "hybrid" as "raw" | "snap" | "compare" | "hybrid";
 
   const html = `<!DOCTYPE html><html><head>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
