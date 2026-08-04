@@ -22,7 +22,7 @@
     "@react-native-community/netinfo": "11.4.1",
     "@react-navigation/bottom-tabs": "^7.3.10",
     "@react-navigation/elements": "^2.3.8",
-    "@react-navigation/native": "7.2.4",
+    "@react-navigation/native": "^7.3.14",
     "@react-navigation/native-stack": "^7.3.10",
     "expo": "~54.0.36",
     "expo-application": "~7.0.8",
@@ -75,8 +75,8 @@
     "typescript": "~5.9.3"
   },
   "resolutions": {
-    "@react-navigation/native": "7.2.4",
-    "@react-navigation/core": "7.17.4"
+    "@react-navigation/native": "^7.3.14",
+    "@react-navigation/core": "^7.21.11"
   },
   "expo": {
     "install": {
