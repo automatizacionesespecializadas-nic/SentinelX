@@ -1,4 +1,4 @@
-client.ts /**
+/**
 
 
  * Sentinel X — API client wrapper around fetch.
