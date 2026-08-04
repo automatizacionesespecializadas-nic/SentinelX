@@ -1,4 +1,6 @@
-/**
+client.ts /**
+
+
  * Sentinel X — API client wrapper around fetch.
  * Auto-attaches JWT token from secure storage.
  */
@@ -489,7 +491,6 @@ export type UsuarioPublic = {
 
 export type TokenResponse = {
   access_token: string;
-  refresh_token?: string; // ✅ AGREGAR ESTA LÍNEA
   token_type: string;
   user: UsuarioPublic;
   empresa: EmpresaPublic;
