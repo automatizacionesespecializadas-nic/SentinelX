@@ -687,6 +687,7 @@ function AdminTabsView({ role }: { role: string }) {
 function Header({ empresa, user, onLogout }: any) {
   const tenantColor = empresa.color_primario || colors.tactical.telemetry;
   const logoUri = empresa.logo_url || media.logo;
+  const router = useRouter();
   const { mode, setMode, isDark } = useTheme();
   const [themeOpen, setThemeOpen] = useState(false);
   const { permisos } = useAuth();
@@ -792,6 +793,15 @@ function Header({ empresa, user, onLogout }: any) {
         {Platform.OS === "web" && (
           <TouchableOpacity onPress={() => setThemeOpen(true)} style={styles.iconBtn} testID="header-theme">
             {isDark ? <Moon size={20} color={colors.text.secondary} /> : <Sun size={20} color={colors.text.secondary} />}
+          </TouchableOpacity>
+        )}
+        {Platform.OS === "android" && (
+          <TouchableOpacity
+            onPress={() => router.push("/gps-diagnostics" as any)}
+            style={styles.iconBtn}
+            testID="header-gps-diag"
+          >
+            <Activity size={20} color={colors.text.secondary} />
           </TouchableOpacity>
         )}
         <TouchableOpacity onPress={onLogout} style={styles.iconBtn} testID="header-logout">

@@ -408,6 +408,27 @@ class SentinelxLocationService : Service() {
     @Synchronized
     private fun persistPing(loc: Location) {
         try {
+            // Iter 47 — CHECK STOP FLAG: si JS pidió stop, apagamos el servicio.
+            val shouldRun = readAsyncStorageKey("sentinelx_gps_should_run")
+            if (shouldRun == "false") {
+                Log.i(TAG, "JS solicitó stop (sentinelx_gps_should_run=false). Deteniendo servicio.")
+                try { stopSelf() } catch (_: Throwable) {}
+                return
+            }
+
+            // Iter 47 — REGIMEN DINÁMICO por velocidad (paridad con JS backgroundTask)
+            val speed = if (loc.hasSpeed()) loc.speed.toDouble() else 0.0
+            val regime = when {
+                speed < 1.0 -> "static"
+                speed < 3.0 -> "walking"
+                else -> "vehicle"
+            }
+            val provider = "fused-native-\$regime"
+
+            // Iter 47 — altitude_accuracy solo disponible desde API 26
+            val altAcc: Any = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasVerticalAccuracy())
+                loc.verticalAccuracyMeters.toDouble() else JSONObject.NULL
+
             val file = File(filesDir, PING_QUEUE_FILE)
             if (file.exists() && file.length() > 512 * 1024L) {
                 try { file.delete() } catch (_: Throwable) {}
@@ -417,15 +438,20 @@ class SentinelxLocationService : Service() {
                 put("velocidad", if (loc.hasSpeed()) loc.speed.toDouble() else JSONObject.NULL)
                 put("heading", if (loc.hasBearing()) loc.bearing.toDouble() else JSONObject.NULL)
                 put("altitude", if (loc.hasAltitude()) loc.altitude else JSONObject.NULL)
-                put("provider", "fused-native"); put("regime", "native"); put("ts", System.currentTimeMillis())
+                put("altitude_accuracy", altAcc)
+                put("provider", provider); put("regime", regime); put("ts", System.currentTimeMillis())
+                put("heading_source", "gnss")
                 @Suppress("DEPRECATION") put("mocked", loc.isFromMockProvider)
             }
             FileOutputStream(file, true).use { fos ->
                 OutputStreamWriter(fos, Charsets.UTF_8).use { osw -> osw.write(json.toString() + "\\n"); osw.flush() }
             }
-            sendPingNative(loc)
+            sendPingNative(loc, regime, provider, altAcc)
             lastPingAt = System.currentTimeMillis()
             writeStatusAtomic(alive = true, endedAt = null)
+
+            // Iter 47 — heartbeat en AsyncStorage (para JS bridge)
+            writeAsyncStorageKey("sentinelx_native_alive_at", lastPingAt.toString())
         } catch (e: Throwable) {}
     }
 
@@ -493,7 +519,7 @@ class SentinelxLocationService : Service() {
         }
     }
 
-    private fun sendPingNative(loc: Location) {
+    private fun sendPingNative(loc: Location, regimeParam: String = "native", providerParam: String = "fused-native", altAccParam: Any = JSONObject.NULL) {
         var token = cachedToken
         var baseUrl = cachedBaseUrl
 
@@ -522,8 +548,10 @@ class SentinelxLocationService : Service() {
                     put("velocidad", if (loc.hasSpeed()) loc.speed.toDouble() else JSONObject.NULL)
                     put("heading", if (loc.hasBearing()) loc.bearing.toDouble() else JSONObject.NULL)
                     put("altitude", if (loc.hasAltitude()) loc.altitude else JSONObject.NULL)
-                    put("provider", "fused-native")
-                    put("regime", "native")
+                    put("altitude_accuracy", altAccParam)
+                    put("provider", providerParam)
+                    put("regime", regimeParam)
+                    put("heading_source", "gnss")
                     put("ts", System.currentTimeMillis())
                     @Suppress("DEPRECATION") put("mocked", loc.isFromMockProvider)
                 }
@@ -544,6 +572,14 @@ class SentinelxLocationService : Service() {
                 val responseCode = connection.responseCode
                 if (responseCode == 200 || responseCode == 201) {
                     Log.d(TAG, "Ping nativo HTTP enviado con éxito")
+                    // Iter 47 — persist last ping para que JS lo lea vía bridge.
+                    val bridgeJson = JSONObject(json.toString()).apply {
+                        put("sent_ok", true); put("server_status", responseCode)
+                    }
+                    writeAsyncStorageKey("sentinelx_gps_last_from_native", bridgeJson.toString())
+                    incrementNativeStats("pings_sent_total")
+                    // Iter 47 — intentar drenar cola offline (batch) tras un ping exitoso.
+                    try { flushOfflineBatch(baseUrl, token) } catch (_: Throwable) {}
                 } else if (responseCode == 401) {
                     Log.w(TAG, "Token expirado (401). Intentando Auto-Refresh Nativo...")
 
@@ -563,7 +599,7 @@ class SentinelxLocationService : Service() {
                             Log.i(TAG, "Reintentando ping con nuevo token...")
                             connection?.disconnect()
                             connection = null
-                            sendPingNative(loc)
+                            sendPingNative(loc, regimeParam, providerParam, altAccParam)
                             return@Thread
                         } else {
                             Log.e(TAG, "Auto-Refresh falló. El guardia deberá abrir la app para reautenticar.")
@@ -611,6 +647,123 @@ class SentinelxLocationService : Service() {
             }
         } catch (e: Throwable) {}
     }
+
+    // ══════════════════════════════════════════════════════════════════
+    // Iter 47 — Helpers: AsyncStorage bridge + stats + batch flush
+    // ══════════════════════════════════════════════════════════════════
+    // Estas funciones leen/escriben directamente en la SQLite de
+    // AsyncStorage (RKStorage) que usa la app JS. Así el nativo puede
+    // comunicarse con JS SIN necesidad de un módulo TurboModule.
+
+    @Synchronized
+    private fun writeAsyncStorageKey(key: String, value: String) {
+        try {
+            val dbFile = getDatabasePath("RKStorage")
+            if (!dbFile.exists()) return
+            val db = android.database.sqlite.SQLiteDatabase.openDatabase(
+                dbFile.absolutePath, null,
+                android.database.sqlite.SQLiteDatabase.OPEN_READWRITE
+            )
+            try {
+                db.execSQL(
+                    "INSERT OR REPLACE INTO catalystLocalStorage (key, value) VALUES (?, ?)",
+                    arrayOf(key, value)
+                )
+            } finally {
+                db.close()
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "writeAsyncStorageKey(\$key) fallo: \${e.message}")
+        }
+    }
+
+    private fun readAsyncStorageKey(key: String): String? {
+        try {
+            val dbFile = getDatabasePath("RKStorage")
+            if (!dbFile.exists()) return null
+            val db = android.database.sqlite.SQLiteDatabase.openDatabase(
+                dbFile.absolutePath, null,
+                android.database.sqlite.SQLiteDatabase.OPEN_READONLY
+            )
+            try {
+                val cursor = db.rawQuery(
+                    "SELECT value FROM catalystLocalStorage WHERE key = ?",
+                    arrayOf(key)
+                )
+                val v = if (cursor.moveToFirst()) cursor.getString(0) else null
+                cursor.close()
+                return v
+            } finally {
+                db.close()
+            }
+        } catch (e: Throwable) {
+            return null
+        }
+    }
+
+    @Synchronized
+    private fun incrementNativeStats(field: String) {
+        try {
+            val raw = readAsyncStorageKey("sentinelx_native_stats") ?: "{}"
+            val stats = try { JSONObject(raw) } catch (_: Throwable) { JSONObject() }
+            val cur = stats.optInt(field, 0)
+            stats.put(field, cur + 1)
+            stats.put("last_updated_at", System.currentTimeMillis())
+            writeAsyncStorageKey("sentinelx_native_stats", stats.toString())
+        } catch (_: Throwable) {}
+    }
+
+    // Iter 47 — Drena la cola JSONL local al endpoint batch del backend.
+    // Se ejecuta después de un ping exitoso (implica que hay red). Cap 50
+    // por batch — mismo cap que el JS y que /api/v1/gps/ping/batch.
+    @Synchronized
+    private fun flushOfflineBatch(baseUrl: String, token: String) {
+        try {
+            val file = File(filesDir, PING_QUEUE_FILE)
+            if (!file.exists() || file.length() == 0L) return
+            val lines = file.readLines().filter { it.isNotBlank() }
+            if (lines.isEmpty()) { try { file.delete() } catch (_: Throwable) {}; return }
+            val take = if (lines.size > 50) 50 else lines.size
+            val batch = lines.subList(0, take)
+            val pingsArr = org.json.JSONArray()
+            for (ln in batch) {
+                try { pingsArr.put(JSONObject(ln)) } catch (_: Throwable) {}
+            }
+            if (pingsArr.length() == 0) { try { file.delete() } catch (_: Throwable) {}; return }
+            val body = JSONObject().put("pings", pingsArr).toString()
+
+            var conn: HttpURLConnection? = null
+            try {
+                val url = URL("\$baseUrl/api/v1/gps/ping/batch")
+                conn = url.openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.setRequestProperty("Authorization", "Bearer \$token")
+                conn.doOutput = true
+                conn.connectTimeout = 15000
+                conn.readTimeout = 15000
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                if (code in 200..299) {
+                    // Recorto las líneas ya enviadas del archivo (mantengo el resto).
+                    val remaining = lines.subList(take, lines.size)
+                    if (remaining.isEmpty()) {
+                        try { file.delete() } catch (_: Throwable) {}
+                    } else {
+                        file.writeText(remaining.joinToString("\\n") + "\\n")
+                    }
+                    Log.d(TAG, "Batch nativo enviado (\$take pings)")
+                    incrementNativeStats("pings_sent_total")
+                } else {
+                    Log.w(TAG, "Batch nativo falló con código: \$code")
+                }
+            } finally {
+                conn?.disconnect()
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "flushOfflineBatch error: \${e.message}")
+        }
+    }
 }`;
     fs.writeFileSync(path.join(targetDir, "SentinelxLocationService.kt"), nativeFgsServiceKt, "utf8");
 
@@ -655,6 +808,25 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
         } catch (e: Throwable) {}
 
         try {
+            // Iter 47 — ALIVE-CHECK: si el heartbeat es fresco (<90s), NO reiniciamos.
+            // Antes esta alarma disparaba startForegroundService ciegamente cada
+            // 5 min, causando WorkManager thrashing y duplicación de suscriptores.
+            val svcAlive = try {
+                val statusFile = java.io.File(context.filesDir, "native_fgs_alive.txt")
+                if (statusFile.exists()) {
+                    val raw = statusFile.readText()
+                    val js = org.json.JSONObject(raw)
+                    val writtenAt = js.optLong("written_at", 0L)
+                    val alive = js.optBoolean("alive", false)
+                    alive && (System.currentTimeMillis() - writtenAt) < 90_000L
+                } else false
+            } catch (_: Throwable) { false }
+
+            if (svcAlive) {
+                Log.d("SentinelXAlarm", "Servicio nativo vivo (<90s), skip restart")
+                return
+            }
+
             val svcIntent = Intent(context, SentinelxLocationService::class.java)
             ContextCompat.startForegroundService(context, svcIntent)
         } catch (e: Throwable) {}

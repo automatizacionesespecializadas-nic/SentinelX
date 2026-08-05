@@ -217,12 +217,24 @@ async function enqueuePing(p: QueuedPing): Promise<void> {
 // ══════════════════════════════════════════════════════════════════════
 // SIX SIGMA Iter 38 — Bridge JS ↔ SentinelxLocationService (FGS custom Kotlin)
 // ══════════════════════════════════════════════════════════════════════
+// Iter 47 — Este flag ahora es un DERIVADO de `gpsOwnerFlag.ts` (GPS_OWNER).
+// Si GPS_OWNER = "native" o "hybrid" → nativo está habilitado.
+// Si GPS_OWNER = "js"                → nativo desactivado.
+// Se mantiene el legacy key NATIVE_FGS_FLAG_KEY para retro-compat pero
+// la fuente de verdad es GPS_OWNER, más expresivo y con soporte "hybrid".
+// ══════════════════════════════════════════════════════════════════════
 const NATIVE_FGS_FLAG_KEY = "sentinelx_use_native_fgs";
 const NATIVE_PINGS_FILE = "sentinelx_native_pings.jsonl";
 
 export async function setNativeFgsEnabled(enabled: boolean): Promise<void> {
   try {
     await AsyncStorage.setItem(NATIVE_FGS_FLAG_KEY, JSON.stringify(!!enabled));
+    // También actualizamos el nuevo flag GPS_OWNER para que quede consistente.
+    // enabled=true → "hybrid" (default seguro), enabled=false → "js"
+    try {
+      const { setGpsOwner } = await import("@/src/gps/gpsOwnerFlag");
+      await setGpsOwner(enabled ? "hybrid" : "js");
+    } catch {}
     logEvent("NATIVE_FGS_FLAG_CHANGED", { enabled: !!enabled }).catch(() => {});
   } catch (e: any) {
     console.warn("[NATIVE_FGS] setNativeFgsEnabled fail:", e?.message);
@@ -242,6 +254,17 @@ export async function setNativeFgsEnabled(enabled: boolean): Promise<void> {
 // establecido explícitamente "false".
 // ══════════════════════════════════════════════════════════════════════
 export async function isNativeFgsEnabled(): Promise<boolean> {
+  // Iter 47 — Consultamos primero el nuevo flag GPS_OWNER. Si está definido,
+  // es la fuente de verdad. Si no, caemos al legacy `sentinelx_use_native_fgs`
+  // para no romper builds existentes.
+  try {
+    const { getGpsOwner } = await import("@/src/gps/gpsOwnerFlag");
+    const owner = await getGpsOwner();
+    if (owner === "native" || owner === "hybrid") return true;
+    if (owner === "js") return false;
+  } catch {
+    // Si el módulo no se pudo cargar, seguimos con el legacy.
+  }
   try {
     const raw = await AsyncStorage.getItem(NATIVE_FGS_FLAG_KEY);
     // ✅ FIX MIUI/XIAOMI: Si es null, vacío ("") o undefined, default a TRUE en Android.
@@ -262,7 +285,14 @@ export async function isNativeFgsEnabled(): Promise<boolean> {
 }
 
 export async function isNativeFgsAlive(): Promise<boolean | null> {
-  return null;
+  // Iter 47 — delega al bridge nativeGpsBridge para leer el heartbeat.
+  try {
+    const { getNativeFgsStatus } = await import("@/src/gps/nativeGpsBridge");
+    const s = await getNativeFgsStatus();
+    return s.alive;
+  } catch {
+    return null;
+  }
 }
 
 export async function drainNativePings(): Promise<number> {
@@ -1016,6 +1046,11 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
       console.log("[GPS] ✅ Modo Nativo Activo: Omitiendo registro de expo-location para evitar Dual-FGS y zombies a las 12h.");
       await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(true));
       await AsyncStorage.setItem("sentinelx_use_native_fgs", "true");
+      // Iter 47 — señalizar al servicio nativo que puede correr.
+      try {
+        const { signalRunToNative } = await import("@/src/gps/nativeGpsBridge");
+        await signalRunToNative();
+      } catch {}
       // NO llamamos a Location.startLocationUpdatesAsync.
       // El plugin nativo (v21) leerá estas banderas y gestionará el FGS de forma independiente.
 
@@ -1085,6 +1120,11 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
 }
 
 export async function stopBackgroundGps() {
+  // Iter 47 — señalizar al servicio nativo que debe DETENERSE.
+  try {
+    const { signalStopToNative } = await import("@/src/gps/nativeGpsBridge");
+    await signalStopToNative();
+  } catch {}
   unsubscribeNetInfoForFlush();
   const running = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
   if (running) {
