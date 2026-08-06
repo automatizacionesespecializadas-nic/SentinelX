@@ -99,7 +99,7 @@ export default function GpsDiagnosticsPanel() {
   const insets = useSafeAreaInsets();
   const [state, setState] = useState<PanelState>({
     owner: "hybrid",
-    fgsStatus: { alive: false, lastAliveAt: null, ageMs: null },
+    fgsStatus: { alive: false, lastAliveAt: null, ageMs: null, firstPingAt: null },
     lastPing: null,
     stats: null,
     lastCrash: null,
@@ -237,6 +237,16 @@ export default function GpsDiagnosticsPanel() {
           valueColor={state.fgsStatus.alive ? "#00B37E" : "#FF5C5C"}
         />
         <Row label="Último heartbeat" value={fmtAgo(state.fgsStatus.ageMs) + " atrás"} />
+        <Row
+          label="Primer ping"
+          value={
+            state.fgsStatus.firstPingAt
+              ? `${new Date(state.fgsStatus.firstPingAt).toLocaleString()} (${fmtAgo(
+                  Date.now() - state.fgsStatus.firstPingAt,
+                )} atrás)`
+              : "—"
+          }
+        />
         <Row
           label="Pings enviados"
           value={String(state.stats?.pings_sent_total ?? 0)}

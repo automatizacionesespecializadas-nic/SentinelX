@@ -32,6 +32,7 @@ export type NativeFgsStatus = {
   alive: boolean;
   lastAliveAt: number | null;   // epoch ms
   ageMs: number | null;         // ms desde el último heartbeat
+  firstPingAt: number | null;   // epoch ms del primer ping enviado por el FGS
 };
 
 export type NativeLastPing = {
@@ -66,7 +67,7 @@ const HEARTBEAT_MAX_STALE_MS = 90_000; // >90s sin heartbeat = considerado muert
  */
 export async function getNativeFgsStatus(): Promise<NativeFgsStatus> {
   if (Platform.OS !== "android") {
-    return { alive: false, lastAliveAt: null, ageMs: null };
+    return { alive: false, lastAliveAt: null, ageMs: null, firstPingAt: null };
   }
   try {
     // El nativo escribe en `filesDir` (app-private). Expo lo expone como
@@ -78,20 +79,28 @@ export async function getNativeFgsStatus(): Promise<NativeFgsStatus> {
     // que es un subdir. Preferimos leer el heartbeat vía AsyncStorage
     // (el nativo también escribe alive_at ahí como respaldo).
     const raw = await AsyncStorage.getItem("sentinelx_native_alive_at");
-    if (!raw) return { alive: false, lastAliveAt: null, ageMs: null };
+    // Iter 48 — timestamp del primer ping (persistente entre reinicios).
+    const firstRaw = await AsyncStorage.getItem("sentinelx_native_first_ping_at");
+    const firstPingAt = firstRaw ? Number(firstRaw) : null;
+    const firstPingAtSafe =
+      firstPingAt != null && Number.isFinite(firstPingAt) && firstPingAt > 0
+        ? firstPingAt
+        : null;
+    if (!raw) return { alive: false, lastAliveAt: null, ageMs: null, firstPingAt: firstPingAtSafe };
     const lastAliveAt = Number(raw);
     if (!Number.isFinite(lastAliveAt) || lastAliveAt <= 0) {
-      return { alive: false, lastAliveAt: null, ageMs: null };
+      return { alive: false, lastAliveAt: null, ageMs: null, firstPingAt: firstPingAtSafe };
     }
     const ageMs = Date.now() - lastAliveAt;
     return {
       alive: ageMs >= 0 && ageMs < HEARTBEAT_MAX_STALE_MS,
       lastAliveAt,
       ageMs,
+      firstPingAt: firstPingAtSafe,
     };
   } catch (e) {
     console.warn("[nativeGpsBridge] getNativeFgsStatus fallo", e);
-    return { alive: false, lastAliveAt: null, ageMs: null };
+    return { alive: false, lastAliveAt: null, ageMs: null, firstPingAt: null };
   }
 }
 

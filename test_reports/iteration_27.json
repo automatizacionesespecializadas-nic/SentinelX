@@ -1,0 +1,35 @@
+{
+  "summary": "Backend-only validation of the P0 fix on POST /api/v1/gps/ping/batch. All 7 pytest cases PASSED (100% success). The fix correctly computes `queued` per-ping based on ts age (>30s → queued=True, otherwise queued=False), matching the singular /gps/ping behavior. Confirmed via round-trip: POST batch → GET /historial-gps/{user_id} → assert queued flag. Singular /gps/ping regression tests also pass (recent → queued=False, old → queued=True). P1 Kotlin FGS fix was NOT tested as instructed (requires EAS build + Android device).",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iteration27_batch_queued_fix.py",
+    "/app/test_reports/pytest/iteration_27_results.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "realtime_routes.py:265 — batch endpoint uses `_now_dt` cached BEFORE the loop and computes is_backfilled = ts_dt is not None and (_now_dt - ts_dt).total_seconds() > 30. Coherent with singular endpoint (line 137). Fix is correct.",
+    "Guardrail _resolve_ping_timestamp caps ts drift to [-24h past, +5min future]. A ts far in the past (>24h old) is silently replaced with now_utc, which would then be marked queued=False. Not a bug for this iteration (5 min case works), but worth documenting: clients sending stale (>24h) offline queue pings will lose their 'queued=True' semantic. Consider extending _GPS_TS_PAST_TOLERANCE_S beyond 24h if longer offline windows must preserve backfill audit marker."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iteration27_batch_queued_fix.py (new)",
+    "/app/test_reports/pytest/iteration_27_results.xml (new)"
+  ],
+  "success_rate": {
+    "backend": "100%",
+    "frontend": "not tested (backend-only scope per request)"
+  },
+  "seed_data_creation": "Test uses the existing super_admin (hnavarro@sentinelx-app.com) from seed. Test-inserted GPS pings persist in gps_pings/historial_gps collections with distinct offset coordinates (12.079744..12.079774, -86.219156..-86.219136). No teardown was implemented for these 6 test pings; volume is negligible.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "For future GPS pipeline testing: use admin login (hnavarro/Admin123, tenant sentinelx-app). /auth/me returns nested `user.id` (not flat). To probe queued flag, POST ping then GET /api/v1/historial-gps/{user_id}?desde=...&hasta=... and match by fecha_hora within ±3s tolerance. Coordinate offsets help disambiguate between tests running back-to-back.",
+  "rca_of_issue": "Not applicable — this iteration was fix validation, not bug reproduction. The prior bug (batch always emitted queued=True) is now provably resolved."
+}

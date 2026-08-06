@@ -235,6 +235,7 @@ async def gps_ping_batch(
     hist_docs: List[Dict[str, Any]] = []
     inserted = 0
     latest_ts: Optional[datetime] = None
+    _now_dt = _now()
 
     for p in pings:
         if not isinstance(p, dict):
@@ -255,6 +256,14 @@ async def gps_ping_batch(
         if latest_ts is None or ts_dt > latest_ts:
             latest_ts = ts_dt
 
+        # ✅ FIX: `queued` ahora se decide POR-PING según la edad real
+        # (age > 30s). Antes forzábamos `True` a todo el batch, lo que
+        # etiquetaba falsamente como "offline" los pings enviados en
+        # tiempo real por el pipeline nativo Kotlin (flushOfflineBatch
+        # tras cada ping exitoso). El resultado eran puntos grises
+        # dispersos en el mapa aunque el dispositivo tuviera red.
+        is_backfilled = ts_dt is not None and (_now_dt - ts_dt).total_seconds() > 30
+
         live_docs.append({
             "id": _uuid(),
             "empresa_id": user.empresa_id,
@@ -267,10 +276,10 @@ async def gps_ping_batch(
             "bateria": p.get("bateria"),
             "regime": p.get("regime"),
             "timestamp": ts_dt,
-            # Marcador útil para auditoría: indica que este ping vino de
-            # cola offline (no es tiempo real). El mapa live puede
-            # decidir mostrarlos diferenciados si así lo quiere.
-            "queued": True,
+            # Marcador útil para auditoría: True solo cuando el ping
+            # viene realmente backfilled desde cola offline (>30s de
+            # retraso vs. captura). El mapa live los pinta diferenciados.
+            "queued": is_backfilled,
         })
         hist_docs.append({
             "usuario_id": user.user_id,
@@ -286,7 +295,7 @@ async def gps_ping_batch(
             "mocked": p.get("mocked"),
             "provider": p.get("provider"),
             "heading_source": p.get("heading_source"),
-            "queued": True,
+            "queued": is_backfilled,
         })
         inserted += 1
 

@@ -260,6 +260,10 @@ class SentinelxLocationService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     @Volatile private var lastPingAt: Long = 0L
     @Volatile private var startedAt: Long = 0L
+    // Iter 48 — Timestamp del primer ping HTTP enviado por este servicio.
+    // Se persiste en AsyncStorage vía writeAsyncStorageKey para que la UI
+    // pueda mostrarlo aunque el proceso muera y reviva.
+    @Volatile private var firstPingAt: Long = 0L
 
     // Credenciales volátiles en memoria
     private var cachedToken: String? = null
@@ -444,25 +448,21 @@ class SentinelxLocationService : Service() {
             val altAcc: Any = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasVerticalAccuracy())
                 loc.verticalAccuracyMeters.toDouble() else JSONObject.NULL
 
-            val file = File(filesDir, PING_QUEUE_FILE)
-            if (file.exists() && file.length() > 512 * 1024L) {
-                try { file.delete() } catch (_: Throwable) {}
-            }
-            val json = JSONObject().apply {
-                put("lat", loc.latitude); put("lng", loc.longitude); put("precision", loc.accuracy.toDouble())
-                put("velocidad", if (loc.hasSpeed()) loc.speed.toDouble() else JSONObject.NULL)
-                put("heading", if (loc.hasBearing()) loc.bearing.toDouble() else JSONObject.NULL)
-                put("altitude", if (loc.hasAltitude()) loc.altitude else JSONObject.NULL)
-                put("altitude_accuracy", altAcc)
-                put("provider", provider); put("regime", regime); put("ts", System.currentTimeMillis())
-                put("heading_source", "gnss")
-                @Suppress("DEPRECATION") put("mocked", loc.isFromMockProvider)
-            }
-            FileOutputStream(file, true).use { fos ->
-                OutputStreamWriter(fos, Charsets.UTF_8).use { osw -> osw.write(json.toString() + "\\n"); osw.flush() }
-            }
+            // Iter 48 (Fix Dup) — YA NO escribimos al PING_QUEUE_FILE aquí.
+            // Antes se escribía SIEMPRE, lo que causaba que flushOfflineBatch
+            // reenviara cada ping por /gps/ping/batch tras el envío en tiempo
+            // real (duplicación en Mongo + puntos grises "offline" falsos
+            // en el mapa). Ahora la cola offline solo se llena cuando
+            // sendPingNative REALMENTE falla (catch de red o HTTP no-ok).
             sendPingNative(loc, regime, provider, altAcc)
             lastPingAt = System.currentTimeMillis()
+            // Iter 48 — timestamp del PRIMER ping enviado por este servicio.
+            // Sobrevive reinicios porque persistimos en AsyncStorage tras
+            // establecerlo (no lo pisamos si ya existe).
+            if (firstPingAt == 0L) {
+                firstPingAt = lastPingAt
+                writeAsyncStorageKey("sentinelx_native_first_ping_at", firstPingAt.toString())
+            }
             writeStatusAtomic(alive = true, endedAt = null)
 
             // Iter 47 — heartbeat en AsyncStorage (para JS bridge)
@@ -626,13 +626,41 @@ class SentinelxLocationService : Service() {
                     }
                 } else {
                     Log.w(TAG, "Ping nativo HTTP falló con código: \$responseCode")
+                    // Iter 48 (Fix Dup) — encolar SOLO ante fallo real
+                    // (código HTTP no exitoso). flushOfflineBatch drenará
+                    // en el próximo envío exitoso.
+                    try { enqueueFailedPing(json) } catch (_: Throwable) {}
                 }
             } catch (e: Throwable) {
                 Log.e(TAG, "Error enviando ping nativo HTTP", e)
+                // Iter 48 (Fix Dup) — encolar SOLO ante fallo real
+                // (excepción de red, timeout, DNS, TLS, etc.).
+                try { enqueueFailedPing(json) } catch (_: Throwable) {}
             } finally {
                 connection?.disconnect()
             }
         }.start()
+    }
+
+    // Iter 48 (Fix Dup) — Escribe un ping al archivo offline SOLO cuando
+    // el envío directo ha fallado. flushOfflineBatch los reenviará vía
+    // /api/v1/gps/ping/batch en el próximo ping exitoso.
+    @Synchronized
+    private fun enqueueFailedPing(json: JSONObject) {
+        try {
+            val file = File(filesDir, PING_QUEUE_FILE)
+            // Cap defensivo: si la cola crece demasiado, la rotamos.
+            if (file.exists() && file.length() > 512 * 1024L) {
+                try { file.delete() } catch (_: Throwable) {}
+            }
+            FileOutputStream(file, true).use { fos ->
+                OutputStreamWriter(fos, Charsets.UTF_8).use { osw ->
+                    osw.write(json.toString() + "\\n"); osw.flush()
+                }
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "enqueueFailedPing falló", e)
+        }
     }
 
     // ✅ FIX P0: Implementación de la función que faltaba
