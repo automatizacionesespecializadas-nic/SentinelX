@@ -418,7 +418,7 @@ class SentinelxLocationService : Service() {
             val stopCmd = readAsyncStorageKey("sentinelx_native_stop_command")
             if (stopCmd != null) {
                 try {
-                    val ts = stopCmd.trim().replace("\"", "").toLong()
+                    val ts = stopCmd.trim().replace("\\"", "").toLong()
                     val ageMs = System.currentTimeMillis() - ts
                     if (ageMs in 0..60_000L) {
                         Log.i(TAG, "Stop command reciente (age=\${ageMs}ms). Deteniendo servicio.")
