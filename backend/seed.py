@@ -133,18 +133,19 @@ async def ensure_seed(db) -> None:
         ).model_dump()
         await db.empresas.insert_one(demo)
 
-    # 4) Demo admin for AGSPROTECT
+    # 4) Demo admin for AGSPROTECT (only when demo password provided via env)
     demo_admin = await db.usuarios.find_one(
         {"empresa_id": demo["id"], "role": "admin_empresa", "deleted_at": None},
         {"_id": 0},
     )
-    if not demo_admin:
+    demo_admin_password = os.environ.get("SEED_DEMO_ADMIN_PASSWORD") or ""
+    if not demo_admin and demo_admin_password:
         admin = Usuario(
             empresa_id=demo["id"],
             nombre="Admin AGSPROTECT",
             role="admin_empresa",
             email="admin@agsprotect.com",
-            password_hash=hash_secret("Admin123"),
+            password_hash=hash_secret(demo_admin_password),
         ).model_dump()
         await db.usuarios.insert_one(admin)
 
