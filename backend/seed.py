@@ -7,7 +7,8 @@ from models import Empresa, Usuario
 
 
 SUPER_ADMIN_EMAIL = os.environ.get("SUPER_ADMIN_EMAIL", "hnavarro@sentinelx-app.com")
-SUPER_ADMIN_PASSWORD = os.environ.get("SUPER_ADMIN_PASSWORD", "Admin123")
+SUPER_ADMIN_PASSWORD = os.environ.get("SUPER_ADMIN_PASSWORD") or ""
+BACKUP_ADMIN_PASSWORD = os.environ.get("BACKUP_ADMIN_PASSWORD") or SUPER_ADMIN_PASSWORD
 
 GLOBAL_TENANT_DOMAIN = "sentinelx-app"
 
@@ -71,11 +72,11 @@ async def ensure_seed(db) -> None:
         ).model_dump()
         await db.empresas.insert_one(global_tenant)
 
-    # 2) Super admin user
+    # 2) Super admin user — only seed if password is provided via env
     existing_super = await db.usuarios.find_one(
         {"role": "super_admin", "deleted_at": None}, {"_id": 0}
     )
-    if not existing_super:
+    if not existing_super and SUPER_ADMIN_PASSWORD:
         super_user = Usuario(
             empresa_id=global_tenant["id"],
             nombre="Harry Navarro",
@@ -90,17 +91,20 @@ async def ensure_seed(db) -> None:
     # IMPORTANT: we only CREATE it; we never reset the password on
     # subsequent boots so a real human admin can change it safely from
     # the UI without it being overwritten.
+    # SECURITY: We only create the backup account when a password is
+    # supplied via env (BACKUP_ADMIN_PASSWORD or SUPER_ADMIN_PASSWORD).
+    # This prevents shipping a source-defined credential to production.
     BACKUP_ADMIN_EMAIL = "admin@sentinelx-app.com"
     backup_exists = await db.usuarios.find_one(
         {"email": BACKUP_ADMIN_EMAIL, "deleted_at": None}, {"_id": 0, "id": 1},
     )
-    if not backup_exists:
+    if not backup_exists and BACKUP_ADMIN_PASSWORD:
         backup_user = Usuario(
             empresa_id=global_tenant["id"],
             nombre="SentinelX Admin (Backup)",
             role="super_admin",
             email=BACKUP_ADMIN_EMAIL,
-            password_hash=hash_secret("Admin123"),
+            password_hash=hash_secret(BACKUP_ADMIN_PASSWORD),
             must_change_password=False,
         ).model_dump()
         await db.usuarios.insert_one(backup_user)
