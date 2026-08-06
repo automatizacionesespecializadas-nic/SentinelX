@@ -254,6 +254,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         await bg.stopGpsWatchdog().catch((e: any) => {
           console.warn("[AuthContext] Error deteniendo GPS watchdog:", e?.message);
         });
+        // Iter 48 (Fix C) — El logout SÍ debe apagar el servicio nativo.
+        // Usa el nuevo comando con TTL (60s) para evitar el deadlock del iter 47.
+        await bg.commandNativeStop().catch((e: any) => {
+          console.warn("[AuthContext] Error comandando stop al nativo:", e?.message);
+        });
       } catch (e: any) {
         console.warn("[AuthContext] Fallo crítico al importar/detener GPS en logout:", e?.message);
       }

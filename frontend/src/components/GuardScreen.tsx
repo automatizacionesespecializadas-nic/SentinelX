@@ -47,6 +47,7 @@ import {
   Pencil,
 } from "lucide-react-native";
 import { useRouter } from "expo-router";
+import { useNativeGpsHealth } from "@/src/gps/useNativeGpsHealth";
 import * as ImagePicker from "expo-image-picker";
 import { resizeBase64 } from "@/src/utils/imageResize";
 // expo-av eliminado del import top-level (deprecado en SDK 54, crasheaba bajo New Arch).
@@ -1089,16 +1090,9 @@ export default function GuardScreen() {
       <NetStatusBar pending={pending} online={online} />
       <PermissionGuideBanner />
       <AuthExpiredBanner />
-      
-      {gpsActive && (
-        <View style={styles.gpsBar} testID="gps-active-banner">
-          <MapPin size={14} color={colors.tactical.safe} />
-          <Text style={styles.gpsBarText}>Ubicación compartiéndose en tiempo real</Text>
-          <TouchableOpacity onPress={toggleGps} style={{ marginLeft: "auto" }}>
-            <ShieldOff size={16} color={colors.tactical.warning} />
-          </TouchableOpacity>
-        </View>
-      )}
+
+      {/* Iter 48 (Fix E) — Banner con estado REAL del pipeline nativo. */}
+      <GpsHealthBanner gpsActive={gpsActive} onToggleGps={toggleGps} />
 
       <View style={{ flex: 1 }}>
         {loading ? (
@@ -1584,3 +1578,54 @@ function NumericForm({
     </KeyboardAvoidingView>
   );
 }
+
+// ══════════════════════════════════════════════════════════════════════
+// Iter 48 (Fix E) — Banner de estado REAL del pipeline nativo Kotlin.
+// Sustituye al viejo banner "Ubicación compartiéndose en tiempo real"
+// que mentía cuando el servicio nativo estaba muerto.
+// ══════════════════════════════════════════════════════════════════════
+function GpsHealthBanner({ gpsActive, onToggleGps }: { gpsActive: boolean; onToggleGps: () => void }) {
+  const health = useNativeGpsHealth();
+  const router = useRouter();
+
+  // Si el guardia no ha activado GPS (no tiene turno), no mostramos nada.
+  if (!gpsActive) return null;
+
+  // En modo "js" o iOS, degradamos al banner clásico verde.
+  if (health.state === "disabled") {
+    return (
+      <View style={styles.gpsBar} testID="gps-active-banner">
+        <MapPin size={14} color={colors.tactical.safe} />
+        <Text style={styles.gpsBarText}>Ubicación compartiéndose en tiempo real</Text>
+        <TouchableOpacity onPress={onToggleGps} style={{ marginLeft: "auto" }}>
+          <ShieldOff size={16} color={colors.tactical.warning} />
+        </TouchableOpacity>
+      </View>
+    );
+  }
+
+  // Modo Android nativo/híbrido — usamos el estado real del hook.
+  const bgOpacity = "22"; // ~13% alpha en hex
+  const isDown = health.state === "down" || health.state === "stale";
+
+  return (
+    <TouchableOpacity
+      activeOpacity={0.8}
+      onPress={() => {
+        if (isDown) router.push("/gps-diagnostics" as any);
+      }}
+      style={[styles.gpsBar, { backgroundColor: `${health.color}${bgOpacity}`, borderLeftColor: health.color, borderLeftWidth: 3 }]}
+      testID="gps-health-banner"
+    >
+      <Text style={{ fontSize: 14, marginRight: 6 }}>{health.emoji}</Text>
+      <Text style={[styles.gpsBarText, { color: health.color, flex: 1 }]} numberOfLines={2}>
+        {health.msg}
+      </Text>
+      <TouchableOpacity onPress={onToggleGps} style={{ marginLeft: 8 }}>
+        <ShieldOff size={16} color={colors.tactical.warning} />
+      </TouchableOpacity>
+    </TouchableOpacity>
+  );
+}
+
+

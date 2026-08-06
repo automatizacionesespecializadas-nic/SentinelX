@@ -51,7 +51,11 @@ export type NativeLastPing = {
 };
 
 const KEY_LAST_FROM_NATIVE = "sentinelx_gps_last_from_native";
+// Legacy (iter 47) — se conserva por retrocompatibilidad pero NO se usa como flag pasiva.
 const KEY_SHOULD_RUN = "sentinelx_gps_should_run";
+// Iter 48 (Fix B) — comando explícito con timestamp epoch ms.
+// El nativo solo obedece si el comando es fresco (<60s desde now).
+const KEY_STOP_COMMAND = "sentinelx_native_stop_command";
 const KEY_NATIVE_STATS = "sentinelx_native_stats"; // opcional, para panel
 
 const HEARTBEAT_MAX_STALE_MS = 90_000; // >90s sin heartbeat = considerado muerto
@@ -126,26 +130,51 @@ export async function getLastPingFromNative(): Promise<NativeLastPing | null> {
 }
 
 /**
- * Señala al nativo que debe DETENERSE en el próximo tick.
- * Se llama al cerrar sesión / cerrar turno.
+ * Señala al nativo que debe DETENERSE en el próximo tick, con TTL de 60s.
+ *
+ * Iter 48 (Fix C) — Este método reemplaza al viejo `signalStopToNative` (que
+ * usaba una flag booleana pasiva `should_run="false"` que quedaba residual
+ * y deadlockeaba el servicio en cada reinicio).
+ *
+ * SEMÁNTICA:
+ * - Solo llamar desde flujos EXPLÍCITOS del usuario: logout, cerrar turno.
+ * - NO llamar desde cleanup/unmount/error handler.
+ * - El nativo solo obedece si el timestamp es fresco (<60s). Si pasa el TTL
+ *   y el servicio se reinicia después, IGNORA el comando y sigue corriendo.
  */
-export async function signalStopToNative(): Promise<void> {
+export async function commandNativeShutdown(): Promise<void> {
   if (Platform.OS !== "android") return;
   try {
-    await AsyncStorage.setItem(KEY_SHOULD_RUN, "false");
+    await AsyncStorage.setItem(KEY_STOP_COMMAND, String(Date.now()));
+    // También limpiamos la flag legacy por si algún build viejo la sigue leyendo.
+    await AsyncStorage.removeItem(KEY_SHOULD_RUN);
   } catch (e) {
-    console.warn("[nativeGpsBridge] signalStopToNative fallo", e);
+    console.warn("[nativeGpsBridge] commandNativeShutdown fallo", e);
   }
 }
 
 /**
- * Señala al nativo que DEBE seguir corriendo (autoriza los pings).
- * Se llama al iniciar sesión / abrir turno.
+ * DEPRECADO (Iter 48). Alias de `commandNativeShutdown` para retrocompatibilidad.
+ * NO USAR en código nuevo. La lógica actual del nativo IGNORA la flag
+ * `sentinelx_gps_should_run` viejo — solo lee `sentinelx_native_stop_command`.
+ */
+export async function signalStopToNative(): Promise<void> {
+  // Iter 48: ya no marca should_run=false porque eso causaba el deadlock del
+  // servicio (residuo permanente → stopSelf en cada reinicio). Delegamos al
+  // nuevo comando con TTL.
+  return commandNativeShutdown();
+}
+
+/**
+ * Autoriza al nativo a correr. Iter 48: además de la flag legacy, LIMPIA
+ * cualquier stop-command residual para que un reinicio no herede un stop
+ * viejo. Esta es la clave de recuperación tras el bug del iter 47.
  */
 export async function signalRunToNative(): Promise<void> {
   if (Platform.OS !== "android") return;
   try {
     await AsyncStorage.setItem(KEY_SHOULD_RUN, "true");
+    await AsyncStorage.removeItem(KEY_STOP_COMMAND); // Iter 48 — clave.
   } catch (e) {
     console.warn("[nativeGpsBridge] signalRunToNative fallo", e);
   }
@@ -187,6 +216,7 @@ export async function getNativeStats(): Promise<Record<string, any> | null> {
 export const _keys = {
   KEY_LAST_FROM_NATIVE,
   KEY_SHOULD_RUN,
+  KEY_STOP_COMMAND,
   KEY_NATIVE_STATS,
   HEARTBEAT_MAX_STALE_MS,
 };

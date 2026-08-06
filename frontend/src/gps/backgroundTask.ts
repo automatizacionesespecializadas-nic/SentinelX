@@ -1120,11 +1120,11 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
 }
 
 export async function stopBackgroundGps() {
-  // Iter 47 — señalizar al servicio nativo que debe DETENERSE.
-  try {
-    const { signalStopToNative } = await import("@/src/gps/nativeGpsBridge");
-    await signalStopToNative();
-  } catch {}
+  // Iter 48 (Fix C) — NO señalizamos stop al nativo aquí. Esta función se
+  // llama en MUCHOS lugares (unmount, cleanup, watchdog, error paths). Si
+  // apagara al nativo, provocaba el deadlock del iter 47. Solo el flujo
+  // explícito de LOGOUT o CERRAR TURNO debe apagar al nativo, vía la
+  // función `commandNativeShutdown()` (llamada desde AuthContext.logout).
   unsubscribeNetInfoForFlush();
   const running = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
   if (running) {
@@ -1137,6 +1137,24 @@ export async function stopBackgroundGps() {
   await AsyncStorage.removeItem(QUEUE_KEY);
   await stopGpsWatchdog();
   await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(false));
+}
+
+/**
+ * Iter 48 (Fix C) — Apagado EXPLÍCITO del nativo. Solo llamar desde:
+ *   • Logout del guardia (AuthContext.logout)
+ *   • Cerrar turno explícito
+ *
+ * NO llamar desde unmount de componentes ni error handlers. Esta función
+ * graba un stop-command con TTL 60s en el bridge; si el nativo revive
+ * después del TTL, ignorará el comando y seguirá corriendo (safety net).
+ */
+export async function commandNativeStop(): Promise<void> {
+  try {
+    const { commandNativeShutdown } = await import("@/src/gps/nativeGpsBridge");
+    await commandNativeShutdown();
+  } catch (e: any) {
+    console.warn("[GPS] commandNativeStop fallo:", e?.message);
+  }
 }
 
 // ══════════════════════════════════════════════════════════════════════

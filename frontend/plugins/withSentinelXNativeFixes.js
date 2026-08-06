@@ -408,12 +408,27 @@ class SentinelxLocationService : Service() {
     @Synchronized
     private fun persistPing(loc: Location) {
         try {
-            // Iter 47 — CHECK STOP FLAG: si JS pidió stop, apagamos el servicio.
-            val shouldRun = readAsyncStorageKey("sentinelx_gps_should_run")
-            if (shouldRun == "false") {
-                Log.i(TAG, "JS solicitó stop (sentinelx_gps_should_run=false). Deteniendo servicio.")
-                try { stopSelf() } catch (_: Throwable) {}
-                return
+            // Iter 48 — MODELO CON TTL (Fix B): en vez de una flag pasiva
+            // sentinelx_gps_should_run (que quedaba en "false" residual y
+            // deadlockeaba el servicio en cada reinicio), ahora usamos
+            // sentinelx_native_stop_command = timestamp epoch ms. El
+            // servicio SOLO se detiene si el comando es fresco (<60s).
+            // Si el comando es viejo o no existe, se ignora y el servicio
+            // sigue corriendo (comportamiento seguro por default).
+            val stopCmd = readAsyncStorageKey("sentinelx_native_stop_command")
+            if (stopCmd != null) {
+                try {
+                    val ts = stopCmd.trim().replace("\"", "").toLong()
+                    val ageMs = System.currentTimeMillis() - ts
+                    if (ageMs in 0..60_000L) {
+                        Log.i(TAG, "Stop command reciente (age=\${ageMs}ms). Deteniendo servicio.")
+                        try { stopSelf() } catch (_: Throwable) {}
+                        return
+                    }
+                    // Si el comando es viejo (>60s), NO obedece — lo consideramos residual.
+                } catch (_: Throwable) {
+                    // Timestamp inválido: ignorar, seguir corriendo.
+                }
             }
 
             // Iter 47 — REGIMEN DINÁMICO por velocidad (paridad con JS backgroundTask)
@@ -800,10 +815,12 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
             val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             val pi = PendingIntent.getBroadcast(context, REQ_CODE, alarmIntent, flags)
 
+            // Iter 48 (Fix D): 2 min en vez de 5, con setExactAndAllowWhileIdle
+            // API 23+ para sobrevivir Samsung Adaptive Battery + MIUI Doze profundo.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && alarmMgr.canScheduleExactAlarms()) {
-                alarmMgr.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 5L * 60L * 1000L, pi)
+                alarmMgr.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 2L * 60L * 1000L, pi)
             } else {
-                alarmMgr.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 5L * 60L * 1000L, pi)
+                alarmMgr.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 2L * 60L * 1000L, pi)
             }
         } catch (e: Throwable) {}
 

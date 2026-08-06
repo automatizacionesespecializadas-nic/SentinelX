@@ -4,6 +4,13 @@
 import { installCrashGuard } from "@/src/utils/crashGuard";
 installCrashGuard();
 
+// Iter 48 (Fix F) — FAILOVER MONITOR — arranca vigilancia del servicio
+// nativo. Si el nativo lleva >2min sin heartbeat en modo hybrid/native,
+// arranca un tracker JS de respaldo. Cuando el nativo revive, se apaga.
+// Idempotente: se puede llamar múltiples veces, solo arranca una vez.
+import { startFailoverMonitor } from "@/src/gps/failoverMonitor";
+startFailoverMonitor();
+
 import React from "react";
 import { View, ActivityIndicator, Text, StyleSheet, Image } from "react-native";
 import { Stack } from "expo-router";
