@@ -1193,9 +1193,23 @@ export async function isBackgroundGpsRunning(): Promise<boolean> {
 
   if (Platform.OS !== "android") return false;
 
+  // Iter 48 (Fix botón gris post-swipe-up) — SEÑAL PRIORITARIA:
+  // Bridge nativo vía AsyncStorage (`sentinelx_native_alive_at`).
+  // Es más robusta que las 3 señales originales porque:
+  //   1. No depende de paths de expo-file-system que pueden divergir.
+  //   2. AsyncStorage/RKStorage funciona 100% aun tras swipe-up + revival.
+  //   3. Kotlin actualiza este heartbeat en CADA ping (max ~20s).
+  // Si el bridge dice vivo → confirmamos FGS corriendo sin ambigüedad.
+  try {
+    const { getNativeFgsStatus } = await import("@/src/gps/nativeGpsBridge");
+    const status = await getNativeFgsStatus();
+    if (status.alive === true) return true;
+  } catch { /* fallthrough a señales legacy */ }
+
   // SEÑAL 2: Evidencia empírica — ¿Hubo un ping exitoso en los últimos 3 minutos?
-  // Esta es la señal MÁS CONFIABLE: si el backend recibió un ping reciente,
-  // el FGS está vivo sin duda. No depende de archivos de estado ni de bridges nativos.
+  // Esta es la señal MÁS CONFIABLE cuando el pipeline JS TaskManager está en uso.
+  // En modo Nativo puro esta clave puede estar vacía porque el heartbeat
+  // ya lo cubre la señal prioritaria de arriba.
   try {
     const lastOkRaw = await AsyncStorage.getItem("sentinelx_gps_bg_lastOk");
     if (lastOkRaw) {
