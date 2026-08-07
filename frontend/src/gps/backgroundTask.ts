@@ -833,11 +833,24 @@ TaskManager.defineTask(GPS_WATCHDOG_TASK, async () => {
       if (stale) {
         logEvent("ZOMBIE_DETECTED", { source: "watchdog", gap_ms: lastOk > 0 ? now - lastOk : null }).catch(() => {});
         console.warn("[SentinelX Watchdog] Stale detected. Forcing full restart.");
+        // Iter 48 (Fix Dual-Notif) — En modo Nativo NO arrancamos
+        // expo-location (evitamos crear una segunda notificación FGS).
+        // En su lugar, señalizamos al servicio Kotlin para que se
+        // asegure de estar corriendo. En modo Expo Fallback (iOS o
+        // modo JS explícito) sí reiniciamos expo-location.
+        const useNativeFgs = await isNativeFgsEnabled().catch(() => false);
         await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
         await AsyncStorage.removeItem(LAST_KEY);
         await AsyncStorage.removeItem(FIRST_STATIC_KEY);
         await AsyncStorage.removeItem(ACCURACY_KEY);
-        await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(Location.Accuracy.High));
+        if (!useNativeFgs) {
+          await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(Location.Accuracy.High));
+        } else {
+          try {
+            const { signalRunToNative } = await import("@/src/gps/nativeGpsBridge");
+            await signalRunToNative();
+          } catch {}
+        }
         const loc = await getCurrentPositionWithTimeout();
         let recovered = false;
         if (loc) {

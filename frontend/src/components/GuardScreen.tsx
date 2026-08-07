@@ -398,29 +398,25 @@ export default function GuardScreen() {
         // ════════════════════════════════════════════════════════════════
         // ARQUITECTURA SINGLE NATIVE FGS: Manejo de transiciones Foreground/Background
         // ════════════════════════════════════════════════════════════════
-        // Evita el "Dual-FGS" que mata la app a las 7-12h en Samsung/Xiaomi.
+        // Iter 48 (Fix Dual-Notif) — En modo Nativo/Híbrido el servicio
+        // Kotlin (SentinelxLocationService) es dueño exclusivo del GPS y
+        // publica ubicaciones al bridge (`sentinelx_gps_last_from_native`).
+        // Arrancar expo-location en foreground causaba DOS notificaciones
+        // simultáneas (JS FGS "SentinelX en patrullaje" + Kotlin FGS),
+        // confundiendo al guardia. Ahora nos limitamos a DETENER cualquier
+        // expo-location residual (sanity check) sin arrancarlo nunca en
+        // modo nativo — la UI se alimenta del bridge Kotlin.
         try {
           const useNativeFgs = await isNativeFgsEnabled().catch(() => false);
           if (useNativeFgs) {
-            if (state === "active") {
-              console.log("[GPS] App en foreground. Iniciando expo-location para UI.");
-              try {
-                await Location.startLocationUpdatesAsync(GPS_BG_TASK, bgConfig(Location.Accuracy.High, 5000, 5));
-              } catch (e) {
-                console.warn("[GPS] Error iniciando expo-location en foreground:", e);
+            try {
+              const isRunning = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
+              if (isRunning) {
+                console.log(`[GPS] Modo Nativo — deteniendo expo-location residual (state=${state}) para evitar Dual-FGS.`);
+                await Location.stopLocationUpdatesAsync(GPS_BG_TASK);
               }
-            } else {
-              console.log("[GPS] App en background. DETENIENDO expo-location para liberar FGS al servicio nativo.");
-              try {
-                // FORZAR la detención de expo-location para que el Watchdog nativo 
-                // pueda iniciar SentinelxLocationService sin conflicto de Dual-FGS.
-                const isRunning = await Location.hasStartedLocationUpdatesAsync(GPS_BG_TASK).catch(() => false);
-                if (isRunning) {
-                  await Location.stopLocationUpdatesAsync(GPS_BG_TASK);
-                }
-              } catch (e) {
-                console.warn("[GPS] Error deteniendo expo-location en background:", e);
-              }
+            } catch (e) {
+              console.warn("[GPS] Error deteniendo expo-location residual:", e);
             }
           }
         } catch (e) {
