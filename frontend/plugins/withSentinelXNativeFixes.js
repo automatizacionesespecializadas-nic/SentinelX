@@ -555,22 +555,26 @@ class SentinelxLocationService : Service() {
 
         Thread {
             var connection: HttpURLConnection? = null
+            // Iter 48 (Fix Dup) — construimos el JSON ANTES del try para que
+            // esté accesible desde el catch y desde el branch de HTTP-error
+            // (donde se llama a enqueueFailedPing). Si se declara dentro del
+            // try, Kotlin lo trata como fuera de scope en catch/else y falla
+            // la compilación con "Unresolved reference: json".
+            val json = JSONObject().apply {
+                put("lat", loc.latitude)
+                put("lng", loc.longitude)
+                put("precision", loc.accuracy.toDouble())
+                put("velocidad", if (loc.hasSpeed()) loc.speed.toDouble() else JSONObject.NULL)
+                put("heading", if (loc.hasBearing()) loc.bearing.toDouble() else JSONObject.NULL)
+                put("altitude", if (loc.hasAltitude()) loc.altitude else JSONObject.NULL)
+                put("altitude_accuracy", altAccParam)
+                put("provider", providerParam)
+                put("regime", regimeParam)
+                put("heading_source", "gnss")
+                put("ts", System.currentTimeMillis())
+                @Suppress("DEPRECATION") put("mocked", loc.isFromMockProvider)
+            }
             try {
-                val json = JSONObject().apply {
-                    put("lat", loc.latitude)
-                    put("lng", loc.longitude)
-                    put("precision", loc.accuracy.toDouble())
-                    put("velocidad", if (loc.hasSpeed()) loc.speed.toDouble() else JSONObject.NULL)
-                    put("heading", if (loc.hasBearing()) loc.bearing.toDouble() else JSONObject.NULL)
-                    put("altitude", if (loc.hasAltitude()) loc.altitude else JSONObject.NULL)
-                    put("altitude_accuracy", altAccParam)
-                    put("provider", providerParam)
-                    put("regime", regimeParam)
-                    put("heading_source", "gnss")
-                    put("ts", System.currentTimeMillis())
-                    @Suppress("DEPRECATION") put("mocked", loc.isFromMockProvider)
-                }
-
                 val url = URL("\$baseUrl/api/v1/gps/ping")
                 connection = url.openConnection() as HttpURLConnection
                 connection.requestMethod = "POST"
