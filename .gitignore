@@ -85,6 +85,3 @@ credentials.json
 *.key
 .credentials
 # .env / .env.* / *.env — MUST NOT be ignored per deployment contract
-.env
-.env.*
-*.env
