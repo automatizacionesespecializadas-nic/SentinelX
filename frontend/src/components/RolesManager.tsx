@@ -66,11 +66,30 @@ export default function RolesManager() {
   const load = useCallback(async () => {
     setLoading(true);
     setError("");
-    const res = await api.get<{ items: Role[] }>("/roles");
+    // Iter 48 (Fix vista super_admin) — En la PWA multi-tenant, el
+    // super_admin puede navegar entre subdominios (ej.
+    // `ultraseguridad.sentinelx-app.com`). Sin este filtro veríamos los
+    // roles de TODOS los tenants mezclados (Super Admin ×N, Oficial ×N…).
+    // Pasamos el subdominio como `tenant_code` para que el backend
+    // acote la lista al tenant activo — misma semántica que ve un
+    // admin_empresa nativo de ese tenant.
+    let url = "/roles";
+    if (user?.role === "super_admin" && typeof window !== "undefined" && window.location) {
+      const host = (window.location.hostname || "").toLowerCase();
+      const APEX = "sentinelx-app.com";
+      if (host.endsWith("." + APEX)) {
+        const sub = host.slice(0, host.length - APEX.length - 1);
+        const RESERVED = new Set(["www", "app", "api", "admin", "console", "status"]);
+        if (sub && !sub.includes(".") && !RESERVED.has(sub)) {
+          url = `/roles?tenant_code=${encodeURIComponent(sub)}`;
+        }
+      }
+    }
+    const res = await api.get<{ items: Role[] }>(url);
     if (res.ok) setItems(res.data.items || []);
     else setError(res.error);
     setLoading(false);
-  }, []);
+  }, [user?.role]);
 
   useEffect(() => {
     load();

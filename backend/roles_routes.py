@@ -22,9 +22,9 @@ Assignment contract:
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from auth import CurrentUser, get_current_user
@@ -319,12 +319,38 @@ class RoleUpdate(BaseModel):
 @router.get("")
 async def list_roles(
     request: Request,
+    tenant_code: Optional[str] = Query(
+        None,
+        description=(
+            "Solo para super_admin: filtra los roles por el `dominio_empresa` "
+            "del tenant activo (ej. subdominio en la PWA). Los demás roles "
+            "ignoran este parámetro y se scopea automáticamente por token."
+        ),
+    ),
     user: CurrentUser = Depends(get_current_user),
 ):
     """List roles visible to the caller ordenados por `numero` ascendente."""
     db = request.app.state.db
     await enforce_perm(db, user, "roles", "view")
     q = _visible_filter(user)
+    # Iter 48 (Fix vista super_admin) — La PWA multi-tenant sirve el mismo
+    # backend desde varios subdominios. Sin este filtro, un super_admin en
+    # `ultraseguridad.sentinelx-app.com` ve los 36 roles de los 4 tenants
+    # mezclados (Super Admin ×4, Admin Empresa ×4, Oficial ×4, etc.). Con
+    # `?tenant_code=ultraseguridad` acotamos al tenant activo — el mismo
+    # scope que ve el admin_empresa nativo de ese tenant.
+    if user.role == "super_admin" and tenant_code:
+        emp = await db.empresas.find_one(
+            {"dominio_empresa": tenant_code.lower().strip(), "deleted_at": None},
+            {"_id": 0, "id": 1},
+        )
+        if emp:
+            q["empresa_id"] = emp["id"]
+            # Cuando el super_admin está actuando dentro del contexto de un
+            # tenant específico, también ocultamos los roles auténticamente
+            # cross-tenant (super_admin/admin_empresa "sistema") ya que
+            # tampoco los ve un admin_empresa nativo.
+            q["key"] = {"$nin": list(HIDDEN_FROM_TENANT)}
     items = [
         r async for r in db.roles.find(q, {"_id": 0}).sort([("numero", 1), ("nombre", 1)])
     ]
