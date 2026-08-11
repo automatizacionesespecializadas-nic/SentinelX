@@ -235,17 +235,17 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.sm,
     paddingVertical: 6,
     borderRadius: radius.md,
-    backgroundColor: colors.background.elevated,
+    backgroundColor: colors.surface.card,
     borderWidth: 1,
-    borderColor: colors.border.subtle,
+    borderColor: colors.surface.border,
     maxWidth: 220,
   },
   triggerFiltered: {
     borderColor: colors.tactical.telemetry,
-    backgroundColor: colors.background.tertiary,
+    backgroundColor: colors.bg.slate,
   },
   triggerText: {
-    ...typography.caption,
+    ...typography.small,
     color: colors.text.primary,
     flexShrink: 1,
   },
@@ -264,10 +264,10 @@ const styles = StyleSheet.create({
     width: "100%",
     maxWidth: 480,
     maxHeight: "80%",
-    backgroundColor: colors.background.elevated,
+    backgroundColor: colors.surface.card,
     borderRadius: radius.lg,
     borderWidth: 1,
-    borderColor: colors.border.subtle,
+    borderColor: colors.surface.border,
     padding: spacing.md,
   },
   sheetHeader: {
@@ -281,7 +281,7 @@ const styles = StyleSheet.create({
     color: colors.text.primary,
   },
   sheetHint: {
-    ...typography.caption,
+    ...typography.small,
     color: colors.text.muted,
     marginBottom: spacing.sm,
   },
@@ -311,7 +311,7 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   rowActive: {
-    backgroundColor: colors.background.tertiary,
+    backgroundColor: colors.bg.slate,
   },
   rowLeft: {
     flexDirection: "row",
@@ -325,11 +325,11 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   rowSubLabel: {
-    ...typography.caption,
+    ...typography.small,
     color: colors.text.muted,
   },
   emptyText: {
-    ...typography.caption,
+    ...typography.small,
     color: colors.text.muted,
     textAlign: "center",
     paddingVertical: spacing.md,
