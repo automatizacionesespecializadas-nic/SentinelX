@@ -129,10 +129,28 @@ def _strip(doc: dict) -> dict:
     return doc
 
 
-def _tenant_query(user: CurrentUser, extra: Optional[dict] = None) -> dict:
+def _tenant_query(
+    user: CurrentUser,
+    extra: Optional[dict] = None,
+    *,
+    override_empresa_id: Optional[str] = None,
+) -> dict:
+    """Build a tenant-scoped Mongo query.
+
+    - Non-super_admin roles are always constrained to `user.empresa_id`.
+    - `role=cliente` is additionally hard-scoped by `cliente_id`.
+    - `super_admin` normally sees cross-tenant (no empresa_id filter). If the
+      caller (endpoint) resolved a specific `override_empresa_id` from a
+      contextual `tenant_code` query-param (PWA subdomain), we scope the
+      super_admin's query to that tenant — same behaviour as an admin_empresa
+      nativo — to prevent visual duplication of catalog entries across the
+      4 tenants in the platform.
+    """
     q = {"deleted_at": None}
     if user.role != "super_admin":
         q["empresa_id"] = user.empresa_id
+    elif override_empresa_id:
+        q["empresa_id"] = override_empresa_id
     # Role=cliente: hard-scope every query to the cliente_id bound to the
     # user at login (cannot be bypassed by the client by sending another
     # filter — _scope/_tenant_query always overwrites cliente_id here).
@@ -146,8 +164,38 @@ def _tenant_query(user: CurrentUser, extra: Optional[dict] = None) -> dict:
     return q
 
 
-async def _list(db, col: str, user: CurrentUser, filters: Optional[dict] = None) -> List[dict]:
-    q = _tenant_query(user, filters)
+async def _resolve_tenant_scope(db, user: CurrentUser, tenant_code: Optional[str]) -> Optional[str]:
+    """Resolve an optional `tenant_code` (PWA subdomain) to an `empresa_id`.
+
+    Only applies to `super_admin` — for other roles the parameter is ignored
+    (the token-derived `empresa_id` already scopes them). Returns None when:
+    - the caller is not super_admin,
+    - `tenant_code` is empty / missing,
+    - or no active empresa matches `dominio_empresa=<tenant_code>`.
+    """
+    if user.role != "super_admin":
+        return None
+    if not tenant_code:
+        return None
+    code = (tenant_code or "").lower().strip()
+    if not code:
+        return None
+    emp = await db.empresas.find_one(
+        {"dominio_empresa": code, "deleted_at": None},
+        {"_id": 0, "id": 1},
+    )
+    return emp["id"] if emp else None
+
+
+async def _list(
+    db,
+    col: str,
+    user: CurrentUser,
+    filters: Optional[dict] = None,
+    *,
+    override_empresa_id: Optional[str] = None,
+) -> List[dict]:
+    q = _tenant_query(user, filters, override_empresa_id=override_empresa_id)
     cursor = db[col].find(q, {"_id": 0}).sort("created_at", -1)
     items = [doc async for doc in cursor]
     # Super admin sees cross-tenant data — enrich every row with empresa_nombre
@@ -230,9 +278,18 @@ def _make_routes(resource: str, model_cls, col: str, body_required: list):
     @crud_router.get(f"/{resource}")
     async def list_items(
         request: Request,
+        tenant_code: Optional[str] = Query(
+            None,
+            description=(
+                "Solo para super_admin: filtra por dominio_empresa del tenant "
+                "activo (subdominio PWA). Otros roles: se ignora."
+            ),
+        ),
         user: CurrentUser = Depends(get_current_user),
     ):
-        return await _list(request.app.state.db, col, user)
+        db = request.app.state.db
+        override_eid = await _resolve_tenant_scope(db, user, tenant_code)
+        return await _list(db, col, user, override_empresa_id=override_eid)
 
     list_items.__name__ = f"list_{resource}"
 
@@ -308,6 +365,13 @@ _make_routes("objetivos", Objetivo, "objetivos", ["nombre", "cliente_id"])
 @crud_router.get("/empleados")
 async def list_empleados(
     request: Request,
+    tenant_code: Optional[str] = Query(
+        None,
+        description=(
+            "Solo para super_admin: filtra por dominio_empresa del tenant "
+            "activo (subdominio PWA). Otros roles: se ignora."
+        ),
+    ),
     user: CurrentUser = Depends(get_current_user),
 ):
     """List operational employees (all tenant roles except super_admin)."""
@@ -320,7 +384,12 @@ async def list_empleados(
     # Show every role created from the empleados form: agente_seguridad,
     # supervisor, admin_empresa, monitoreo, jefe, gerente, cliente. We
     # exclude only super_admin (cross-tenant platform users).
-    q = _tenant_query(user, {"role": {"$ne": "super_admin"}})
+    override_eid = await _resolve_tenant_scope(db, user, tenant_code)
+    q = _tenant_query(
+        user,
+        {"role": {"$ne": "super_admin"}},
+        override_empresa_id=override_eid,
+    )
     cursor = db.usuarios.find(
         q,
         {"_id": 0, "password_hash": 0, "pin_hash": 0},
@@ -1024,9 +1093,18 @@ def _compute_turno_duration(hora_inicio: str, hora_fin: str) -> tuple[float, boo
 @crud_router.get("/turnos")
 async def list_turnos(
     request: Request,
+    tenant_code: Optional[str] = Query(
+        None,
+        description=(
+            "Solo para super_admin: filtra por dominio_empresa del tenant "
+            "activo (subdominio PWA). Otros roles: se ignora."
+        ),
+    ),
     user: CurrentUser = Depends(get_current_user),
 ):
-    return await _list(request.app.state.db, "turnos", user)
+    db = request.app.state.db
+    override_eid = await _resolve_tenant_scope(db, user, tenant_code)
+    return await _list(db, "turnos", user, override_empresa_id=override_eid)
 
 
 @crud_router.post("/turnos")

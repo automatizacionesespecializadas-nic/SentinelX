@@ -134,6 +134,24 @@ async function request<T>(
   }
 }
 
+// Iter 48 — Detecta el tenant activo desde el subdominio de la PWA en web.
+// En native (Expo Go / builds) retorna {} — el token ya scopea al tenant.
+// Ejemplo: `ultraseguridad.sentinelx-app.com` → { tenant_code: 'ultraseguridad' }
+function _getTenantContextParams(): Record<string, string> {
+  try {
+    if (typeof window === "undefined" || !window.location) return {};
+    const host = (window.location.hostname || "").toLowerCase();
+    const APEX = "sentinelx-app.com";
+    if (!host.endsWith("." + APEX)) return {};
+    const sub = host.slice(0, host.length - APEX.length - 1);
+    const RESERVED = new Set(["www", "app", "api", "admin", "console", "status", "preview"]);
+    if (!sub || sub.includes(".") || RESERVED.has(sub)) return {};
+    return { tenant_code: sub };
+  } catch {
+    return {};
+  }
+}
+
 export const api = {
   resolveTenant: (dominio: string) =>
     request<EmpresaPublic>("GET", `/tenants/resolve/${encodeURIComponent(dominio)}`),
@@ -157,10 +175,19 @@ export const api = {
     request<{ nombre: string }>("POST", "/auth/field-precheck", { tenant_code, codigo_empleado }),
   me: () => request<TokenResponse>("GET", "/auth/me", undefined, true),
 
+  // Iter 48 (Fix vista super_admin multi-tenant) — Autoinyecta el
+  // `tenant_code` derivado del subdominio de la PWA (ej.
+  // `ultraseguridad.sentinelx-app.com`). El backend lo aplica sólo cuando
+  // el caller es super_admin; para otros roles se ignora silenciosamente.
+  // De este modo, TODAS las llamadas de listado (roles, clientes, empleados,
+  // objetivos, cargos, turnos, tipos-incidencia, capacitaciones, vendedores)
+  // quedan acotadas al tenant activo sin tocar cada componente.
   // FASE 2 — Generic CRUD (auth required)
   list: <T = any>(resource: string, params?: Record<string, string>) => {
-    const qs = params
-      ? "?" + Object.entries(params).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&")
+    const auto = _getTenantContextParams();
+    const merged = { ...auto, ...(params || {}) };
+    const qs = Object.keys(merged).length > 0
+      ? "?" + Object.entries(merged).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&")
       : "";
     return request<T[]>("GET", `/${resource}${qs}`, undefined, true);
   },
