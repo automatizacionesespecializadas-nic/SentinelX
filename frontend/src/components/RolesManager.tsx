@@ -28,6 +28,10 @@ import {
 import { Plus, Edit3, Trash2, X, ShieldCheck, Search, Info, Copy } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth, useCan } from "@/src/context/AuthContext";
+import {
+  getTenantScopeParams,
+  subscribeTenantScope,
+} from "@/src/utils/superAdminTenantScope";
 import { colors, spacing, radius, typography } from "@/src/theme";
 
 type Role = {
@@ -66,34 +70,41 @@ export default function RolesManager() {
   const load = useCallback(async () => {
     setLoading(true);
     setError("");
-    // Iter 48 (Fix vista super_admin) — En la PWA multi-tenant, el
-    // super_admin puede navegar entre subdominios (ej.
-    // `ultraseguridad.sentinelx-app.com`). Sin este filtro veríamos los
-    // roles de TODOS los tenants mezclados (Super Admin ×N, Oficial ×N…).
-    // Pasamos el subdominio como `tenant_code` para que el backend
-    // acote la lista al tenant activo — misma semántica que ve un
-    // admin_empresa nativo de ese tenant.
-    let url = "/roles";
-    if (user?.role === "super_admin" && typeof window !== "undefined" && window.location) {
-      const host = (window.location.hostname || "").toLowerCase();
-      const APEX = "sentinelx-app.com";
-      if (host.endsWith("." + APEX)) {
-        const sub = host.slice(0, host.length - APEX.length - 1);
-        const RESERVED = new Set(["www", "app", "api", "admin", "console", "status"]);
-        if (sub && !sub.includes(".") && !RESERVED.has(sub)) {
-          url = `/roles?tenant_code=${encodeURIComponent(sub)}`;
-        }
+    // Iter 48 — El endpoint /roles retorna `{items:[...]}` (no un array
+    // plano), por lo que usamos api.get manual. Añadimos el tenant_code
+    // desde el scope global del super_admin (dropdown del header). El
+    // backend lo aplica solo si el caller es super_admin.
+    const scopeQs = (() => {
+      try {
+        const params = getTenantScopeParams();
+        const entries = Object.entries(params);
+        if (entries.length === 0) return "";
+        return "?" + entries.map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
+      } catch {
+        return "";
       }
-    }
-    const res = await api.get<{ items: Role[] }>(url);
+    })();
+    const res = await api.get<{ items: Role[] }>(`/roles${scopeQs}`);
     if (res.ok) setItems(res.data.items || []);
     else setError(res.error);
     setLoading(false);
-  }, [user?.role]);
+  }, []);
 
   useEffect(() => {
     load();
   }, [load]);
+
+  // Iter 48 — Recargar cuando el super_admin cambia el filtro global del
+  // dropdown de empresas del header del dashboard.
+  useEffect(() => {
+    if (user?.role !== "super_admin") return;
+    const unsub = subscribeTenantScope(() => {
+      load();
+    });
+    return () => {
+      unsub();
+    };
+  }, [user?.role, load]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();

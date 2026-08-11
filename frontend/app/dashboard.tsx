@@ -69,6 +69,7 @@ import { createThemedStyles } from "@/src/utils/themedStyles";
 import { api } from "@/src/api/client";
 import { Image } from "react-native";
 import CrudPanel from "@/src/components/CrudPanel";
+import TenantScopeSelector from "@/src/components/TenantScopeSelector";
 import { RESOURCES } from "@/src/resources";
 import GuardScreen from "@/src/components/GuardScreen";
 import { GpsMapPanel, PanicAlertsPanel } from "@/src/components/RealtimePanels";
@@ -748,6 +749,10 @@ function Header({ empresa, user, onLogout }: any) {
         </View>
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        {/* Iter 48 — Filtro global de tenant activo (SOLO super_admin).
+            Aplica a Roles, Clientes, Empleados, Objetivos, Cargos, Turnos y
+            demás catálogos. El componente se auto-oculta para otros roles. */}
+        <TenantScopeSelector />
         {/* Contadores de cuota del tenant (X/Y usuarios + X/Y GPS activos) */}
         {user?.role !== "super_admin" && Platform.OS === "web" && (
           <View style={styles.quotaWrap} testID="header-quota">

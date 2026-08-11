@@ -5,6 +5,7 @@
  * Auto-attaches JWT token from secure storage.
  */
 import { storage } from "@/src/utils/storage";
+import { getTenantScopeParams } from "@/src/utils/superAdminTenantScope";
 
 const BASE_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
 // Exposed for modules that run outside the standard fetch flow (e.g.
@@ -134,19 +135,14 @@ async function request<T>(
   }
 }
 
-// Iter 48 — Detecta el tenant activo desde el subdominio de la PWA en web.
-// En native (Expo Go / builds) retorna {} — el token ya scopea al tenant.
-// Ejemplo: `ultraseguridad.sentinelx-app.com` → { tenant_code: 'ultraseguridad' }
+// Iter 48 — Query params del tenant activo del super_admin (dropdown del
+// header del dashboard). En cualquier otro rol/plataforma retorna {} y el
+// backend ignora silenciosamente el parámetro. La fuente ÚNICA de verdad
+// es `superAdminTenantScope`, así todas las llamadas de listado quedan
+// acotadas al mismo tenant sin acoplarse al subdominio del navegador.
 function _getTenantContextParams(): Record<string, string> {
   try {
-    if (typeof window === "undefined" || !window.location) return {};
-    const host = (window.location.hostname || "").toLowerCase();
-    const APEX = "sentinelx-app.com";
-    if (!host.endsWith("." + APEX)) return {};
-    const sub = host.slice(0, host.length - APEX.length - 1);
-    const RESERVED = new Set(["www", "app", "api", "admin", "console", "status", "preview"]);
-    if (!sub || sub.includes(".") || RESERVED.has(sub)) return {};
-    return { tenant_code: sub };
+    return getTenantScopeParams();
   } catch {
     return {};
   }

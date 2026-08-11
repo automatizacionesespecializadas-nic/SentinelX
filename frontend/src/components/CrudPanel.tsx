@@ -19,6 +19,7 @@ import {
 import { Plus, Edit3, Trash2, X, Power, AlertTriangle, Search, QrCode, Download, Upload, FileSpreadsheet, Calendar as CalendarIcon } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
+import { subscribeTenantScope } from "@/src/utils/superAdminTenantScope";
 
 // --- Web tooltip helper ------------------------------------------------------
 // react-native-web doesn't forward the HTML `title` attribute on
@@ -170,6 +171,20 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
     load();
     loadRefs();
   }, [load, loadRefs]);
+
+  // Iter 48 — Recargar cuando el super_admin cambia el filtro global de
+  // empresa del header. No-op para otros roles (nadie más dispara cambios
+  // en el scope). El listener es lightweight y se desmonta con el efecto.
+  useEffect(() => {
+    if (user?.role !== "super_admin") return;
+    const unsub = subscribeTenantScope(() => {
+      load();
+      loadRefs();
+    });
+    return () => {
+      unsub();
+    };
+  }, [user?.role, load, loadRefs]);
 
   // ----- Import/Export handlers (resource-aware) -----
   // Helper común: descarga el archivo vía fetch (no window.open) para poder
