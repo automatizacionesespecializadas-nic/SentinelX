@@ -434,12 +434,17 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
   // visual y reducir scroll horizontal innecesario en Web.
   const colStyle = (f: FieldDef) => {
     if (f.type === "boolean") return { width: 90, alignItems: "center" as const };
-    if (f.type === "datetime") return { width: 140 };
+    // Iter 48 (Fix UX Six-Sigma) — datetime ampliado 140→200 para que quepa
+    // "DD/MM/YYYY, HH:MM:SS" sin truncar (usuario reportó "10/07/2026, 16:5…").
+    if (f.type === "datetime") return { width: 200 };
     if (f.type === "date") return { width: 110 };
     if (f.type === "select") return { width: 130 };
     if (f.type === "ref") return { width: 160 };
     // Overrides finos por nombre conocido (UX-driven, no afecta DB ni form).
     const k = f.key;
+    // Iter 48 (Fix UX Six-Sigma) — empresa_nombre / empresa amplio para que
+    // quepa el nombre completo (usuario reportó "Seguridad El Pu…").
+    if (k === "empresa_nombre" || k === "empresa") return { width: 200 };
     if (k === "nombre") return { width: 200 };
     if (k === "descripcion" || k === "observaciones") return { width: 200 };
     if (k === "telefono" || k === "contacto_telefono" || k === "telefono_contacto") return { width: 110 };
