@@ -429,6 +429,18 @@ async def update_role(
         raise HTTPException(status_code=404, detail="Rol no encontrado.")
     if role.get("es_sistema"):
         raise HTTPException(status_code=403, detail="Los roles del sistema no se pueden editar.")
+    # Iter 48 — Los roles PREDETERMINADOS del tenant (Oficial, Supervisor,
+    # Monitoreo, Cliente, etc.) son inmutables para el admin_empresa para
+    # proteger la integridad operativa. El super_admin sí puede editarlos
+    # como bypass (ej. corregir un nombre para una vertical específica).
+    if role.get("es_predeterminado") and user.role != "super_admin":
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Rol predeterminado: no se puede editar. Duplícalo para "
+                "crear una versión personalizada."
+            ),
+        )
 
     updates: Dict[str, Any] = {"updated_at": _now()}
     new_nombre: str | None = None
@@ -479,6 +491,15 @@ async def delete_role(
         raise HTTPException(status_code=404, detail="Rol no encontrado.")
     if role.get("es_sistema"):
         raise HTTPException(status_code=403, detail="Los roles del sistema no se pueden eliminar.")
+    # Iter 48 — Predeterminados protegidos igual que en PUT.
+    if role.get("es_predeterminado") and user.role != "super_admin":
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Rol predeterminado: no se puede eliminar. Duplícalo para "
+                "crear una versión personalizada."
+            ),
+        )
 
     # Refuse to delete if in use — prevents orphan users.
     in_use = await db.usuarios.count_documents({
@@ -505,3 +526,102 @@ async def delete_role(
     except Exception:
         pass
     return {"ok": True}
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Iter 48 — Duplicar rol (super_admin / admin_empresa)
+# ═══════════════════════════════════════════════════════════════════════════
+@router.post("/{role_id}/duplicate")
+async def duplicate_role(
+    role_id: str,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Duplica un rol existente creando una copia editable en el mismo tenant.
+
+    - Preserva `nombre` (con sufijo "(Copia)"), `descripcion` y matriz de
+      permisos del rol origen.
+    - Genera un nuevo `numero`/`key` propio (>= _MIN_CUSTOM_NUMERO).
+    - La copia SIEMPRE es `es_sistema=False` y `es_predeterminado=False`
+      (editable/eliminable por el admin_empresa).
+    - Permitido para super_admin y para cualquier usuario con permiso
+      `roles.create` (típicamente admin_empresa por defecto).
+    """
+    db = request.app.state.db
+    await enforce_perm(db, user, "roles", "create")
+
+    q = _visible_filter(user)
+    q["id"] = role_id
+    src = await db.roles.find_one(q, {"_id": 0})
+    if not src:
+        raise HTTPException(status_code=404, detail="Rol origen no encontrado.")
+
+    # Generar nombre único con sufijo (Copia), (Copia 2), (Copia 3)…
+    base_name = (src.get("nombre") or "Rol").strip()
+    candidate = f"{base_name} (Copia)"
+    for suffix in range(2, 50):
+        exists = await db.roles.find_one(
+            {
+                "empresa_id": user.empresa_id,
+                "deleted_at": None,
+                "nombre": {"$regex": f"^{_escape_regex(candidate)}$", "$options": "i"},
+            },
+            {"_id": 0, "id": 1},
+        )
+        if not exists:
+            break
+        candidate = f"{base_name} (Copia {suffix})"
+    else:
+        raise HTTPException(status_code=500, detail="No se pudo generar un nombre único para el duplicado.")
+
+    # Autonumérico key/numero — mismo patrón que create_role
+    numero = None
+    key = None
+    for _attempt in range(3):
+        numero = await _next_numero(db, user.empresa_id)
+        key = f"custom_{numero}"
+        if key in RESERVED_KEYS or numero in RESERVED_NUMEROS:
+            continue
+        dup_num = await db.roles.find_one(
+            {"empresa_id": user.empresa_id, "$or": [{"key": key}, {"numero": numero}]},
+            {"_id": 0, "id": 1},
+        )
+        if not dup_num:
+            break
+    else:
+        raise HTTPException(status_code=500, detail="No se pudo generar un número único para el rol.")
+
+    doc = {
+        "id": _uuid(),
+        "empresa_id": user.empresa_id,
+        "numero": numero,
+        "key": key,
+        "nombre": candidate,
+        "descripcion": (src.get("descripcion") or "").strip(),
+        "es_sistema": False,
+        "es_predeterminado": False,
+        "created_at": _now(),
+        "updated_at": _now(),
+        "deleted_at": None,
+    }
+    await db.roles.insert_one(dict(doc))
+
+    # Copiar la matriz de permisos del rol origen al nuevo key.
+    # Si el origen no tiene entrada en permisos_rol, inicializar vacía.
+    try:
+        matrix_doc = await db.permisos_rol.find_one(
+            {"empresa_id": user.empresa_id}, {"_id": 0, "permisos": 1}
+        )
+        src_perms = {}
+        if matrix_doc and isinstance(matrix_doc.get("permisos"), dict):
+            src_perms = matrix_doc["permisos"].get(src.get("key") or "", {}) or {}
+        await db.permisos_rol.update_one(
+            {"empresa_id": user.empresa_id},
+            {"$set": {f"permisos.{key}": dict(src_perms), "updated_at": datetime.now(timezone.utc)}},
+            upsert=True,
+        )
+    except Exception:
+        # No romper la creación por un fallo en la matriz — la UI la
+        # inicializará con ceros la próxima vez que se abra el editor.
+        pass
+    return doc

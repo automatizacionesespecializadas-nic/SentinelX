@@ -1,0 +1,35 @@
+{
+  "summary": "Iter 48 backend validation for Roles subsystem — 3 changes tested: PUT/DELETE guard on es_predeterminado (403 for non-super_admin), and new POST /api/v1/roles/{id}/duplicate. All 11 pytest cases PASS. Login: hnavarro@sentinelx-app.com (super_admin) + admin@ultraseguridad.com (admin_empresa). Backend uses /api/v1/permisos (not /permisos-rol) for the permissions matrix; test adjusted accordingly.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "GET /api/v1/permisos-rol", "issue": "Endpoint mentioned in review_request does not exist; the actual permissions matrix endpoint is GET /api/v1/permisos. No fix needed — informational."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iteration48_roles_predet_duplicate.py",
+    "/app/test_reports/pytest/iteration_48_results.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "duplicate_role: retry loop uses '_next_numero' which reads from existing 'numero' field via find_one with sort desc; since freshly duplicated docs immediately bump the counter, sequential duplicates work correctly (verified in Test 5).",
+    "duplicate_role permission-matrix copy uses find_one AFTER acquiring src_perms — no race on same request; ok.",
+    "duplicate_role uses '_visible_filter' so admin_empresa cannot duplicate cross-tenant roles or hidden system roles (super_admin/admin_empresa keys). Correct.",
+    "PUT/DELETE guard order: es_sistema check runs before es_predeterminado — Super Admin role (es_sistema=true, es_predeterminado=false) always returns 'sistema' 403, correct. Verified in Test 8."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iteration48_roles_predet_duplicate.py"
+  ],
+  "success_rate": {"backend": "100%", "frontend": "n/a (backend-only run)"},
+  "seed_data_creation": "No permanent seed data. All tests self-clean (duplicated/custom roles are deleted in finally blocks; super_admin edit-descripcion test restores original value).",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Test file at /app/backend/tests/test_iteration48_roles_predet_duplicate.py covers all 3 Iter 48 changes in /app/backend/roles_routes.py. Uses admin@ultraseguridad.com (Ultraseguridad tenant, admin_empresa) as token B and hnavarro@sentinelx-app.com as super_admin. If test_credentials rotate, update the constants at the top of the file. Note the permissions matrix endpoint is /api/v1/permisos (NOT /permisos-rol as review_request implied).",
+  "rca_of_issue": "N/A — all functional tests passed on first run except the endpoint URL typo in the initial test script (/permisos-rol vs /permisos). Corrected and re-run green."
+}

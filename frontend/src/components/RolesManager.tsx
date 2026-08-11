@@ -25,7 +25,7 @@ import {
   Platform,
   Alert,
 } from "react-native";
-import { Plus, Edit3, Trash2, X, ShieldCheck, Search, Info } from "lucide-react-native";
+import { Plus, Edit3, Trash2, X, ShieldCheck, Search, Info, Copy } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth, useCan } from "@/src/context/AuthContext";
 import { colors, spacing, radius, typography } from "@/src/theme";
@@ -53,6 +53,7 @@ export default function RolesManager() {
   const canCreate = useCan("roles", "create");
   const canEdit = useCan("roles", "edit");
   const canDelete = useCan("roles", "delete");
+  const isSuperAdmin = user?.role === "super_admin";
   const isAdminBypass = user?.role === "super_admin" || user?.role === "admin_empresa";
   const [items, setItems] = useState<Role[]>([]);
   const [loading, setLoading] = useState(true);
@@ -134,6 +135,26 @@ export default function RolesManager() {
     }
   };
 
+  // Iter 48 — Duplicar rol (super_admin y admin_empresa).
+  // Crea copia editable con nombre "(Copia)" y mismos permisos.
+  const onDuplicate = async (role: Role) => {
+    setBusy(true);
+    try {
+      const res = await api.post<Role>(`/roles/${role.id}/duplicate`, {});
+      if (!res.ok) {
+        showAlert("No se pudo duplicar", res.error);
+        return;
+      }
+      await load();
+      showAlert(
+        "Rol duplicado",
+        `Se creó "${res.data.nombre}" con los mismos permisos. Ya puedes personalizarlo.`,
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <View style={styles.container}>
       {/* Header */}
@@ -165,7 +186,10 @@ export default function RolesManager() {
       <View style={styles.hintRow}>
         <Info size={13} color={colors.text.muted} />
         <Text style={styles.hintText}>
-          Sólo <Text style={{ fontWeight: "700" }}>Super Admin</Text> y <Text style={{ fontWeight: "700" }}>Admin Empresa</Text> son roles del sistema (no editables). El resto — incluidos los predeterminados — puede modificarse o eliminarse. Los permisos se ajustan luego en la matriz de <Text style={{ fontWeight: "700" }}>Permisos</Text>.
+          Los roles del <Text style={{ fontWeight: "700" }}>Sistema</Text> (Super Admin, Admin Empresa) y los{" "}
+          <Text style={{ fontWeight: "700" }}>Predeterminados</Text> (Oficial, Supervisor, Monitoreo, Cliente…) son{" "}
+          protegidos: sólo pueden modificarse por Super Admin. Usa{" "}
+          <Text style={{ fontWeight: "700" }}>Duplicar</Text> para crear una versión personalizada con los mismos permisos y editarla libremente.
         </Text>
       </View>
 
@@ -235,18 +259,51 @@ export default function RolesManager() {
                   </View>
                 </View>
                 <View style={styles.actions}>
+                  {/* Iter 48 — Duplicar (visible para super_admin y admin_empresa
+                      o cualquier usuario con permiso `roles.create`). Crea una
+                      copia editable del rol origen con los mismos permisos. */}
+                  {(isAdminBypass || canCreate) && (
+                    <TouchableOpacity
+                      disabled={busy}
+                      onPress={() => onDuplicate(r)}
+                      style={[styles.iconBtn, busy && styles.iconBtnDisabled]}
+                      testID={`role-duplicate-${r.numero ?? r.key}`}
+                    >
+                      <Copy size={16} color={colors.tactical.telemetry} />
+                    </TouchableOpacity>
+                  )}
                   <TouchableOpacity
-                    disabled={isSystem || !(isAdminBypass || canEdit)}
+                    disabled={
+                      isSystem ||
+                      (isDefault && !isSuperAdmin) ||
+                      !(isAdminBypass || canEdit)
+                    }
                     onPress={() => setEditing({ mode: "edit", role: r })}
-                    style={[styles.iconBtn, (isSystem || !(isAdminBypass || canEdit)) && styles.iconBtnDisabled]}
+                    style={[
+                      styles.iconBtn,
+                      (isSystem ||
+                        (isDefault && !isSuperAdmin) ||
+                        !(isAdminBypass || canEdit)) &&
+                        styles.iconBtnDisabled,
+                    ]}
                     testID={`role-edit-${r.numero ?? r.key}`}
                   >
                     <Edit3 size={16} color={colors.text.primary} />
                   </TouchableOpacity>
                   <TouchableOpacity
-                    disabled={isSystem || !(isAdminBypass || canDelete)}
+                    disabled={
+                      isSystem ||
+                      (isDefault && !isSuperAdmin) ||
+                      !(isAdminBypass || canDelete)
+                    }
                     onPress={() => setConfirmDelete(r)}
-                    style={[styles.iconBtn, (isSystem || !(isAdminBypass || canDelete)) && styles.iconBtnDisabled]}
+                    style={[
+                      styles.iconBtn,
+                      (isSystem ||
+                        (isDefault && !isSuperAdmin) ||
+                        !(isAdminBypass || canDelete)) &&
+                        styles.iconBtnDisabled,
+                    ]}
                     testID={`role-delete-${r.numero ?? r.key}`}
                   >
                     <Trash2 size={16} color={colors.tactical.panic} />
