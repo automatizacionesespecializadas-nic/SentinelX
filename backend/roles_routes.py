@@ -556,13 +556,19 @@ async def duplicate_role(
     if not src:
         raise HTTPException(status_code=404, detail="Rol origen no encontrado.")
 
+    # ✅ FIX crítico — Cuando super_admin duplica un rol de un tenant que
+    # NO es el suyo, la copia debe crearse en el MISMO tenant del rol
+    # origen (no en el tenant del super_admin). Para admin_empresa,
+    # `src["empresa_id"] === user.empresa_id` así que es equivalente.
+    target_empresa_id = src.get("empresa_id") or user.empresa_id
+
     # Generar nombre único con sufijo (Copia), (Copia 2), (Copia 3)…
     base_name = (src.get("nombre") or "Rol").strip()
     candidate = f"{base_name} (Copia)"
     for suffix in range(2, 50):
         exists = await db.roles.find_one(
             {
-                "empresa_id": user.empresa_id,
+                "empresa_id": target_empresa_id,
                 "deleted_at": None,
                 "nombre": {"$regex": f"^{_escape_regex(candidate)}$", "$options": "i"},
             },
@@ -574,16 +580,17 @@ async def duplicate_role(
     else:
         raise HTTPException(status_code=500, detail="No se pudo generar un nombre único para el duplicado.")
 
-    # Autonumérico key/numero — mismo patrón que create_role
+    # Autonumérico key/numero — mismo patrón que create_role, scoped al
+    # tenant destino (importante para super_admin cross-tenant).
     numero = None
     key = None
     for _attempt in range(3):
-        numero = await _next_numero(db, user.empresa_id)
+        numero = await _next_numero(db, target_empresa_id)
         key = f"custom_{numero}"
         if key in RESERVED_KEYS or numero in RESERVED_NUMEROS:
             continue
         dup_num = await db.roles.find_one(
-            {"empresa_id": user.empresa_id, "$or": [{"key": key}, {"numero": numero}]},
+            {"empresa_id": target_empresa_id, "$or": [{"key": key}, {"numero": numero}]},
             {"_id": 0, "id": 1},
         )
         if not dup_num:
@@ -593,7 +600,7 @@ async def duplicate_role(
 
     doc = {
         "id": _uuid(),
-        "empresa_id": user.empresa_id,
+        "empresa_id": target_empresa_id,
         "numero": numero,
         "key": key,
         "nombre": candidate,
@@ -606,17 +613,16 @@ async def duplicate_role(
     }
     await db.roles.insert_one(dict(doc))
 
-    # Copiar la matriz de permisos del rol origen al nuevo key.
-    # Si el origen no tiene entrada en permisos_rol, inicializar vacía.
+    # Copiar la matriz de permisos del rol origen al nuevo key (mismo tenant).
     try:
         matrix_doc = await db.permisos_rol.find_one(
-            {"empresa_id": user.empresa_id}, {"_id": 0, "permisos": 1}
+            {"empresa_id": target_empresa_id}, {"_id": 0, "permisos": 1}
         )
         src_perms = {}
         if matrix_doc and isinstance(matrix_doc.get("permisos"), dict):
             src_perms = matrix_doc["permisos"].get(src.get("key") or "", {}) or {}
         await db.permisos_rol.update_one(
-            {"empresa_id": user.empresa_id},
+            {"empresa_id": target_empresa_id},
             {"$set": {f"permisos.{key}": dict(src_perms), "updated_at": datetime.now(timezone.utc)}},
             upsert=True,
         )
