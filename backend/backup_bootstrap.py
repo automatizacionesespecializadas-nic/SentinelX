@@ -58,29 +58,87 @@ def _migrate_legacy_secrets() -> None:
                 log.warning("No se pudo migrar %s: %s", src, e)
 
 
+def _pick_bundled_mongodump() -> Path | None:
+    """
+    Iter 50.6 — Elige el binario mongodump correcto según la arquitectura
+    del pod. Los pods de Emergent pueden ser aarch64 (dev sandbox) o
+    x86_64 (algunos pods de producción).
+
+    Estructura esperada del deploy:
+      /app/backend/bin/linux-x86_64/mongodump
+      /app/backend/bin/linux-aarch64/mongodump
+      /app/backend/bin/mongodump               (fallback legacy)
+
+    Retorna el Path del binario ejecutable en ESTA plataforma, o None.
+    """
+    import platform
+
+    machine = platform.machine().lower()
+    # Normalizar aliases comunes
+    if machine in ("x86_64", "amd64"):
+        arch = "linux-x86_64"
+    elif machine in ("aarch64", "arm64"):
+        arch = "linux-aarch64"
+    else:
+        arch = None
+
+    candidates: list[Path] = []
+    if arch:
+        candidates.append(Path(f"/app/backend/bin/{arch}/mongodump"))
+    # Fallback legacy (un solo binario en /bin/) — se ignora si es incompatible
+    candidates.append(Path("/app/backend/bin/mongodump"))
+    # Fallback a los otros archs también, aunque probablemente fallen
+    for other in ("linux-x86_64", "linux-aarch64"):
+        p = Path(f"/app/backend/bin/{other}/mongodump")
+        if p not in candidates:
+            candidates.append(p)
+
+    for p in candidates:
+        if p.is_file():
+            try:
+                p.chmod(0o755)
+            except OSError:
+                pass
+            # Verificar que EJECUTA (Exec format error → binario incompatible)
+            try:
+                r = subprocess.run(
+                    [str(p), "--version"],
+                    capture_output=True,
+                    timeout=5,
+                )
+                if r.returncode == 0:
+                    log.info("Bundled mongodump seleccionado: %s (arch=%s)", p, machine)
+                    return p
+                else:
+                    log.warning(
+                        "mongodump %s no ejecuta rc=%s (probablemente arch incompatible)",
+                        p,
+                        r.returncode,
+                    )
+            except OSError as e:
+                # OSError 8 = Exec format error
+                log.warning("mongodump %s incompatible: %s", p, e)
+            except Exception as e:
+                log.warning("mongodump %s test failed: %s", p, e)
+    return None
+
+
 def _ensure_mongodump() -> bool:
     """
     Garantiza que `mongodump` esté disponible.
 
-    Iter 50.5 — Estrategia en 3 pasos:
-      1) Si hay un binario bundleado en /app/backend/bin/mongodump, ese es
-         PRIORITARIO (persistente, no depende de apt, funciona en pods
-         sin root). Añade /app/backend/bin/ al PATH.
-      2) Si no, busca en el PATH del sistema (fallback).
-      3) Si aún no está, intenta apt-get install (puede fallar en pods
-         de producción sin root, es el último recurso).
+    Iter 50.6 — Estrategia por prioridad:
+      1) Binario bundleado compatible con la arquitectura (linux-x86_64 o
+         linux-aarch64) en /app/backend/bin/<arch>/mongodump.
+      2) mongodump en el PATH del sistema (fallback).
+      3) apt-get install (último recurso, típicamente falla en pods prod).
 
-    Retorna True si al final está disponible, False si no.
+    Añade el directorio del binario elegido al PATH para que
+    `shutil.which("mongodump")` lo encuentre después.
     """
-    # 1) Binario bundleado (preferido en producción)
-    bundled = Path("/app/backend/bin/mongodump")
-    if bundled.is_file():
-        try:
-            # Asegurar permisos ejecutables (a veces se pierden en el deploy)
-            bundled.chmod(0o755)
-        except OSError:
-            pass
-        # Añadir la carpeta al PATH para que shutil.which lo encuentre
+    # 1) Bundleado con detección de arquitectura
+    bundled = _pick_bundled_mongodump()
+    if bundled:
         bin_dir = str(bundled.parent)
         current_path = os.environ.get("PATH", "")
         if bin_dir not in current_path.split(os.pathsep):
@@ -89,11 +147,11 @@ def _ensure_mongodump() -> bool:
         if shutil.which("mongodump"):
             return True
 
-    # 2) ¿Ya está en el PATH?
+    # 2) ¿Ya está en el PATH del sistema?
     if shutil.which("mongodump"):
         return True
 
-    # 3) Fallback: apt-get (típicamente sandbox/dev)
+    # 3) Fallback: apt-get (típicamente sandbox/dev con root)
     log.warning("mongodump no encontrado. Intentando apt-get install...")
     try:
         subprocess.run(
