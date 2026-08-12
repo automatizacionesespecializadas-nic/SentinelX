@@ -189,19 +189,50 @@ def bootstrap_backup_system() -> dict:
     _ensure_dirs()
     _migrate_legacy_secrets()
 
+    # Iter 50.7 — Registrar la ruta ABSOLUTA elegida en backup_service
+    # para que subprocess.run la use directamente (sin depender del PATH).
+    picked = _pick_bundled_mongodump()
+    if picked:
+        try:
+            from backup_service import set_mongodump_path
+            set_mongodump_path(str(picked))
+        except Exception:
+            pass
+
     mongodump_ok = _ensure_mongodump()
+
+    # También registrar cualquier mongodump del PATH como fallback si el bundle
+    # falló pero apt-get funcionó (raro en prod, común en sandbox).
+    if not picked and mongodump_ok:
+        found = shutil.which("mongodump")
+        if found:
+            try:
+                from backup_service import set_mongodump_path
+                set_mongodump_path(found)
+            except Exception:
+                pass
 
     token_path = os.environ.get(
         "GDRIVE_OAUTH_TOKEN_PATH", "/app/backend/.secrets/gdrive_oauth_token.json"
     )
-    token_ok = Path(token_path).is_file()
+    token_ok = Path(token_path).is_file() or bool(
+        os.environ.get("GDRIVE_OAUTH_TOKEN_B64", "").strip()
+    )
 
+    # Diagnóstico completo
+    import platform
     result = {
         "mongodump_ok": mongodump_ok,
+        "mongodump_path": str(picked) if picked else shutil.which("mongodump"),
+        "arch": platform.machine(),
+        "platform": platform.platform(),
         "oauth_token_ok": token_ok,
-        "oauth_token_path": token_path,
+        "oauth_token_from": "env-var" if os.environ.get("GDRIVE_OAUTH_TOKEN_B64") else token_path,
         "cache_dir": str(APP_CACHE_DIR),
         "secrets_dir": str(APP_SECRETS_DIR),
+        "bundle_x86_64_exists": Path("/app/backend/bin/linux-x86_64/mongodump").is_file(),
+        "bundle_aarch64_exists": Path("/app/backend/bin/linux-aarch64/mongodump").is_file(),
+        "bundle_legacy_exists": Path("/app/backend/bin/mongodump").is_file(),
     }
     log.info("[backup-bootstrap] %s", result)
     return result

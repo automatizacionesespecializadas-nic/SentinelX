@@ -19,6 +19,7 @@ Requieren super_admin.
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import uuid
 from datetime import datetime, timezone
@@ -444,9 +445,22 @@ async def health(
     from backup_scheduler import next_run_iso, get_scheduler
     sched = get_scheduler()
 
+    # Iter 50.7 — Diagnóstico completo del binario elegido (útil para
+    # debugging remoto cuando algo falla en producción).
+    import platform
+    from backup_service import get_mongodump_path
+    diag = {
+        "arch": platform.machine(),
+        "platform": platform.platform(),
+        "chosen_mongodump": get_mongodump_path(),
+        "bundle_x86_64_exists": os.path.isfile("/app/backend/bin/linux-x86_64/mongodump"),
+        "bundle_aarch64_exists": os.path.isfile("/app/backend/bin/linux-aarch64/mongodump"),
+        "bundle_legacy_exists": os.path.isfile("/app/backend/bin/mongodump"),
+    }
+
     return {
-        "mongodump_ok": bool(mongodump_bin),
-        "mongodump_path": mongodump_bin,
+        "mongodump_ok": bool(mongodump_bin) or bool(get_mongodump_path()),
+        "mongodump_path": get_mongodump_path() or mongodump_bin,
         "drive_ok": drive_ok,
         "drive_info": drive_info,
         "drive_error": drive_err,
@@ -454,4 +468,5 @@ async def health(
         "scheduler_next_run": next_run_iso(),
         "scheduler_timezone": "America/Guatemala",
         "backup_time_local": "23:59:00",
+        "diagnostics": diag,
     }

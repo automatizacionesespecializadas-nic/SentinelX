@@ -61,6 +61,22 @@ BACKUP_ENC_KEY = os.environ.get("BACKUP_ENC_KEY", "")
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 CENTRAL_TZ = ZoneInfo("America/Guatemala")  # UTC-6 sin DST
 
+# Iter 50.7 — Ruta ABSOLUTA al mongodump elegido por el bootstrap.
+# Todos los subprocess.run del backup usan esta ruta DIRECTA (no dependen
+# del PATH del sistema, que puede tener múltiples mongodump de distintas archs).
+_MONGODUMP_ABS_PATH: Optional[str] = None
+
+
+def get_mongodump_path() -> Optional[str]:
+    """Devuelve la ruta absoluta al mongodump elegido, o None si no hay."""
+    return _MONGODUMP_ABS_PATH
+
+
+def set_mongodump_path(path: Optional[str]) -> None:
+    """Setter usado por backup_bootstrap para registrar el binario elegido."""
+    global _MONGODUMP_ABS_PATH
+    _MONGODUMP_ABS_PATH = path
+
 
 # ═══════════════════════════════════════════════════════════════════
 # Cifrado del MongoDB URI (Fernet)
@@ -366,15 +382,32 @@ def _run_mongodump(uri: str, out_path: Path, timeout_sec: int = 1800) -> tuple[i
     Ejecuta mongodump con archive + gzip a un archivo local.
     Devuelve (returncode, stdout_tail, stderr_tail).
     Timeout por defecto 30 min.
+
+    Iter 50.7 — Usa RUTA ABSOLUTA al mongodump elegido por _pick_bundled_mongodump.
+    Esto elimina el fallo "Exec format error" que ocurría cuando el PATH tenía un
+    mongodump de una arquitectura diferente al pod actual.
     """
+    abs_path = get_mongodump_path()
+    if not abs_path:
+        # Fallback al PATH (último recurso, con validación)
+        import shutil as _shutil
+        abs_path = _shutil.which("mongodump")
+    if not abs_path:
+        raise RuntimeError(
+            "mongodump no está disponible. El bootstrap no encontró un "
+            "binario compatible con la arquitectura de este pod. Verifica "
+            "/app/backend/bin/linux-{x86_64,aarch64}/mongodump y revisa "
+            "los logs de arranque del backend."
+        )
+
     cmd = [
-        "mongodump",
+        abs_path,  # ← RUTA ABSOLUTA, no depende del PATH
         f"--uri={uri}",
         f"--archive={out_path}",
         "--gzip",
         "--numParallelCollections=2",
     ]
-    log.info("mongodump start → %s", out_path)
+    log.info("mongodump start → binary=%s out=%s", abs_path, out_path)
     proc = subprocess.run(
         cmd,
         capture_output=True,
@@ -384,7 +417,11 @@ def _run_mongodump(uri: str, out_path: Path, timeout_sec: int = 1800) -> tuple[i
     # Tail: últimas 40 líneas para audit
     out_tail = "\n".join((proc.stdout or "").splitlines()[-40:])
     err_tail = "\n".join((proc.stderr or "").splitlines()[-40:])
-    log.info("mongodump exit=%s size=%s", proc.returncode, out_path.stat().st_size if out_path.exists() else 0)
+    log.info(
+        "mongodump exit=%s size=%s",
+        proc.returncode,
+        out_path.stat().st_size if out_path.exists() else 0,
+    )
     return proc.returncode, out_tail, err_tail
 
 

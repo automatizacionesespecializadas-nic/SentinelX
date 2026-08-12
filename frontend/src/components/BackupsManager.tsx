@@ -15,7 +15,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
-  Alert,
   Modal,
   Platform,
   Pressable,
@@ -159,6 +158,12 @@ export default function BackupsManager() {
   const [formError, setFormError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
   const [testing, setTesting] = useState(false);
+
+  // Delete confirmation state — Iter 50.7 usamos Modal, no Alert.alert
+  // (Alert.alert es poco confiable en React Native Web, los onPress
+  // callbacks a veces no disparan).
+  const [deleteTarget2, setDeleteTarget2] = useState<BackupTarget | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
 
   // Expanded target (para ver history/detalles)
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -337,21 +342,27 @@ export default function BackupsManager() {
   };
 
   const deleteTarget = (t: BackupTarget) => {
-    Alert.alert(
-      "¿Eliminar target?",
-      `Se eliminará "${t.display_name}" de la lista de backups.\nLos archivos ya subidos a Drive NO se borrarán.`,
-      [
-        { text: "Cancelar", style: "cancel" },
-        {
-          text: "Eliminar",
-          style: "destructive",
-          onPress: async () => {
-            const res = await api.delete<any>(`/db-admin/backups/targets/${t.id}`);
-            if (res.ok) await loadTargets();
-          },
-        },
-      ],
-    );
+    // Iter 50.7 — Web-safe: abrir Modal en lugar de Alert.alert.
+    setDeleteTarget2(t);
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteTarget2) return;
+    setDeleteBusy(true);
+    try {
+      const res = await api.delete<any>(
+        `/db-admin/backups/targets/${deleteTarget2.id}`,
+      );
+      if (!res.ok) {
+        setError(`No se pudo eliminar: ${res.error}`);
+      }
+    } catch (e: any) {
+      setError(String(e?.message || e));
+    } finally {
+      setDeleteBusy(false);
+      setDeleteTarget2(null);
+      await loadTargets();
+    }
   };
 
   const toggleActive = async (t: BackupTarget) => {
@@ -815,6 +826,62 @@ export default function BackupsManager() {
                   <Check size={12} color="#fff" />
                 )}
                 <Text style={s.btnText}>{editing ? "Guardar" : "Crear"}</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Delete confirmation modal — Iter 50.7 web-safe */}
+      <Modal
+        visible={deleteTarget2 !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => !deleteBusy && setDeleteTarget2(null)}
+      >
+        <View style={s.modalOverlay} pointerEvents="box-none">
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => !deleteBusy && setDeleteTarget2(null)}
+          />
+          <View
+            style={s.modalSheet}
+            onStartShouldSetResponder={() => true}
+          >
+            <View style={s.rowTight}>
+              <AlertTriangle size={18} color="#dc2626" />
+              <Text style={s.modalTitle}>¿Eliminar target?</Text>
+            </View>
+            {deleteTarget2 && (
+              <>
+                <Text style={s.fieldLabel}>
+                  Se eliminará “{deleteTarget2.display_name}” de la lista de
+                  backups.
+                </Text>
+                <Text style={s.hint}>
+                  Los archivos ya subidos a Google Drive NO se borrarán.
+                </Text>
+              </>
+            )}
+            <View style={s.buttonRow}>
+              <Pressable
+                onPress={() => setDeleteTarget2(null)}
+                disabled={deleteBusy}
+                style={s.btnSecondary}
+              >
+                <Text style={s.btnText}>Cancelar</Text>
+              </Pressable>
+              <Pressable
+                onPress={confirmDelete}
+                disabled={deleteBusy}
+                style={[s.btnMiniDanger, { paddingHorizontal: 12, paddingVertical: 8 }]}
+              >
+                {deleteBusy ? (
+                  <ActivityIndicator size="small" color="#fff" />
+                ) : (
+                  <Trash2 size={12} color="#fff" />
+                )}
+                <Text style={s.btnText}>Eliminar</Text>
               </Pressable>
             </View>
           </View>
