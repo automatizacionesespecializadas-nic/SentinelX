@@ -198,6 +198,16 @@ export default function BackupsManager() {
     loadHealth();
   }, [loadTargets, loadHealth]);
 
+  // Auto-refresh del health check cada 15s — así, si el pod se acaba de
+  // resumir y el bootstrap todavía está instalando `mongodump` en background,
+  // la UI se actualiza sola sin que el usuario tenga que hacer click.
+  useEffect(() => {
+    const t = setInterval(() => {
+      loadHealth();
+    }, 15000);
+    return () => clearInterval(t);
+  }, [loadHealth]);
+
   // ═══════════════════════════════════════════════════════════════
   // Actions
   // ═══════════════════════════════════════════════════════════════
@@ -653,19 +663,27 @@ export default function BackupsManager() {
         );
       })}
 
-      {/* Form modal */}
+      {/* Form modal — patrón backdrop-explícito para evitar cierre al clickear content */}
       <Modal
         visible={formOpen}
         transparent
         animationType="fade"
-        onRequestClose={() => setFormOpen(false)}
+        onRequestClose={() => !formSaving && setFormOpen(false)}
       >
-        <TouchableOpacity
-          activeOpacity={1}
-          style={s.modalOverlay}
-          onPress={() => !formSaving && setFormOpen(false)}
-        >
-          <View style={s.modalSheet} onStartShouldSetResponder={() => true}>
+        <View style={s.modalOverlay} pointerEvents="box-none">
+          {/* Backdrop: SOLO este captura clicks para cerrar. */}
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => !formSaving && setFormOpen(false)}
+          />
+          {/* Contenido: NO propaga clicks al backdrop. */}
+          <View
+            style={s.modalSheet}
+            // Bloqueo doble para RN + web: pointerEvents en el wrapper
+            // y stopPropagation manual en el onStartShouldSetResponder.
+            onStartShouldSetResponder={() => true}
+            onTouchEnd={(e) => e.stopPropagation && e.stopPropagation()}
+          >
             <View style={s.rowTight}>
               <Text style={s.modalTitle}>
                 {editing ? "Editar target" : "Añadir target"}
@@ -797,7 +815,7 @@ export default function BackupsManager() {
               </Pressable>
             </View>
           </View>
-        </TouchableOpacity>
+        </View>
       </Modal>
     </ScrollView>
   );
