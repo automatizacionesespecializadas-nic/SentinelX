@@ -126,14 +126,22 @@ def _iso(v: Any) -> Optional[str]:
     return str(v)
 
 
-async def _test_uri(uri: str, timeout_ms: int = 8000) -> dict:
+async def _test_uri(uri: str, timeout_ms: int = 5000) -> dict:
     """
-    Prueba una conexión Mongo con timeout corto. Retorna
-    { ok, error?, host?, dbs? }.
+    Prueba una conexión Mongo con timeout DURO absoluto usando asyncio.wait_for.
+
+    Iter 50.3 — timeout absoluto de 6s. Pymongo/Motor puede tardar más si
+    hay múltiples shards en el URI (cada uno con su propio connectTimeoutMS),
+    así que envolvemos toda la operación en `asyncio.wait_for` para
+    garantizar que responde ANTES de que el ingress corte la petición
+    (Emergent tiene ~30s de ingress timeout pero mejor no llegar).
     """
-    try:
+    async def _do_test() -> dict:
         client: AsyncIOMotorClient = AsyncIOMotorClient(
-            uri, serverSelectionTimeoutMS=timeout_ms
+            uri,
+            serverSelectionTimeoutMS=timeout_ms,
+            connectTimeoutMS=timeout_ms,
+            socketTimeoutMS=timeout_ms,
         )
         try:
             info = await client.admin.command("ping")
@@ -142,8 +150,33 @@ async def _test_uri(uri: str, timeout_ms: int = 8000) -> dict:
             return {"ok": True, "ping": info, "host": host, "dbs": dbs}
         finally:
             client.close()
+
+    try:
+        # Hard cap absoluto: 6s. Prevalece sobre cualquier config del URI.
+        return await asyncio.wait_for(_do_test(), timeout=6.0)
+    except asyncio.TimeoutError:
+        return {
+            "ok": False,
+            "error": (
+                "Timeout tras 6 segundos. Probable causa: la IP de este pod "
+                "NO está en el allowlist de Atlas Network Access. "
+                "Añade tu IP (o usa 0.0.0.0/0 para pruebas) en "
+                "https://cloud.mongodb.com → Network Access."
+            ),
+        }
     except Exception as e:
-        return {"ok": False, "error": str(e)[:400]}
+        raw = str(e)
+        hint = ""
+        if "No replica set members found" in raw or "ServerSelectionTimeout" in raw:
+            hint = (
+                " · Probable causa: la IP de este pod NO está en el allowlist "
+                "de Atlas Network Access."
+            )
+        elif "Authentication failed" in raw or "auth failed" in raw:
+            hint = " · Usuario o password incorrectos en el URI."
+        elif "getaddrinfo" in raw or "Name or service not known" in raw:
+            hint = " · El hostname del cluster no resuelve por DNS."
+        return {"ok": False, "error": (raw[:300] + hint)[:500]}
 
 
 # ═══════════════════════════════════════════════════════════════════
