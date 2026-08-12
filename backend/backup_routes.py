@@ -1,0 +1,406 @@
+"""
+SentinelX — Backup Routes (Iter 50)
+
+Endpoints CRUD + operaciones para el panel "Backups" dentro de DB Admin.
+Todos los endpoints están bajo /api/v1/db-admin/backups/*
+Requieren super_admin.
+
+  GET    /targets                     → lista targets (URI enmascarado)
+  POST   /targets                     → crea target (URI cifrado en reposo)
+  PUT    /targets/{id}                → actualiza target
+  DELETE /targets/{id}                → borra target (soft delete)
+  POST   /targets/{id}/test           → prueba conexión con el URI del target
+  POST   /targets/{id}/run            → ejecuta backup on-demand
+  POST   /run-all                     → ejecuta backup de TODOS los activos
+  GET    /status                      → resumen de última corrida de cada target
+  GET    /targets/{id}/history        → últimas 30 corridas del target
+  GET    /health                      → chequeo Drive + config
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from motor.motor_asyncio import AsyncIOMotorClient
+from pydantic import BaseModel, Field, field_validator
+
+from auth import CurrentUser, require_roles
+from backup_service import (
+    decrypt_uri,
+    encrypt_uri,
+    mask_uri,
+    run_all_active,
+    run_backup_for_target,
+    test_drive_access,
+)
+
+backup_router = APIRouter(prefix="/api/v1/db-admin/backups", tags=["backups"])
+
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Schemas
+# ═══════════════════════════════════════════════════════════════════
+class TargetCreate(BaseModel):
+    name: str = Field(..., description="Slug alfanumérico, se usa como prefijo del archivo.")
+    display_name: str = Field(..., min_length=1, max_length=100)
+    mongo_uri: str = Field(..., min_length=10, max_length=800)
+    active: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def _slug_ok(cls, v: str) -> str:
+        v = v.strip().lower()
+        if not SLUG_RE.match(v):
+            raise ValueError(
+                "name debe ser slug alfanumérico en minúsculas (3-32 chars, permite '-')."
+            )
+        return v
+
+    @field_validator("mongo_uri")
+    @classmethod
+    def _uri_ok(cls, v: str) -> str:
+        v = v.strip()
+        if not (v.startswith("mongodb://") or v.startswith("mongodb+srv://")):
+            raise ValueError("mongo_uri debe empezar con mongodb:// o mongodb+srv://")
+        return v
+
+
+class TargetUpdate(BaseModel):
+    display_name: Optional[str] = Field(None, min_length=1, max_length=100)
+    mongo_uri: Optional[str] = Field(None, min_length=10, max_length=800)
+    active: Optional[bool] = None
+
+    @field_validator("mongo_uri")
+    @classmethod
+    def _uri_ok(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        v = v.strip()
+        if not (v.startswith("mongodb://") or v.startswith("mongodb+srv://")):
+            raise ValueError("mongo_uri debe empezar con mongodb:// o mongodb+srv://")
+        return v
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Helpers
+# ═══════════════════════════════════════════════════════════════════
+def _serialize_target(t: dict) -> dict:
+    """Convierte un doc de MongoDB a JSON safe con URI enmascarado."""
+    if not t:
+        return {}
+    try:
+        plain = decrypt_uri(t.get("mongo_uri_encrypted", ""))
+        masked = mask_uri(plain)
+    except Exception:
+        masked = "•••••"
+    return {
+        "id": t.get("id"),
+        "name": t.get("name"),
+        "display_name": t.get("display_name"),
+        "mongo_uri_masked": masked,
+        "active": bool(t.get("active", True)),
+        "last_run_status": t.get("last_run_status"),
+        "last_run_at": _iso(t.get("last_run_at")),
+        "last_run_size_bytes": t.get("last_run_size_bytes"),
+        "last_run_duration_ms": t.get("last_run_duration_ms"),
+        "last_run_error": t.get("last_run_error"),
+        "last_run_file_name": t.get("last_run_file_name"),
+        "last_run_remote_file_id": t.get("last_run_remote_file_id"),
+        "created_at": _iso(t.get("created_at")),
+        "updated_at": _iso(t.get("updated_at")),
+        "created_by": t.get("created_by"),
+    }
+
+
+def _iso(v: Any) -> Optional[str]:
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        return v.isoformat()
+    return str(v)
+
+
+async def _test_uri(uri: str, timeout_ms: int = 8000) -> dict:
+    """
+    Prueba una conexión Mongo con timeout corto. Retorna
+    { ok, error?, host?, dbs? }.
+    """
+    try:
+        client: AsyncIOMotorClient = AsyncIOMotorClient(
+            uri, serverSelectionTimeoutMS=timeout_ms
+        )
+        try:
+            info = await client.admin.command("ping")
+            dbs = await client.list_database_names()
+            host = (client.address or ("unknown", 0))[0]
+            return {"ok": True, "ping": info, "host": host, "dbs": dbs}
+        finally:
+            client.close()
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:400]}
+
+
+# ═══════════════════════════════════════════════════════════════════
+# CRUD Targets
+# ═══════════════════════════════════════════════════════════════════
+@backup_router.get("/targets")
+async def list_targets(
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    db = request.app.state.db
+    docs = await db.backup_targets.find(
+        {"deleted_at": None}
+    ).sort([("name", 1)]).to_list(length=500)
+    return {"targets": [_serialize_target(d) for d in docs], "total": len(docs)}
+
+
+@backup_router.post("/targets", status_code=201)
+async def create_target(
+    body: TargetCreate,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    db = request.app.state.db
+    existing = await db.backup_targets.find_one(
+        {"name": body.name, "deleted_at": None}
+    )
+    if existing:
+        raise HTTPException(status_code=409, detail=f"Ya existe un target con name '{body.name}'")
+
+    now = datetime.now(timezone.utc)
+    doc = {
+        "id": str(uuid.uuid4()),
+        "name": body.name,
+        "display_name": body.display_name,
+        "mongo_uri_encrypted": encrypt_uri(body.mongo_uri),
+        "active": body.active,
+        "last_run_status": "never",
+        "last_run_at": None,
+        "last_run_size_bytes": None,
+        "last_run_duration_ms": None,
+        "last_run_error": None,
+        "last_run_file_name": None,
+        "last_run_remote_file_id": None,
+        "created_at": now,
+        "updated_at": now,
+        "created_by": user.user_id,
+        "deleted_at": None,
+    }
+    await db.backup_targets.insert_one(doc)
+    return _serialize_target(doc)
+
+
+@backup_router.put("/targets/{target_id}")
+async def update_target(
+    target_id: str,
+    body: TargetUpdate,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    db = request.app.state.db
+    t = await db.backup_targets.find_one({"id": target_id, "deleted_at": None})
+    if not t:
+        raise HTTPException(status_code=404, detail="Target no encontrado")
+
+    updates: dict = {"updated_at": datetime.now(timezone.utc)}
+    if body.display_name is not None:
+        updates["display_name"] = body.display_name
+    if body.active is not None:
+        updates["active"] = body.active
+    if body.mongo_uri is not None:
+        updates["mongo_uri_encrypted"] = encrypt_uri(body.mongo_uri)
+
+    await db.backup_targets.update_one({"id": target_id}, {"$set": updates})
+    t = await db.backup_targets.find_one({"id": target_id})
+    return _serialize_target(t)
+
+
+@backup_router.delete("/targets/{target_id}", status_code=204)
+async def delete_target(
+    target_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+):
+    db = request.app.state.db
+    res = await db.backup_targets.update_one(
+        {"id": target_id, "deleted_at": None},
+        {"$set": {"deleted_at": datetime.now(timezone.utc), "active": False}},
+    )
+    if res.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Target no encontrado")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Operaciones
+# ═══════════════════════════════════════════════════════════════════
+@backup_router.post("/targets/{target_id}/test")
+async def test_target(
+    target_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    db = request.app.state.db
+    t = await db.backup_targets.find_one({"id": target_id, "deleted_at": None})
+    if not t:
+        raise HTTPException(status_code=404, detail="Target no encontrado")
+    uri = decrypt_uri(t["mongo_uri_encrypted"])
+    return await _test_uri(uri)
+
+
+class UriTestBody(BaseModel):
+    mongo_uri: str
+
+
+@backup_router.post("/test-uri")
+async def test_uri_direct(
+    body: UriTestBody,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    """
+    Prueba una URI arbitraria (antes de crear el target).
+    No la guarda, solo hace ping.
+    """
+    return await _test_uri(body.mongo_uri)
+
+
+@backup_router.post("/targets/{target_id}/run")
+async def run_target(
+    target_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    """
+    Ejecuta backup on-demand del target. Es síncrono al request
+    (puede tardar según el tamaño de la DB). El cliente debe
+    aumentar timeout de la petición si la DB es grande.
+    """
+    db = request.app.state.db
+    t = await db.backup_targets.find_one({"id": target_id, "deleted_at": None})
+    if not t:
+        raise HTTPException(status_code=404, detail="Target no encontrado")
+    result = await run_backup_for_target(db, t)
+    return result
+
+
+@backup_router.post("/run-all")
+async def run_all(
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    """Corre todos los targets activos. Usado por el cron."""
+    db = request.app.state.db
+    results = await run_all_active(db)
+    ok = sum(1 for r in results if r.get("status") == "success")
+    fail = sum(1 for r in results if r.get("status") == "failed")
+    return {
+        "results": results,
+        "total": len(results),
+        "success_count": ok,
+        "failed_count": fail,
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Status & History
+# ═══════════════════════════════════════════════════════════════════
+@backup_router.get("/status")
+async def status(
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    db = request.app.state.db
+    docs = await db.backup_targets.find({"deleted_at": None}).to_list(length=500)
+    total = len(docs)
+    active = sum(1 for d in docs if d.get("active"))
+    ok = sum(1 for d in docs if d.get("last_run_status") == "success")
+    fail = sum(1 for d in docs if d.get("last_run_status") == "failed")
+    never = sum(1 for d in docs if d.get("last_run_status") in (None, "never"))
+    running = sum(1 for d in docs if d.get("last_run_status") == "running")
+    return {
+        "total_targets": total,
+        "active_targets": active,
+        "last_run_success": ok,
+        "last_run_failed": fail,
+        "never_run": never,
+        "running": running,
+        "targets": [_serialize_target(d) for d in docs],
+    }
+
+
+@backup_router.get("/targets/{target_id}/history")
+async def history(
+    target_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    db = request.app.state.db
+    runs = (
+        await db.backup_runs.find({"target_id": target_id})
+        .sort([("started_at", -1)])
+        .to_list(length=30)
+    )
+    out = []
+    for r in runs:
+        out.append(
+            {
+                "id": r.get("id"),
+                "started_at": _iso(r.get("started_at")),
+                "finished_at": _iso(r.get("finished_at")),
+                "duration_ms": r.get("duration_ms"),
+                "status": r.get("status"),
+                "file_name": r.get("file_name"),
+                "size_bytes": r.get("size_bytes"),
+                "remote_file_id": r.get("remote_file_id"),
+                "remote_size_bytes": r.get("remote_size_bytes"),
+                "pruned_local_count": r.get("pruned_local_count"),
+                "pruned_remote_count": r.get("pruned_remote_count"),
+                "error": r.get("error"),
+                "mongodump_rc": r.get("mongodump_rc"),
+                "mongodump_stderr_tail": r.get("mongodump_stderr_tail"),
+            }
+        )
+    return {"runs": out, "total": len(out)}
+
+
+@backup_router.get("/health")
+async def health(
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    """
+    Chequeo: mongodump binario + Drive accesible + scheduler status.
+    """
+    import shutil
+
+    mongodump_bin = shutil.which("mongodump")
+    drive_ok = None
+    drive_info: dict = {}
+    drive_err: Optional[str] = None
+    try:
+        drive_info = await asyncio.to_thread(test_drive_access)
+        drive_ok = True
+    except Exception as e:
+        drive_ok = False
+        drive_err = str(e)[:400]
+
+    # Scheduler
+    from backup_scheduler import next_run_iso, get_scheduler
+    sched = get_scheduler()
+
+    return {
+        "mongodump_ok": bool(mongodump_bin),
+        "mongodump_path": mongodump_bin,
+        "drive_ok": drive_ok,
+        "drive_info": drive_info,
+        "drive_error": drive_err,
+        "scheduler_running": sched.running if sched else False,
+        "scheduler_next_run": next_run_iso(),
+        "scheduler_timezone": "America/Guatemala",
+        "backup_time_local": "23:59:00",
+    }

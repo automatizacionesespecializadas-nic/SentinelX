@@ -63,6 +63,14 @@ async def startup_event():
         print(f"[seed_system_roles] seeded={metrics['seeded']} empresas={metrics['empresas']}")
     except Exception as e:
         print(f"[seed_system_roles] failed: {e}")
+
+    # Iter 50 — Scheduler diario de backups (23:59 America/Guatemala)
+    try:
+        from backup_scheduler import start_scheduler as _start_backup_sched
+        _start_backup_sched(app)
+    except Exception as e:
+        print(f"[backup_scheduler] failed to start: {e}")
+
     logging.info("Sentinel X API started. Seed completed.")
 
 
@@ -80,6 +88,12 @@ async def _ensure_indexes(db) -> None:
         await db.bitacora.create_index(
             [("oficial_id", 1), ("created_at", -1)],
             name="ix_bitacora_oficial_fecha",
+        )
+        # Iter 50 — índices para el sistema de backups
+        await db.backup_targets.create_index([("name", 1)], name="ix_bt_name", unique=False)
+        await db.backup_targets.create_index([("active", 1)], name="ix_bt_active")
+        await db.backup_runs.create_index(
+            [("target_id", 1), ("started_at", -1)], name="ix_br_target_time"
         )
         from diagnostics_routes import ensure_diagnostics_indexes
         await ensure_diagnostics_indexes(db)
@@ -451,6 +465,10 @@ app.include_router(camaras_router, prefix="/api/v1")
 
 from db_admin_routes import db_admin_router  # noqa: E402
 app.include_router(db_admin_router)
+
+# Iter 50 — Backups automatizados (Google Drive + retención + multi-DB)
+from backup_routes import backup_router  # noqa: E402
+app.include_router(backup_router)
 
 from diagnostics_routes import diagnostics_router  # noqa: E402
 app.include_router(diagnostics_router)

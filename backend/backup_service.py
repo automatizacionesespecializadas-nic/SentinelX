@@ -1,0 +1,479 @@
+"""
+SentinelX — Backup Service (Iter 50)
+
+Automatiza backups diarios (multi-DB) hacia Google Drive con:
+  • mongodump comprimido (--archive --gzip)
+  • Cifrado en reposo del MongoDB URI (Fernet)
+  • Google Drive: subcarpeta por app + retención 120 días
+  • Caché local en /var/backups/sentinelx (retención 7 días)
+  • Audit log de cada corrida (éxito o fallo)
+
+Diseñado para correr desde:
+  a) El cron job diario (23:59 America/Guatemala vía run_all.sh)
+  b) Botón "Ejecutar ahora" del panel DB Admin (super_admin only)
+
+Requisitos externos:
+  • mongodump instalado (mongodb-database-tools 100.17+)
+  • Service Account JSON en $GDRIVE_SA_PATH con acceso a la carpeta Drive
+  • $GDRIVE_FOLDER_ID = ID de la carpeta raíz (compartida con el SA)
+  • $BACKUP_ENC_KEY = clave Fernet base64 32-byte (una vez, nunca rotar sin migrar)
+"""
+from __future__ import annotations
+
+import asyncio
+import io
+import logging
+import os
+import subprocess
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Optional
+from zoneinfo import ZoneInfo
+
+from cryptography.fernet import Fernet, InvalidToken
+from dotenv import load_dotenv
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+from googleapiclient.http import MediaFileUpload
+
+load_dotenv()
+
+log = logging.getLogger("sentinelx.backup")
+
+# ═══════════════════════════════════════════════════════════════════
+# Config
+# ═══════════════════════════════════════════════════════════════════
+GDRIVE_SA_PATH = os.environ.get("GDRIVE_SA_PATH", "/root/.secrets/gdrive_sa.json")
+GDRIVE_FOLDER_ID = os.environ.get("GDRIVE_FOLDER_ID", "")
+BACKUP_LOCAL_DIR = Path(os.environ.get("BACKUP_LOCAL_DIR", "/var/backups/sentinelx"))
+LOCAL_RETENTION_DAYS = int(os.environ.get("BACKUP_LOCAL_RETENTION_DAYS", "7"))
+REMOTE_RETENTION_DAYS = int(os.environ.get("BACKUP_REMOTE_RETENTION_DAYS", "120"))
+BACKUP_ENC_KEY = os.environ.get("BACKUP_ENC_KEY", "")
+
+DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
+CENTRAL_TZ = ZoneInfo("America/Guatemala")  # UTC-6 sin DST
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Cifrado del MongoDB URI (Fernet)
+# ═══════════════════════════════════════════════════════════════════
+def _fernet() -> Fernet:
+    if not BACKUP_ENC_KEY:
+        raise RuntimeError(
+            "BACKUP_ENC_KEY no configurada en .env — no se puede cifrar/descifrar."
+        )
+    return Fernet(BACKUP_ENC_KEY.encode() if isinstance(BACKUP_ENC_KEY, str) else BACKUP_ENC_KEY)
+
+
+def encrypt_uri(plain_uri: str) -> str:
+    """Cifra el URI de Mongo. Guarda solo el ciphertext en la DB."""
+    return _fernet().encrypt(plain_uri.encode("utf-8")).decode("ascii")
+
+
+def decrypt_uri(cipher_uri: str) -> str:
+    """Descifra el URI. Lanza si la clave cambió o el token está corrupto."""
+    try:
+        return _fernet().decrypt(cipher_uri.encode("ascii")).decode("utf-8")
+    except InvalidToken as e:
+        raise RuntimeError(
+            "Fernet InvalidToken — la BACKUP_ENC_KEY cambió o el URI está corrupto."
+        ) from e
+
+
+def mask_uri(plain_uri: str) -> str:
+    """
+    Enmascara el password para mostrar en la UI:
+      mongodb+srv://user:PASS@host/... → mongodb+srv://user:•••••@host/...
+    """
+    if not plain_uri or "@" not in plain_uri:
+        return "•••••"
+    try:
+        scheme_split = plain_uri.split("://", 1)
+        if len(scheme_split) != 2:
+            return "•••••"
+        scheme, rest = scheme_split
+        auth_and_host = rest.split("@", 1)
+        if len(auth_and_host) != 2:
+            return "•••••"
+        auth, host = auth_and_host
+        if ":" in auth:
+            user, _pw = auth.split(":", 1)
+            return f"{scheme}://{user}:•••••@{host}"
+        return f"{scheme}://•••••@{host}"
+    except Exception:
+        return "•••••"
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Google Drive client (memoizado)
+# ═══════════════════════════════════════════════════════════════════
+_drive_svc = None
+
+
+def _drive():
+    """Lazy build del cliente Drive. Cachea la conexión."""
+    global _drive_svc
+    if _drive_svc is None:
+        if not os.path.isfile(GDRIVE_SA_PATH):
+            raise RuntimeError(f"GDRIVE_SA_PATH no encontrado: {GDRIVE_SA_PATH}")
+        if not GDRIVE_FOLDER_ID:
+            raise RuntimeError("GDRIVE_FOLDER_ID no configurado en .env")
+        creds = service_account.Credentials.from_service_account_file(
+            GDRIVE_SA_PATH, scopes=DRIVE_SCOPES
+        )
+        _drive_svc = build("drive", "v3", credentials=creds, cache_discovery=False)
+    return _drive_svc
+
+
+def _find_or_create_subfolder(name: str, parent_id: str) -> str:
+    """
+    Busca (o crea) una subcarpeta con `name` dentro de `parent_id`.
+    Devuelve el file_id de la subcarpeta.
+    """
+    svc = _drive()
+    # Query: mismo nombre + parent + mime folder + no trashed
+    escaped = name.replace("'", "\\'")
+    q = (
+        f"name = '{escaped}' "
+        f"and '{parent_id}' in parents "
+        f"and mimeType = 'application/vnd.google-apps.folder' "
+        f"and trashed = false"
+    )
+    res = svc.files().list(
+        q=q,
+        fields="files(id,name)",
+        pageSize=10,
+        supportsAllDrives=True,
+        includeItemsFromAllDrives=True,
+    ).execute()
+    files = res.get("files", [])
+    if files:
+        return files[0]["id"]
+    # Crear
+    meta = {
+        "name": name,
+        "mimeType": "application/vnd.google-apps.folder",
+        "parents": [parent_id],
+    }
+    created = svc.files().create(
+        body=meta, fields="id", supportsAllDrives=True
+    ).execute()
+    log.info("Drive: subcarpeta '%s' creada (id=%s)", name, created["id"])
+    return created["id"]
+
+
+def _upload_file(local_path: Path, remote_name: str, folder_id: str) -> dict:
+    """Sube un archivo binario a la carpeta remota indicada."""
+    svc = _drive()
+    media = MediaFileUpload(
+        str(local_path),
+        mimetype="application/gzip",
+        resumable=True,
+        chunksize=5 * 1024 * 1024,  # 5 MiB
+    )
+    meta = {"name": remote_name, "parents": [folder_id]}
+    file = svc.files().create(
+        body=meta,
+        media_body=media,
+        fields="id,name,size,createdTime",
+        supportsAllDrives=True,
+    ).execute()
+    log.info("Drive: subido '%s' (id=%s, size=%s)", file["name"], file["id"], file.get("size"))
+    return file
+
+
+def _list_folder(folder_id: str) -> list[dict]:
+    svc = _drive()
+    files: list[dict] = []
+    page_token = None
+    while True:
+        res = svc.files().list(
+            q=f"'{folder_id}' in parents and trashed = false",
+            fields="nextPageToken, files(id,name,size,createdTime,mimeType)",
+            pageSize=100,
+            pageToken=page_token,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        ).execute()
+        files.extend(res.get("files", []))
+        page_token = res.get("nextPageToken")
+        if not page_token:
+            break
+    return files
+
+
+def _prune_remote(folder_id: str, days: int) -> int:
+    """Borra archivos con createdTime > `days` días atrás en la carpeta remota."""
+    svc = _drive()
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    removed = 0
+    for f in _list_folder(folder_id):
+        if f.get("mimeType") == "application/vnd.google-apps.folder":
+            continue
+        created = f.get("createdTime", "")
+        try:
+            created_dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
+        except Exception:
+            continue
+        if created_dt < cutoff:
+            try:
+                svc.files().delete(fileId=f["id"], supportsAllDrives=True).execute()
+                log.info("Drive: pruned old file '%s' (id=%s)", f.get("name"), f["id"])
+                removed += 1
+            except HttpError as e:
+                log.warning("Drive: no pude borrar '%s': %s", f.get("name"), e)
+    return removed
+
+
+def _prune_local(subfolder: Path, days: int) -> int:
+    """Borra archivos locales más viejos que `days` días."""
+    if not subfolder.exists():
+        return 0
+    cutoff = time.time() - days * 86400
+    removed = 0
+    for p in subfolder.iterdir():
+        if p.is_file():
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
+                    removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def test_drive_access() -> dict:
+    """
+    Verifica que el service account puede leer la carpeta raíz.
+    Usado por el endpoint de health del panel.
+    """
+    svc = _drive()
+    meta = svc.files().get(
+        fileId=GDRIVE_FOLDER_ID,
+        fields="id,name,mimeType,shared,owners(emailAddress)",
+        supportsAllDrives=True,
+    ).execute()
+    return {
+        "ok": True,
+        "folder_id": meta["id"],
+        "folder_name": meta.get("name"),
+        "shared": meta.get("shared"),
+        "owners": [o.get("emailAddress") for o in (meta.get("owners") or [])],
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Ejecución del dump
+# ═══════════════════════════════════════════════════════════════════
+def _now_local_str() -> str:
+    """dd-mm-YYYY_HH-MM-SS en hora America/Guatemala."""
+    return datetime.now(CENTRAL_TZ).strftime("%d-%m-%Y_%H-%M-%S")
+
+
+def _run_mongodump(uri: str, out_path: Path, timeout_sec: int = 1800) -> tuple[int, str, str]:
+    """
+    Ejecuta mongodump con archive + gzip a un archivo local.
+    Devuelve (returncode, stdout_tail, stderr_tail).
+    Timeout por defecto 30 min.
+    """
+    cmd = [
+        "mongodump",
+        f"--uri={uri}",
+        f"--archive={out_path}",
+        "--gzip",
+        "--numParallelCollections=2",
+    ]
+    log.info("mongodump start → %s", out_path)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+    )
+    # Tail: últimas 40 líneas para audit
+    out_tail = "\n".join((proc.stdout or "").splitlines()[-40:])
+    err_tail = "\n".join((proc.stderr or "").splitlines()[-40:])
+    log.info("mongodump exit=%s size=%s", proc.returncode, out_path.stat().st_size if out_path.exists() else 0)
+    return proc.returncode, out_tail, err_tail
+
+
+async def run_backup_for_target(db, target: dict) -> dict:
+    """
+    Ejecuta el pipeline completo para un target:
+      1) Descifra URI
+      2) Genera nombre con timestamp local
+      3) mongodump → archivo local
+      4) Sube a Drive/<slug>/
+      5) Prune local (7 días) + remote (120 días)
+      6) Actualiza `last_run_*` en el target
+      7) Escribe registro en `db_admin_audit` y `backup_runs`
+
+    Retorna un dict con el resultado (usable directo en la API).
+    """
+    target_id = target["id"]
+    slug = target["name"]
+    started_at = datetime.now(timezone.utc)
+    file_name = f"{_now_local_str()}_{slug}.archive.gz"
+    subfolder_local = BACKUP_LOCAL_DIR / slug
+    subfolder_local.mkdir(parents=True, exist_ok=True)
+    local_path = subfolder_local / file_name
+
+    status = "failed"
+    error_msg: Optional[str] = None
+    remote_file_id: Optional[str] = None
+    remote_size: Optional[int] = None
+    pruned_local = 0
+    pruned_remote = 0
+    dump_stdout = ""
+    dump_stderr = ""
+    rc = -1
+
+    # Marcar target como "running"
+    await db.backup_targets.update_one(
+        {"id": target_id},
+        {
+            "$set": {
+                "last_run_status": "running",
+                "last_run_at": started_at,
+                "updated_at": started_at,
+            }
+        },
+    )
+
+    try:
+        uri = decrypt_uri(target["mongo_uri_encrypted"])
+
+        # mongodump — corre en thread para no bloquear el event loop
+        rc, dump_stdout, dump_stderr = await asyncio.to_thread(
+            _run_mongodump, uri, local_path
+        )
+        if rc != 0 or not local_path.exists() or local_path.stat().st_size == 0:
+            raise RuntimeError(
+                f"mongodump falló (rc={rc}). stderr: {dump_stderr[-500:]}"
+            )
+
+        # Google Drive: sub-folder por slug
+        subfolder_drive = await asyncio.to_thread(
+            _find_or_create_subfolder, slug, GDRIVE_FOLDER_ID
+        )
+        up = await asyncio.to_thread(
+            _upload_file, local_path, file_name, subfolder_drive
+        )
+        remote_file_id = up.get("id")
+        try:
+            remote_size = int(up.get("size") or local_path.stat().st_size)
+        except (TypeError, ValueError):
+            remote_size = local_path.stat().st_size
+
+        # Retención
+        pruned_remote = await asyncio.to_thread(
+            _prune_remote, subfolder_drive, REMOTE_RETENTION_DAYS
+        )
+        pruned_local = await asyncio.to_thread(
+            _prune_local, subfolder_local, LOCAL_RETENTION_DAYS
+        )
+        status = "success"
+    except Exception as e:
+        error_msg = str(e)[:800]
+        log.exception("Backup falló para target %s (%s)", target_id, slug)
+    finally:
+        finished_at = datetime.now(timezone.utc)
+        duration_ms = int((finished_at - started_at).total_seconds() * 1000)
+        size_bytes = local_path.stat().st_size if local_path.exists() else 0
+
+        # 1) Actualizar target
+        await db.backup_targets.update_one(
+            {"id": target_id},
+            {
+                "$set": {
+                    "last_run_status": status,
+                    "last_run_at": finished_at,
+                    "last_run_size_bytes": size_bytes,
+                    "last_run_duration_ms": duration_ms,
+                    "last_run_error": error_msg,
+                    "last_run_file_name": file_name if status == "success" else None,
+                    "last_run_remote_file_id": remote_file_id,
+                    "updated_at": finished_at,
+                }
+            },
+        )
+
+        # 2) Insertar registro histórico
+        run_doc = {
+            "id": str(uuid.uuid4()),
+            "target_id": target_id,
+            "target_name": slug,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "duration_ms": duration_ms,
+            "status": status,
+            "file_name": file_name if status == "success" else None,
+            "size_bytes": size_bytes,
+            "remote_file_id": remote_file_id,
+            "remote_size_bytes": remote_size,
+            "pruned_local_count": pruned_local,
+            "pruned_remote_count": pruned_remote,
+            "error": error_msg,
+            "mongodump_rc": rc,
+            "mongodump_stderr_tail": dump_stderr[-1500:] if dump_stderr else None,
+        }
+        await db.backup_runs.insert_one(run_doc)
+
+        # 3) También al audit general del DB Admin para que el super_admin lo vea
+        await db.db_admin_audit.insert_one(
+            {
+                "id": str(uuid.uuid4()),
+                "admin_id": "system",
+                "admin_empresa_id": None,
+                "admin_role": "system",
+                "action": "backup",
+                "collection": "backup_targets",
+                "filter_json": "{}",
+                "filter_effective": {"target_id": target_id, "slug": slug},
+                "matched_count": 0,
+                "deleted_count": 0,
+                "tenant_empresa_id": None,
+                "global_scope": True,
+                "executed_at": finished_at,
+                "backup_docs": None,
+                "note": f"BACKUP {status.upper()} — {file_name} ({size_bytes} bytes, {duration_ms}ms)",
+            }
+        )
+
+    return {
+        "target_id": target_id,
+        "slug": slug,
+        "status": status,
+        "file_name": file_name,
+        "size_bytes": size_bytes if status == "success" else 0,
+        "duration_ms": duration_ms,
+        "remote_file_id": remote_file_id,
+        "pruned_local": pruned_local,
+        "pruned_remote": pruned_remote,
+        "error": error_msg,
+    }
+
+
+async def run_all_active(db) -> list[dict]:
+    """Corre backup de todos los targets activos. Usado por el cron y por 'Run all'."""
+    results: list[dict] = []
+    targets = await db.backup_targets.find(
+        {"active": True, "deleted_at": None}
+    ).to_list(length=1000)
+    log.info("run_all_active: %s targets activos", len(targets))
+    for t in targets:
+        try:
+            res = await run_backup_for_target(db, t)
+        except Exception as e:
+            log.exception("Fallo total en target %s", t.get("id"))
+            res = {
+                "target_id": t.get("id"),
+                "slug": t.get("name"),
+                "status": "failed",
+                "error": str(e)[:500],
+            }
+        results.append(res)
+    return results
