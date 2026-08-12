@@ -122,17 +122,35 @@ def _drive():
     """
     Lazy build del cliente Drive con OAuth 2.0 refresh_token.
     Cachea la conexión. Google auto-refresca el access token cuando expira.
+
+    Si el token file desaparece (pod resume borró /root/.secrets), levanta
+    un mensaje claro apuntando a la ruta persistente correcta.
     """
     global _drive_svc
     if _drive_svc is None:
-        if not os.path.isfile(GDRIVE_OAUTH_TOKEN_PATH):
+        # Rechequeo del path en runtime (por si el env cambió)
+        token_path = os.environ.get(
+            "GDRIVE_OAUTH_TOKEN_PATH", GDRIVE_OAUTH_TOKEN_PATH
+        )
+        # Fallback a la ruta legacy si el env apunta a /app/ pero el archivo
+        # aún vive en /root/.secrets/ (compatibilidad con Iter 50.0 pre-bootstrap).
+        candidates = [token_path]
+        if token_path != "/root/.secrets/gdrive_oauth_token.json":
+            candidates.append("/root/.secrets/gdrive_oauth_token.json")
+        if token_path != "/app/backend/.secrets/gdrive_oauth_token.json":
+            candidates.append("/app/backend/.secrets/gdrive_oauth_token.json")
+
+        found = next((p for p in candidates if os.path.isfile(p)), None)
+        if not found:
             raise RuntimeError(
-                f"GDRIVE_OAUTH_TOKEN_PATH no encontrado: {GDRIVE_OAUTH_TOKEN_PATH}. "
-                "Ejecuta el flow de OAuth y guarda el refresh_token ahí."
+                f"GDRIVE_OAUTH_TOKEN_PATH no encontrado en ninguna ruta. "
+                f"Probadas: {candidates}. "
+                "Ejecuta el flow de OAuth y guarda el refresh_token en "
+                "/app/backend/.secrets/gdrive_oauth_token.json (persistente)."
             )
         if not GDRIVE_FOLDER_ID:
             raise RuntimeError("GDRIVE_FOLDER_ID no configurado en .env")
-        with open(GDRIVE_OAUTH_TOKEN_PATH, "r") as f:
+        with open(found, "r") as f:
             tok = json.load(f)
         creds = Credentials(
             token=None,
@@ -144,6 +162,12 @@ def _drive():
         )
         _drive_svc = build("drive", "v3", credentials=creds, cache_discovery=False)
     return _drive_svc
+
+
+def reset_drive_client() -> None:
+    """Forzar re-inicialización del cliente Drive (usar tras rotar token)."""
+    global _drive_svc
+    _drive_svc = None
 
 
 def _find_or_create_subfolder(name: str, parent_id: str) -> str:

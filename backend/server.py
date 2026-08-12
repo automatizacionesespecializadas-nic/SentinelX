@@ -66,6 +66,9 @@ async def startup_event():
 
     # Iter 50 — Scheduler diario de backups (23:59 America/Guatemala)
     try:
+        # Bootstrap primero: asegura mongodump + migra secretos legacy + crea carpetas persistentes
+        from backup_bootstrap import bootstrap_backup_system
+        bootstrap_backup_system()
         from backup_scheduler import start_scheduler as _start_backup_sched
         _start_backup_sched(app)
     except Exception as e:
