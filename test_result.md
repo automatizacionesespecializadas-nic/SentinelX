@@ -1369,3 +1369,54 @@ agent_communication:
 ##
 ##      Awaiting user approval to invoke deep_testing_backend_v2 on the
 ##      /api/v1/reports/horas-trabajadas endpoints.
+
+
+## Iter 49 — DB Admin Panel refactor (June 2026)
+
+backend:
+  - task: "DB Admin: nuevo endpoint /query + soporte tenant_code + conteos scoped"
+    implemented: true
+    working: true
+    file: "/app/backend/db_admin_routes.py"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: false
+    status_history:
+      - working: true
+        agent: "main"
+        comment: |
+          Añadido POST /api/v1/db-admin/query (read-only) con filter + projection
+          + sort + limit + skip. Añadido helper `_resolve_tenant_empresa_id`
+          que acepta tanto UUID (`tenant_empresa_id`) como dominio_empresa
+          (`tenant_code`). Enhance /collections para devolver `tenant_document_count`
+          por colección. Delete/Count/Preview siguen funcionales.
+          Validated end-to-end vía UI screenshot: dropdown UltraSeguridad →
+          collections scoped (77/85 usuarios, 22/52 roles, etc.) → query
+          returns filtered results correctly.
+
+frontend:
+  - task: "DbAdminPanel UI reactiva con dropdown de empresa y query builder"
+    implemented: true
+    working: true
+    file: "/app/frontend/src/components/DbAdminPanel.tsx"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: false
+    status_history:
+      - working: true
+        agent: "main"
+        comment: |
+          Refactor completo del panel:
+          - Reemplazado text input UUID por dropdown de empresas (sync con
+            TenantScopeSelector global).
+          - Auto-refresh reactivo de conteos por colección al cambiar tenant.
+          - Nuevo "Query builder" (Consulta libre) con Filter/Projection/
+            Sort/Limit/Skip + botón "Aplicar filtro".
+          - Auto-ejecutar toggle al cambiar colección (debounce 300ms).
+          - Resultados con paginación (siguiente / anterior) + expand fila.
+          - Delete workflow separado y preservado (Count/Preview/Delete
+            + confirmación exacta).
+          Validated E2E via screenshots (dbadmin_5..9):
+          - Selección de UltraSeguridad + conteos scoped correctos.
+          - Auto-run al pickear "usuarios" → 25 de 77 documentos.
+          - Filter `{"key":"supervisor"}` + projection + sort → 1 de 1.

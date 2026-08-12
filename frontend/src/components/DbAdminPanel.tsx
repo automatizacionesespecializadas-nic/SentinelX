@@ -1,19 +1,22 @@
 /**
- * SentinelX — DB Admin Panel (Iter 40)
+ * SentinelX — DB Admin Panel (Iter 49)
  *
- * Dashboard super_admin-only para operar el MongoDB en prod. Six Sigma UX:
- *   - Whitelist visible + toggle Advanced mode
- *   - Filter JSON con validación local + preview de count
- *   - Preview de docs de muestra (10)
- *   - Confirmación exacta "DELETE {collection}" antes de disparar
- *   - Audit log con expand del backup blob
+ * Dashboard super_admin-only para operar y consultar el MongoDB.
+ * Six Sigma UX + no-crash policy:
+ *   - Dropdown de empresa (sincronizado con el TenantScopeSelector global)
+ *   - Auto-refresh reactivo de conteos por colección al cambiar tenant
+ *   - Consulta libre (Filter + Projection + Sort + Limit) con "Aplicar filtro"
+ *   - Resultados en formato JSON con paginación
+ *   - Flujo de delete (Count → Preview → Confirmación exacta) intacto
+ *   - Audit log con backup blob recuperable
  *
  * NUNCA fallback silencioso — cada error del backend se muestra al usuario.
  */
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -21,18 +24,43 @@ import {
   Switch,
   Text,
   TextInput,
+  TouchableOpacity,
   View,
 } from "react-native";
-import { AlertTriangle, Database, Eye, Search, Trash2, RefreshCw, ChevronDown, ChevronRight } from "lucide-react-native";
+import {
+  AlertTriangle,
+  Building2,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Database,
+  Eye,
+  Filter as FilterIcon,
+  Play,
+  RefreshCw,
+  Search,
+  Trash2,
+  X,
+} from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 import { useTheme } from "@/src/context/ThemeContext";
 import { colors as themeColors } from "@/src/theme";
+import {
+  getActiveTenantCode,
+  setActiveTenantCode,
+  subscribeTenantScope,
+} from "@/src/utils/superAdminTenantScope";
+
+// ═══════════════════════════════════════════════════════════════════
+// Types
+// ═══════════════════════════════════════════════════════════════════
 
 type CollectionInfo = {
   name: string;
   is_whitelisted: boolean;
   document_count: number | null;
+  tenant_document_count?: number | null;
 };
 
 type AuditEntry = {
@@ -51,29 +79,76 @@ type AuditEntry = {
   backup_docs?: any[];
 };
 
+type Empresa = {
+  id: string;
+  nombre: string;
+  dominio_empresa?: string | null;
+  deleted_at?: string | null;
+};
+
+type QueryResponse = {
+  collection: string;
+  filter_effective: any;
+  projection: any;
+  sort: any;
+  total: number;
+  skip: number;
+  limit: number;
+  returned: number;
+  has_more: boolean;
+  items: any[];
+  tenant_empresa_id: string | null;
+  global_scope: boolean;
+};
+
+const DEFAULT_LIMIT = 25;
+const MAX_LIMIT = 500;
+
 export default function DbAdminPanel() {
   const { user } = useAuth();
   const { isDark } = useTheme();
   const s = styles(isDark);
 
-  // Estado principal (TODOS los hooks ANTES de cualquier early return — rules-of-hooks)
-  // Iter 40.1: advancedMode default true → user ve TODAS las collections desde el arranque.
-  // Toggle OFF filtra a solo whitelist + blacklist (vista simplificada).
+  // ═══════════════════════════════════════════════════════════════════
+  // Estado (TODOS los hooks ANTES de cualquier early return)
+  // ═══════════════════════════════════════════════════════════════════
+
+  // Modo & vista
   const [advancedMode, setAdvancedMode] = useState(true);
+  const [globalScope, setGlobalScope] = useState(false);
+
+  // Tenant activo — sincronizado con el store global (TenantScopeSelector).
+  const [activeTenantCode, setActiveTenantCodeState] = useState<string | null>(
+    () => getActiveTenantCode(),
+  );
+  const [empresas, setEmpresas] = useState<Empresa[]>([]);
+  const [tenantPickerOpen, setTenantPickerOpen] = useState(false);
+  const [loadingEmpresas, setLoadingEmpresas] = useState(false);
+
+  // Collections
   const [collections, setCollections] = useState<CollectionInfo[]>([]);
   const [selectedColl, setSelectedColl] = useState<string>("");
-  const [filterJson, setFilterJson] = useState<string>('{\n  "empresa_id": "..."\n}');
-  const [globalScope, setGlobalScope] = useState(false);
-  const [tenantEmpresaId, setTenantEmpresaId] = useState<string>("");
   const [loadingColls, setLoadingColls] = useState(false);
 
-  // Resultado de count/preview
+  // Query builder — Iter 49
+  const [filterJson, setFilterJson] = useState<string>("{}");
+  const [projectionJson, setProjectionJson] = useState<string>("");
+  const [sortJson, setSortJson] = useState<string>("");
+  const [limit, setLimit] = useState<number>(DEFAULT_LIMIT);
+  const [skip, setSkip] = useState<number>(0);
+  const [queryBusy, setQueryBusy] = useState(false);
+  const [queryResult, setQueryResult] = useState<QueryResponse | null>(null);
+  const [queryError, setQueryError] = useState<string | null>(null);
+  const [autoRunOnCollChange, setAutoRunOnCollChange] = useState(true);
+
+  // Delete workflow (flujo original)
+  const [deleteFilterJson, setDeleteFilterJson] = useState<string>(
+    '{\n  "campo": "valor"\n}',
+  );
   const [countResult, setCountResult] = useState<number | null>(null);
   const [previewDocs, setPreviewDocs] = useState<any[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  // Modal de confirmación
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmText, setConfirmText] = useState("");
 
@@ -82,29 +157,132 @@ export default function DbAdminPanel() {
   const [auditTotal, setAuditTotal] = useState(0);
   const [expandedAudit, setExpandedAudit] = useState<string | null>(null);
 
+  // Row expansion en tabla de resultados
+  const [expandedRow, setExpandedRow] = useState<number | null>(null);
+
+  const isSuperAdmin = user?.role === "super_admin";
+
+  // Debounce ref para búsqueda automática al cambiar de collection
+  const autoRunTimer = useRef<any>(null);
+
+  // ═══════════════════════════════════════════════════════════════════
+  // Sincronización con el TenantScopeSelector global
+  // ═══════════════════════════════════════════════════════════════════
+  useEffect(() => {
+    const unsub = subscribeTenantScope((code) => {
+      setActiveTenantCodeState(code);
+    });
+    return () => {
+      unsub();
+    };
+  }, []);
+
+  // ═══════════════════════════════════════════════════════════════════
+  // Derivados
+  // ═══════════════════════════════════════════════════════════════════
+  const activeEmpresa = useMemo(() => {
+    if (!activeTenantCode) return null;
+    return (
+      empresas.find(
+        (e) => (e.dominio_empresa || "").toLowerCase() === activeTenantCode,
+      ) || null
+    );
+  }, [activeTenantCode, empresas]);
+
+  const activeEmpresaId = activeEmpresa?.id || null;
+
   const expectedConfirmation = useMemo(
     () => (selectedColl ? `DELETE ${selectedColl}` : ""),
     [selectedColl],
   );
 
-  // ============ helpers ============
-  const isValidJson = useMemo(() => {
+  const canQuery = useMemo(() => {
+    if (!selectedColl) return false;
+    if (globalScope) return true;
+    return !!activeEmpresaId;
+  }, [selectedColl, globalScope, activeEmpresaId]);
+
+  const isValidQueryJson = useMemo(() => {
+    if (!filterJson || filterJson.trim() === "" || filterJson.trim() === "{}") {
+      return true; // vacío/{} es válido en modo query
+    }
     try {
       const parsed = JSON.parse(filterJson);
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
-      if (Object.keys(parsed).length === 0) return false;
-      return true;
+      return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed);
     } catch {
       return false;
     }
   }, [filterJson]);
 
-  // ============ carga inicial ============
+  const isValidProjection = useMemo(() => {
+    if (!projectionJson || projectionJson.trim() === "") return true;
+    try {
+      const parsed = JSON.parse(projectionJson);
+      return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed);
+    } catch {
+      return false;
+    }
+  }, [projectionJson]);
+
+  const isValidSort = useMemo(() => {
+    if (!sortJson || sortJson.trim() === "") return true;
+    try {
+      const parsed = JSON.parse(sortJson);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+        return false;
+      // valores deben ser 1 o -1
+      return Object.values(parsed).every((v) => v === 1 || v === -1);
+    } catch {
+      return false;
+    }
+  }, [sortJson]);
+
+  const isValidDeleteJson = useMemo(() => {
+    try {
+      const parsed = JSON.parse(deleteFilterJson);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+        return false;
+      return Object.keys(parsed).length > 0;
+    } catch {
+      return false;
+    }
+  }, [deleteFilterJson]);
+
+  // ═══════════════════════════════════════════════════════════════════
+  // Data loaders
+  // ═══════════════════════════════════════════════════════════════════
+  const loadEmpresas = useCallback(async () => {
+    if (!isSuperAdmin) return;
+    setLoadingEmpresas(true);
+    const res = await api.get<{ items: Empresa[] } | Empresa[]>(
+      "/empresas?_noscope=1",
+    );
+    if (res.ok) {
+      const raw: any = res.data;
+      const items: Empresa[] = Array.isArray(raw) ? raw : raw?.items || [];
+      const active = items.filter(
+        (e) => e && !e.deleted_at && !!e.dominio_empresa,
+      );
+      active.sort((a, b) => (a.nombre || "").localeCompare(b.nombre || ""));
+      setEmpresas(active);
+    }
+    setLoadingEmpresas(false);
+  }, [isSuperAdmin]);
+
   const loadCollections = useCallback(async () => {
+    if (!isSuperAdmin) return;
     setLoadingColls(true);
     setError(null);
     try {
-      const res = await api.post<CollectionInfo[]>("/db-admin/collections", { advanced_mode: advancedMode });
+      // Iter 49 — Enviamos tenant scope al backend para pedir conteos
+      // acotados a la empresa activa (además del count global).
+      const body: any = { advanced_mode: advancedMode };
+      if (!globalScope && activeEmpresaId) {
+        body.tenant_empresa_id = activeEmpresaId;
+      } else if (!globalScope && activeTenantCode) {
+        body.tenant_code = activeTenantCode;
+      }
+      const res = await api.post<CollectionInfo[]>("/db-admin/collections", body);
       if (!res.ok) throw new Error(res.error);
       setCollections(res.data);
     } catch (e: any) {
@@ -112,12 +290,13 @@ export default function DbAdminPanel() {
     } finally {
       setLoadingColls(false);
     }
-  }, [advancedMode]);
+  }, [advancedMode, isSuperAdmin, globalScope, activeEmpresaId, activeTenantCode]);
 
   const loadAudit = useCallback(async () => {
+    if (!isSuperAdmin) return;
     try {
       const res = await api.get<{ entries: AuditEntry[]; total: number }>(
-        "/db-admin/audit?limit=20&include_backup=false"
+        "/db-admin/audit?limit=20&include_backup=false",
       );
       if (res.ok) {
         setAudit(res.data.entries);
@@ -126,18 +305,125 @@ export default function DbAdminPanel() {
     } catch {
       /* silent */
     }
-  }, []);
+  }, [isSuperAdmin]);
 
   useEffect(() => {
-    if (user?.role === "super_admin") loadCollections();
-  }, [loadCollections, user?.role]);
+    if (isSuperAdmin) {
+      loadEmpresas();
+      loadAudit();
+    }
+  }, [isSuperAdmin, loadEmpresas, loadAudit]);
 
   useEffect(() => {
-    if (user?.role === "super_admin") loadAudit();
-  }, [loadAudit, user?.role]);
+    // Recarga la lista de collections cada vez que cambie el tenant o
+    // el modo (advanced/globalScope) para actualizar los conteos.
+    if (isSuperAdmin) loadCollections();
+  }, [isSuperAdmin, loadCollections]);
 
-  // Guard client-side (después de todos los hooks — el backend valida también)
-  if (user?.role !== "super_admin") {
+  // ═══════════════════════════════════════════════════════════════════
+  // Query execution — ANTES del guard para respetar rules-of-hooks
+  // ═══════════════════════════════════════════════════════════════════
+  const buildQueryBody = useCallback(
+    (overrides: Partial<{ skip: number; limit: number }> = {}) => {
+      const body: any = {
+        collection: selectedColl,
+        filter_json: filterJson?.trim() ? filterJson : "{}",
+        projection_json: projectionJson?.trim() || null,
+        sort_json: sortJson?.trim() || null,
+        limit: Math.min(Math.max(1, overrides.limit ?? limit), MAX_LIMIT),
+        skip: Math.max(0, overrides.skip ?? skip),
+        global_scope: globalScope,
+        tenant_empresa_id: !globalScope ? activeEmpresaId : null,
+        tenant_code: !globalScope && !activeEmpresaId ? activeTenantCode : null,
+      };
+      return body;
+    },
+    [
+      selectedColl,
+      filterJson,
+      projectionJson,
+      sortJson,
+      limit,
+      skip,
+      globalScope,
+      activeEmpresaId,
+      activeTenantCode,
+    ],
+  );
+
+  const runQuery = useCallback(
+    async (overrides: Partial<{ skip: number; limit: number }> = {}) => {
+      if (!selectedColl) {
+        setQueryError("Selecciona una colección primero.");
+        return;
+      }
+      if (!isValidQueryJson) {
+        setQueryError("El filtro JSON no es válido.");
+        return;
+      }
+      if (!isValidProjection) {
+        setQueryError("La projection JSON no es válida.");
+        return;
+      }
+      if (!isValidSort) {
+        setQueryError("El sort JSON no es válido (valores deben ser 1 o -1).");
+        return;
+      }
+      if (!globalScope && !activeEmpresaId) {
+        setQueryError(
+          "Selecciona una empresa del dropdown o activa Global scope.",
+        );
+        return;
+      }
+      setQueryBusy(true);
+      setQueryError(null);
+      try {
+        const res = await api.post<QueryResponse>(
+          "/db-admin/query",
+          buildQueryBody(overrides),
+        );
+        if (!res.ok) throw new Error(res.error);
+        setQueryResult(res.data);
+        setExpandedRow(null);
+        if (overrides.skip !== undefined) setSkip(overrides.skip);
+      } catch (e: any) {
+        setQueryError(String(e?.message || e));
+        setQueryResult(null);
+      } finally {
+        setQueryBusy(false);
+      }
+    },
+    [
+      selectedColl,
+      isValidQueryJson,
+      isValidProjection,
+      isValidSort,
+      globalScope,
+      activeEmpresaId,
+      buildQueryBody,
+    ],
+  );
+
+  // ═══════════════════════════════════════════════════════════════════
+  // Auto-run reactivo al cambiar de collection (con debounce corto)
+  // ═══════════════════════════════════════════════════════════════════
+  useEffect(() => {
+    if (!autoRunOnCollChange) return;
+    if (!selectedColl || !canQuery) return;
+    if (autoRunTimer.current) clearTimeout(autoRunTimer.current);
+    autoRunTimer.current = setTimeout(() => {
+      runQuery({ skip: 0 });
+    }, 300);
+    return () => {
+      if (autoRunTimer.current) clearTimeout(autoRunTimer.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedColl, activeEmpresaId, globalScope, autoRunOnCollChange]);
+
+  // ═══════════════════════════════════════════════════════════════════
+  // Guard client-side (después de TODOS los hooks — rules-of-hooks)
+  // ═══════════════════════════════════════════════════════════════════
+  if (!isSuperAdmin) {
     return (
       <View style={s.guardBox}>
         <AlertTriangle size={40} color="#f97316" />
@@ -146,21 +432,24 @@ export default function DbAdminPanel() {
     );
   }
 
-  // ============ acciones ============
-  const buildBody = () => ({
+  // ═══════════════════════════════════════════════════════════════════
+  // Delete workflow (flujo original preservado)
+  // ═══════════════════════════════════════════════════════════════════
+  const buildDeleteBody = () => ({
     collection: selectedColl,
-    filter_json: filterJson,
+    filter_json: deleteFilterJson,
     global_scope: globalScope,
-    tenant_empresa_id: globalScope ? null : (tenantEmpresaId.trim() || null),
+    tenant_empresa_id: !globalScope ? activeEmpresaId : null,
+    tenant_code: !globalScope && !activeEmpresaId ? activeTenantCode : null,
   });
 
   const runCount = async () => {
-    if (!selectedColl || !isValidJson) {
-      setError("Selecciona una collection y escribe un filter válido.");
+    if (!selectedColl || !isValidDeleteJson) {
+      setError("Selecciona una colección y escribe un filter válido (no vacío).");
       return;
     }
-    if (!globalScope && !tenantEmpresaId.trim()) {
-      setError("Especifica un tenant_empresa_id o activa Global Scope.");
+    if (!globalScope && !activeEmpresaId) {
+      setError("Selecciona una empresa o activa Global Scope.");
       return;
     }
     setBusy(true);
@@ -168,7 +457,10 @@ export default function DbAdminPanel() {
     setCountResult(null);
     setPreviewDocs([]);
     try {
-      const res = await api.post<{ count: number }>("/db-admin/count", buildBody());
+      const res = await api.post<{ count: number }>(
+        "/db-admin/count",
+        buildDeleteBody(),
+      );
       if (!res.ok) throw new Error(res.error);
       setCountResult(res.data.count);
     } catch (e: any) {
@@ -179,19 +471,22 @@ export default function DbAdminPanel() {
   };
 
   const runPreview = async () => {
-    if (!selectedColl || !isValidJson) {
-      setError("Selecciona una collection y escribe un filter válido.");
+    if (!selectedColl || !isValidDeleteJson) {
+      setError("Selecciona una colección y escribe un filter válido (no vacío).");
       return;
     }
-    if (!globalScope && !tenantEmpresaId.trim()) {
-      setError("Especifica un tenant_empresa_id o activa Global Scope.");
+    if (!globalScope && !activeEmpresaId) {
+      setError("Selecciona una empresa o activa Global Scope.");
       return;
     }
     setBusy(true);
     setError(null);
     setPreviewDocs([]);
     try {
-      const res = await api.post<{ sample: any[] }>("/db-admin/preview", buildBody());
+      const res = await api.post<{ sample: any[] }>(
+        "/db-admin/preview",
+        buildDeleteBody(),
+      );
       if (!res.ok) throw new Error(res.error);
       setPreviewDocs(res.data.sample);
     } catch (e: any) {
@@ -224,7 +519,7 @@ export default function DbAdminPanel() {
     try {
       const res = await api.post<{ deleted_count: number; audit_id: string | null }>(
         "/db-admin/delete",
-        { ...buildBody(), confirmation_text: confirmText },
+        { ...buildDeleteBody(), confirmation_text: confirmText },
       );
       if (!res.ok) throw new Error(res.error);
       Alert.alert(
@@ -236,6 +531,7 @@ export default function DbAdminPanel() {
       setCountResult(null);
       setPreviewDocs([]);
       loadAudit();
+      loadCollections(); // refrescar conteos
     } catch (e: any) {
       setError(String(e?.message || e));
     } finally {
@@ -243,7 +539,27 @@ export default function DbAdminPanel() {
     }
   };
 
-  // ============ render ============
+  // ═══════════════════════════════════════════════════════════════════
+  // Tenant dropdown handlers
+  // ═══════════════════════════════════════════════════════════════════
+  const onSelectTenant = (code: string | null) => {
+    // Persistimos y notificamos al store global — TenantScopeSelector se
+    // sincroniza automáticamente por el subscribe.
+    setActiveTenantCode(code);
+    setActiveTenantCodeState(code);
+    setTenantPickerOpen(false);
+    // Al cambiar de tenant, resetear resultados y skip
+    setQueryResult(null);
+    setSkip(0);
+  };
+
+  const activeTenantLabel = activeEmpresa?.nombre
+    ? activeEmpresa.nombre
+    : activeTenantCode || "Selecciona empresa";
+
+  // ═══════════════════════════════════════════════════════════════════
+  // Render
+  // ═══════════════════════════════════════════════════════════════════
   return (
     <ScrollView style={s.container} contentContainerStyle={s.contentInner}>
       {/* HEADER */}
@@ -252,7 +568,11 @@ export default function DbAdminPanel() {
         <Text style={s.title}>DB Admin</Text>
         <View style={{ flex: 1 }} />
         <Pressable onPress={loadCollections} style={s.btnGhost} disabled={loadingColls}>
-          {loadingColls ? <ActivityIndicator size="small" /> : <RefreshCw size={14} color="#3b82f6" />}
+          {loadingColls ? (
+            <ActivityIndicator size="small" />
+          ) : (
+            <RefreshCw size={14} color="#3b82f6" />
+          )}
           <Text style={s.btnGhostText}>Refrescar</Text>
         </Pressable>
       </View>
@@ -261,98 +581,399 @@ export default function DbAdminPanel() {
       <View style={s.warningBanner}>
         <AlertTriangle size={18} color="#f97316" />
         <Text style={s.warningText}>
-          super_admin: autoridad total sobre TODAS las collections. Cada delete queda en el audit log con backup completo (recoverable).
+          super_admin: autoridad total sobre TODAS las collections. Cada delete
+          queda en el audit log con backup completo (recoverable).
         </Text>
       </View>
 
-      {/* MODE TOGGLES */}
+      {/* SCOPE CARD */}
       <View style={s.card}>
+        <Text style={s.sectionTitle}>Alcance de la consulta</Text>
+
         <View style={s.row}>
-          <Text style={s.label}>Advanced mode (mostrar TODAS las collections, incluidas raras)</Text>
-          <Switch value={advancedMode} onValueChange={setAdvancedMode} />
-        </View>
-        <View style={s.row}>
-          <Text style={s.label}>Global scope (opera en TODOS los tenants)</Text>
+          <Text style={s.label}>Global scope (todas las empresas)</Text>
           <Switch value={globalScope} onValueChange={setGlobalScope} />
         </View>
+
         {!globalScope && (
-          <View style={{ marginTop: 8 }}>
-            <Text style={s.label}>Tenant empresa_id</Text>
-            <TextInput
-              value={tenantEmpresaId}
-              onChangeText={setTenantEmpresaId}
-              placeholder="uuid del tenant/empresa"
-              placeholderTextColor="#94a3b8"
-              style={s.input}
-              autoCapitalize="none"
-            />
+          <View style={{ gap: 6 }}>
+            <Text style={s.label}>Empresa activa</Text>
+            <TouchableOpacity
+              onPress={() => setTenantPickerOpen(true)}
+              style={s.tenantTrigger}
+              activeOpacity={0.7}
+              testID="dbadmin-tenant-trigger"
+            >
+              <Building2
+                size={14}
+                color={
+                  activeTenantCode ? themeColors.tactical.telemetry : "#94a3b8"
+                }
+              />
+              <Text
+                style={[
+                  s.tenantTriggerText,
+                  activeTenantCode && s.tenantTriggerTextActive,
+                ]}
+                numberOfLines={1}
+              >
+                {activeTenantLabel}
+              </Text>
+              <ChevronDown size={14} color="#94a3b8" />
+            </TouchableOpacity>
+            {!activeTenantCode && (
+              <Text style={s.hint}>
+                Selecciona una empresa para acotar la consulta. Se sincroniza
+                con el dropdown superior del dashboard.
+              </Text>
+            )}
+            {activeEmpresa && (
+              <Text style={s.hintOk}>
+                empresa_id: {activeEmpresa.id.slice(0, 8)}… ·{" "}
+                {activeEmpresa.dominio_empresa}
+              </Text>
+            )}
           </View>
         )}
+
+        <View style={[s.row, { marginTop: 8 }]}>
+          <Text style={s.label}>
+            Advanced mode (mostrar TODAS las collections)
+          </Text>
+          <Switch value={advancedMode} onValueChange={setAdvancedMode} />
+        </View>
       </View>
 
       {/* COLLECTION PICKER */}
       <View style={s.card}>
-        <Text style={s.sectionTitle}>1) Elige collection</Text>
+        <View style={s.rowTight}>
+          <Text style={s.sectionTitle}>1) Colección</Text>
+          {loadingColls && <ActivityIndicator size="small" />}
+        </View>
+        {collections.length === 0 && !loadingColls && (
+          <Text style={s.hint}>No hay collections para mostrar.</Text>
+        )}
         <View style={s.collGrid}>
-          {collections.map((c) => (
-            <Pressable
-              key={c.name}
-              onPress={() => setSelectedColl(c.name)}
-              style={[
-                s.collChip,
-                selectedColl === c.name && s.collChipActive,
-                !c.is_whitelisted && s.collChipAdvanced,
-              ]}
-            >
-              <Text
+          {collections.map((c) => {
+            const isActive = selectedColl === c.name;
+            const scopedCount = c.tenant_document_count;
+            return (
+              <Pressable
+                key={c.name}
+                onPress={() => {
+                  setSelectedColl(c.name);
+                  setSkip(0);
+                }}
                 style={[
-                  s.collChipText,
-                  selectedColl === c.name && s.collChipTextActive,
+                  s.collChip,
+                  isActive && s.collChipActive,
+                  !c.is_whitelisted && s.collChipAdvanced,
                 ]}
               >
-                {c.name}
-              </Text>
-              <Text style={s.collChipCount}>{c.document_count ?? "?"}</Text>
-              {!c.is_whitelisted && <Text style={s.collChipTag}>advanced</Text>}
-            </Pressable>
-          ))}
+                <Text
+                  style={[s.collChipText, isActive && s.collChipTextActive]}
+                  numberOfLines={1}
+                >
+                  {c.name}
+                </Text>
+                <View style={s.collChipCountRow}>
+                  {scopedCount != null && !globalScope ? (
+                    <>
+                      <Text style={s.collChipCountScoped}>{scopedCount}</Text>
+                      <Text style={s.collChipCountTotal}>
+                        /{c.document_count ?? "?"}
+                      </Text>
+                    </>
+                  ) : (
+                    <Text style={s.collChipCountTotal}>
+                      {c.document_count ?? "?"}
+                    </Text>
+                  )}
+                </View>
+                {!c.is_whitelisted && (
+                  <Text style={s.collChipTag}>advanced</Text>
+                )}
+              </Pressable>
+            );
+          })}
         </View>
         {selectedColl && (
           <Text style={s.selectedInfo}>Seleccionada: {selectedColl}</Text>
         )}
       </View>
 
-      {/* FILTER JSON */}
+      {/* QUERY BUILDER — Iter 49 */}
       <View style={s.card}>
-        <Text style={s.sectionTitle}>2) Filter JSON</Text>
+        <View style={s.rowTight}>
+          <FilterIcon size={16} color={themeColors.tactical.telemetry} />
+          <Text style={s.sectionTitle}>2) Consulta libre (read-only)</Text>
+        </View>
+
+        <View style={s.row}>
+          <Text style={s.label}>Auto-ejecutar al cambiar colección</Text>
+          <Switch
+            value={autoRunOnCollChange}
+            onValueChange={setAutoRunOnCollChange}
+          />
+        </View>
+
+        <Text style={s.fieldLabel}>Filter (MongoDB) — opcional</Text>
         <TextInput
           value={filterJson}
           onChangeText={setFilterJson}
           multiline
-          style={[s.jsonBox, !isValidJson && s.jsonBoxInvalid]}
+          style={[s.jsonBox, !isValidQueryJson && s.jsonBoxInvalid]}
+          placeholder='{}  o  {"campo": "valor"}'
+          placeholderTextColor="#64748b"
+          autoCapitalize="none"
+          autoCorrect={false}
+        />
+        <Text style={[s.hint, !isValidQueryJson && s.hintErr]}>
+          {isValidQueryJson
+            ? 'Vacío = solo tenant scope. Ejemplo: {"role": "supervisor"}'
+            : "JSON inválido"}
+        </Text>
+
+        <View style={s.twoCol}>
+          <View style={s.colHalf}>
+            <Text style={s.fieldLabel}>Projection (opcional)</Text>
+            <TextInput
+              value={projectionJson}
+              onChangeText={setProjectionJson}
+              multiline
+              style={[
+                s.jsonBoxSmall,
+                !isValidProjection && s.jsonBoxInvalid,
+              ]}
+              placeholder='{"nombre": 1, "email": 1}'
+              placeholderTextColor="#64748b"
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+          </View>
+          <View style={s.colHalf}>
+            <Text style={s.fieldLabel}>Sort (opcional)</Text>
+            <TextInput
+              value={sortJson}
+              onChangeText={setSortJson}
+              multiline
+              style={[s.jsonBoxSmall, !isValidSort && s.jsonBoxInvalid]}
+              placeholder='{"created_at": -1}'
+              placeholderTextColor="#64748b"
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+          </View>
+        </View>
+
+        <View style={s.twoCol}>
+          <View style={s.colHalf}>
+            <Text style={s.fieldLabel}>Limit (1-500)</Text>
+            <TextInput
+              value={String(limit)}
+              onChangeText={(t) => {
+                const n = parseInt(t.replace(/[^0-9]/g, ""), 10);
+                setLimit(Number.isFinite(n) ? Math.min(Math.max(1, n), MAX_LIMIT) : DEFAULT_LIMIT);
+              }}
+              keyboardType="number-pad"
+              style={s.input}
+              placeholder="25"
+              placeholderTextColor="#94a3b8"
+            />
+          </View>
+          <View style={s.colHalf}>
+            <Text style={s.fieldLabel}>Skip</Text>
+            <TextInput
+              value={String(skip)}
+              onChangeText={(t) => {
+                const n = parseInt(t.replace(/[^0-9]/g, ""), 10);
+                setSkip(Number.isFinite(n) ? Math.max(0, n) : 0);
+              }}
+              keyboardType="number-pad"
+              style={s.input}
+              placeholder="0"
+              placeholderTextColor="#94a3b8"
+            />
+          </View>
+        </View>
+
+        <View style={s.buttonRow}>
+          <Pressable
+            onPress={() => runQuery({ skip: 0 })}
+            disabled={
+              queryBusy ||
+              !canQuery ||
+              !isValidQueryJson ||
+              !isValidProjection ||
+              !isValidSort
+            }
+            style={[
+              s.btnPrimary,
+              (queryBusy ||
+                !canQuery ||
+                !isValidQueryJson ||
+                !isValidProjection ||
+                !isValidSort) &&
+                s.btnDisabled,
+            ]}
+            testID="dbadmin-apply-filter"
+          >
+            {queryBusy ? (
+              <ActivityIndicator size="small" color="#fff" />
+            ) : (
+              <Play size={14} color="#fff" />
+            )}
+            <Text style={s.btnText}>Aplicar filtro</Text>
+          </Pressable>
+          {queryResult && queryResult.has_more && (
+            <Pressable
+              onPress={() => runQuery({ skip: skip + limit })}
+              disabled={queryBusy}
+              style={s.btnSecondary}
+            >
+              <Text style={s.btnText}>Siguiente página →</Text>
+            </Pressable>
+          )}
+          {queryResult && skip > 0 && (
+            <Pressable
+              onPress={() => runQuery({ skip: Math.max(0, skip - limit) })}
+              disabled={queryBusy}
+              style={s.btnSecondary}
+            >
+              <Text style={s.btnText}>← Anterior</Text>
+            </Pressable>
+          )}
+        </View>
+
+        {queryError && (
+          <View style={s.errorBox}>
+            <AlertTriangle size={16} color="#dc2626" />
+            <Text style={s.errorText}>{queryError}</Text>
+          </View>
+        )}
+
+        {queryResult && (
+          <View style={s.resultBox}>
+            <Text style={s.resultSummary}>
+              {queryResult.returned} de {queryResult.total} documentos
+              {" · "}
+              skip {queryResult.skip} · limit {queryResult.limit}
+              {queryResult.tenant_empresa_id
+                ? ` · tenant ${queryResult.tenant_empresa_id.slice(0, 8)}…`
+                : queryResult.global_scope
+                ? " · GLOBAL"
+                : ""}
+            </Text>
+            {queryResult.items.length === 0 && (
+              <Text style={s.hint}>
+                Sin resultados. Ajusta el filter o revisa que el tenant
+                seleccionado tenga datos en esta colección.
+              </Text>
+            )}
+            {queryResult.items.map((doc, i) => {
+              const isExp = expandedRow === i;
+              const preview = summarizeDoc(doc);
+              return (
+                <Pressable
+                  key={i}
+                  onPress={() => setExpandedRow(isExp ? null : i)}
+                  style={s.resultItem}
+                >
+                  <View style={s.rowTight}>
+                    {isExp ? (
+                      <ChevronDown size={14} color="#64748b" />
+                    ) : (
+                      <ChevronRight size={14} color="#64748b" />
+                    )}
+                    <Text style={s.resultTitle} numberOfLines={1}>
+                      {preview.title}
+                    </Text>
+                  </View>
+                  {!isExp && (
+                    <Text style={s.resultSub} numberOfLines={2}>
+                      {preview.subtitle}
+                    </Text>
+                  )}
+                  {isExp && (
+                    <Text style={s.resultJson} selectable>
+                      {JSON.stringify(doc, null, 2)}
+                    </Text>
+                  )}
+                </Pressable>
+              );
+            })}
+          </View>
+        )}
+      </View>
+
+      {/* DELETE WORKFLOW — separado del query builder */}
+      <View style={[s.card, s.dangerCard]}>
+        <View style={s.rowTight}>
+          <Trash2 size={16} color="#dc2626" />
+          <Text style={[s.sectionTitle, { color: "#dc2626" }]}>
+            3) Delete (destructivo)
+          </Text>
+        </View>
+        <Text style={s.hint}>
+          Filter obligatorio y NO puede estar vacío. Se aplicará también el
+          scope de tenant activo (o Global scope si está encendido).
+        </Text>
+
+        <Text style={s.fieldLabel}>Filter (obligatorio, no vacío)</Text>
+        <TextInput
+          value={deleteFilterJson}
+          onChangeText={setDeleteFilterJson}
+          multiline
+          style={[s.jsonBox, !isValidDeleteJson && s.jsonBoxInvalid]}
           placeholder='{"campo": "valor"}'
           placeholderTextColor="#64748b"
           autoCapitalize="none"
           autoCorrect={false}
         />
-        <Text style={[s.hint, !isValidJson && s.hintErr]}>
-          {isValidJson ? "JSON válido" : "JSON inválido o vacío. Debe ser un objeto no vacío."}
+        <Text style={[s.hint, !isValidDeleteJson && s.hintErr]}>
+          {isValidDeleteJson
+            ? "Filter válido"
+            : "Filter inválido o vacío (obligatorio para delete)"}
         </Text>
-      </View>
 
-      {/* PREVIEW / COUNT */}
-      <View style={s.card}>
-        <Text style={s.sectionTitle}>3) Preview antes de borrar</Text>
         <View style={s.buttonRow}>
-          <Pressable onPress={runCount} disabled={busy || !selectedColl || !isValidJson} style={s.btnPrimary}>
+          <Pressable
+            onPress={runCount}
+            disabled={busy || !selectedColl || !isValidDeleteJson}
+            style={[
+              s.btnPrimary,
+              (busy || !selectedColl || !isValidDeleteJson) && s.btnDisabled,
+            ]}
+          >
             <Search size={14} color="#fff" />
             <Text style={s.btnText}>Count</Text>
           </Pressable>
-          <Pressable onPress={runPreview} disabled={busy || !selectedColl || !isValidJson} style={s.btnSecondary}>
+          <Pressable
+            onPress={runPreview}
+            disabled={busy || !selectedColl || !isValidDeleteJson}
+            style={[
+              s.btnSecondary,
+              (busy || !selectedColl || !isValidDeleteJson) && s.btnDisabled,
+            ]}
+          >
             <Eye size={14} color="#fff" />
             <Text style={s.btnText}>Ver 10 docs</Text>
           </Pressable>
+          <Pressable
+            onPress={openDeleteConfirm}
+            disabled={busy || countResult === null || countResult === 0}
+            style={[
+              s.btnDanger,
+              (countResult === null || countResult === 0) && s.btnDisabled,
+            ]}
+          >
+            <Trash2 size={14} color="#fff" />
+            <Text style={s.btnText}>
+              Delete {countResult ?? "?"} docs
+            </Text>
+          </Pressable>
         </View>
+
         {countResult !== null && (
           <View style={s.countBox}>
             <Text style={s.countText}>
@@ -373,22 +994,7 @@ export default function DbAdminPanel() {
         )}
       </View>
 
-      {/* DELETE ACTION */}
-      <View style={[s.card, s.dangerCard]}>
-        <Text style={s.sectionTitle}>4) Delete</Text>
-        <Pressable
-          onPress={openDeleteConfirm}
-          disabled={busy || countResult === null || countResult === 0}
-          style={[s.btnDanger, (countResult === null || countResult === 0) && s.btnDisabled]}
-        >
-          <Trash2 size={16} color="#fff" />
-          <Text style={s.btnText}>
-            Delete {countResult ?? "?"} documentos
-          </Text>
-        </Pressable>
-      </View>
-
-      {/* ERROR */}
+      {/* ERROR global */}
       {error && (
         <View style={s.errorBox}>
           <AlertTriangle size={16} color="#dc2626" />
@@ -410,7 +1016,9 @@ export default function DbAdminPanel() {
         {audit.map((a) => (
           <Pressable
             key={a.id}
-            onPress={() => setExpandedAudit(expandedAudit === a.id ? null : a.id)}
+            onPress={() =>
+              setExpandedAudit(expandedAudit === a.id ? null : a.id)
+            }
             style={s.auditItem}
           >
             <View style={s.row}>
@@ -424,7 +1032,10 @@ export default function DbAdminPanel() {
               <Text style={s.auditCount}>{a.deleted_count} docs</Text>
             </View>
             <Text style={s.auditMeta}>
-              {new Date(a.executed_at).toLocaleString()} · scope: {a.global_scope ? "GLOBAL" : (a.tenant_empresa_id?.slice(0, 8) + "…")}
+              {new Date(a.executed_at).toLocaleString()} · scope:{" "}
+              {a.global_scope
+                ? "GLOBAL"
+                : (a.tenant_empresa_id?.slice(0, 8) ?? "—") + "…"}
             </Text>
             {expandedAudit === a.id && (
               <View style={s.auditDetail}>
@@ -433,7 +1044,8 @@ export default function DbAdminPanel() {
                   {JSON.stringify(a.filter_effective, null, 2)}
                 </Text>
                 <Text style={s.hint}>
-                  ID: {a.id} · Matched: {a.matched_count} · Admin: {a.admin_id.slice(0, 8)}…
+                  ID: {a.id} · Matched: {a.matched_count} · Admin:{" "}
+                  {a.admin_id.slice(0, 8)}…
                 </Text>
               </View>
             )}
@@ -441,21 +1053,129 @@ export default function DbAdminPanel() {
         ))}
       </View>
 
-      {/* CONFIRM MODAL (inline card style para RN sin Modal component) */}
+      {/* TENANT PICKER MODAL */}
+      <Modal
+        visible={tenantPickerOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setTenantPickerOpen(false)}
+      >
+        <TouchableOpacity
+          activeOpacity={1}
+          style={s.modalOverlay}
+          onPress={() => setTenantPickerOpen(false)}
+        >
+          <View
+            style={s.modalSheet}
+            onStartShouldSetResponder={() => true}
+          >
+            <View style={s.rowTight}>
+              <Text style={s.modalTitle}>Selecciona empresa</Text>
+              <View style={{ flex: 1 }} />
+              <TouchableOpacity
+                onPress={() => setTenantPickerOpen(false)}
+                style={{ padding: 4 }}
+              >
+                <X size={16} color={isDark ? "#f8fafc" : "#0f172a"} />
+              </TouchableOpacity>
+            </View>
+            <Text style={s.hint}>
+              Se sincroniza con el filtro global del dashboard.
+            </Text>
+            {loadingEmpresas ? (
+              <View style={s.modalLoading}>
+                <ActivityIndicator size="small" />
+                <Text style={s.hint}>Cargando…</Text>
+              </View>
+            ) : (
+              <ScrollView
+                style={s.modalList}
+                keyboardShouldPersistTaps="handled"
+              >
+                <TouchableOpacity
+                  onPress={() => onSelectTenant(null)}
+                  style={[
+                    s.modalRow,
+                    activeTenantCode == null && s.modalRowActive,
+                  ]}
+                >
+                  <View style={s.rowTight}>
+                    <Building2
+                      size={16}
+                      color={isDark ? "#f8fafc" : "#0f172a"}
+                    />
+                    <View>
+                      <Text style={s.modalRowLabel}>Todas las empresas</Text>
+                      <Text style={s.hint}>Requiere Global scope</Text>
+                    </View>
+                  </View>
+                  {activeTenantCode == null && (
+                    <Check size={16} color={themeColors.tactical.telemetry} />
+                  )}
+                </TouchableOpacity>
+
+                {empresas.length === 0 ? (
+                  <Text style={s.hint}>No hay empresas activas.</Text>
+                ) : (
+                  empresas.map((e) => {
+                    const code = (e.dominio_empresa || "").toLowerCase();
+                    const isActive = activeTenantCode === code;
+                    return (
+                      <TouchableOpacity
+                        key={e.id}
+                        onPress={() => onSelectTenant(code)}
+                        style={[s.modalRow, isActive && s.modalRowActive]}
+                        testID={`dbadmin-tenant-option-${code}`}
+                      >
+                        <View style={s.rowTight}>
+                          <Building2
+                            size={16}
+                            color={isDark ? "#f8fafc" : "#0f172a"}
+                          />
+                          <View style={{ flex: 1 }}>
+                            <Text style={s.modalRowLabel} numberOfLines={1}>
+                              {e.nombre}
+                            </Text>
+                            <Text style={s.hint} numberOfLines={1}>
+                              {code}
+                            </Text>
+                          </View>
+                        </View>
+                        {isActive && (
+                          <Check
+                            size={16}
+                            color={themeColors.tactical.telemetry}
+                          />
+                        )}
+                      </TouchableOpacity>
+                    );
+                  })
+                )}
+              </ScrollView>
+            )}
+          </View>
+        </TouchableOpacity>
+      </Modal>
+
+      {/* CONFIRM DELETE MODAL */}
       {confirmOpen && (
         <View style={s.confirmOverlay}>
           <View style={s.confirmCard}>
             <Text style={s.confirmTitle}>Confirmación final</Text>
             <Text style={s.confirmBody}>
-              Vas a borrar <Text style={s.confirmBold}>{countResult}</Text> documentos de{" "}
+              Vas a borrar{" "}
+              <Text style={s.confirmBold}>{countResult}</Text> documentos de{" "}
               <Text style={s.confirmBold}>{selectedColl}</Text>.{"\n"}
-              Esta acción es <Text style={s.confirmBold}>IRREVERSIBLE</Text> aunque el backup
-              queda en el audit log.
+              Esta acción es{" "}
+              <Text style={s.confirmBold}>IRREVERSIBLE</Text>{" "}
+              aunque el backup queda en el audit log.
             </Text>
             <Text style={s.confirmPrompt}>
               Para confirmar, escribe exactamente:
             </Text>
-            <Text style={s.confirmExpected} selectable>{expectedConfirmation}</Text>
+            <Text style={s.confirmExpected} selectable>
+              {expectedConfirmation}
+            </Text>
             <TextInput
               value={confirmText}
               onChangeText={setConfirmText}
@@ -466,15 +1186,25 @@ export default function DbAdminPanel() {
               autoCorrect={false}
             />
             <View style={s.buttonRow}>
-              <Pressable onPress={() => setConfirmOpen(false)} style={s.btnSecondary}>
+              <Pressable
+                onPress={() => setConfirmOpen(false)}
+                style={s.btnSecondary}
+              >
                 <Text style={s.btnText}>Cancelar</Text>
               </Pressable>
               <Pressable
                 onPress={runDelete}
                 disabled={busy || confirmText !== expectedConfirmation}
-                style={[s.btnDanger, confirmText !== expectedConfirmation && s.btnDisabled]}
+                style={[
+                  s.btnDanger,
+                  confirmText !== expectedConfirmation && s.btnDisabled,
+                ]}
               >
-                {busy ? <ActivityIndicator color="#fff" size="small" /> : <Trash2 size={14} color="#fff" />}
+                {busy ? (
+                  <ActivityIndicator color="#fff" size="small" />
+                ) : (
+                  <Trash2 size={14} color="#fff" />
+                )}
                 <Text style={s.btnText}>Confirmar delete</Text>
               </Pressable>
             </View>
@@ -485,6 +1215,41 @@ export default function DbAdminPanel() {
   );
 }
 
+// ═══════════════════════════════════════════════════════════════════
+// Helper: summarize a Mongo doc into a title + subtitle for the list.
+// ═══════════════════════════════════════════════════════════════════
+function summarizeDoc(doc: any): { title: string; subtitle: string } {
+  if (!doc || typeof doc !== "object") {
+    return { title: String(doc), subtitle: "" };
+  }
+  const titleKeys = ["nombre", "name", "titulo", "codigo", "codigo_empleado", "id"];
+  let title = "";
+  for (const k of titleKeys) {
+    if (doc[k] != null && typeof doc[k] !== "object") {
+      title = `${k}: ${String(doc[k])}`;
+      break;
+    }
+  }
+  if (!title) {
+    const firstKey = Object.keys(doc)[0];
+    title = firstKey ? `${firstKey}: ${JSON.stringify(doc[firstKey]).slice(0, 60)}` : "(doc)";
+  }
+  // Subtitle = up to 3 other fields
+  const parts: string[] = [];
+  let count = 0;
+  for (const [k, v] of Object.entries(doc)) {
+    if (count >= 3) break;
+    if (titleKeys.includes(k)) continue;
+    if (v === null || typeof v === "object") continue;
+    parts.push(`${k}=${String(v).slice(0, 40)}`);
+    count++;
+  }
+  return { title, subtitle: parts.join(" · ") };
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// Styles
+// ═══════════════════════════════════════════════════════════════════
 const styles = (isDark: boolean) =>
   StyleSheet.create({
     container: { flex: 1, backgroundColor: isDark ? "#0f172a" : "#f8fafc" },
@@ -512,8 +1277,19 @@ const styles = (isDark: boolean) =>
     },
     dangerCard: { borderColor: "#dc2626" },
     row: { flexDirection: "row", alignItems: "center", gap: 8 },
+    rowTight: { flexDirection: "row", alignItems: "center", gap: 6 },
     label: { color: isDark ? "#e2e8f0" : "#334155", flex: 1, fontSize: 13 },
-    sectionTitle: { fontWeight: "700", fontSize: 15, color: isDark ? "#f8fafc" : "#0f172a" },
+    fieldLabel: {
+      color: isDark ? "#cbd5e1" : "#475569",
+      fontSize: 12,
+      fontWeight: "600",
+      marginTop: 4,
+    },
+    sectionTitle: {
+      fontWeight: "700",
+      fontSize: 15,
+      color: isDark ? "#f8fafc" : "#0f172a",
+    },
     input: {
       borderWidth: 1,
       borderColor: isDark ? "#475569" : "#cbd5e1",
@@ -524,6 +1300,28 @@ const styles = (isDark: boolean) =>
       fontSize: 13,
       minHeight: 40,
     },
+    tenantTrigger: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      paddingHorizontal: 10,
+      paddingVertical: 10,
+      borderRadius: 8,
+      backgroundColor: isDark ? "#0f172a" : "#fff",
+      borderWidth: 1,
+      borderColor: isDark ? "#475569" : "#cbd5e1",
+    },
+    tenantTriggerText: {
+      color: isDark ? "#94a3b8" : "#475569",
+      fontSize: 13,
+      flex: 1,
+    },
+    tenantTriggerTextActive: {
+      color: isDark ? "#f8fafc" : "#0f172a",
+      fontWeight: "600",
+    },
+    twoCol: { flexDirection: "row", gap: 8 },
+    colHalf: { flex: 1 },
     collGrid: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
     collChip: {
       paddingHorizontal: 10,
@@ -532,13 +1330,27 @@ const styles = (isDark: boolean) =>
       borderRadius: 6,
       borderWidth: 1,
       borderColor: "transparent",
-      minWidth: 90,
+      minWidth: 100,
     },
     collChipActive: { borderColor: "#3b82f6", backgroundColor: "#3b82f620" },
     collChipAdvanced: { borderColor: "#f97316" },
-    collChipText: { color: isDark ? "#e2e8f0" : "#334155", fontSize: 12, fontWeight: "600" },
+    collChipText: {
+      color: isDark ? "#e2e8f0" : "#334155",
+      fontSize: 12,
+      fontWeight: "600",
+    },
     collChipTextActive: { color: "#3b82f6" },
-    collChipCount: { color: "#94a3b8", fontSize: 10 },
+    collChipCountRow: {
+      flexDirection: "row",
+      alignItems: "baseline",
+      gap: 2,
+    },
+    collChipCountScoped: {
+      color: "#3b82f6",
+      fontSize: 11,
+      fontWeight: "700",
+    },
+    collChipCountTotal: { color: "#94a3b8", fontSize: 10 },
     collChipTag: { color: "#f97316", fontSize: 9, fontStyle: "italic" },
     selectedInfo: { color: "#3b82f6", fontSize: 12, marginTop: 4 },
     jsonBox: {
@@ -548,37 +1360,113 @@ const styles = (isDark: boolean) =>
       borderRadius: 8,
       color: isDark ? "#f8fafc" : "#0f172a",
       backgroundColor: isDark ? "#0b1220" : "#f8fafc",
-      minHeight: 100,
+      minHeight: 90,
       fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
       fontSize: 12,
       textAlignVertical: "top",
     },
+    jsonBoxSmall: {
+      borderWidth: 1,
+      borderColor: isDark ? "#475569" : "#cbd5e1",
+      padding: 8,
+      borderRadius: 6,
+      color: isDark ? "#f8fafc" : "#0f172a",
+      backgroundColor: isDark ? "#0b1220" : "#f8fafc",
+      minHeight: 60,
+      fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
+      fontSize: 11,
+      textAlignVertical: "top",
+    },
     jsonBoxInvalid: { borderColor: "#dc2626" },
     hint: { fontSize: 11, color: "#94a3b8" },
+    hintOk: { fontSize: 11, color: "#22c55e" },
     hintErr: { color: "#dc2626" },
-    buttonRow: { flexDirection: "row", gap: 8, flexWrap: "wrap" },
+    buttonRow: { flexDirection: "row", gap: 8, flexWrap: "wrap", marginTop: 6 },
     btnPrimary: {
-      flexDirection: "row", alignItems: "center", gap: 6,
-      backgroundColor: "#3b82f6", paddingHorizontal: 14, paddingVertical: 10, borderRadius: 8,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      backgroundColor: "#3b82f6",
+      paddingHorizontal: 14,
+      paddingVertical: 10,
+      borderRadius: 8,
     },
     btnSecondary: {
-      flexDirection: "row", alignItems: "center", gap: 6,
-      backgroundColor: "#64748b", paddingHorizontal: 14, paddingVertical: 10, borderRadius: 8,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      backgroundColor: "#64748b",
+      paddingHorizontal: 14,
+      paddingVertical: 10,
+      borderRadius: 8,
     },
     btnDanger: {
-      flexDirection: "row", alignItems: "center", gap: 6,
-      backgroundColor: "#dc2626", paddingHorizontal: 14, paddingVertical: 10, borderRadius: 8,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      backgroundColor: "#dc2626",
+      paddingHorizontal: 14,
+      paddingVertical: 10,
+      borderRadius: 8,
     },
     btnDisabled: { opacity: 0.4 },
-    btnGhost: { flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 8, paddingVertical: 4 },
+    btnGhost: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      paddingHorizontal: 8,
+      paddingVertical: 4,
+    },
     btnText: { color: "#fff", fontWeight: "600", fontSize: 13 },
     btnGhostText: { color: "#3b82f6", fontSize: 12 },
-    countBox: { backgroundColor: "#3b82f620", padding: 10, borderRadius: 6, marginTop: 6 },
+    resultBox: { gap: 6, marginTop: 6 },
+    resultSummary: {
+      color: isDark ? "#cbd5e1" : "#475569",
+      fontSize: 12,
+      fontWeight: "600",
+    },
+    resultItem: {
+      backgroundColor: isDark ? "#0b1220" : "#f8fafc",
+      padding: 8,
+      borderRadius: 6,
+      borderWidth: 1,
+      borderColor: isDark ? "#334155" : "#e2e8f0",
+      gap: 4,
+    },
+    resultTitle: {
+      color: isDark ? "#f8fafc" : "#0f172a",
+      fontSize: 13,
+      fontWeight: "600",
+      flex: 1,
+    },
+    resultSub: {
+      color: "#94a3b8",
+      fontSize: 11,
+      marginLeft: 20,
+    },
+    resultJson: {
+      color: isDark ? "#cbd5e1" : "#475569",
+      fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
+      fontSize: 10,
+      backgroundColor: isDark ? "#000" : "#f1f5f9",
+      padding: 6,
+      borderRadius: 4,
+      marginTop: 4,
+    },
+    countBox: {
+      backgroundColor: "#3b82f620",
+      padding: 10,
+      borderRadius: 6,
+      marginTop: 6,
+    },
     countText: { color: "#3b82f6", fontWeight: "700", fontSize: 15 },
     previewList: { gap: 6, marginTop: 6 },
     previewItem: {
       backgroundColor: isDark ? "#0b1220" : "#f8fafc",
-      padding: 8, borderRadius: 6, borderWidth: 1, borderColor: isDark ? "#334155" : "#e2e8f0",
+      padding: 8,
+      borderRadius: 6,
+      borderWidth: 1,
+      borderColor: isDark ? "#334155" : "#e2e8f0",
     },
     previewText: {
       color: isDark ? "#cbd5e1" : "#475569",
@@ -586,40 +1474,121 @@ const styles = (isDark: boolean) =>
       fontSize: 10,
     },
     errorBox: {
-      flexDirection: "row", alignItems: "flex-start", gap: 8,
-      backgroundColor: "#dc262620", padding: 10, borderRadius: 8, borderWidth: 1, borderColor: "#dc2626",
+      flexDirection: "row",
+      alignItems: "flex-start",
+      gap: 8,
+      backgroundColor: "#dc262620",
+      padding: 10,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: "#dc2626",
+      marginTop: 6,
     },
     errorText: { color: "#dc2626", flex: 1, fontSize: 12 },
     auditItem: {
       backgroundColor: isDark ? "#0b1220" : "#f8fafc",
-      padding: 10, borderRadius: 6, marginTop: 4,
-      borderWidth: 1, borderColor: isDark ? "#334155" : "#e2e8f0",
+      padding: 10,
+      borderRadius: 6,
+      marginTop: 4,
+      borderWidth: 1,
+      borderColor: isDark ? "#334155" : "#e2e8f0",
     },
-    auditTitle: { fontWeight: "700", color: isDark ? "#f8fafc" : "#0f172a", fontSize: 13 },
+    auditTitle: {
+      fontWeight: "700",
+      color: isDark ? "#f8fafc" : "#0f172a",
+      fontSize: 13,
+    },
     auditCount: { color: "#dc2626", fontWeight: "600", fontSize: 12 },
     auditMeta: { color: "#94a3b8", fontSize: 10, marginTop: 2, marginLeft: 22 },
     auditDetail: { marginTop: 8, gap: 4, marginLeft: 22 },
-    auditFilterLabel: { color: isDark ? "#cbd5e1" : "#475569", fontSize: 11, fontWeight: "600" },
+    auditFilterLabel: {
+      color: isDark ? "#cbd5e1" : "#475569",
+      fontSize: 11,
+      fontWeight: "600",
+    },
     auditFilterText: {
       color: isDark ? "#e2e8f0" : "#334155",
       fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
       fontSize: 10,
       backgroundColor: isDark ? "#000" : "#f1f5f9",
-      padding: 6, borderRadius: 4,
+      padding: 6,
+      borderRadius: 4,
+    },
+    modalOverlay: {
+      flex: 1,
+      backgroundColor: "rgba(0,0,0,0.55)",
+      justifyContent: "center",
+      alignItems: "center",
+      padding: 16,
+    },
+    modalSheet: {
+      backgroundColor: isDark ? "#1e293b" : "#fff",
+      padding: 16,
+      borderRadius: 12,
+      width: "100%",
+      maxWidth: 480,
+      maxHeight: "80%",
+      borderWidth: 1,
+      borderColor: isDark ? "#334155" : "#e2e8f0",
+      gap: 8,
+    },
+    modalTitle: {
+      color: isDark ? "#f8fafc" : "#0f172a",
+      fontSize: 15,
+      fontWeight: "700",
+    },
+    modalLoading: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      paddingVertical: 12,
+    },
+    modalList: { marginTop: 4 },
+    modalRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      paddingVertical: 10,
+      paddingHorizontal: 8,
+      borderRadius: 6,
+      marginBottom: 3,
+    },
+    modalRowActive: {
+      backgroundColor: isDark ? "#0f172a" : "#f1f5f9",
+    },
+    modalRowLabel: {
+      color: isDark ? "#f8fafc" : "#0f172a",
+      fontSize: 13,
+      fontWeight: "600",
     },
     confirmOverlay: {
-      position: "absolute", inset: 0 as any, backgroundColor: "rgba(0,0,0,0.8)",
-      justifyContent: "center", alignItems: "center", padding: 16, zIndex: 999,
-      ...(Platform.OS === "web" ? { position: "fixed" as any, top: 0, left: 0, right: 0, bottom: 0 } : {}),
+      position: "absolute",
+      inset: 0 as any,
+      backgroundColor: "rgba(0,0,0,0.8)",
+      justifyContent: "center",
+      alignItems: "center",
+      padding: 16,
+      zIndex: 999,
+      ...(Platform.OS === "web"
+        ? { position: "fixed" as any, top: 0, left: 0, right: 0, bottom: 0 }
+        : {}),
     },
     confirmCard: {
       backgroundColor: isDark ? "#1e293b" : "#fff",
-      padding: 20, borderRadius: 12, gap: 12,
-      width: "100%", maxWidth: 500,
-      borderWidth: 2, borderColor: "#dc2626",
+      padding: 20,
+      borderRadius: 12,
+      gap: 12,
+      width: "100%",
+      maxWidth: 500,
+      borderWidth: 2,
+      borderColor: "#dc2626",
     },
     confirmTitle: { fontWeight: "700", color: "#dc2626", fontSize: 18 },
-    confirmBody: { color: isDark ? "#f8fafc" : "#0f172a", fontSize: 14, lineHeight: 20 },
+    confirmBody: {
+      color: isDark ? "#f8fafc" : "#0f172a",
+      fontSize: 14,
+      lineHeight: 20,
+    },
     confirmBold: { fontWeight: "700", color: "#dc2626" },
     confirmPrompt: { color: isDark ? "#e2e8f0" : "#475569", fontSize: 13 },
     confirmExpected: {
@@ -628,8 +1597,16 @@ const styles = (isDark: boolean) =>
       fontSize: 14,
       fontWeight: "700",
       backgroundColor: "#dc262620",
-      padding: 8, borderRadius: 6, textAlign: "center",
+      padding: 8,
+      borderRadius: 6,
+      textAlign: "center",
     },
-    guardBox: { flex: 1, justifyContent: "center", alignItems: "center", padding: 40, gap: 12 },
+    guardBox: {
+      flex: 1,
+      justifyContent: "center",
+      alignItems: "center",
+      padding: 40,
+      gap: 12,
+    },
     guardText: { color: "#f97316", fontSize: 16, fontWeight: "600" },
   });

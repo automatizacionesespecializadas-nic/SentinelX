@@ -90,17 +90,47 @@ DANGEROUS_OPERATORS = frozenset({"$where", "$function", "$accumulator", "$eval"}
 
 class CollectionsRequest(BaseModel):
     advanced_mode: bool = False
+    # Iter 49 — Si se envía tenant scope, `/collections` devuelve
+    # `document_count` acotado a ese tenant (empresa_id == tenant_empresa_id).
+    tenant_empresa_id: Optional[str] = None
+    tenant_code: Optional[str] = None  # alternativa: dominio_empresa
 
 
 class CountRequest(BaseModel):
     collection: str = Field(..., min_length=1, max_length=100)
     filter_json: str = Field(..., min_length=2, max_length=10000)
     global_scope: bool = False  # super_admin only — omite tenant filter
-    tenant_empresa_id: Optional[str] = None  # obligatorio si global_scope=false
+    tenant_empresa_id: Optional[str] = None  # UUID directo
+    tenant_code: Optional[str] = None  # alternativa: dominio_empresa (se resuelve)
 
 
 class PreviewRequest(CountRequest):
     pass  # mismo body que Count — devuelve muestra de 10 docs
+
+
+class QueryRequest(BaseModel):
+    """
+    Iter 49 — Consulta libre (read-only) sobre una collection con:
+      - filter_json  (opcional; vacío = solo tenant scope)
+      - projection_json (opcional; ej. `{"empresa_id":1, "fecha":1}`)
+      - sort_json (opcional; ej. `{"fecha": -1}`)
+      - limit / skip (paginación)
+
+    Aplica el mismo tenant scope y validación de operadores peligrosos
+    que Count/Preview, pero PERMITE `filter_json` vacío o `{}` porque:
+      1. El scope de tenant se inyecta a nivel de servidor (empresa_id).
+      2. Este endpoint NO borra nada — es read-only.
+      3. El limit está topado (default 50, hard cap 500).
+    """
+    collection: str = Field(..., min_length=1, max_length=100)
+    filter_json: Optional[str] = Field(default=None, max_length=10000)
+    projection_json: Optional[str] = Field(default=None, max_length=2000)
+    sort_json: Optional[str] = Field(default=None, max_length=1000)
+    limit: int = Field(default=50, ge=1, le=500)
+    skip: int = Field(default=0, ge=0, le=100000)
+    global_scope: bool = False
+    tenant_empresa_id: Optional[str] = None
+    tenant_code: Optional[str] = None
 
 
 class DeleteRequest(CountRequest):
@@ -112,6 +142,10 @@ class CollectionInfo(BaseModel):
     name: str
     is_whitelisted: bool
     document_count: Optional[int] = None
+    # Iter 49 — cuando se envía tenant scope al listar, devolvemos también
+    # el conteo acotado para que la UI muestre "cuántos docs de este
+    # tenant hay en cada collection" además del total global.
+    tenant_document_count: Optional[int] = None
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -211,6 +245,80 @@ def parse_and_validate_filter(filter_json: str) -> dict:
     return filt
 
 
+def parse_and_validate_query_filter(filter_json: Optional[str]) -> dict:
+    """
+    Iter 49 — Parser tolerante para /query (read-only).
+
+    Diferencias vs `parse_and_validate_filter`:
+      - Acepta `filter_json` None o "" o "{}" → devuelve {} (sin filtro adicional).
+      - El tenant scope se inyecta ARRIBA (empresa_id = X) — safe para leer.
+      - MANTIENE validación de operadores peligrosos y profundidad máx.
+
+    Nunca lo uses para /delete — /delete debe usar el parser estricto.
+    """
+    if filter_json is None:
+        return {}
+    raw = filter_json.strip()
+    if not raw or raw in ("{}", "{ }"):
+        return {}
+    try:
+        filt = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise HTTPException(status_code=400, detail=f"Filter JSON inválido: {e}")
+
+    if not isinstance(filt, dict):
+        raise HTTPException(status_code=400, detail="Filter debe ser un objeto JSON (no array o scalar)")
+
+    dangerous = _find_dangerous_operators(filt)
+    if dangerous:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Operadores prohibidos en filter: {sorted(set(dangerous))}",
+        )
+
+    max_depth = _walk_depth(filt)
+    if max_depth > MAX_FILTER_DEPTH:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Filter demasiado anidado (profundidad {max_depth} > máximo {MAX_FILTER_DEPTH})",
+        )
+    return filt
+
+
+def _parse_optional_json_obj(raw: Optional[str], label: str) -> Optional[dict]:
+    """Helper: parsea un JSON opcional. None/"" → None. Rechaza si no es dict."""
+    if raw is None:
+        return None
+    s = raw.strip()
+    if not s or s in ("{}", "{ }"):
+        return None
+    try:
+        obj = json.loads(s)
+    except json.JSONDecodeError as e:
+        raise HTTPException(status_code=400, detail=f"{label} JSON inválido: {e}")
+    if not isinstance(obj, dict):
+        raise HTTPException(status_code=400, detail=f"{label} debe ser un objeto JSON")
+    return obj
+
+
+def _normalize_sort(sort_obj: Optional[dict]) -> Optional[List[tuple]]:
+    """
+    Convierte un dict tipo `{"fecha": -1, "id": 1}` en la lista de tuples
+    que Motor espera para `.sort()`. Rechaza valores que no sean 1 ni -1.
+    """
+    if not sort_obj:
+        return None
+    out: List[tuple] = []
+    for k, v in sort_obj.items():
+        if v not in (1, -1):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Sort inválido: valores deben ser 1 o -1 (recibido `{k}={v}`)",
+            )
+        out.append((k, int(v)))
+    return out
+
+
 def _validate_collection(name: str, advanced_mode: bool) -> None:
     """
     Valida que la collection sea operable.
@@ -270,6 +378,51 @@ def _apply_tenant_scope(
     return scoped
 
 
+async def _resolve_tenant_empresa_id(
+    db,
+    tenant_empresa_id: Optional[str],
+    tenant_code: Optional[str],
+) -> Optional[str]:
+    """
+    Iter 49 — Resuelve el empresa_id UUID a partir de:
+      1. `tenant_empresa_id` UUID directo (si viene, se valida contra empresas).
+      2. `tenant_code` = dominio_empresa (case-insensitive) → empresa_id.
+
+    Devuelve None si NINGUNO viene o si el resolver no encuentra match.
+
+    NO lanza excepciones — el caller decide qué hacer con el None
+    (ej. Count/Preview/Delete requieren tenant obligatorio en no-global,
+    Query lo tolera si global_scope=true).
+    """
+    # 1) UUID directo — validamos que exista para evitar deletes en tenants
+    # inexistentes (protección extra sobre el tenant scope).
+    if tenant_empresa_id and isinstance(tenant_empresa_id, str):
+        eid = tenant_empresa_id.strip()
+        if eid:
+            found = await db.empresas.find_one(
+                {"id": eid, "deleted_at": None},
+                {"_id": 0, "id": 1},
+            )
+            if found:
+                return found["id"]
+            # Si el user pasó un UUID que no existe, retornamos None para
+            # que el caller decida (Count/Delete lanzarán 400).
+            return None
+
+    # 2) tenant_code (dominio_empresa) — lookup case-insensitive.
+    if tenant_code and isinstance(tenant_code, str):
+        code = tenant_code.lower().strip()
+        if code:
+            emp = await db.empresas.find_one(
+                {"dominio_empresa": code, "deleted_at": None},
+                {"_id": 0, "id": 1},
+            )
+            if emp:
+                return emp["id"]
+
+    return None
+
+
 # ══════════════════════════════════════════════════════════════════════════
 # Serialization helper — convertir ObjectId/datetime a str para JSON
 # ══════════════════════════════════════════════════════════════════════════
@@ -312,11 +465,21 @@ async def list_collections(
       - advanced_mode=false (default): solo whitelist (vista simplificada)
       - advanced_mode=true: TODAS las collections del DB
 
+    Iter 49 — Si el body trae `tenant_empresa_id` o `tenant_code`, adjunta
+    `tenant_document_count` (conteo scoped a ese tenant) por cada collection.
+    Esto permite a la UI mostrar cuántos docs del tenant activo hay en cada
+    collection sin hacer una query separada por cada una.
+
     super_admin puede operar (count/preview/delete) sobre CUALQUIER collection
     devuelta. La whitelist es puramente un filtro visual.
     """
     db = request.app.state.db
     all_names = await db.list_collection_names()
+
+    # Resolver tenant scope si viene
+    scoped_eid = await _resolve_tenant_empresa_id(
+        db, body.tenant_empresa_id, body.tenant_code
+    )
 
     result: List[CollectionInfo] = []
     for name in sorted(all_names):
@@ -334,11 +497,25 @@ async def list_collections(
             cnt = await db[name].estimated_document_count()
         except Exception:
             cnt = None
+
+        tenant_cnt: Optional[int] = None
+        if scoped_eid:
+            try:
+                # count_documents con filtro empresa_id — puede ser lento en
+                # collections gigantes sin índice, pero para tenant scope
+                # típicamente hay índice y volumen manejable.
+                tenant_cnt = await db[name].count_documents(
+                    {"empresa_id": scoped_eid}
+                )
+            except Exception:
+                tenant_cnt = None
+
         result.append(
             CollectionInfo(
                 name=name,
                 is_whitelisted=is_wl,
                 document_count=cnt,
+                tenant_document_count=tenant_cnt,
             )
         )
     return result
@@ -355,13 +532,21 @@ async def count_docs(
     Sirve como preview antes de un delete_many.
 
     Iter 40.2: super_admin puede operar en cualquier collection.
+    Iter 49: acepta `tenant_code` (dominio_empresa) como alternativa al UUID.
     """
     _validate_collection(body.collection, advanced_mode=True)
 
     filt = parse_and_validate_filter(body.filter_json)
-    filt = _apply_tenant_scope(filt, body.global_scope, body.tenant_empresa_id, user)
 
     db = request.app.state.db
+    resolved_eid: Optional[str] = None
+    if not body.global_scope:
+        resolved_eid = await _resolve_tenant_empresa_id(
+            db, body.tenant_empresa_id, body.tenant_code
+        )
+
+    filt = _apply_tenant_scope(filt, body.global_scope, resolved_eid, user)
+
     try:
         cnt = await db[body.collection].count_documents(filt)
     except Exception as e:
@@ -371,6 +556,7 @@ async def count_docs(
         "filter_effective": _serialize_doc(filt),
         "count": cnt,
         "global_scope": body.global_scope,
+        "tenant_empresa_id": resolved_eid,
     }
 
 
@@ -385,12 +571,20 @@ async def preview_docs(
     NO ejecuta delete.
 
     Iter 40.2: super_admin puede operar en cualquier collection.
+    Iter 49: acepta `tenant_code` (dominio_empresa) como alternativa al UUID.
     """
     _validate_collection(body.collection, advanced_mode=True)
     filt = parse_and_validate_filter(body.filter_json)
-    filt = _apply_tenant_scope(filt, body.global_scope, body.tenant_empresa_id, user)
 
     db = request.app.state.db
+    resolved_eid: Optional[str] = None
+    if not body.global_scope:
+        resolved_eid = await _resolve_tenant_empresa_id(
+            db, body.tenant_empresa_id, body.tenant_code
+        )
+
+    filt = _apply_tenant_scope(filt, body.global_scope, resolved_eid, user)
+
     try:
         cursor = db[body.collection].find(filt).limit(MAX_PREVIEW_SAMPLE)
         docs = [d async for d in cursor]
@@ -403,6 +597,84 @@ async def preview_docs(
         "sample": [_serialize_doc(d) for d in docs],
         "sample_size": len(docs),
         "note": f"Máximo {MAX_PREVIEW_SAMPLE} docs. Usa /count para el total exacto.",
+    }
+
+
+@db_admin_router.post("/query")
+async def query_docs(
+    body: QueryRequest,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> Dict[str, Any]:
+    """
+    Iter 49 — Consulta libre read-only con filter + projection + sort + limit.
+
+    Diferencias clave con /preview:
+      - `filter_json` PUEDE ser null / "" / "{}" → solo aplica tenant scope.
+      - Soporta `projection_json`, `sort_json`, `limit` (default 50, cap 500),
+        `skip` (paginación).
+      - Devuelve `items`, `total` (count del filtro efectivo) y `has_more`.
+
+    Ideal como "DB browser" para el super_admin sin riesgo de borrar nada.
+    """
+    _validate_collection(body.collection, advanced_mode=True)
+
+    filt = parse_and_validate_query_filter(body.filter_json)
+    projection = _parse_optional_json_obj(body.projection_json, "Projection")
+    sort_obj = _parse_optional_json_obj(body.sort_json, "Sort")
+    sort_spec = _normalize_sort(sort_obj)
+
+    db = request.app.state.db
+    resolved_eid: Optional[str] = None
+    if not body.global_scope:
+        resolved_eid = await _resolve_tenant_empresa_id(
+            db, body.tenant_empresa_id, body.tenant_code
+        )
+        if not resolved_eid:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Debes especificar un tenant (dropdown de empresa) o activar "
+                    "Global scope para consultar cross-tenant."
+                ),
+            )
+        # Inyectar empresa_id — safe porque este endpoint es read-only.
+        # Sobrescribe si el user puso otro empresa_id (autoridad del server).
+        filt = dict(filt)
+        filt["empresa_id"] = resolved_eid
+
+    try:
+        total = await db[body.collection].count_documents(filt)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error en count: {e}")
+
+    try:
+        cursor = db[body.collection].find(filt, projection or None)
+        if sort_spec:
+            cursor = cursor.sort(sort_spec)
+        cursor = cursor.skip(body.skip).limit(body.limit)
+        items = [_serialize_doc(d) async for d in cursor]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error en query: {e}")
+
+    # Remover _id ObjectId residual si Motor no lo excluyó (defensivo)
+    for it in items:
+        if isinstance(it, dict) and "_id" in it:
+            it["_id"] = str(it["_id"])
+
+    return {
+        "collection": body.collection,
+        "filter_effective": _serialize_doc(filt),
+        "projection": projection,
+        "sort": sort_obj,
+        "total": total,
+        "skip": body.skip,
+        "limit": body.limit,
+        "returned": len(items),
+        "has_more": (body.skip + len(items)) < total,
+        "items": items,
+        "tenant_empresa_id": resolved_eid,
+        "global_scope": body.global_scope,
     }
 
 
@@ -429,7 +701,15 @@ async def delete_docs(
     _validate_collection(body.collection, advanced_mode=True)
 
     filt = parse_and_validate_filter(body.filter_json)
-    filt = _apply_tenant_scope(filt, body.global_scope, body.tenant_empresa_id, user)
+
+    db = request.app.state.db
+    resolved_eid: Optional[str] = None
+    if not body.global_scope:
+        resolved_eid = await _resolve_tenant_empresa_id(
+            db, body.tenant_empresa_id, body.tenant_code
+        )
+
+    filt = _apply_tenant_scope(filt, body.global_scope, resolved_eid, user)
 
     # Confirmation text EXACTO — case-sensitive, sin trim (protección anti-mistake)
     expected_confirmation = f"DELETE {body.collection}"
