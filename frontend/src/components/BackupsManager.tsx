@@ -198,15 +198,18 @@ export default function BackupsManager() {
     loadHealth();
   }, [loadTargets, loadHealth]);
 
-  // Auto-refresh del health check cada 15s — así, si el pod se acaba de
-  // resumir y el bootstrap todavía está instalando `mongodump` en background,
-  // la UI se actualiza sola sin que el usuario tenga que hacer click.
+  // Auto-refresh AGRESIVO cada 5s — resuelve el "estado transitorio" en que
+  // el pod se acaba de resumir: bootstrap instala mongodump en background,
+  // y en la primera carga el health devuelve mongodump_ok=false, pero al
+  // segundo poll (5s después) ya está instalado. Refresca TAMBIÉN los
+  // targets porque un pod resume puede recrearlos vía seed script.
   useEffect(() => {
     const t = setInterval(() => {
       loadHealth();
-    }, 15000);
+      loadTargets();
+    }, 5000);
     return () => clearInterval(t);
-  }, [loadHealth]);
+  }, [loadHealth, loadTargets]);
 
   // ═══════════════════════════════════════════════════════════════
   // Actions

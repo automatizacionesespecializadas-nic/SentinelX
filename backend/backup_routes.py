@@ -126,7 +126,7 @@ def _iso(v: Any) -> Optional[str]:
     return str(v)
 
 
-async def _test_uri(uri: str, timeout_ms: int = 5000) -> dict:
+async def _test_uri(uri: str, timeout_ms: int = 2500) -> dict:
     """
     Prueba una conexión Mongo con timeout DURO absoluto usando asyncio.wait_for.
 
@@ -152,16 +152,18 @@ async def _test_uri(uri: str, timeout_ms: int = 5000) -> dict:
             client.close()
 
     try:
-        # Hard cap absoluto: 6s. Prevalece sobre cualquier config del URI.
-        return await asyncio.wait_for(_do_test(), timeout=6.0)
+        # Hard cap absoluto: 3s. El ingress de la preview URL corta
+        # peticiones que tardan mucho — con 3s garantizamos que el usuario
+        # ve la respuesta antes de que el navegador lance "Failed to fetch".
+        return await asyncio.wait_for(_do_test(), timeout=3.0)
     except asyncio.TimeoutError:
         return {
             "ok": False,
             "error": (
-                "Timeout tras 6 segundos. Probable causa: la IP de este pod "
-                "NO está en el allowlist de Atlas Network Access. "
-                "Añade tu IP (o usa 0.0.0.0/0 para pruebas) en "
-                "https://cloud.mongodb.com → Network Access."
+                "Timeout tras 3 segundos. La IP de este servidor NO está "
+                "en el allowlist de Atlas Network Access. Añade tu IP (o "
+                "0.0.0.0/0 para pruebas) en https://cloud.mongodb.com → "
+                "Network Access → Add IP Address."
             ),
         }
     except Exception as e:
@@ -408,10 +410,26 @@ async def health(
 ) -> dict:
     """
     Chequeo: mongodump binario + Drive accesible + scheduler status.
+
+    Iter 50.4 — Si mongodump NO está disponible, intenta re-instalarlo
+    en background (idempotente). Así, aunque el pod se resume y el
+    bootstrap inicial haya fallado por timing, cada llamada del auto-
+    refresh dispara un nuevo intento de recovery.
     """
     import shutil
 
     mongodump_bin = shutil.which("mongodump")
+
+    # Iter 50.4 — auto-recovery de mongodump si desapareció
+    if not mongodump_bin:
+        try:
+            from backup_bootstrap import _ensure_mongodump
+            # Corre en thread para no bloquear demasiado el event loop
+            await asyncio.to_thread(_ensure_mongodump)
+            mongodump_bin = shutil.which("mongodump")
+        except Exception:
+            pass
+
     drive_ok = None
     drive_info: dict = {}
     drive_err: Optional[str] = None
