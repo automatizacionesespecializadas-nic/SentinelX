@@ -88,3 +88,7 @@ credentials.json
 .env
 .env.*
 *.env
+
+# Iter 50 — Backup secrets
+/root/.secrets/
+.backup.env

@@ -1,0 +1,1084 @@
+/**
+ * SentinelX — Backups Manager (Iter 50)
+ *
+ * Panel super_admin para gestionar targets de backup diario a Google Drive.
+ * Se renderiza como pestaña interna dentro de DbAdminPanel.
+ *
+ * Features:
+ *   • CRUD de targets (nombre, URI Mongo cifrado, activo/inactivo)
+ *   • Ejecutar backup on-demand (con progress + resultado)
+ *   • Ver historial de últimas 30 corridas
+ *   • Health check (mongodump + Drive + scheduler)
+ *   • Test de URI antes de crear/guardar
+ *   • Estado visual: running / success / failed / never
+ */
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  ActivityIndicator,
+  Alert,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Switch,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
+} from "react-native";
+import {
+  Activity,
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Cloud,
+  CloudOff,
+  Clock,
+  Database,
+  HardDrive,
+  Play,
+  Plus,
+  RefreshCw,
+  Settings,
+  Trash2,
+  X,
+} from "lucide-react-native";
+import { api } from "@/src/api/client";
+import { useTheme } from "@/src/context/ThemeContext";
+import { colors as themeColors } from "@/src/theme";
+
+type BackupTarget = {
+  id: string;
+  name: string;
+  display_name: string;
+  mongo_uri_masked: string;
+  active: boolean;
+  last_run_status: "success" | "failed" | "never" | "running" | null;
+  last_run_at: string | null;
+  last_run_size_bytes: number | null;
+  last_run_duration_ms: number | null;
+  last_run_error: string | null;
+  last_run_file_name: string | null;
+  last_run_remote_file_id: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+type BackupRun = {
+  id: string;
+  started_at: string;
+  finished_at: string;
+  duration_ms: number;
+  status: string;
+  file_name: string | null;
+  size_bytes: number;
+  remote_file_id: string | null;
+  pruned_local_count: number;
+  pruned_remote_count: number;
+  error: string | null;
+  mongodump_rc: number | null;
+  mongodump_stderr_tail: string | null;
+};
+
+type HealthCheck = {
+  mongodump_ok: boolean;
+  mongodump_path: string | null;
+  drive_ok: boolean | null;
+  drive_info: any;
+  drive_error: string | null;
+  scheduler_running: boolean;
+  scheduler_next_run: string | null;
+  scheduler_timezone: string;
+  backup_time_local: string;
+};
+
+const fmtBytes = (n?: number | null) => {
+  if (!n || n <= 0) return "—";
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < u.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v.toFixed(v >= 100 ? 0 : 1)} ${u[i]}`;
+};
+const fmtMs = (n?: number | null) => {
+  if (!n) return "—";
+  if (n < 1000) return `${n}ms`;
+  if (n < 60000) return `${(n / 1000).toFixed(1)}s`;
+  return `${Math.floor(n / 60000)}m ${Math.floor((n % 60000) / 1000)}s`;
+};
+const fmtDate = (iso?: string | null) => {
+  if (!iso) return "—";
+  try {
+    const d = new Date(iso);
+    return d.toLocaleString("es-GT", {
+      timeZone: "America/Guatemala",
+      dateStyle: "short",
+      timeStyle: "medium",
+    });
+  } catch {
+    return iso;
+  }
+};
+
+const STATUS_META: Record<
+  string,
+  { color: string; bg: string; icon: any; label: string }
+> = {
+  success: { color: "#16a34a", bg: "#16a34a20", icon: Check, label: "Éxito" },
+  failed: { color: "#dc2626", bg: "#dc262620", icon: X, label: "Falló" },
+  running: { color: "#3b82f6", bg: "#3b82f620", icon: Activity, label: "Corriendo" },
+  never: { color: "#94a3b8", bg: "#94a3b820", icon: Clock, label: "Nunca" },
+};
+
+export default function BackupsManager() {
+  const { isDark } = useTheme();
+  const s = styles(isDark);
+
+  const [targets, setTargets] = useState<BackupTarget[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [health, setHealth] = useState<HealthCheck | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busyTargetId, setBusyTargetId] = useState<string | null>(null);
+  const [runResult, setRunResult] = useState<{ target: string; msg: string; ok: boolean } | null>(
+    null,
+  );
+
+  // Modal state
+  const [formOpen, setFormOpen] = useState(false);
+  const [editing, setEditing] = useState<BackupTarget | null>(null);
+  const [formName, setFormName] = useState("");
+  const [formDisplayName, setFormDisplayName] = useState("");
+  const [formUri, setFormUri] = useState("");
+  const [formActive, setFormActive] = useState(true);
+  const [formSaving, setFormSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [testing, setTesting] = useState(false);
+
+  // Expanded target (para ver history/detalles)
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [historyById, setHistoryById] = useState<Record<string, BackupRun[]>>({});
+  const [loadingHistoryId, setLoadingHistoryId] = useState<string | null>(null);
+
+  // ═══════════════════════════════════════════════════════════════
+  // Data loaders
+  // ═══════════════════════════════════════════════════════════════
+  const loadTargets = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await api.get<{ targets: BackupTarget[]; total: number }>(
+        "/db-admin/backups/targets",
+      );
+      if (!res.ok) throw new Error(res.error);
+      setTargets(res.data.targets);
+    } catch (e: any) {
+      setError(String(e?.message || e));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const loadHealth = useCallback(async () => {
+    try {
+      const res = await api.get<HealthCheck>("/db-admin/backups/health");
+      if (res.ok) setHealth(res.data);
+    } catch {
+      /* silent */
+    }
+  }, []);
+
+  useEffect(() => {
+    loadTargets();
+    loadHealth();
+  }, [loadTargets, loadHealth]);
+
+  // ═══════════════════════════════════════════════════════════════
+  // Actions
+  // ═══════════════════════════════════════════════════════════════
+  const openCreate = () => {
+    setEditing(null);
+    setFormName("");
+    setFormDisplayName("");
+    setFormUri("");
+    setFormActive(true);
+    setFormError(null);
+    setTestResult(null);
+    setFormOpen(true);
+  };
+
+  const openEdit = (t: BackupTarget) => {
+    setEditing(t);
+    setFormName(t.name);
+    setFormDisplayName(t.display_name);
+    setFormUri(""); // vacío = no cambiar
+    setFormActive(t.active);
+    setFormError(null);
+    setTestResult(null);
+    setFormOpen(true);
+  };
+
+  const testUri = async () => {
+    if (!formUri.trim()) {
+      setTestResult({ ok: false, msg: "Escribe un MongoDB URI para probar" });
+      return;
+    }
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const res = await api.post<{ ok: boolean; error?: string; host?: string; dbs?: string[] }>(
+        "/db-admin/backups/test-uri",
+        { mongo_uri: formUri.trim() },
+      );
+      if (!res.ok) throw new Error(res.error);
+      if (res.data.ok) {
+        setTestResult({
+          ok: true,
+          msg: `Conectado a ${res.data.host || "?"} — ${(res.data.dbs || []).length} DBs visibles`,
+        });
+      } else {
+        setTestResult({ ok: false, msg: res.data.error || "Fallo al conectar" });
+      }
+    } catch (e: any) {
+      setTestResult({ ok: false, msg: String(e?.message || e) });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const saveTarget = async () => {
+    setFormError(null);
+    setFormSaving(true);
+    try {
+      if (editing) {
+        // PUT — solo mandamos campos cambiados
+        const body: any = {
+          display_name: formDisplayName,
+          active: formActive,
+        };
+        if (formUri.trim()) body.mongo_uri = formUri.trim();
+        const res = await api.put<BackupTarget>(
+          `/db-admin/backups/targets/${editing.id}`,
+          body,
+        );
+        if (!res.ok) throw new Error(res.error);
+      } else {
+        const res = await api.post<BackupTarget>("/db-admin/backups/targets", {
+          name: formName.trim(),
+          display_name: formDisplayName.trim(),
+          mongo_uri: formUri.trim(),
+          active: formActive,
+        });
+        if (!res.ok) throw new Error(res.error);
+      }
+      setFormOpen(false);
+      await loadTargets();
+    } catch (e: any) {
+      setFormError(String(e?.message || e));
+    } finally {
+      setFormSaving(false);
+    }
+  };
+
+  const runBackup = async (t: BackupTarget) => {
+    setBusyTargetId(t.id);
+    setRunResult(null);
+    // Update local target status to running for UX
+    setTargets((prev) =>
+      prev.map((x) => (x.id === t.id ? { ...x, last_run_status: "running" } : x)),
+    );
+    try {
+      const res = await api.post<{
+        status: string;
+        file_name: string;
+        size_bytes: number;
+        duration_ms: number;
+        error: string | null;
+      }>(`/db-admin/backups/targets/${t.id}/run`, {});
+      if (!res.ok) throw new Error(res.error);
+      const ok = res.data.status === "success";
+      setRunResult({
+        target: t.display_name,
+        ok,
+        msg: ok
+          ? `Backup exitoso — ${fmtBytes(res.data.size_bytes)} en ${fmtMs(
+              res.data.duration_ms,
+            )}`
+          : `Error: ${res.data.error || "desconocido"}`,
+      });
+    } catch (e: any) {
+      setRunResult({
+        target: t.display_name,
+        ok: false,
+        msg: String(e?.message || e),
+      });
+    } finally {
+      setBusyTargetId(null);
+      await loadTargets();
+    }
+  };
+
+  const deleteTarget = (t: BackupTarget) => {
+    Alert.alert(
+      "¿Eliminar target?",
+      `Se eliminará "${t.display_name}" de la lista de backups.\nLos archivos ya subidos a Drive NO se borrarán.`,
+      [
+        { text: "Cancelar", style: "cancel" },
+        {
+          text: "Eliminar",
+          style: "destructive",
+          onPress: async () => {
+            const res = await api.delete<any>(`/db-admin/backups/targets/${t.id}`);
+            if (res.ok) await loadTargets();
+          },
+        },
+      ],
+    );
+  };
+
+  const toggleActive = async (t: BackupTarget) => {
+    await api.put<any>(`/db-admin/backups/targets/${t.id}`, { active: !t.active });
+    await loadTargets();
+  };
+
+  const loadHistory = async (targetId: string) => {
+    setLoadingHistoryId(targetId);
+    try {
+      const res = await api.get<{ runs: BackupRun[] }>(
+        `/db-admin/backups/targets/${targetId}/history`,
+      );
+      if (res.ok) {
+        setHistoryById((prev) => ({ ...prev, [targetId]: res.data.runs }));
+      }
+    } finally {
+      setLoadingHistoryId(null);
+    }
+  };
+
+  const toggleExpand = (t: BackupTarget) => {
+    const next = expandedId === t.id ? null : t.id;
+    setExpandedId(next);
+    if (next && !historyById[t.id]) loadHistory(t.id);
+  };
+
+  // ═══════════════════════════════════════════════════════════════
+  // Render
+  // ═══════════════════════════════════════════════════════════════
+  const activeCount = useMemo(() => targets.filter((t) => t.active).length, [targets]);
+  const okCount = useMemo(
+    () => targets.filter((t) => t.last_run_status === "success").length,
+    [targets],
+  );
+  const failCount = useMemo(
+    () => targets.filter((t) => t.last_run_status === "failed").length,
+    [targets],
+  );
+
+  const isSlugValid = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/.test(formName.trim());
+  const isUriValid =
+    !formUri.trim() ||
+    /^(mongodb|mongodb\+srv):\/\//.test(formUri.trim());
+  const canSave = editing
+    ? formDisplayName.trim().length > 0 && isUriValid
+    : formDisplayName.trim().length > 0 && isSlugValid && !!formUri.trim() && isUriValid;
+
+  return (
+    <ScrollView style={s.container} contentContainerStyle={s.contentInner}>
+      {/* Header */}
+      <View style={s.header}>
+        <Cloud size={22} color={themeColors.tactical.telemetry} />
+        <Text style={s.title}>Backups automáticos</Text>
+        <View style={{ flex: 1 }} />
+        <Pressable
+          onPress={() => {
+            loadTargets();
+            loadHealth();
+          }}
+          style={s.btnGhost}
+        >
+          {loading ? <ActivityIndicator size="small" /> : <RefreshCw size={14} color="#3b82f6" />}
+          <Text style={s.btnGhostText}>Refrescar</Text>
+        </Pressable>
+        <Pressable onPress={openCreate} style={s.btnPrimary}>
+          <Plus size={14} color="#fff" />
+          <Text style={s.btnText}>Añadir</Text>
+        </Pressable>
+      </View>
+
+      {/* Summary chips */}
+      <View style={s.summaryRow}>
+        <View style={s.summaryCard}>
+          <HardDrive size={16} color={themeColors.tactical.telemetry} />
+          <Text style={s.summaryValue}>{targets.length}</Text>
+          <Text style={s.summaryLabel}>Targets</Text>
+        </View>
+        <View style={s.summaryCard}>
+          <Activity size={16} color="#3b82f6" />
+          <Text style={[s.summaryValue, { color: "#3b82f6" }]}>{activeCount}</Text>
+          <Text style={s.summaryLabel}>Activos</Text>
+        </View>
+        <View style={s.summaryCard}>
+          <Check size={16} color="#16a34a" />
+          <Text style={[s.summaryValue, { color: "#16a34a" }]}>{okCount}</Text>
+          <Text style={s.summaryLabel}>Éxito</Text>
+        </View>
+        <View style={s.summaryCard}>
+          <AlertTriangle size={16} color="#dc2626" />
+          <Text style={[s.summaryValue, { color: "#dc2626" }]}>{failCount}</Text>
+          <Text style={s.summaryLabel}>Fallos</Text>
+        </View>
+      </View>
+
+      {/* Health card */}
+      {health && (
+        <View style={s.healthCard}>
+          <View style={s.rowTight}>
+            <Settings size={14} color={isDark ? "#f8fafc" : "#0f172a"} />
+            <Text style={s.healthTitle}>Estado del sistema</Text>
+          </View>
+          <View style={s.healthGrid}>
+            <View style={s.healthItem}>
+              <Text style={s.healthLabel}>mongodump</Text>
+              <View style={s.rowTight}>
+                {health.mongodump_ok ? (
+                  <Check size={12} color="#16a34a" />
+                ) : (
+                  <X size={12} color="#dc2626" />
+                )}
+                <Text style={s.healthValue}>{health.mongodump_ok ? "OK" : "No instalado"}</Text>
+              </View>
+            </View>
+            <View style={s.healthItem}>
+              <Text style={s.healthLabel}>Google Drive</Text>
+              <View style={s.rowTight}>
+                {health.drive_ok ? (
+                  <Cloud size={12} color="#16a34a" />
+                ) : (
+                  <CloudOff size={12} color="#dc2626" />
+                )}
+                <Text style={s.healthValue}>{health.drive_ok ? "Conectado" : "Sin acceso"}</Text>
+              </View>
+            </View>
+            <View style={s.healthItem}>
+              <Text style={s.healthLabel}>Scheduler</Text>
+              <View style={s.rowTight}>
+                {health.scheduler_running ? (
+                  <Activity size={12} color="#16a34a" />
+                ) : (
+                  <X size={12} color="#dc2626" />
+                )}
+                <Text style={s.healthValue}>
+                  {health.scheduler_running ? "Corriendo" : "Parado"}
+                </Text>
+              </View>
+            </View>
+            <View style={s.healthItem}>
+              <Text style={s.healthLabel}>Próxima corrida</Text>
+              <Text style={s.healthValue} numberOfLines={1}>
+                {health.backup_time_local} {"("}CST{")"}
+              </Text>
+            </View>
+          </View>
+          {health.scheduler_next_run && (
+            <Text style={s.healthNext}>
+              Siguiente: {fmtDate(health.scheduler_next_run)}
+            </Text>
+          )}
+          {health.drive_error && (
+            <Text style={s.healthErr}>Drive error: {health.drive_error}</Text>
+          )}
+        </View>
+      )}
+
+      {/* Errors global */}
+      {error && (
+        <View style={s.errorBox}>
+          <AlertTriangle size={14} color="#dc2626" />
+          <Text style={s.errorText}>{error}</Text>
+        </View>
+      )}
+
+      {/* Run result flash */}
+      {runResult && (
+        <View style={[s.errorBox, runResult.ok && s.successBox]}>
+          {runResult.ok ? (
+            <Check size={14} color="#16a34a" />
+          ) : (
+            <AlertTriangle size={14} color="#dc2626" />
+          )}
+          <Text style={[s.errorText, runResult.ok && { color: "#166534" }]}>
+            {runResult.target}: {runResult.msg}
+          </Text>
+          <Pressable onPress={() => setRunResult(null)} style={{ padding: 4 }}>
+            <X size={12} color="#94a3b8" />
+          </Pressable>
+        </View>
+      )}
+
+      {/* Targets list */}
+      {targets.length === 0 && !loading && (
+        <View style={s.emptyBox}>
+          <Database size={40} color="#94a3b8" />
+          <Text style={s.emptyTitle}>Sin targets configurados</Text>
+          <Text style={s.emptySub}>
+            Añade tu primera DB para respaldar diariamente a Google Drive.
+          </Text>
+          <Pressable onPress={openCreate} style={s.btnPrimary}>
+            <Plus size={14} color="#fff" />
+            <Text style={s.btnText}>Añadir primer target</Text>
+          </Pressable>
+        </View>
+      )}
+
+      {targets.map((t) => {
+        const meta = STATUS_META[t.last_run_status || "never"] || STATUS_META.never;
+        const Icon = meta.icon;
+        const isRunning = t.last_run_status === "running" || busyTargetId === t.id;
+        const isExpanded = expandedId === t.id;
+        return (
+          <View key={t.id} style={s.targetCard}>
+            <View style={s.targetHeader}>
+              <Pressable onPress={() => toggleExpand(t)} style={s.targetInfo}>
+                {isExpanded ? (
+                  <ChevronDown size={14} color="#64748b" />
+                ) : (
+                  <ChevronRight size={14} color="#64748b" />
+                )}
+                <View style={{ flex: 1 }}>
+                  <View style={s.rowTight}>
+                    <Text style={s.targetName}>{t.display_name}</Text>
+                    <View style={[s.statusBadge, { backgroundColor: meta.bg }]}>
+                      <Icon size={10} color={meta.color} />
+                      <Text style={[s.statusBadgeText, { color: meta.color }]}>{meta.label}</Text>
+                    </View>
+                    {!t.active && (
+                      <View style={s.inactiveBadge}>
+                        <Text style={s.inactiveBadgeText}>Inactivo</Text>
+                      </View>
+                    )}
+                  </View>
+                  <Text style={s.targetSlug} numberOfLines={1}>
+                    {t.name} · {t.mongo_uri_masked}
+                  </Text>
+                  {t.last_run_at && (
+                    <Text style={s.targetMeta}>
+                      Última: {fmtDate(t.last_run_at)} · {fmtBytes(t.last_run_size_bytes)} ·{" "}
+                      {fmtMs(t.last_run_duration_ms)}
+                    </Text>
+                  )}
+                  {t.last_run_error && (
+                    <Text style={s.targetErr} numberOfLines={2}>
+                      ❌ {t.last_run_error}
+                    </Text>
+                  )}
+                </View>
+              </Pressable>
+            </View>
+
+            <View style={s.actionsRow}>
+              <Pressable
+                onPress={() => runBackup(t)}
+                disabled={isRunning}
+                style={[s.btnMini, s.btnMiniPrimary, isRunning && s.btnDisabled]}
+              >
+                {isRunning ? (
+                  <ActivityIndicator size="small" color="#fff" />
+                ) : (
+                  <Play size={12} color="#fff" />
+                )}
+                <Text style={s.btnMiniText}>Ejecutar</Text>
+              </Pressable>
+              <Pressable onPress={() => openEdit(t)} style={[s.btnMini, s.btnMiniSecondary]}>
+                <Settings size={12} color="#fff" />
+                <Text style={s.btnMiniText}>Editar</Text>
+              </Pressable>
+              <Pressable onPress={() => toggleActive(t)} style={[s.btnMini, s.btnMiniGhost]}>
+                <Text style={s.btnMiniGhostText}>
+                  {t.active ? "Desactivar" : "Activar"}
+                </Text>
+              </Pressable>
+              <Pressable onPress={() => deleteTarget(t)} style={[s.btnMini, s.btnMiniDanger]}>
+                <Trash2 size={12} color="#fff" />
+              </Pressable>
+            </View>
+
+            {/* Expanded: history */}
+            {isExpanded && (
+              <View style={s.historyBox}>
+                <Text style={s.historyTitle}>Historial (últimas 30 corridas)</Text>
+                {loadingHistoryId === t.id ? (
+                  <ActivityIndicator size="small" />
+                ) : (historyById[t.id] || []).length === 0 ? (
+                  <Text style={s.hint}>Sin corridas todavía.</Text>
+                ) : (
+                  (historyById[t.id] || []).map((r) => {
+                    const rm = STATUS_META[r.status] || STATUS_META.never;
+                    return (
+                      <View key={r.id} style={s.historyItem}>
+                        <View style={s.rowTight}>
+                          <View style={[s.historyDot, { backgroundColor: rm.color }]} />
+                          <Text style={s.historyDate}>{fmtDate(r.started_at)}</Text>
+                          <View style={{ flex: 1 }} />
+                          <Text style={[s.historyStatus, { color: rm.color }]}>
+                            {rm.label}
+                          </Text>
+                        </View>
+                        <Text style={s.historyMeta}>
+                          {fmtBytes(r.size_bytes)} · {fmtMs(r.duration_ms)}
+                          {r.pruned_local_count ? ` · prune local: ${r.pruned_local_count}` : ""}
+                          {r.pruned_remote_count
+                            ? ` · prune remote: ${r.pruned_remote_count}`
+                            : ""}
+                        </Text>
+                        {r.file_name && (
+                          <Text style={s.historyFile}>📄 {r.file_name}</Text>
+                        )}
+                        {r.error && (
+                          <Text style={s.historyError} numberOfLines={3}>
+                            {r.error}
+                          </Text>
+                        )}
+                      </View>
+                    );
+                  })
+                )}
+              </View>
+            )}
+          </View>
+        );
+      })}
+
+      {/* Form modal */}
+      <Modal
+        visible={formOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setFormOpen(false)}
+      >
+        <TouchableOpacity
+          activeOpacity={1}
+          style={s.modalOverlay}
+          onPress={() => !formSaving && setFormOpen(false)}
+        >
+          <View style={s.modalSheet} onStartShouldSetResponder={() => true}>
+            <View style={s.rowTight}>
+              <Text style={s.modalTitle}>
+                {editing ? "Editar target" : "Añadir target"}
+              </Text>
+              <View style={{ flex: 1 }} />
+              <TouchableOpacity onPress={() => setFormOpen(false)} style={{ padding: 4 }}>
+                <X size={16} color={isDark ? "#f8fafc" : "#0f172a"} />
+              </TouchableOpacity>
+            </View>
+
+            <Text style={s.fieldLabel}>Slug (nombre técnico, sin espacios)</Text>
+            <TextInput
+              value={formName}
+              onChangeText={(t) => setFormName(t.toLowerCase().replace(/[^a-z0-9-]/g, ""))}
+              editable={!editing}
+              style={[
+                s.input,
+                editing && s.inputDisabled,
+                formName.length > 0 && !isSlugValid && s.inputInvalid,
+              ]}
+              placeholder="sentinelx, tdc, mi-app..."
+              placeholderTextColor="#64748b"
+              autoCapitalize="none"
+              autoCorrect={false}
+              maxLength={32}
+            />
+            <Text style={s.hint}>
+              Se usa como prefijo del archivo y nombre de subcarpeta en Drive.
+              Solo minúsculas, números y guiones.
+            </Text>
+
+            <Text style={s.fieldLabel}>Nombre para mostrar</Text>
+            <TextInput
+              value={formDisplayName}
+              onChangeText={setFormDisplayName}
+              style={s.input}
+              placeholder="SentinelX Producción"
+              placeholderTextColor="#64748b"
+              maxLength={100}
+            />
+
+            <Text style={s.fieldLabel}>
+              MongoDB URI {editing ? "(vacío = no cambiar)" : ""}
+            </Text>
+            <TextInput
+              value={formUri}
+              onChangeText={setFormUri}
+              style={[
+                s.input,
+                s.inputMono,
+                formUri.length > 0 && !isUriValid && s.inputInvalid,
+              ]}
+              placeholder="mongodb+srv://user:pass@cluster.mongodb.net/"
+              placeholderTextColor="#64748b"
+              autoCapitalize="none"
+              autoCorrect={false}
+              secureTextEntry={false}
+              multiline
+              maxLength={800}
+            />
+            {editing && (
+              <Text style={s.hint}>
+                URI actual: <Text style={s.mono}>{editing.mongo_uri_masked}</Text>
+              </Text>
+            )}
+
+            <View style={s.buttonRow}>
+              <Pressable
+                onPress={testUri}
+                disabled={testing || !formUri.trim() || !isUriValid}
+                style={[
+                  s.btnSecondary,
+                  (testing || !formUri.trim() || !isUriValid) && s.btnDisabled,
+                ]}
+              >
+                {testing ? (
+                  <ActivityIndicator size="small" color="#fff" />
+                ) : (
+                  <Activity size={12} color="#fff" />
+                )}
+                <Text style={s.btnText}>Probar conexión</Text>
+              </Pressable>
+            </View>
+
+            {testResult && (
+              <View style={[s.testBox, testResult.ok ? s.testBoxOk : s.testBoxFail]}>
+                {testResult.ok ? (
+                  <Check size={12} color="#16a34a" />
+                ) : (
+                  <X size={12} color="#dc2626" />
+                )}
+                <Text style={[s.testText, { color: testResult.ok ? "#166534" : "#dc2626" }]}>
+                  {testResult.msg}
+                </Text>
+              </View>
+            )}
+
+            <View style={[s.row, { marginTop: 8 }]}>
+              <Text style={s.label}>Activo (corre en el cron diario)</Text>
+              <Switch value={formActive} onValueChange={setFormActive} />
+            </View>
+
+            {formError && (
+              <View style={s.errorBox}>
+                <AlertTriangle size={12} color="#dc2626" />
+                <Text style={s.errorText}>{formError}</Text>
+              </View>
+            )}
+
+            <View style={s.buttonRow}>
+              <Pressable
+                onPress={() => setFormOpen(false)}
+                disabled={formSaving}
+                style={s.btnSecondary}
+              >
+                <Text style={s.btnText}>Cancelar</Text>
+              </Pressable>
+              <Pressable
+                onPress={saveTarget}
+                disabled={formSaving || !canSave}
+                style={[s.btnPrimary, (formSaving || !canSave) && s.btnDisabled]}
+              >
+                {formSaving ? (
+                  <ActivityIndicator size="small" color="#fff" />
+                ) : (
+                  <Check size={12} color="#fff" />
+                )}
+                <Text style={s.btnText}>{editing ? "Guardar" : "Crear"}</Text>
+              </Pressable>
+            </View>
+          </View>
+        </TouchableOpacity>
+      </Modal>
+    </ScrollView>
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// Styles
+// ═══════════════════════════════════════════════════════════════════
+const styles = (isDark: boolean) =>
+  StyleSheet.create({
+    container: { flex: 1, backgroundColor: isDark ? "#0f172a" : "#f8fafc" },
+    contentInner: { padding: 16, gap: 12 },
+    header: { flexDirection: "row", alignItems: "center", gap: 8 },
+    title: { fontSize: 20, fontWeight: "700", color: isDark ? "#f8fafc" : "#0f172a" },
+    rowTight: { flexDirection: "row", alignItems: "center", gap: 6 },
+    row: { flexDirection: "row", alignItems: "center", gap: 8 },
+    label: { color: isDark ? "#e2e8f0" : "#334155", flex: 1, fontSize: 13 },
+    fieldLabel: {
+      color: isDark ? "#cbd5e1" : "#475569",
+      fontSize: 12,
+      fontWeight: "600",
+      marginTop: 8,
+    },
+    hint: { fontSize: 11, color: "#94a3b8", marginTop: 2 },
+    mono: { fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace" },
+    summaryRow: { flexDirection: "row", gap: 8 },
+    summaryCard: {
+      flex: 1,
+      backgroundColor: isDark ? "#1e293b" : "#fff",
+      padding: 12,
+      borderRadius: 8,
+      alignItems: "center",
+      gap: 2,
+      borderWidth: 1,
+      borderColor: isDark ? "#334155" : "#e2e8f0",
+    },
+    summaryValue: {
+      fontSize: 20,
+      fontWeight: "700",
+      color: isDark ? "#f8fafc" : "#0f172a",
+    },
+    summaryLabel: { fontSize: 11, color: "#94a3b8" },
+    healthCard: {
+      backgroundColor: isDark ? "#1e293b" : "#fff",
+      padding: 12,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: isDark ? "#334155" : "#e2e8f0",
+      gap: 6,
+    },
+    healthTitle: {
+      fontSize: 13,
+      fontWeight: "700",
+      color: isDark ? "#f8fafc" : "#0f172a",
+    },
+    healthGrid: { flexDirection: "row", flexWrap: "wrap", gap: 12 },
+    healthItem: { flex: 1, minWidth: 130, gap: 2 },
+    healthLabel: { fontSize: 10, color: "#94a3b8", fontWeight: "600" },
+    healthValue: {
+      fontSize: 12,
+      color: isDark ? "#e2e8f0" : "#334155",
+      fontWeight: "500",
+    },
+    healthNext: { fontSize: 11, color: "#3b82f6", marginTop: 4 },
+    healthErr: { fontSize: 11, color: "#dc2626", marginTop: 4 },
+    targetCard: {
+      backgroundColor: isDark ? "#1e293b" : "#fff",
+      padding: 12,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: isDark ? "#334155" : "#e2e8f0",
+      gap: 8,
+    },
+    targetHeader: { flexDirection: "row", alignItems: "center" },
+    targetInfo: { flex: 1, flexDirection: "row", gap: 6 },
+    targetName: {
+      fontSize: 14,
+      fontWeight: "700",
+      color: isDark ? "#f8fafc" : "#0f172a",
+    },
+    targetSlug: {
+      fontSize: 11,
+      color: "#94a3b8",
+      marginTop: 2,
+      fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
+    },
+    targetMeta: { fontSize: 11, color: isDark ? "#cbd5e1" : "#475569", marginTop: 2 },
+    targetErr: { fontSize: 11, color: "#dc2626", marginTop: 4 },
+    statusBadge: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 3,
+      paddingHorizontal: 6,
+      paddingVertical: 2,
+      borderRadius: 4,
+    },
+    statusBadgeText: { fontSize: 10, fontWeight: "700" },
+    inactiveBadge: {
+      backgroundColor: "#94a3b820",
+      paddingHorizontal: 6,
+      paddingVertical: 2,
+      borderRadius: 4,
+    },
+    inactiveBadgeText: { fontSize: 10, color: "#94a3b8", fontWeight: "600" },
+    actionsRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
+    btnMini: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      paddingHorizontal: 8,
+      paddingVertical: 5,
+      borderRadius: 6,
+    },
+    btnMiniPrimary: { backgroundColor: "#3b82f6" },
+    btnMiniSecondary: { backgroundColor: "#64748b" },
+    btnMiniGhost: {
+      backgroundColor: "transparent",
+      borderWidth: 1,
+      borderColor: isDark ? "#475569" : "#cbd5e1",
+    },
+    btnMiniDanger: { backgroundColor: "#dc2626" },
+    btnMiniText: { color: "#fff", fontSize: 11, fontWeight: "600" },
+    btnMiniGhostText: {
+      color: isDark ? "#e2e8f0" : "#334155",
+      fontSize: 11,
+      fontWeight: "600",
+    },
+    historyBox: {
+      backgroundColor: isDark ? "#0f172a" : "#f8fafc",
+      padding: 8,
+      borderRadius: 6,
+      gap: 6,
+      borderWidth: 1,
+      borderColor: isDark ? "#334155" : "#e2e8f0",
+    },
+    historyTitle: {
+      fontSize: 11,
+      fontWeight: "700",
+      color: isDark ? "#cbd5e1" : "#475569",
+      textTransform: "uppercase",
+    },
+    historyItem: {
+      padding: 6,
+      borderLeftWidth: 2,
+      borderLeftColor: "#3b82f640",
+      gap: 2,
+    },
+    historyDot: { width: 6, height: 6, borderRadius: 3 },
+    historyDate: {
+      fontSize: 11,
+      color: isDark ? "#f8fafc" : "#0f172a",
+      fontWeight: "600",
+    },
+    historyStatus: { fontSize: 11, fontWeight: "700" },
+    historyMeta: { fontSize: 10, color: "#94a3b8" },
+    historyFile: {
+      fontSize: 10,
+      color: isDark ? "#cbd5e1" : "#475569",
+      fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
+    },
+    historyError: {
+      fontSize: 10,
+      color: "#dc2626",
+      backgroundColor: "#dc262620",
+      padding: 4,
+      borderRadius: 4,
+    },
+    input: {
+      borderWidth: 1,
+      borderColor: isDark ? "#475569" : "#cbd5e1",
+      padding: 10,
+      borderRadius: 8,
+      color: isDark ? "#f8fafc" : "#0f172a",
+      backgroundColor: isDark ? "#0f172a" : "#fff",
+      fontSize: 13,
+    },
+    inputDisabled: { opacity: 0.5, backgroundColor: isDark ? "#0f172a80" : "#f1f5f9" },
+    inputInvalid: { borderColor: "#dc2626" },
+    inputMono: {
+      fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
+      fontSize: 11,
+      minHeight: 60,
+    },
+    buttonRow: {
+      flexDirection: "row",
+      gap: 8,
+      justifyContent: "flex-end",
+      marginTop: 8,
+      flexWrap: "wrap",
+    },
+    btnPrimary: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      backgroundColor: "#3b82f6",
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+      borderRadius: 6,
+    },
+    btnSecondary: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      backgroundColor: "#64748b",
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+      borderRadius: 6,
+    },
+    btnDisabled: { opacity: 0.4 },
+    btnGhost: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      paddingHorizontal: 8,
+      paddingVertical: 4,
+    },
+    btnText: { color: "#fff", fontWeight: "600", fontSize: 13 },
+    btnGhostText: { color: "#3b82f6", fontSize: 12 },
+    errorBox: {
+      flexDirection: "row",
+      alignItems: "flex-start",
+      gap: 8,
+      backgroundColor: "#dc262620",
+      padding: 10,
+      borderRadius: 6,
+      borderWidth: 1,
+      borderColor: "#dc2626",
+    },
+    successBox: {
+      backgroundColor: "#16a34a20",
+      borderColor: "#16a34a",
+    },
+    errorText: { color: "#dc2626", flex: 1, fontSize: 12 },
+    testBox: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      padding: 8,
+      borderRadius: 6,
+      borderWidth: 1,
+    },
+    testBoxOk: { backgroundColor: "#16a34a20", borderColor: "#16a34a" },
+    testBoxFail: { backgroundColor: "#dc262620", borderColor: "#dc2626" },
+    testText: { fontSize: 12, flex: 1 },
+    emptyBox: {
+      alignItems: "center",
+      gap: 8,
+      padding: 40,
+    },
+    emptyTitle: {
+      fontSize: 15,
+      fontWeight: "700",
+      color: isDark ? "#f8fafc" : "#0f172a",
+    },
+    emptySub: {
+      fontSize: 12,
+      color: "#94a3b8",
+      textAlign: "center",
+      marginBottom: 8,
+    },
+    modalOverlay: {
+      flex: 1,
+      backgroundColor: "rgba(0,0,0,0.55)",
+      justifyContent: "center",
+      alignItems: "center",
+      padding: 16,
+    },
+    modalSheet: {
+      backgroundColor: isDark ? "#1e293b" : "#fff",
+      padding: 16,
+      borderRadius: 12,
+      width: "100%",
+      maxWidth: 520,
+      maxHeight: "90%",
+      borderWidth: 1,
+      borderColor: isDark ? "#334155" : "#e2e8f0",
+      gap: 4,
+    },
+    modalTitle: {
+      color: isDark ? "#f8fafc" : "#0f172a",
+      fontSize: 16,
+      fontWeight: "700",
+    },
+  });

@@ -33,6 +33,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Cloud,
   Database,
   Eye,
   Filter as FilterIcon,
@@ -51,6 +52,7 @@ import {
   setActiveTenantCode,
   subscribeTenantScope,
 } from "@/src/utils/superAdminTenantScope";
+import BackupsManager from "./BackupsManager";
 
 // ═══════════════════════════════════════════════════════════════════
 // Types
@@ -104,7 +106,101 @@ type QueryResponse = {
 const DEFAULT_LIMIT = 25;
 const MAX_LIMIT = 500;
 
+// ═══════════════════════════════════════════════════════════════════
+// Root — tabs internas: "Consulta / Delete" | "Backups"
+// ═══════════════════════════════════════════════════════════════════
 export default function DbAdminPanel() {
+  const { user } = useAuth();
+  const { isDark } = useTheme();
+  const [subTab, setSubTab] = useState<"query" | "backups">("query");
+  const isSuperAdmin = user?.role === "super_admin";
+
+  if (!isSuperAdmin) {
+    const s = styles(isDark);
+    return (
+      <View style={s.guardBox}>
+        <AlertTriangle size={40} color="#f97316" />
+        <Text style={s.guardText}>Panel restringido a super_admin.</Text>
+      </View>
+    );
+  }
+
+  const tabBarStyle = subTabStyles(isDark);
+  return (
+    <View style={{ flex: 1, backgroundColor: isDark ? "#0f172a" : "#f8fafc" }}>
+      <View style={tabBarStyle.tabBar}>
+        <Pressable
+          onPress={() => setSubTab("query")}
+          style={[tabBarStyle.tab, subTab === "query" && tabBarStyle.tabActive]}
+        >
+          <Database size={14} color={subTab === "query" ? "#3b82f6" : "#94a3b8"} />
+          <Text
+            style={[
+              tabBarStyle.tabText,
+              subTab === "query" && tabBarStyle.tabTextActive,
+            ]}
+          >
+            Consulta / Delete
+          </Text>
+        </Pressable>
+        <Pressable
+          onPress={() => setSubTab("backups")}
+          style={[tabBarStyle.tab, subTab === "backups" && tabBarStyle.tabActive]}
+        >
+          <Cloud size={14} color={subTab === "backups" ? "#3b82f6" : "#94a3b8"} />
+          <Text
+            style={[
+              tabBarStyle.tabText,
+              subTab === "backups" && tabBarStyle.tabTextActive,
+            ]}
+          >
+            Backups
+          </Text>
+        </Pressable>
+      </View>
+      {subTab === "query" ? <DbAdminQueryPanel /> : <BackupsManager />}
+    </View>
+  );
+}
+
+const subTabStyles = (isDark: boolean) =>
+  StyleSheet.create({
+    tabBar: {
+      flexDirection: "row",
+      gap: 8,
+      paddingHorizontal: 16,
+      paddingTop: 12,
+      paddingBottom: 4,
+      backgroundColor: isDark ? "#0f172a" : "#f8fafc",
+      borderBottomWidth: 1,
+      borderBottomColor: isDark ? "#334155" : "#e2e8f0",
+    },
+    tab: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+      borderRadius: 8,
+      backgroundColor: "transparent",
+    },
+    tabActive: {
+      backgroundColor: "#3b82f620",
+    },
+    tabText: {
+      fontSize: 13,
+      color: "#94a3b8",
+      fontWeight: "600",
+    },
+    tabTextActive: {
+      color: "#3b82f6",
+    },
+  });
+
+// ═══════════════════════════════════════════════════════════════════
+// Query / Delete panel (Iter 49) — el flujo original
+// ═══════════════════════════════════════════════════════════════════
+function DbAdminQueryPanel() {
   const { user } = useAuth();
   const { isDark } = useTheme();
   const s = styles(isDark);
@@ -422,14 +518,11 @@ export default function DbAdminPanel() {
 
   // ═══════════════════════════════════════════════════════════════════
   // Guard client-side (después de TODOS los hooks — rules-of-hooks)
+  // Nota: el root DbAdminPanel ya bloquea non-super_admins, este guard
+  // solo protege por si el componente se usa aislado en el futuro.
   // ═══════════════════════════════════════════════════════════════════
   if (!isSuperAdmin) {
-    return (
-      <View style={s.guardBox}>
-        <AlertTriangle size={40} color="#f97316" />
-        <Text style={s.guardText}>Panel restringido a super_admin.</Text>
-      </View>
-    );
+    return null;
   }
 
   // ═══════════════════════════════════════════════════════════════════

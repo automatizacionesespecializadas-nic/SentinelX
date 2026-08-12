@@ -1420,3 +1420,103 @@ frontend:
           - Selección de UltraSeguridad + conteos scoped correctos.
           - Auto-run al pickear "usuarios" → 25 de 77 documentos.
           - Filter `{"key":"supervisor"}` + projection + sort → 1 de 1.
+
+## Iter 50 — Backups automatizados multi-DB con Google Drive (June 2026)
+
+backend:
+  - task: "Backup service + APScheduler + Google Drive OAuth"
+    implemented: true
+    working: true
+    files:
+      - "/app/backend/backup_service.py"
+      - "/app/backend/backup_routes.py"
+      - "/app/backend/backup_scheduler.py"
+      - "/app/backend/server.py (startup hook + include_router)"
+      - "/app/backend/.env (BACKUP_ENC_KEY + GDRIVE_OAUTH_TOKEN_PATH + GDRIVE_FOLDER_ID)"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: false
+    status_history:
+      - working: true
+        agent: "main"
+        comment: |
+          Sistema completo end-to-end:
+          - mongodump (--archive --gzip) con timeout 30min
+          - Google Drive vía OAuth 2.0 refresh_token (drive.file scope,
+            los service accounts no tienen storage quota en Drive personal)
+          - Cifrado Fernet de MongoDB URIs en reposo (BACKUP_ENC_KEY)
+          - APScheduler in-process con CronTrigger(23:59 America/Guatemala)
+            + misfire_grace_time=1h + coalesce=True + max_instances=1
+          - Local cache /var/backups/sentinelx (7 días) + Drive (120 días)
+          - Endpoints: /db-admin/backups/{targets, target/{id}/run,
+            target/{id}/test, target/{id}/history, run-all, status, health}
+          - Audit log en collection `db_admin_audit` + histórico dedicado
+            en `backup_runs` con mongodump stderr tail para debugging
+          Validated E2E:
+          - Health: mongodump OK, Drive Conectado, Scheduler Corriendo
+          - Backup real ejecutado: 37.3 MB en 5.3s con upload a Drive OK
+          - Subcarpetas por slug (sentinelx-local-test/) creadas automáticamente
+          - 2 targets creados: sentinelx (Atlas prod) + sentinelx-local-test
+
+frontend:
+  - task: "Panel Backups UI dentro de DbAdminPanel (sub-tab)"
+    implemented: true
+    working: true
+    files:
+      - "/app/frontend/src/components/BackupsManager.tsx (nuevo, ~800 LOC)"
+      - "/app/frontend/src/components/DbAdminPanel.tsx (sub-tabs Consulta/Backups)"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: false
+    status_history:
+      - working: true
+        agent: "main"
+        comment: |
+          - Sub-tabs internos: "Consulta / Delete" | "Backups"
+          - Cards de resumen: total, activos, éxito, fallos
+          - Health card: mongodump/Drive/Scheduler + próxima corrida
+          - Lista de targets con status badge + acciones
+            (Ejecutar / Editar / Toggle activo / Eliminar)
+          - Historial expandable de últimas 30 corridas por target
+          - Form modal para add/edit target con:
+              * validación de slug regex ^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$
+              * botón "Probar conexión" antes de guardar (ping al cluster)
+              * URI enmascarado al editar (sin exponer password)
+          Validated E2E (screenshots):
+          - Panel Backups carga con health verde + 1 target seteado
+          - Modal "Añadir" con validación en vivo
+          - "Probar conexión" → "Conectado a localhost — 4 DBs visibles"
+
+integrations:
+  - task: "OAuth 2.0 Google Drive setup"
+    implemented: true
+    working: true
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: false
+    status_history:
+      - working: true
+        agent: "main"
+        comment: |
+          - User creó OAuth 2.0 Desktop Client en Google Cloud Console.
+          - Autorización one-time completada vía OOB flow (redirect a
+            http://localhost). Refresh_token guardado en
+            /root/.secrets/gdrive_oauth_token.json (chmod 600).
+          - Scope: drive.file (mínimo privilegio — solo archivos creados
+            por esta app + explícitamente compartidos).
+          - Carpeta raíz "BackUp" en Drive del usuario
+            (folder_id=1aba3jPgXGJhByxuiwuC909tIWsf5Gr4W).
+          - Test upload + delete confirmado.
+
+## SECRETS y CONFIG (nunca commitear)
+- /root/.secrets/gdrive_oauth_client.json  (chmod 600, OAuth Client)
+- /root/.secrets/gdrive_oauth_token.json   (chmod 600, refresh_token)
+- backend/.env :: BACKUP_ENC_KEY (Fernet 32 bytes, NO ROTAR sin re-cifrar
+  todos los targets ya guardados en la DB)
+
+## PENDIENTES / KNOWN
+- El target Atlas "sentinelx" NO puede ejecutarse desde este pod porque
+  Atlas requiere IP allowlist. En producción (deploy) la corrida a las
+  23:59 lo hará automáticamente si las IPs del pod prod están whitelisted
+  en Atlas Network Access.
+

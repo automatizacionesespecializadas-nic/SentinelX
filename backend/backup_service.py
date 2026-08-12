@@ -14,14 +14,17 @@ Diseñado para correr desde:
 
 Requisitos externos:
   • mongodump instalado (mongodb-database-tools 100.17+)
-  • Service Account JSON en $GDRIVE_SA_PATH con acceso a la carpeta Drive
-  • $GDRIVE_FOLDER_ID = ID de la carpeta raíz (compartida con el SA)
+  • OAuth 2.0 refresh_token en $GDRIVE_OAUTH_TOKEN_PATH
+    (los service accounts NO tienen storage quota en Drive personal,
+     por eso usamos OAuth 2.0 con una cuenta de usuario real).
+  • $GDRIVE_FOLDER_ID = ID de la carpeta raiz
   • $BACKUP_ENC_KEY = clave Fernet base64 32-byte (una vez, nunca rotar sin migrar)
 """
 from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import os
 import subprocess
@@ -34,7 +37,7 @@ from zoneinfo import ZoneInfo
 
 from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
-from google.oauth2 import service_account
+from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
@@ -46,14 +49,16 @@ log = logging.getLogger("sentinelx.backup")
 # ═══════════════════════════════════════════════════════════════════
 # Config
 # ═══════════════════════════════════════════════════════════════════
-GDRIVE_SA_PATH = os.environ.get("GDRIVE_SA_PATH", "/root/.secrets/gdrive_sa.json")
+GDRIVE_OAUTH_TOKEN_PATH = os.environ.get(
+    "GDRIVE_OAUTH_TOKEN_PATH", "/root/.secrets/gdrive_oauth_token.json"
+)
 GDRIVE_FOLDER_ID = os.environ.get("GDRIVE_FOLDER_ID", "")
 BACKUP_LOCAL_DIR = Path(os.environ.get("BACKUP_LOCAL_DIR", "/var/backups/sentinelx"))
 LOCAL_RETENTION_DAYS = int(os.environ.get("BACKUP_LOCAL_RETENTION_DAYS", "7"))
 REMOTE_RETENTION_DAYS = int(os.environ.get("BACKUP_REMOTE_RETENTION_DAYS", "120"))
 BACKUP_ENC_KEY = os.environ.get("BACKUP_ENC_KEY", "")
 
-DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
+DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 CENTRAL_TZ = ZoneInfo("America/Guatemala")  # UTC-6 sin DST
 
 
@@ -114,15 +119,28 @@ _drive_svc = None
 
 
 def _drive():
-    """Lazy build del cliente Drive. Cachea la conexión."""
+    """
+    Lazy build del cliente Drive con OAuth 2.0 refresh_token.
+    Cachea la conexión. Google auto-refresca el access token cuando expira.
+    """
     global _drive_svc
     if _drive_svc is None:
-        if not os.path.isfile(GDRIVE_SA_PATH):
-            raise RuntimeError(f"GDRIVE_SA_PATH no encontrado: {GDRIVE_SA_PATH}")
+        if not os.path.isfile(GDRIVE_OAUTH_TOKEN_PATH):
+            raise RuntimeError(
+                f"GDRIVE_OAUTH_TOKEN_PATH no encontrado: {GDRIVE_OAUTH_TOKEN_PATH}. "
+                "Ejecuta el flow de OAuth y guarda el refresh_token ahí."
+            )
         if not GDRIVE_FOLDER_ID:
             raise RuntimeError("GDRIVE_FOLDER_ID no configurado en .env")
-        creds = service_account.Credentials.from_service_account_file(
-            GDRIVE_SA_PATH, scopes=DRIVE_SCOPES
+        with open(GDRIVE_OAUTH_TOKEN_PATH, "r") as f:
+            tok = json.load(f)
+        creds = Credentials(
+            token=None,
+            refresh_token=tok["refresh_token"],
+            client_id=tok["client_id"],
+            client_secret=tok["client_secret"],
+            token_uri=tok.get("token_uri", "https://oauth2.googleapis.com/token"),
+            scopes=DRIVE_SCOPES,
         )
         _drive_svc = build("drive", "v3", credentials=creds, cache_discovery=False)
     return _drive_svc
@@ -247,21 +265,46 @@ def _prune_local(subfolder: Path, days: int) -> int:
 
 def test_drive_access() -> dict:
     """
-    Verifica que el service account puede leer la carpeta raíz.
-    Usado por el endpoint de health del panel.
+    Verifica que las credenciales OAuth funcionan.
+
+    IMPORTANTE — scope 'drive.file':
+      Solo podemos ver metadatos de archivos que NUESTRO OAuth client creó.
+      La carpeta raiz 'BackUp' fue creada a mano por el usuario, entonces
+      NO podemos hacer files.get sobre ella (falla 404).
+      Pero SI podemos subir archivos usando su ID como parent (probado).
+
+    Estrategia:
+      1) Sube un archivo dummy pequeño a la carpeta raiz.
+      2) Lo borra inmediatamente.
+      3) Si ambos pasos OK, el pipeline completo funciona.
     """
+    from googleapiclient.http import MediaInMemoryUpload
+
     svc = _drive()
-    meta = svc.files().get(
-        fileId=GDRIVE_FOLDER_ID,
-        fields="id,name,mimeType,shared,owners(emailAddress)",
-        supportsAllDrives=True,
+    # Test escritura (subir + borrar un archivo pequeño)
+    media = MediaInMemoryUpload(
+        b"sentinelx-backup-health-check", mimetype="text/plain"
+    )
+    meta = {
+        "name": "_sentinelx_health_check.txt",
+        "parents": [GDRIVE_FOLDER_ID],
+    }
+    f = svc.files().create(
+        body=meta, media_body=media, fields="id,name,parents"
     ).execute()
+    file_id = f["id"]
+    try:
+        svc.files().delete(fileId=file_id).execute()
+    except HttpError:
+        # No fatal: el archivo se prunea eventualmente
+        pass
     return {
         "ok": True,
-        "folder_id": meta["id"],
-        "folder_name": meta.get("name"),
-        "shared": meta.get("shared"),
-        "owners": [o.get("emailAddress") for o in (meta.get("owners") or [])],
+        "folder_id": GDRIVE_FOLDER_ID,
+        "auth_method": "oauth2_user",
+        "scope": "drive.file",
+        "write_test": "passed",
+        "test_file_id": file_id,
     }
 
 
