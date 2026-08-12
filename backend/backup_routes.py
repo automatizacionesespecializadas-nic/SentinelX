@@ -155,15 +155,15 @@ async def _test_uri(uri: str, timeout_ms: int = 2500) -> dict:
         # Hard cap absoluto: 3s. El ingress de la preview URL corta
         # peticiones que tardan mucho — con 3s garantizamos que el usuario
         # ve la respuesta antes de que el navegador lance "Failed to fetch".
-        return await asyncio.wait_for(_do_test(), timeout=3.0)
+        return await asyncio.wait_for(_do_test(), timeout=2.5)
     except asyncio.TimeoutError:
         return {
             "ok": False,
             "error": (
-                "Timeout tras 3 segundos. La IP de este servidor NO está "
-                "en el allowlist de Atlas Network Access. Añade tu IP (o "
-                "0.0.0.0/0 para pruebas) en https://cloud.mongodb.com → "
-                "Network Access → Add IP Address."
+                "Timeout tras 2.5 segundos. La IP de este servidor NO está "
+                "en el allowlist de Atlas Network Access. En cloud.mongodb.com "
+                "→ Network Access → Add IP Address → Allow Access from Anywhere "
+                "(0.0.0.0/0), guarda y vuelve a probar en 60s."
             ),
         }
     except Exception as e:

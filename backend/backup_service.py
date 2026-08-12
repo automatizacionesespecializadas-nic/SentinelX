@@ -123,35 +123,56 @@ def _drive():
     Lazy build del cliente Drive con OAuth 2.0 refresh_token.
     Cachea la conexión. Google auto-refresca el access token cuando expira.
 
-    Si el token file desaparece (pod resume borró /root/.secrets), levanta
-    un mensaje claro apuntando a la ruta persistente correcta.
+    Iter 50.5 — Estrategia en 3 niveles:
+      1) Env var `GDRIVE_OAUTH_TOKEN_B64` (JSON en base64) — el más
+         portable, viaja SIEMPRE en el .env que se despliega.
+      2) Archivo en `/app/backend/.secrets/gdrive_oauth_token.json` (persistente).
+      3) Archivo en `/root/.secrets/gdrive_oauth_token.json` (legacy).
+
+    Si nada funciona, error claro apuntando a la config correcta.
     """
     global _drive_svc
     if _drive_svc is None:
-        # Rechequeo del path en runtime (por si el env cambió)
-        token_path = os.environ.get(
-            "GDRIVE_OAUTH_TOKEN_PATH", GDRIVE_OAUTH_TOKEN_PATH
-        )
-        # Fallback a la ruta legacy si el env apunta a /app/ pero el archivo
-        # aún vive en /root/.secrets/ (compatibilidad con Iter 50.0 pre-bootstrap).
-        candidates = [token_path]
-        if token_path != "/root/.secrets/gdrive_oauth_token.json":
-            candidates.append("/root/.secrets/gdrive_oauth_token.json")
-        if token_path != "/app/backend/.secrets/gdrive_oauth_token.json":
-            candidates.append("/app/backend/.secrets/gdrive_oauth_token.json")
+        tok = None
 
-        found = next((p for p in candidates if os.path.isfile(p)), None)
-        if not found:
+        # 1) Base64 en env var (más portable, siempre viaja con el deploy)
+        b64 = os.environ.get("GDRIVE_OAUTH_TOKEN_B64", "").strip()
+        if b64:
+            try:
+                import base64
+                tok = json.loads(base64.b64decode(b64).decode("utf-8"))
+                log.info("Drive credentials: loaded from GDRIVE_OAUTH_TOKEN_B64 env")
+            except Exception as e:
+                log.warning("GDRIVE_OAUTH_TOKEN_B64 inválido: %s", e)
+
+        # 2/3) Fallback a archivos
+        if tok is None:
+            token_path = os.environ.get(
+                "GDRIVE_OAUTH_TOKEN_PATH", GDRIVE_OAUTH_TOKEN_PATH
+            )
+            candidates = [
+                token_path,
+                "/app/backend/.secrets/gdrive_oauth_token.json",
+                "/root/.secrets/gdrive_oauth_token.json",
+            ]
+            # Dedupe manteniendo orden
+            seen = set()
+            candidates = [c for c in candidates if c and not (c in seen or seen.add(c))]
+            found = next((p for p in candidates if os.path.isfile(p)), None)
+            if found:
+                with open(found, "r") as f:
+                    tok = json.load(f)
+                log.info("Drive credentials: loaded from file %s", found)
+
+        if tok is None:
             raise RuntimeError(
-                f"GDRIVE_OAUTH_TOKEN_PATH no encontrado en ninguna ruta. "
-                f"Probadas: {candidates}. "
-                "Ejecuta el flow de OAuth y guarda el refresh_token en "
-                "/app/backend/.secrets/gdrive_oauth_token.json (persistente)."
+                "No se encontró refresh_token de Google Drive. Configura "
+                "GDRIVE_OAUTH_TOKEN_B64 en el .env o guarda el JSON en "
+                "/app/backend/.secrets/gdrive_oauth_token.json."
             )
         if not GDRIVE_FOLDER_ID:
             raise RuntimeError("GDRIVE_FOLDER_ID no configurado en .env")
-        with open(found, "r") as f:
-            tok = json.load(f)
+
         creds = Credentials(
             token=None,
             refresh_token=tok["refresh_token"],

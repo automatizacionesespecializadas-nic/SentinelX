@@ -60,15 +60,42 @@ def _migrate_legacy_secrets() -> None:
 
 def _ensure_mongodump() -> bool:
     """
-    Verifica que `mongodump` esté disponible. Si no, intenta instalarlo.
+    Garantiza que `mongodump` esté disponible.
+
+    Iter 50.5 — Estrategia en 3 pasos:
+      1) Si hay un binario bundleado en /app/backend/bin/mongodump, ese es
+         PRIORITARIO (persistente, no depende de apt, funciona en pods
+         sin root). Añade /app/backend/bin/ al PATH.
+      2) Si no, busca en el PATH del sistema (fallback).
+      3) Si aún no está, intenta apt-get install (puede fallar en pods
+         de producción sin root, es el último recurso).
+
     Retorna True si al final está disponible, False si no.
     """
+    # 1) Binario bundleado (preferido en producción)
+    bundled = Path("/app/backend/bin/mongodump")
+    if bundled.is_file():
+        try:
+            # Asegurar permisos ejecutables (a veces se pierden en el deploy)
+            bundled.chmod(0o755)
+        except OSError:
+            pass
+        # Añadir la carpeta al PATH para que shutil.which lo encuentre
+        bin_dir = str(bundled.parent)
+        current_path = os.environ.get("PATH", "")
+        if bin_dir not in current_path.split(os.pathsep):
+            os.environ["PATH"] = bin_dir + os.pathsep + current_path
+            log.info("Added %s to PATH", bin_dir)
+        if shutil.which("mongodump"):
+            return True
+
+    # 2) ¿Ya está en el PATH?
     if shutil.which("mongodump"):
         return True
 
-    log.warning("mongodump no encontrado. Intentando instalar mongodb-database-tools...")
+    # 3) Fallback: apt-get (típicamente sandbox/dev)
+    log.warning("mongodump no encontrado. Intentando apt-get install...")
     try:
-        # Actualizar el índice APT y luego instalar. Timeout 4 min.
         subprocess.run(
             ["apt-get", "update", "-qq"],
             check=False,
