@@ -61,10 +61,14 @@ BACKUP_ENC_KEY = os.environ.get("BACKUP_ENC_KEY", "")
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 CENTRAL_TZ = ZoneInfo("America/Guatemala")  # UTC-6 sin DST
 
-# Iter 50.7 — Ruta ABSOLUTA al mongodump elegido por el bootstrap.
-# Todos los subprocess.run del backup usan esta ruta DIRECTA (no dependen
-# del PATH del sistema, que puede tener múltiples mongodump de distintas archs).
+# Global: ruta absoluta al mongodump seleccionado por _pick_bundled_mongodump.
 _MONGODUMP_ABS_PATH: Optional[str] = None
+
+# Iter 50.8 — Registry de procesos mongodump en ejecución, indexado por
+# target_id. Permite abortar backups colgados sin reiniciar el backend.
+# Los procesos se crean con asyncio.create_subprocess_exec (no subprocess.run)
+# para poder llamar .kill() desde otro handler HTTP.
+_RUNNING_PROCS: dict[str, "asyncio.subprocess.Process"] = {}
 
 
 def get_mongodump_path() -> Optional[str]:
@@ -76,6 +80,43 @@ def set_mongodump_path(path: Optional[str]) -> None:
     """Setter usado por backup_bootstrap para registrar el binario elegido."""
     global _MONGODUMP_ABS_PATH
     _MONGODUMP_ABS_PATH = path
+
+
+def get_running_process(target_id: str) -> Optional["asyncio.subprocess.Process"]:
+    """Devuelve el proceso mongodump activo para un target, o None."""
+    return _RUNNING_PROCS.get(target_id)
+
+
+def is_running(target_id: str) -> bool:
+    p = _RUNNING_PROCS.get(target_id)
+    return p is not None and p.returncode is None
+
+
+async def abort_running(target_id: str, timeout: float = 5.0) -> bool:
+    """
+    Aborta el mongodump en curso para el target. Intenta SIGTERM → SIGKILL.
+    Retorna True si logró matar el proceso, False si no había proceso o
+    el kill falló.
+    """
+    proc = _RUNNING_PROCS.get(target_id)
+    if proc is None or proc.returncode is not None:
+        return False
+    try:
+        proc.terminate()  # SIGTERM (grace)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()  # SIGKILL (hard)
+            await asyncio.wait_for(proc.wait(), timeout=3.0)
+        return True
+    except ProcessLookupError:
+        # Ya terminó por su cuenta
+        return True
+    except Exception as e:
+        log.warning("abort_running(%s): %s", target_id, e)
+        return False
+    finally:
+        _RUNNING_PROCS.pop(target_id, None)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -377,52 +418,91 @@ def _now_local_str() -> str:
     return datetime.now(CENTRAL_TZ).strftime("%d-%m-%Y_%H-%M-%S")
 
 
-def _run_mongodump(uri: str, out_path: Path, timeout_sec: int = 1800) -> tuple[int, str, str]:
+async def _run_mongodump_async(
+    uri: str,
+    out_path: Path,
+    target_id: str,
+    timeout_sec: int = 1800,
+) -> tuple[int, str, str]:
     """
-    Ejecuta mongodump con archive + gzip a un archivo local.
-    Devuelve (returncode, stdout_tail, stderr_tail).
-    Timeout por defecto 30 min.
+    Ejecuta mongodump con asyncio.create_subprocess_exec y registra el
+    proceso en _RUNNING_PROCS para que pueda ser abortado.
 
-    Iter 50.7 — Usa RUTA ABSOLUTA al mongodump elegido por _pick_bundled_mongodump.
-    Esto elimina el fallo "Exec format error" que ocurría cuando el PATH tenía un
-    mongodump de una arquitectura diferente al pod actual.
+    Retorna (returncode, stdout_tail, stderr_tail).
+
+    Iter 50.8 — Usa asyncio process (no subprocess.run) porque:
+      1. .kill()/.terminate() disponibles desde otro handler HTTP.
+      2. asyncio.wait_for() para el timeout duro sin bloquear el event loop.
+      3. Cancelación limpia si el request HTTP se cancela.
     """
     abs_path = get_mongodump_path()
     if not abs_path:
-        # Fallback al PATH (último recurso, con validación)
         import shutil as _shutil
         abs_path = _shutil.which("mongodump")
     if not abs_path:
         raise RuntimeError(
             "mongodump no está disponible. El bootstrap no encontró un "
-            "binario compatible con la arquitectura de este pod. Verifica "
-            "/app/backend/bin/linux-{x86_64,aarch64}/mongodump y revisa "
-            "los logs de arranque del backend."
+            "binario compatible con la arquitectura de este pod."
         )
 
     cmd = [
-        abs_path,  # ← RUTA ABSOLUTA, no depende del PATH
+        abs_path,
         f"--uri={uri}",
         f"--archive={out_path}",
         "--gzip",
         "--numParallelCollections=2",
     ]
-    log.info("mongodump start → binary=%s out=%s", abs_path, out_path)
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout_sec,
+    log.info("mongodump start → binary=%s target=%s out=%s", abs_path, target_id, out_path)
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
     )
-    # Tail: últimas 40 líneas para audit
-    out_tail = "\n".join((proc.stdout or "").splitlines()[-40:])
-    err_tail = "\n".join((proc.stderr or "").splitlines()[-40:])
+    _RUNNING_PROCS[target_id] = proc
+    try:
+        stdout, stderr = await asyncio.wait_for(
+            proc.communicate(), timeout=timeout_sec
+        )
+    except asyncio.TimeoutError:
+        log.warning("mongodump timeout tras %ss para target=%s — kill", timeout_sec, target_id)
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+        return proc.returncode or -1, "", f"Timeout tras {timeout_sec}s. Proceso killed."
+    except asyncio.CancelledError:
+        log.warning("mongodump cancelado externamente para target=%s", target_id)
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+        raise
+    finally:
+        _RUNNING_PROCS.pop(target_id, None)
+
+    rc = proc.returncode or 0
+    out_tail = "\n".join((stdout or b"").decode("utf-8", "replace").splitlines()[-40:])
+    err_tail = "\n".join((stderr or b"").decode("utf-8", "replace").splitlines()[-40:])
     log.info(
-        "mongodump exit=%s size=%s",
-        proc.returncode,
+        "mongodump exit=%s target=%s size=%s",
+        rc,
+        target_id,
         out_path.stat().st_size if out_path.exists() else 0,
     )
-    return proc.returncode, out_tail, err_tail
+    return rc, out_tail, err_tail
+
+
+def _run_mongodump(uri: str, out_path: Path, timeout_sec: int = 1800) -> tuple[int, str, str]:
+    """
+    Wrapper síncrono legacy — mantener para compatibilidad, pero preferir
+    _run_mongodump_async cuando estemos en contexto async.
+    """
+    return asyncio.run(
+        _run_mongodump_async(uri, out_path, "__legacy__", timeout_sec)
+    )
 
 
 async def run_backup_for_target(db, target: dict) -> dict:
@@ -471,9 +551,9 @@ async def run_backup_for_target(db, target: dict) -> dict:
     try:
         uri = decrypt_uri(target["mongo_uri_encrypted"])
 
-        # mongodump — corre en thread para no bloquear el event loop
-        rc, dump_stdout, dump_stderr = await asyncio.to_thread(
-            _run_mongodump, uri, local_path
+        # Iter 50.8 — asyncio subprocess con abort capability
+        rc, dump_stdout, dump_stderr = await _run_mongodump_async(
+            uri, local_path, target_id
         )
         if rc != 0 or not local_path.exists() or local_path.stat().st_size == 0:
             raise RuntimeError(
@@ -501,6 +581,12 @@ async def run_backup_for_target(db, target: dict) -> dict:
             _prune_local, subfolder_local, LOCAL_RETENTION_DAYS
         )
         status = "success"
+    except asyncio.CancelledError:
+        # Iter 50.8 — Marcamos como "aborted" para diferenciar del "failed" real
+        status = "aborted"
+        error_msg = "Backup abortado manualmente por el usuario."
+        log.warning("Backup abortado para target %s (%s)", target_id, slug)
+        # NO re-raise — queremos que el finally ejecute el update de status
     except Exception as e:
         error_msg = str(e)[:800]
         log.exception("Backup falló para target %s (%s)", target_id, slug)
@@ -602,3 +688,62 @@ async def run_all_active(db) -> list[dict]:
             }
         results.append(res)
     return results
+
+
+async def cleanup_stuck_running(db) -> int:
+    """
+    Iter 50.8 — Cleanup de targets marcados 'running' que no tienen proceso
+    activo. Ocurre cuando el pod se reinicia mientras un backup corre
+    (el proceso mongodump muere pero la DB queda con status='running').
+
+    Marca esos targets como 'aborted' con mensaje claro.
+    Retorna cuántos targets fueron reseteados.
+    """
+    now = datetime.now(timezone.utc)
+    # Buscar todos los que quedaron colgados en "running"
+    stuck = await db.backup_targets.find(
+        {"last_run_status": "running", "deleted_at": None}
+    ).to_list(length=100)
+    reset_count = 0
+    for t in stuck:
+        tid = t["id"]
+        if is_running(tid):
+            # Todavía hay un proceso vivo — no lo tocamos
+            continue
+        # Marcar como aborted
+        await db.backup_targets.update_one(
+            {"id": tid},
+            {
+                "$set": {
+                    "last_run_status": "aborted",
+                    "last_run_error": (
+                        "El backend se reinició mientras el backup estaba en "
+                        "curso. El proceso se interrumpió. Vuelve a ejecutar "
+                        "el backup manualmente."
+                    ),
+                    "updated_at": now,
+                }
+            },
+        )
+        # Añadir registro histórico
+        await db.backup_runs.insert_one(
+            {
+                "id": str(uuid.uuid4()),
+                "target_id": tid,
+                "target_name": t.get("name"),
+                "started_at": t.get("last_run_at") or now,
+                "finished_at": now,
+                "duration_ms": 0,
+                "status": "aborted",
+                "file_name": None,
+                "size_bytes": 0,
+                "remote_file_id": None,
+                "error": "Backup interrumpido por reinicio del backend.",
+                "mongodump_rc": None,
+                "mongodump_stderr_tail": None,
+            }
+        )
+        reset_count += 1
+    if reset_count:
+        log.info("cleanup_stuck_running: %s targets reseteados", reset_count)
+    return reset_count

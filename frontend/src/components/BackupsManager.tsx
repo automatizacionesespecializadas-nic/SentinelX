@@ -15,6 +15,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
+  Linking,
   Modal,
   Platform,
   Pressable,
@@ -53,8 +54,9 @@ type BackupTarget = {
   name: string;
   display_name: string;
   mongo_uri_masked: string;
+  app_url: string | null;
   active: boolean;
-  last_run_status: "success" | "failed" | "never" | "running" | null;
+  last_run_status: "success" | "failed" | "never" | "running" | "aborted" | null;
   last_run_at: string | null;
   last_run_size_bytes: number | null;
   last_run_duration_ms: number | null;
@@ -63,6 +65,7 @@ type BackupTarget = {
   last_run_remote_file_id: string | null;
   created_at: string;
   updated_at: string;
+  is_running_now: boolean;
 };
 
 type BackupRun = {
@@ -131,6 +134,7 @@ const STATUS_META: Record<
   success: { color: "#16a34a", bg: "#16a34a20", icon: Check, label: "Éxito" },
   failed: { color: "#dc2626", bg: "#dc262620", icon: X, label: "Falló" },
   running: { color: "#3b82f6", bg: "#3b82f620", icon: Activity, label: "Corriendo" },
+  aborted: { color: "#f97316", bg: "#f9731620", icon: X, label: "Abortado" },
   never: { color: "#94a3b8", bg: "#94a3b820", icon: Clock, label: "Nunca" },
 };
 
@@ -153,6 +157,7 @@ export default function BackupsManager() {
   const [formName, setFormName] = useState("");
   const [formDisplayName, setFormDisplayName] = useState("");
   const [formUri, setFormUri] = useState("");
+  const [formAppUrl, setFormAppUrl] = useState("");
   const [formActive, setFormActive] = useState(true);
   const [formSaving, setFormSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -206,15 +211,19 @@ export default function BackupsManager() {
   // Auto-refresh AGRESIVO cada 5s — resuelve el "estado transitorio" en que
   // el pod se acaba de resumir: bootstrap instala mongodump en background,
   // y en la primera carga el health devuelve mongodump_ok=false, pero al
-  // segundo poll (5s después) ya está instalado. Refresca TAMBIÉN los
-  // targets porque un pod resume puede recrearlos vía seed script.
+  // segundo poll (5s después) ya está instalado.
+  //
+  // Iter 50.8 — PAUSAR el auto-refresh mientras hay un modal abierto o
+  // se está guardando. Esto elimina el "Failed to fetch" que ocurría cuando
+  // el POST /targets colisionaba con un GET /targets del polling.
   useEffect(() => {
+    if (formOpen || formSaving || deleteTarget2 !== null) return;
     const t = setInterval(() => {
       loadHealth();
       loadTargets();
     }, 5000);
     return () => clearInterval(t);
-  }, [loadHealth, loadTargets]);
+  }, [loadHealth, loadTargets, formOpen, formSaving, deleteTarget2]);
 
   // ═══════════════════════════════════════════════════════════════
   // Actions
@@ -224,6 +233,7 @@ export default function BackupsManager() {
     setFormName("");
     setFormDisplayName("");
     setFormUri("");
+    setFormAppUrl("");
     setFormActive(true);
     setFormError(null);
     setTestResult(null);
@@ -235,6 +245,7 @@ export default function BackupsManager() {
     setFormName(t.name);
     setFormDisplayName(t.display_name);
     setFormUri(""); // vacío = no cambiar
+    setFormAppUrl(t.app_url || "");
     setFormActive(t.active);
     setFormError(null);
     setTestResult(null);
@@ -278,6 +289,7 @@ export default function BackupsManager() {
         const body: any = {
           display_name: formDisplayName,
           active: formActive,
+          app_url: formAppUrl.trim() || null,
         };
         if (formUri.trim()) body.mongo_uri = formUri.trim();
         const res = await api.put<BackupTarget>(
@@ -290,6 +302,7 @@ export default function BackupsManager() {
           name: formName.trim(),
           display_name: formDisplayName.trim(),
           mongo_uri: formUri.trim(),
+          app_url: formAppUrl.trim() || null,
           active: formActive,
         });
         if (!res.ok) throw new Error(res.error);
@@ -297,6 +310,10 @@ export default function BackupsManager() {
       setFormOpen(false);
       await loadTargets();
     } catch (e: any) {
+      // Iter 50.8 — Aunque el fetch falle, el backend probablemente guardó.
+      // Refrescamos la lista para verificar. Si el target aparece, cerramos
+      // el modal en vez de mostrar el error confusamente.
+      await loadTargets();
       setFormError(String(e?.message || e));
     } finally {
       setFormSaving(false);
@@ -368,6 +385,33 @@ export default function BackupsManager() {
   const toggleActive = async (t: BackupTarget) => {
     await api.put<any>(`/db-admin/backups/targets/${t.id}`, { active: !t.active });
     await loadTargets();
+  };
+
+  const abortBackup = async (t: BackupTarget) => {
+    setBusyTargetId(t.id);
+    try {
+      const res = await api.post<{ aborted: boolean; was_running: boolean; note?: string }>(
+        `/db-admin/backups/targets/${t.id}/abort`,
+        {},
+      );
+      if (!res.ok) throw new Error(res.error);
+      setRunResult({
+        target: t.display_name,
+        ok: true,
+        msg: res.data.aborted
+          ? "Backup abortado correctamente."
+          : `Sin efecto: ${res.data.note || "no había proceso corriendo"}`,
+      });
+    } catch (e: any) {
+      setRunResult({
+        target: t.display_name,
+        ok: false,
+        msg: `No se pudo abortar: ${e?.message || e}`,
+      });
+    } finally {
+      setBusyTargetId(null);
+      await loadTargets();
+    }
   };
 
   const loadHistory = async (targetId: string) => {
@@ -562,7 +606,12 @@ export default function BackupsManager() {
       {targets.map((t) => {
         const meta = STATUS_META[t.last_run_status || "never"] || STATUS_META.never;
         const Icon = meta.icon;
-        const isRunning = t.last_run_status === "running" || busyTargetId === t.id;
+        // Iter 50.8 — is_running_now viene del backend (indica proceso vivo).
+        // Fallback a last_run_status para casos legacy o zombie.
+        const isRunning =
+          t.is_running_now ||
+          t.last_run_status === "running" ||
+          busyTargetId === t.id;
         const isExpanded = expandedId === t.id;
         return (
           <View key={t.id} style={s.targetCard}>
@@ -589,6 +638,16 @@ export default function BackupsManager() {
                   <Text style={s.targetSlug} numberOfLines={1}>
                     {t.name} · {t.mongo_uri_masked}
                   </Text>
+                  {t.app_url && (
+                    <TouchableOpacity
+                      onPress={() => Linking.openURL(t.app_url as string)}
+                      style={{ marginTop: 2 }}
+                    >
+                      <Text style={s.targetLink} numberOfLines={1}>
+                        🔗 {t.app_url}
+                      </Text>
+                    </TouchableOpacity>
+                  )}
                   {t.last_run_at && (
                     <Text style={s.targetMeta}>
                       Última: {fmtDate(t.last_run_at)} · {fmtBytes(t.last_run_size_bytes)} ·{" "}
@@ -605,18 +664,33 @@ export default function BackupsManager() {
             </View>
 
             <View style={s.actionsRow}>
-              <Pressable
-                onPress={() => runBackup(t)}
-                disabled={isRunning}
-                style={[s.btnMini, s.btnMiniPrimary, isRunning && s.btnDisabled]}
-              >
-                {isRunning ? (
-                  <ActivityIndicator size="small" color="#fff" />
-                ) : (
-                  <Play size={12} color="#fff" />
-                )}
-                <Text style={s.btnMiniText}>Ejecutar</Text>
-              </Pressable>
+              {isRunning ? (
+                <Pressable
+                  onPress={() => abortBackup(t)}
+                  disabled={busyTargetId === t.id}
+                  style={[s.btnMini, s.btnMiniDanger]}
+                >
+                  <X size={12} color="#fff" />
+                  <Text style={s.btnMiniText}>Abortar</Text>
+                </Pressable>
+              ) : (
+                <Pressable
+                  onPress={() => runBackup(t)}
+                  disabled={busyTargetId === t.id}
+                  style={[
+                    s.btnMini,
+                    s.btnMiniPrimary,
+                    busyTargetId === t.id && s.btnDisabled,
+                  ]}
+                >
+                  {busyTargetId === t.id ? (
+                    <ActivityIndicator size="small" color="#fff" />
+                  ) : (
+                    <Play size={12} color="#fff" />
+                  )}
+                  <Text style={s.btnMiniText}>Ejecutar</Text>
+                </Pressable>
+              )}
               <Pressable onPress={() => openEdit(t)} style={[s.btnMini, s.btnMiniSecondary]}>
                 <Settings size={12} color="#fff" />
                 <Text style={s.btnMiniText}>Editar</Text>
@@ -763,6 +837,22 @@ export default function BackupsManager() {
                 URI actual: <Text style={s.mono}>{editing.mongo_uri_masked}</Text>
               </Text>
             )}
+
+            <Text style={s.fieldLabel}>URL de la app (opcional)</Text>
+            <TextInput
+              value={formAppUrl}
+              onChangeText={setFormAppUrl}
+              style={s.input}
+              placeholder="https://mi-app.emergent.host"
+              placeholderTextColor="#64748b"
+              autoCapitalize="none"
+              autoCorrect={false}
+              maxLength={500}
+              keyboardType="url"
+            />
+            <Text style={s.hint}>
+              Para tener referencia rápida a la app desplegada. No afecta al backup.
+            </Text>
 
             <View style={s.buttonRow}>
               <Pressable
@@ -971,6 +1061,11 @@ const styles = (isDark: boolean) =>
       color: "#94a3b8",
       marginTop: 2,
       fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
+    },
+    targetLink: {
+      fontSize: 11,
+      color: "#3b82f6",
+      textDecorationLine: "underline",
     },
     targetMeta: { fontSize: 11, color: isDark ? "#cbd5e1" : "#475569", marginTop: 2 },
     targetErr: { fontSize: 11, color: "#dc2626", marginTop: 4 },

@@ -31,8 +31,12 @@ from pydantic import BaseModel, Field, field_validator
 
 from auth import CurrentUser, require_roles
 from backup_service import (
+    abort_running,
+    cleanup_stuck_running,
     decrypt_uri,
     encrypt_uri,
+    get_running_process,
+    is_running,
     mask_uri,
     run_all_active,
     run_backup_for_target,
@@ -51,6 +55,10 @@ class TargetCreate(BaseModel):
     name: str = Field(..., description="Slug alfanumérico, se usa como prefijo del archivo.")
     display_name: str = Field(..., min_length=1, max_length=100)
     mongo_uri: str = Field(..., min_length=10, max_length=800)
+    app_url: Optional[str] = Field(
+        default=None, max_length=500,
+        description="URL de la app relacionada (opcional, para referencia rápida).",
+    )
     active: bool = True
 
     @field_validator("name")
@@ -71,10 +79,23 @@ class TargetCreate(BaseModel):
             raise ValueError("mongo_uri debe empezar con mongodb:// o mongodb+srv://")
         return v
 
+    @field_validator("app_url")
+    @classmethod
+    def _app_url_ok(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        v = v.strip()
+        if not v:
+            return None
+        if not (v.startswith("http://") or v.startswith("https://")):
+            raise ValueError("app_url debe empezar con http:// o https://")
+        return v
+
 
 class TargetUpdate(BaseModel):
     display_name: Optional[str] = Field(None, min_length=1, max_length=100)
     mongo_uri: Optional[str] = Field(None, min_length=10, max_length=800)
+    app_url: Optional[str] = Field(default=None, max_length=500)
     active: Optional[bool] = None
 
     @field_validator("mongo_uri")
@@ -85,6 +106,18 @@ class TargetUpdate(BaseModel):
         v = v.strip()
         if not (v.startswith("mongodb://") or v.startswith("mongodb+srv://")):
             raise ValueError("mongo_uri debe empezar con mongodb:// o mongodb+srv://")
+        return v
+
+    @field_validator("app_url")
+    @classmethod
+    def _app_url_ok(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        v = v.strip()
+        if not v:
+            return None
+        if not (v.startswith("http://") or v.startswith("https://")):
+            raise ValueError("app_url debe empezar con http:// o https://")
         return v
 
 
@@ -100,11 +133,13 @@ def _serialize_target(t: dict) -> dict:
         masked = mask_uri(plain)
     except Exception:
         masked = "•••••"
+    tid = t.get("id")
     return {
-        "id": t.get("id"),
+        "id": tid,
         "name": t.get("name"),
         "display_name": t.get("display_name"),
         "mongo_uri_masked": masked,
+        "app_url": t.get("app_url"),
         "active": bool(t.get("active", True)),
         "last_run_status": t.get("last_run_status"),
         "last_run_at": _iso(t.get("last_run_at")),
@@ -116,6 +151,8 @@ def _serialize_target(t: dict) -> dict:
         "created_at": _iso(t.get("created_at")),
         "updated_at": _iso(t.get("updated_at")),
         "created_by": t.get("created_by"),
+        # Iter 50.8 — refleja si hay un proceso mongodump ACTIVO ahora mismo
+        "is_running_now": is_running(tid) if tid else False,
     }
 
 
@@ -216,6 +253,7 @@ async def create_target(
         "name": body.name,
         "display_name": body.display_name,
         "mongo_uri_encrypted": encrypt_uri(body.mongo_uri),
+        "app_url": body.app_url,
         "active": body.active,
         "last_run_status": "never",
         "last_run_at": None,
@@ -252,6 +290,8 @@ async def update_target(
         updates["active"] = body.active
     if body.mongo_uri is not None:
         updates["mongo_uri_encrypted"] = encrypt_uri(body.mongo_uri)
+    if body.app_url is not None:
+        updates["app_url"] = body.app_url if body.app_url else None
 
     await db.backup_targets.update_one({"id": target_id}, {"$set": updates})
     t = await db.backup_targets.find_one({"id": target_id})
@@ -323,6 +363,62 @@ async def run_target(
         raise HTTPException(status_code=404, detail="Target no encontrado")
     result = await run_backup_for_target(db, t)
     return result
+
+
+@backup_router.post("/targets/{target_id}/abort")
+async def abort_target(
+    target_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    """
+    Iter 50.8 — Aborta el backup en curso para un target.
+    Envía SIGTERM al mongodump y espera hasta 5s; si no muere, SIGKILL.
+    """
+    db = request.app.state.db
+    t = await db.backup_targets.find_one({"id": target_id, "deleted_at": None})
+    if not t:
+        raise HTTPException(status_code=404, detail="Target no encontrado")
+
+    was_running = is_running(target_id)
+    killed = await abort_running(target_id)
+
+    if not was_running and not killed:
+        # No había proceso vivo. Si el target está marcado 'running' en la
+        # DB (posible zombie de un pod restart), lo reseteamos igual.
+        if t.get("last_run_status") == "running":
+            await db.backup_targets.update_one(
+                {"id": target_id},
+                {
+                    "$set": {
+                        "last_run_status": "aborted",
+                        "last_run_error": (
+                            "Marcado como abortado desde la UI (no había "
+                            "proceso activo, probablemente zombie de un "
+                            "restart anterior)."
+                        ),
+                        "updated_at": datetime.now(timezone.utc),
+                    }
+                },
+            )
+            return {"aborted": True, "was_running": False, "note": "zombie reset"}
+        return {"aborted": False, "was_running": False, "note": "no había proceso corriendo"}
+
+    return {"aborted": killed, "was_running": True}
+
+
+@backup_router.post("/reset-stuck")
+async def reset_stuck(
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    """
+    Iter 50.8 — Fuerza reset de todos los targets marcados 'running' que no
+    tienen proceso vivo. Útil como escape hatch si algo quedó colgado.
+    """
+    db = request.app.state.db
+    count = await cleanup_stuck_running(db)
+    return {"reset_count": count}
 
 
 @backup_router.post("/run-all")
