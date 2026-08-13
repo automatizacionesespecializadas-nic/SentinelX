@@ -458,6 +458,13 @@ async def _run_mongodump_async(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        # Iter 50.9 — start_new_session=True crea un nuevo process group,
+        # desacoplando mongodump del ciclo de vida de uvicorn. Cuando
+        # uvicorn hace `--reload` y SIGTERM se propaga con killasgroup=true
+        # de supervisord, este flag lo protege del kill grupal del padre.
+        # El proceso queda huérfano brevemente y adopta init como parent,
+        # continuando la operación de dump hasta terminar.
+        start_new_session=True,
     )
     _RUNNING_PROCS[target_id] = proc
     try:
@@ -690,7 +697,7 @@ async def run_all_active(db) -> list[dict]:
     return results
 
 
-async def cleanup_stuck_running(db) -> int:
+async def cleanup_stuck_running(db, min_age_seconds: int = 0) -> int:
     """
     Iter 50.8 — Cleanup de targets marcados 'running' que no tienen proceso
     activo. Ocurre cuando el pod se reinicia mientras un backup corre
@@ -698,6 +705,12 @@ async def cleanup_stuck_running(db) -> int:
 
     Marca esos targets como 'aborted' con mensaje claro.
     Retorna cuántos targets fueron reseteados.
+
+    Iter 50.9 — `min_age_seconds` permite un grace period: sólo resetea
+    targets cuyo `last_run_at` es más viejo que N segundos. Al arrancar
+    el pod, esto evita matar prematuramente un backup que arrancó hace
+    3 s pero cuyo proceso ya se reasignó a init tras un reload de
+    uvicorn (start_new_session=True).
     """
     now = datetime.now(timezone.utc)
     # Buscar todos los que quedaron colgados en "running"
@@ -705,11 +718,26 @@ async def cleanup_stuck_running(db) -> int:
         {"last_run_status": "running", "deleted_at": None}
     ).to_list(length=100)
     reset_count = 0
+    grace = timedelta(seconds=max(0, min_age_seconds))
     for t in stuck:
         tid = t["id"]
         if is_running(tid):
             # Todavía hay un proceso vivo — no lo tocamos
             continue
+        last_run_at = t.get("last_run_at")
+        if last_run_at is not None:
+            # Normalizar a tz-aware
+            if last_run_at.tzinfo is None:
+                last_run_at = last_run_at.replace(tzinfo=timezone.utc)
+            if (now - last_run_at) < grace:
+                # Todavía dentro del grace period — dejamos que el
+                # próximo cleanup lo revise.
+                log.info(
+                    "cleanup: target %s dentro del grace period (%ss)",
+                    tid,
+                    int((now - last_run_at).total_seconds()),
+                )
+                continue
         # Marcar como aborted
         await db.backup_targets.update_one(
             {"id": tid},

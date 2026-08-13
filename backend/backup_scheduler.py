@@ -54,6 +54,27 @@ async def _daily_job(db):
         log.exception("[backup-scheduler] Fallo global en la corrida diaria")
 
 
+async def _zombie_cleanup_job(db):
+    """
+    Iter 50.9 — Cleanup periódico de backups zombies.
+
+    Cada 15 min revisa si hay targets con last_run_status='running' que no
+    tengan proceso mongodump vivo Y que hayan superado los 60 min de
+    ejecución (imposible en la práctica: mongodump de Atlas tarda a lo mucho
+    ~10 min). Los marca como 'aborted' con mensaje claro.
+
+    Grace period = 60 min: da margen holgado para DBs grandes.
+    """
+    from backup_service import cleanup_stuck_running
+
+    try:
+        count = await cleanup_stuck_running(db, min_age_seconds=60 * 60)
+        if count:
+            log.warning("[backup-scheduler] Zombie cleanup: %s targets reseteados", count)
+    except Exception:
+        log.exception("[backup-scheduler] Fallo en zombie cleanup periódico")
+
+
 def start_scheduler(app) -> AsyncIOScheduler:
     """
     Inicia el scheduler. Debe llamarse desde el startup del FastAPI.
@@ -82,6 +103,18 @@ def start_scheduler(app) -> AsyncIOScheduler:
         misfire_grace_time=60 * 60,  # si el server estuvo caído hasta 1 h, corre igual
         coalesce=True,  # si acumuló varias corridas perdidas, solo ejecuta una
         max_instances=1,  # nunca en paralelo
+    )
+    # Iter 50.9 — Zombie cleanup cada 15 min (safety net contra pods restarts)
+    from apscheduler.triggers.interval import IntervalTrigger
+    scheduler.add_job(
+        _zombie_cleanup_job,
+        trigger=IntervalTrigger(minutes=15),
+        args=[db],
+        id="sentinelx-zombie-cleanup",
+        replace_existing=True,
+        misfire_grace_time=60,
+        coalesce=True,
+        max_instances=1,
     )
     scheduler.start()
     log.info(

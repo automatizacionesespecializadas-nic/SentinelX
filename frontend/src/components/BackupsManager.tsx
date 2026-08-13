@@ -186,7 +186,37 @@ export default function BackupsManager() {
         "/db-admin/backups/targets",
       );
       if (!res.ok) throw new Error(res.error);
-      setTargets(res.data.targets);
+      // Iter 50.9 — Detecta transición running → success/failed/aborted
+      // desde el polling, y muestra el toast de resultado automáticamente
+      // (porque el /run ahora es fire-and-forget y no devuelve el resultado
+      // sincrónicamente).
+      setTargets((prev) => {
+        const prevById: Record<string, BackupTarget> = {};
+        prev.forEach((p) => { prevById[p.id] = p; });
+        for (const nt of res.data.targets) {
+          const p = prevById[nt.id];
+          if (
+            p &&
+            p.last_run_status === "running" &&
+            nt.last_run_status &&
+            nt.last_run_status !== "running"
+          ) {
+            const ok = nt.last_run_status === "success";
+            setRunResult({
+              target: nt.display_name,
+              ok,
+              msg: ok
+                ? `Backup exitoso — ${fmtBytes(nt.last_run_size_bytes || 0)} en ${fmtMs(
+                    nt.last_run_duration_ms || 0,
+                  )}`
+                : nt.last_run_status === "aborted"
+                ? `Backup abortado — ${nt.last_run_error || "sin detalle"}`
+                : `Error: ${nt.last_run_error || "desconocido"}`,
+            });
+          }
+        }
+        return res.data.targets;
+      });
     } catch (e: any) {
       setError(String(e?.message || e));
     } finally {
@@ -323,28 +353,28 @@ export default function BackupsManager() {
   const runBackup = async (t: BackupTarget) => {
     setBusyTargetId(t.id);
     setRunResult(null);
-    // Update local target status to running for UX
+    // Iter 50.9 — El endpoint /run ahora es fire-and-forget: retorna 202
+    // en < 100 ms con `{started:true}`. El estado real del backup se
+    // refleja vía auto-refresh de `loadTargets()` cada 5 s (progreso
+    // "running" → "success"/"failed"). Esto elimina el timeout de 15 s
+    // del cliente HTTP que dejaba a la UI mostrando "Sin respuesta del
+    // servidor" aunque el backup se completara correctamente.
     setTargets((prev) =>
       prev.map((x) => (x.id === t.id ? { ...x, last_run_status: "running" } : x)),
     );
     try {
       const res = await api.post<{
-        status: string;
-        file_name: string;
-        size_bytes: number;
-        duration_ms: number;
-        error: string | null;
+        started: boolean;
+        target_id: string;
+        slug: string;
+        message: string;
       }>(`/db-admin/backups/targets/${t.id}/run`, {});
       if (!res.ok) throw new Error(res.error);
-      const ok = res.data.status === "success";
       setRunResult({
         target: t.display_name,
-        ok,
-        msg: ok
-          ? `Backup exitoso — ${fmtBytes(res.data.size_bytes)} en ${fmtMs(
-              res.data.duration_ms,
-            )}`
-          : `Error: ${res.data.error || "desconocido"}`,
+        ok: true,
+        msg:
+          "Backup iniciado en segundo plano. El progreso se actualiza automáticamente cada 5 s.",
       });
     } catch (e: any) {
       setRunResult({
@@ -354,6 +384,7 @@ export default function BackupsManager() {
       });
     } finally {
       setBusyTargetId(null);
+      // Un refresh inmediato para reflejar el estado "running" persistido.
       await loadTargets();
     }
   };

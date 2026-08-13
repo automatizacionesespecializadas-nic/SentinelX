@@ -353,16 +353,68 @@ async def run_target(
     user: CurrentUser = Depends(require_roles("super_admin")),
 ) -> dict:
     """
-    Ejecuta backup on-demand del target. Es síncrono al request
-    (puede tardar según el tamaño de la DB). El cliente debe
-    aumentar timeout de la petición si la DB es grande.
+    Iter 50.9 — Fire-and-forget: dispara el backup en un task asíncrono
+    y retorna inmediatamente (< 100 ms).
+
+    Antes era síncrono al request: si el mongodump + upload duraban más
+    que el timeout del cliente HTTP (15 s en `client.ts`), el frontend
+    mostraba "Sin respuesta del servidor" aunque el backup se completara
+    exitosamente. La UI ahora hace auto-refresh cada 5 s vía
+    `loadTargets()` para reflejar el progreso.
+
+    Guardrails:
+      - 409 si ya hay un backup corriendo para el mismo target.
+      - Marca el target como `running` de forma optimista en la MISMA
+        transacción de la respuesta, así el próximo auto-refresh ya lo
+        ve como en curso.
+      - El task es "shielded" de la cancelación del request HTTP: no se
+        cancela cuando el cliente cierra la conexión.
     """
     db = request.app.state.db
     t = await db.backup_targets.find_one({"id": target_id, "deleted_at": None})
     if not t:
         raise HTTPException(status_code=404, detail="Target no encontrado")
-    result = await run_backup_for_target(db, t)
-    return result
+
+    if is_running(target_id):
+        raise HTTPException(
+            status_code=409,
+            detail="Ya hay un backup en curso para este target.",
+        )
+
+    # Marca optimista para que el UI vea "running" al instante en el
+    # próximo poll, sin depender de que el task haya empezado el UPDATE.
+    now = datetime.now(timezone.utc)
+    await db.backup_targets.update_one(
+        {"id": target_id},
+        {
+            "$set": {
+                "last_run_status": "running",
+                "last_run_at": now,
+                "last_run_error": None,
+                "updated_at": now,
+            }
+        },
+    )
+
+    async def _bg_run() -> None:
+        try:
+            await run_backup_for_target(db, t)
+        except Exception:  # noqa: BLE001
+            # run_backup_for_target ya loggea internamente; aquí sólo
+            # nos protegemos de que un raise mate el task loop.
+            pass
+
+    # asyncio.shield() prevendría la cancelación al cerrar la conexión,
+    # pero create_task() ya se ejecuta en el event loop principal
+    # independientemente del request lifecycle.
+    asyncio.create_task(_bg_run(), name=f"backup:{target_id}")
+
+    return {
+        "started": True,
+        "target_id": target_id,
+        "slug": t.get("name"),
+        "message": "Backup iniciado en background. Auto-refresh en 5 s.",
+    }
 
 
 @backup_router.post("/targets/{target_id}/abort")

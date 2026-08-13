@@ -70,9 +70,13 @@ async def startup_event():
         from backup_bootstrap import bootstrap_backup_system
         bootstrap_backup_system()
         # Iter 50.8 — Cleanup de "running" zombies (pod restart mientras corría un backup)
+        # Iter 50.9 — Grace period de 90 s. Al arrancar el pod, damos margen
+        # para que un backup que arrancó justo antes del reload de uvicorn
+        # tenga tiempo de terminar (mongodump sobrevive gracias a
+        # start_new_session=True) sin marcarlo prematuramente como aborted.
         from backup_service import cleanup_stuck_running
         try:
-            reset_count = await cleanup_stuck_running(app.state.db)
+            reset_count = await cleanup_stuck_running(app.state.db, min_age_seconds=90)
             if reset_count:
                 print(f"[backup_bootstrap] Reset {reset_count} zombie 'running' targets → 'aborted'")
         except Exception as _e:
