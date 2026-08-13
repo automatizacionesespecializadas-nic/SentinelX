@@ -27,6 +27,8 @@ import io
 import json
 import logging
 import os
+import socket
+import ssl
 import subprocess
 import time
 import uuid
@@ -285,24 +287,125 @@ def _find_or_create_subfolder(name: str, parent_id: str) -> str:
     return created["id"]
 
 
-def _upload_file(local_path: Path, remote_name: str, folder_id: str) -> dict:
-    """Sube un archivo binario a la carpeta remota indicada."""
-    svc = _drive()
-    media = MediaFileUpload(
-        str(local_path),
-        mimetype="application/gzip",
-        resumable=True,
-        chunksize=5 * 1024 * 1024,  # 5 MiB
+def _upload_file(
+    local_path: Path,
+    remote_name: str,
+    folder_id: str,
+    max_attempts: int = 6,
+) -> dict:
+    """
+    Sube un archivo binario a la carpeta remota indicada.
+
+    Iter 50.9 — Robusto contra `[SSL] record layer failure` y otros
+    errores de red transientes con Google Drive:
+
+      1. Resumable upload manual con `next_chunk()` en lugar de `.execute()`
+         monolítico. Cada chunk es reintentable de forma independiente.
+      2. Retry outer-loop con backoff exponencial (1s, 2s, 4s, 8s, 16s, 32s)
+         sobre SSLError, ConnectionError, socket.error, HttpError 5xx, y
+         `broken pipe`.
+      3. `num_retries=5` interno en cada chunk (backoff automático de
+         googleapiclient sobre 5xx).
+      4. Reset del cliente Drive singleton al fallar por SSL, para forzar
+         una nueva conexión HTTPS limpia.
+      5. Chunk size de 2 MiB (más pequeño = más resiliente en redes con
+         MTU / latency issues; el trade-off es más HTTP round-trips).
+    """
+    file_size = local_path.stat().st_size
+    log.info(
+        "Drive: uploading '%s' (%s bytes) to folder=%s",
+        remote_name,
+        file_size,
+        folder_id,
     )
-    meta = {"name": remote_name, "parents": [folder_id]}
-    file = svc.files().create(
-        body=meta,
-        media_body=media,
-        fields="id,name,size,createdTime",
-        supportsAllDrives=True,
-    ).execute()
-    log.info("Drive: subido '%s' (id=%s, size=%s)", file["name"], file["id"], file.get("size"))
-    return file
+
+    last_exc: Optional[BaseException] = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            svc = _drive()
+            media = MediaFileUpload(
+                str(local_path),
+                mimetype="application/gzip",
+                resumable=True,
+                chunksize=2 * 1024 * 1024,  # 2 MiB — más resiliente
+            )
+            meta = {"name": remote_name, "parents": [folder_id]}
+            req = svc.files().create(
+                body=meta,
+                media_body=media,
+                fields="id,name,size,createdTime",
+                supportsAllDrives=True,
+            )
+            # Manual resumable loop: cada next_chunk() sube UN chunk con
+            # su propio retry interno (num_retries=5 → backoff automático
+            # de googleapiclient sobre 5xx y algunos connection errors).
+            response = None
+            bytes_uploaded = 0
+            while response is None:
+                status, response = req.next_chunk(num_retries=5)
+                if status:
+                    bytes_uploaded = status.resumable_progress
+                    log.info(
+                        "Drive: upload progress %s/%s (%.1f%%)",
+                        bytes_uploaded,
+                        file_size,
+                        (bytes_uploaded / file_size * 100) if file_size else 0,
+                    )
+            log.info(
+                "Drive: subido '%s' (id=%s, size=%s)",
+                response["name"],
+                response["id"],
+                response.get("size"),
+            )
+            return response
+        except (ssl.SSLError, socket.error, ConnectionError, TimeoutError) as e:
+            last_exc = e
+            # Errores SSL/socket — reset del cliente y retry
+            log.warning(
+                "Drive upload attempt %s/%s falló con SSL/socket error: %s — reset y retry",
+                attempt,
+                max_attempts,
+                str(e)[:200],
+            )
+            reset_drive_client()
+        except HttpError as e:
+            last_exc = e
+            code = getattr(e.resp, "status", 0) if hasattr(e, "resp") else 0
+            # 5xx y 429 son transitorios → retry. 4xx no-429 son errores
+            # permanentes → aborta.
+            if code == 429 or 500 <= code < 600:
+                log.warning(
+                    "Drive upload attempt %s/%s falló con HTTP %s: %s — retry",
+                    attempt,
+                    max_attempts,
+                    code,
+                    str(e)[:200],
+                )
+            else:
+                log.error("Drive upload error permanente HTTP %s: %s", code, e)
+                raise
+        except OSError as e:
+            # Broken pipe (errno 32), connection reset (errno 104) etc.
+            last_exc = e
+            log.warning(
+                "Drive upload attempt %s/%s falló con OSError: %s — reset y retry",
+                attempt,
+                max_attempts,
+                str(e)[:200],
+            )
+            reset_drive_client()
+
+        # Backoff exponencial + jitter simple
+        if attempt < max_attempts:
+            wait = min(2 ** (attempt - 1), 32) + (attempt * 0.25)
+            log.info("Drive upload: esperando %.1fs antes del retry %s", wait, attempt + 1)
+            time.sleep(wait)
+
+    # Se agotaron los reintentos
+    raise RuntimeError(
+        f"Google Drive upload falló tras {max_attempts} intentos. "
+        f"Último error: {type(last_exc).__name__}: {last_exc}"
+    )
 
 
 def _list_folder(folder_id: str) -> list[dict]:
