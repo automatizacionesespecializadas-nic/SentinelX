@@ -1241,7 +1241,17 @@ function FormField({
         <TextInput
           style={styles.input}
           value={value == null ? "" : String(value)}
-          onChangeText={(t) => onChange(field.maxLength ? t.slice(0, field.maxLength) : t)}
+          onChangeText={(t) => {
+            // Iter 52 — Autocapitaliza a UPPER en tiempo real cuando el schema
+            // lo pide (evita que el usuario tenga que hacer shift). El backend
+            // también normaliza como defensa en profundidad.
+            let v = t;
+            if (field.autoCapitalize === "characters") {
+              v = v.toUpperCase();
+            }
+            if (field.maxLength) v = v.slice(0, field.maxLength);
+            onChange(v);
+          }}
           placeholder={field.placeholder || ""}
           placeholderTextColor={colors.text.muted}
           maxLength={field.maxLength}
@@ -1252,7 +1262,11 @@ function FormField({
           secureTextEntry={field.type === "password"}
           autoComplete={field.type === "password" ? "new-password" : undefined}
           textContentType={field.type === "password" ? "newPassword" : undefined}
-          autoCapitalize={field.type === "password" ? "none" : undefined}
+          autoCapitalize={
+            field.type === "password"
+              ? "none"
+              : field.autoCapitalize || undefined
+          }
           autoCorrect={field.type === "password" ? false : undefined}
           testID={`form-${field.key}`}
         />

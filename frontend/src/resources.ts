@@ -31,6 +31,10 @@ export type FieldDef = {
    * in another field. Example: objetivo_id scoped to chosen cliente_id →
    * `filterBy: { source: "cliente_id", refKey: "cliente_id" }`. */
   filterBy?: { source: string; refKey: string };
+  /** Iter 52 — Fuerza el input a MAYÚSCULAS (equivalente al prop de
+   * `TextInput.autoCapitalize`). Útil para códigos únicos que se
+   * normalizan en backend. */
+  autoCapitalize?: "none" | "sentences" | "words" | "characters";
 };
 
 export type ResourceDef = {
@@ -86,7 +90,7 @@ export const RESOURCES: Record<string, ResourceDef> = {
     fields: [
       { key: "foto_url", label: "Foto", type: "image", formOnly: true },
       { key: "nombre", label: "Nombre", type: "text", required: true },
-      { key: "codigo_empleado", label: "Código", type: "text", required: true },
+      { key: "codigo_empleado", label: "Código", type: "text", required: true, autoCapitalize: "characters", help: "Se normaliza a MAYÚSCULAS. Único por empresa." },
       { key: "cedula", label: "Cédula", type: "text", required: true, maxLength: 18, help: "Hasta 18 caracteres, sin máscara." },
       { key: "telefono", label: "Teléfono", type: "text" },
       { key: "email", label: "Correo", type: "text" },

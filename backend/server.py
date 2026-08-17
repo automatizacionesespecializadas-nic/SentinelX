@@ -56,6 +56,17 @@ async def startup_event():
     app.state.db = app.state.mongo[DB_NAME]
     await ensure_seed(app.state.db)
     await _ensure_indexes(app.state.db)
+
+    # Iter 52 — Índice único parcial (empresa_id, codigo_empleado) sobre
+    # usuarios activos. Normaliza códigos a UPPER+trim, resuelve duplicados
+    # existentes (soft-delete de los más antiguos) y crea el índice.
+    try:
+        from startup_indexes import ensure_empleado_uniqueness
+        result = await ensure_empleado_uniqueness(app.state.db)
+        print(f"[idx-startup] empleado_uniqueness: {result}")
+    except Exception as e:
+        print(f"[idx-startup] failed: {e}")
+
     # SIX SIGMA Iter 33 — seed idempotente de roles del sistema.
     try:
         from roles_routes import seed_system_roles as _seed_roles

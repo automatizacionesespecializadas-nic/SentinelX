@@ -614,20 +614,29 @@ async def create_empleado(
 
     db = request.app.state.db
 
-    # Normalize codigo_empleado: trim whitespace and validate non-empty.
-    codigo_raw = str(payload["codigo_empleado"]).strip()
+    # Normalize codigo_empleado: trim whitespace + UPPERCASE (Iter 52).
+    # El índice único parcial en MongoDB requiere consistencia en el casing.
+    codigo_raw = str(payload["codigo_empleado"]).strip().upper()
     if not codigo_raw:
         raise HTTPException(status_code=400, detail="Código de empleado inválido")
 
     # check unique codigo_empleado in this empresa (active employees only;
-    # codes of soft-deleted employees can be reused).
+    # codes of soft-deleted employees can be reused). Esta validación
+    # app-level da un mensaje amistoso ANTES del insert. El índice único
+    # parcial (Iter 52) es la garantía definitiva contra race conditions.
     existing = await db.usuarios.find_one({
         "empresa_id": user.empresa_id,
         "codigo_empleado": codigo_raw,
         "deleted_at": None,
     })
     if existing:
-        raise HTTPException(status_code=400, detail="Código de empleado ya existe")
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Ya existe un empleado activo con el código '{codigo_raw}' "
+                "en esta empresa."
+            ),
+        )
 
     # Check unique email if provided
     email_val = (payload.get("email") or "").strip().lower() or None
@@ -728,7 +737,26 @@ async def create_empleado(
         acreditacion_fecha_vencimiento=payload.get("acreditacion_fecha_vencimiento") if acr_val else None,
         acreditacion_codigo=payload.get("acreditacion_codigo") if acr_val else None,
     ).model_dump()
-    await db.usuarios.insert_one(obj)
+    # Iter 52 — Fallback contra race conditions: si dos requests concurrentes
+    # pasan la validación app-level, el índice único parcial rechaza el
+    # segundo insert con DuplicateKeyError y traducimos a 409 amistoso.
+    from pymongo.errors import DuplicateKeyError
+    try:
+        await db.usuarios.insert_one(obj)
+    except DuplicateKeyError as e:
+        # Determina si el duplicado es por (empresa_id, codigo_empleado)
+        # inspeccionando el keyValue del error de MongoDB.
+        key_val = getattr(e, "details", {}).get("keyValue") if e.details else None
+        if key_val and "codigo_empleado" in key_val:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Ya existe un empleado activo con el código "
+                    f"'{codigo_raw}' en esta empresa."
+                ),
+            )
+        # Otro tipo de dupe (poco probable) — mensaje genérico
+        raise HTTPException(status_code=409, detail=f"Conflicto de unicidad: {key_val}")
     obj.pop("password_hash", None)
     obj.pop("pin_hash", None)
     out = _strip(obj)
@@ -825,9 +853,9 @@ async def update_empleado(
                 raise HTTPException(status_code=400, detail="Correo ya registrado para otro usuario")
         updates["email"] = email_val
 
-    # codigo_empleado: trim and validate uniqueness within tenant
+    # codigo_empleado: trim + UPPERCASE (Iter 52) + validar uniqueness within tenant
     if "codigo_empleado" in payload and payload["codigo_empleado"]:
-        codigo_raw = str(payload["codigo_empleado"]).strip()
+        codigo_raw = str(payload["codigo_empleado"]).strip().upper()
         if not codigo_raw:
             raise HTTPException(status_code=400, detail="Código de empleado inválido")
         dup_code = await db.usuarios.find_one({
@@ -837,7 +865,13 @@ async def update_empleado(
             "deleted_at": None,
         })
         if dup_code:
-            raise HTTPException(status_code=400, detail="Código de empleado ya está en uso")
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Ya existe otro empleado activo con el código "
+                    f"'{codigo_raw}' en esta empresa."
+                ),
+            )
         updates["codigo_empleado"] = codigo_raw
 
     if "cedula" in payload and payload["cedula"]:
@@ -868,10 +902,27 @@ async def update_empleado(
     from datetime import datetime, timezone
     updates["updated_at"] = datetime.now(timezone.utc)
 
-    result = await db.usuarios.update_one(
-        _tenant_query(user, {"id": item_id}),
-        {"$set": updates},
-    )
+    # Iter 52 — Fallback contra race conditions en updates: si otro request
+    # concurrente vence la validación app-level, el índice único parcial
+    # rechaza el update con DuplicateKeyError y traducimos a 409 amistoso.
+    from pymongo.errors import DuplicateKeyError
+    try:
+        result = await db.usuarios.update_one(
+            _tenant_query(user, {"id": item_id}),
+            {"$set": updates},
+        )
+    except DuplicateKeyError as e:
+        key_val = getattr(e, "details", {}).get("keyValue") if e.details else None
+        if key_val and "codigo_empleado" in key_val:
+            code_val = key_val.get("codigo_empleado", "?")
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Ya existe otro empleado activo con el código "
+                    f"'{code_val}' en esta empresa."
+                ),
+            )
+        raise HTTPException(status_code=409, detail=f"Conflicto de unicidad: {key_val}")
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="No encontrado")
     doc = await db.usuarios.find_one(
