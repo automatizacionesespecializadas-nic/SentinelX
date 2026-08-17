@@ -58,23 +58,16 @@ def _migrate_legacy_secrets() -> None:
                 log.warning("No se pudo migrar %s: %s", src, e)
 
 
-def _pick_bundled_mongodump() -> Path | None:
+def _pick_bundled_binary(name: str) -> Path | None:
     """
-    Iter 50.6 — Elige el binario mongodump correcto según la arquitectura
-    del pod. Los pods de Emergent pueden ser aarch64 (dev sandbox) o
-    x86_64 (algunos pods de producción).
-
-    Estructura esperada del deploy:
-      /app/backend/bin/linux-x86_64/mongodump
-      /app/backend/bin/linux-aarch64/mongodump
-      /app/backend/bin/mongodump               (fallback legacy)
+    Iter 50.6/51 — Elige el binario correcto (mongodump o mongorestore)
+    según la arquitectura del pod.
 
     Retorna el Path del binario ejecutable en ESTA plataforma, o None.
     """
     import platform
 
     machine = platform.machine().lower()
-    # Normalizar aliases comunes
     if machine in ("x86_64", "amd64"):
         arch = "linux-x86_64"
     elif machine in ("aarch64", "arm64"):
@@ -84,12 +77,10 @@ def _pick_bundled_mongodump() -> Path | None:
 
     candidates: list[Path] = []
     if arch:
-        candidates.append(Path(f"/app/backend/bin/{arch}/mongodump"))
-    # Fallback legacy (un solo binario en /bin/) — se ignora si es incompatible
-    candidates.append(Path("/app/backend/bin/mongodump"))
-    # Fallback a los otros archs también, aunque probablemente fallen
+        candidates.append(Path(f"/app/backend/bin/{arch}/{name}"))
+    candidates.append(Path(f"/app/backend/bin/{name}"))
     for other in ("linux-x86_64", "linux-aarch64"):
-        p = Path(f"/app/backend/bin/{other}/mongodump")
+        p = Path(f"/app/backend/bin/{other}/{name}")
         if p not in candidates:
             candidates.append(p)
 
@@ -99,7 +90,6 @@ def _pick_bundled_mongodump() -> Path | None:
                 p.chmod(0o755)
             except OSError:
                 pass
-            # Verificar que EJECUTA (Exec format error → binario incompatible)
             try:
                 r = subprocess.run(
                     [str(p), "--version"],
@@ -107,20 +97,25 @@ def _pick_bundled_mongodump() -> Path | None:
                     timeout=5,
                 )
                 if r.returncode == 0:
-                    log.info("Bundled mongodump seleccionado: %s (arch=%s)", p, machine)
+                    log.info("Bundled %s seleccionado: %s (arch=%s)", name, p, machine)
                     return p
                 else:
-                    log.warning(
-                        "mongodump %s no ejecuta rc=%s (probablemente arch incompatible)",
-                        p,
-                        r.returncode,
-                    )
+                    log.warning("%s %s no ejecuta rc=%s", name, p, r.returncode)
             except OSError as e:
-                # OSError 8 = Exec format error
-                log.warning("mongodump %s incompatible: %s", p, e)
+                log.warning("%s %s incompatible: %s", name, p, e)
             except Exception as e:
-                log.warning("mongodump %s test failed: %s", p, e)
+                log.warning("%s %s test failed: %s", name, p, e)
     return None
+
+
+def _pick_bundled_mongodump() -> Path | None:
+    """Alias legacy — usa _pick_bundled_binary('mongodump')."""
+    return _pick_bundled_binary("mongodump")
+
+
+def _pick_bundled_mongorestore() -> Path | None:
+    """Iter 51 — Selecciona mongorestore bundleado según arquitectura."""
+    return _pick_bundled_binary("mongorestore")
 
 
 def _ensure_mongodump() -> bool:
@@ -199,6 +194,15 @@ def bootstrap_backup_system() -> dict:
         except Exception:
             pass
 
+    # Iter 51 — mongorestore para el sistema de restore
+    picked_restore = _pick_bundled_mongorestore()
+    if picked_restore:
+        try:
+            from backup_service import set_mongorestore_path
+            set_mongorestore_path(str(picked_restore))
+        except Exception:
+            pass
+
     mongodump_ok = _ensure_mongodump()
 
     # También registrar cualquier mongodump del PATH como fallback si el bundle
@@ -209,6 +213,17 @@ def bootstrap_backup_system() -> dict:
             try:
                 from backup_service import set_mongodump_path
                 set_mongodump_path(found)
+            except Exception:
+                pass
+
+    # Fallback para mongorestore desde PATH si el bundle no funcionó
+    if not picked_restore:
+        found_restore = shutil.which("mongorestore")
+        if found_restore:
+            try:
+                from backup_service import set_mongorestore_path
+                set_mongorestore_path(found_restore)
+                picked_restore = Path(found_restore)
             except Exception:
                 pass
 
@@ -224,6 +239,8 @@ def bootstrap_backup_system() -> dict:
     result = {
         "mongodump_ok": mongodump_ok,
         "mongodump_path": str(picked) if picked else shutil.which("mongodump"),
+        "mongorestore_ok": picked_restore is not None,
+        "mongorestore_path": str(picked_restore) if picked_restore else None,
         "arch": platform.machine(),
         "platform": platform.platform(),
         "oauth_token_ok": token_ok,

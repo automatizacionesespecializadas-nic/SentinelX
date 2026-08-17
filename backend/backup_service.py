@@ -65,12 +65,17 @@ CENTRAL_TZ = ZoneInfo("America/Guatemala")  # UTC-6 sin DST
 
 # Global: ruta absoluta al mongodump seleccionado por _pick_bundled_mongodump.
 _MONGODUMP_ABS_PATH: Optional[str] = None
+# Iter 51 — Global equivalente para mongorestore.
+_MONGORESTORE_ABS_PATH: Optional[str] = None
 
 # Iter 50.8 — Registry de procesos mongodump en ejecución, indexado por
 # target_id. Permite abortar backups colgados sin reiniciar el backend.
 # Los procesos se crean con asyncio.create_subprocess_exec (no subprocess.run)
 # para poder llamar .kill() desde otro handler HTTP.
 _RUNNING_PROCS: dict[str, "asyncio.subprocess.Process"] = {}
+
+# Iter 51 — Registry de procesos mongorestore en ejecución (mismo esquema).
+_RUNNING_RESTORES: dict[str, "asyncio.subprocess.Process"] = {}
 
 
 def get_mongodump_path() -> Optional[str]:
@@ -82,6 +87,17 @@ def set_mongodump_path(path: Optional[str]) -> None:
     """Setter usado por backup_bootstrap para registrar el binario elegido."""
     global _MONGODUMP_ABS_PATH
     _MONGODUMP_ABS_PATH = path
+
+
+def get_mongorestore_path() -> Optional[str]:
+    """Iter 51 — Ruta absoluta al mongorestore."""
+    return _MONGORESTORE_ABS_PATH
+
+
+def set_mongorestore_path(path: Optional[str]) -> None:
+    """Iter 51 — Setter para el bootstrap."""
+    global _MONGORESTORE_ABS_PATH
+    _MONGORESTORE_ABS_PATH = path
 
 
 def get_running_process(target_id: str) -> Optional["asyncio.subprocess.Process"]:
@@ -406,6 +422,354 @@ def _upload_file(
         f"Google Drive upload falló tras {max_attempts} intentos. "
         f"Último error: {type(last_exc).__name__}: {last_exc}"
     )
+
+
+def _download_file(
+    remote_file_id: str,
+    local_path: Path,
+    max_attempts: int = 6,
+) -> dict:
+    """
+    Iter 51 — Descarga un archivo de Google Drive a `local_path`.
+
+    Reutiliza la MISMA estrategia de resiliencia que `_upload_file`:
+      1. `MediaIoBaseDownload` con chunks de 2 MiB.
+      2. Retry outer-loop con backoff exponencial.
+      3. Reset del cliente Drive singleton al fallar por SSL.
+      4. Catch selectivo de SSLError, socket.error, HttpError 5xx/429.
+
+    Retorna dict con {id, name, size} del archivo descargado.
+    """
+    from googleapiclient.http import MediaIoBaseDownload
+
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    log.info("Drive: downloading id=%s → %s", remote_file_id, local_path)
+
+    last_exc: Optional[BaseException] = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            svc = _drive()
+            # Metadata primero (name, size) para logging + validación
+            meta = svc.files().get(
+                fileId=remote_file_id,
+                fields="id,name,size,mimeType",
+                supportsAllDrives=True,
+            ).execute()
+            expected_size = int(meta.get("size", 0) or 0)
+
+            req = svc.files().get_media(
+                fileId=remote_file_id,
+                supportsAllDrives=True,
+            )
+            with open(local_path, "wb") as fh:
+                downloader = MediaIoBaseDownload(fh, req, chunksize=2 * 1024 * 1024)
+                done = False
+                while not done:
+                    status, done = downloader.next_chunk(num_retries=5)
+                    if status:
+                        pct = int(status.progress() * 100)
+                        log.info(
+                            "Drive: download progress %s%% (%s/%s)",
+                            pct,
+                            int(status.progress() * expected_size) if expected_size else "?",
+                            expected_size or "?",
+                        )
+            actual_size = local_path.stat().st_size
+            if expected_size and actual_size != expected_size:
+                raise RuntimeError(
+                    f"Tamaño descargado ({actual_size}) ≠ metadata ({expected_size})"
+                )
+            log.info("Drive: descargado '%s' (id=%s, size=%s)", meta.get("name"), meta.get("id"), actual_size)
+            return {"id": meta["id"], "name": meta.get("name"), "size": actual_size}
+        except (ssl.SSLError, socket.error, ConnectionError, TimeoutError) as e:
+            last_exc = e
+            log.warning(
+                "Drive download attempt %s/%s falló con SSL/socket: %s — reset y retry",
+                attempt, max_attempts, str(e)[:200],
+            )
+            reset_drive_client()
+        except HttpError as e:
+            last_exc = e
+            code = getattr(e.resp, "status", 0) if hasattr(e, "resp") else 0
+            if code == 429 or 500 <= code < 600:
+                log.warning("Drive download attempt %s/%s HTTP %s — retry", attempt, max_attempts, code)
+            else:
+                raise
+        except OSError as e:
+            last_exc = e
+            log.warning("Drive download attempt %s/%s OSError — reset y retry: %s", attempt, max_attempts, e)
+            reset_drive_client()
+
+        if attempt < max_attempts:
+            wait = min(2 ** (attempt - 1), 32) + (attempt * 0.25)
+            log.info("Drive download: esperando %.1fs antes del retry %s", wait, attempt + 1)
+            time.sleep(wait)
+
+    raise RuntimeError(
+        f"Google Drive download falló tras {max_attempts} intentos. "
+        f"Último error: {type(last_exc).__name__}: {last_exc}"
+    )
+
+
+def list_target_backups_on_drive(target_slug: str, limit: int = 60) -> list[dict]:
+    """
+    Iter 51 — Lista los backups (.archive.gz) disponibles en la subcarpeta
+    de Drive de este target. Ordenados por fecha DESC (más reciente primero).
+
+    Retorna [{id, name, size, createdTime}, ...]. Máximo `limit` entradas.
+    """
+    svc = _drive()
+    # Encuentra la subcarpeta del target
+    q = (
+        f"'{GDRIVE_FOLDER_ID}' in parents and "
+        f"name = '{target_slug}' and "
+        "mimeType = 'application/vnd.google-apps.folder' and "
+        "trashed = false"
+    )
+    res = svc.files().list(
+        q=q,
+        fields="files(id,name)",
+        pageSize=5,
+        supportsAllDrives=True,
+        includeItemsFromAllDrives=True,
+    ).execute()
+    folders = res.get("files", [])
+    if not folders:
+        return []
+    subfolder_id = folders[0]["id"]
+
+    # Lista archivos .archive.gz en esa subcarpeta
+    files = _list_folder(subfolder_id)
+    archives = [
+        f for f in files
+        if f.get("mimeType") != "application/vnd.google-apps.folder"
+        and (f.get("name") or "").endswith(".archive.gz")
+    ]
+    # Ordena por createdTime DESC
+    def _created(f):
+        try:
+            return datetime.fromisoformat((f.get("createdTime") or "").replace("Z", "+00:00"))
+        except Exception:
+            return datetime.min.replace(tzinfo=timezone.utc)
+    archives.sort(key=_created, reverse=True)
+    return [
+        {
+            "id": f["id"],
+            "name": f["name"],
+            "size": int(f.get("size") or 0),
+            "createdTime": f.get("createdTime"),
+        }
+        for f in archives[:limit]
+    ]
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Restore (Iter 51)
+# ═══════════════════════════════════════════════════════════════════
+
+def is_restoring(target_id: str) -> bool:
+    p = _RUNNING_RESTORES.get(target_id)
+    return p is not None and p.returncode is None
+
+
+async def abort_restore(target_id: str, timeout: float = 5.0) -> bool:
+    """Iter 51 — Aborta un mongorestore en curso (SIGTERM → SIGKILL)."""
+    proc = _RUNNING_RESTORES.get(target_id)
+    if proc is None or proc.returncode is not None:
+        return False
+    log.warning("Aborting mongorestore (target=%s, pid=%s)", target_id, proc.pid)
+    try:
+        proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+        return True
+    except ProcessLookupError:
+        return False
+    finally:
+        _RUNNING_RESTORES.pop(target_id, None)
+
+
+async def _run_mongorestore_async(
+    uri: str,
+    archive_path: Path,
+    target_id: str,
+    drop: bool = False,
+    timeout_sec: int = 3600,
+) -> tuple[int, str, str]:
+    """
+    Iter 51 — Ejecuta mongorestore con asyncio.create_subprocess_exec.
+
+    - `drop=True` añade --drop: elimina cada colección antes de restaurar.
+      SIN drop: mongorestore hace insert; docs con _id duplicado se saltan
+      con warning (no falla). Ideal para "merge" post-borrado accidental.
+    - Registra el proceso en _RUNNING_RESTORES para poder abortarlo.
+    - `start_new_session=True` desacopla del ciclo de uvicorn.
+    """
+    abs_path = get_mongorestore_path()
+    if not abs_path:
+        import shutil as _shutil
+        abs_path = _shutil.which("mongorestore")
+    if not abs_path:
+        raise RuntimeError("mongorestore no está disponible en este pod.")
+
+    cmd = [
+        abs_path,
+        f"--uri={uri}",
+        f"--archive={archive_path}",
+        "--gzip",
+        "--numParallelCollections=2",
+    ]
+    if drop:
+        cmd.append("--drop")
+
+    log.info(
+        "mongorestore start → binary=%s target=%s archive=%s drop=%s",
+        abs_path, target_id, archive_path, drop,
+    )
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    _RUNNING_RESTORES[target_id] = proc
+    try:
+        stdout, stderr = await asyncio.wait_for(
+            proc.communicate(), timeout=timeout_sec
+        )
+    except asyncio.TimeoutError:
+        log.warning("mongorestore timeout tras %ss target=%s — kill", timeout_sec, target_id)
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+        return proc.returncode or -1, "", f"Timeout tras {timeout_sec}s. Proceso killed."
+    finally:
+        _RUNNING_RESTORES.pop(target_id, None)
+
+    rc = proc.returncode or 0
+    out_tail = "\n".join((stdout or b"").decode("utf-8", "replace").splitlines()[-60:])
+    err_tail = "\n".join((stderr or b"").decode("utf-8", "replace").splitlines()[-60:])
+    log.info("mongorestore exit=%s target=%s", rc, target_id)
+    return rc, out_tail, err_tail
+
+
+async def run_restore_for_target(
+    db,
+    target: dict,
+    drive_file_id: str,
+    drop: bool,
+    admin_user_id: str = "system",
+) -> dict:
+    """
+    Iter 51 — Pipeline completo de restore:
+      1) Descarga archive.gz de Drive (con retries)
+      2) mongorestore contra el URI descifrado
+      3) Registra en db_admin_audit y backup_restores
+
+    Retorna dict con status, duration, mongorestore stderr tail, etc.
+    """
+    target_id = target["id"]
+    slug = target["name"]
+    started_at = datetime.now(timezone.utc)
+    restore_dir = BACKUP_LOCAL_DIR / slug / "_restore"
+    restore_dir.mkdir(parents=True, exist_ok=True)
+
+    status = "failed"
+    error_msg: Optional[str] = None
+    downloaded_size = 0
+    file_name = None
+    restore_stderr = ""
+    restore_stdout = ""
+    rc = -1
+
+    try:
+        # 1) Descarga
+        # Nombre temporal único para evitar colisión con backups en curso
+        tmp_name = f"restore_{target_id}_{int(time.time())}.archive.gz"
+        local_path = restore_dir / tmp_name
+        meta = await asyncio.to_thread(_download_file, drive_file_id, local_path)
+        file_name = meta.get("name")
+        downloaded_size = meta.get("size", 0)
+
+        # 2) mongorestore
+        uri = decrypt_uri(target["mongo_uri_encrypted"])
+        rc, restore_stdout, restore_stderr = await _run_mongorestore_async(
+            uri, local_path, target_id, drop=drop
+        )
+        if rc != 0:
+            raise RuntimeError(f"mongorestore falló (rc={rc}). stderr: {restore_stderr[-500:]}")
+        status = "success"
+
+        # 3) Cleanup del archivo temporal (opcional, ahorra disco)
+        try:
+            local_path.unlink()
+        except OSError:
+            pass
+    except Exception as e:
+        error_msg = str(e)[:800]
+        log.exception("Restore falló para target %s (%s)", target_id, slug)
+
+    finished_at = datetime.now(timezone.utc)
+    duration_ms = int((finished_at - started_at).total_seconds() * 1000)
+
+    # Registro histórico
+    restore_doc = {
+        "id": str(uuid.uuid4()),
+        "target_id": target_id,
+        "target_name": slug,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "duration_ms": duration_ms,
+        "status": status,
+        "source_file_id": drive_file_id,
+        "source_file_name": file_name,
+        "downloaded_bytes": downloaded_size,
+        "drop": bool(drop),
+        "admin_user_id": admin_user_id,
+        "error": error_msg,
+        "mongorestore_rc": rc,
+        "mongorestore_stderr_tail": restore_stderr[-1500:] if restore_stderr else None,
+    }
+    await db.backup_restores.insert_one(restore_doc)
+
+    # Audit del DB Admin
+    await db.db_admin_audit.insert_one({
+        "id": str(uuid.uuid4()),
+        "admin_id": admin_user_id,
+        "admin_empresa_id": None,
+        "admin_role": "super_admin",
+        "action": "restore",
+        "collection": "backup_targets",
+        "filter_json": "{}",
+        "filter_effective": {
+            "target_id": target_id,
+            "slug": slug,
+            "drive_file_id": drive_file_id,
+            "drop": bool(drop),
+        },
+        "matched_count": 0,
+        "deleted_count": 0,
+        "tenant_empresa_id": None,
+        "global_scope": True,
+        "executed_at": finished_at,
+        "backup_docs": None,
+        "note": f"RESTORE {status.upper()} — {file_name or 'unknown'} (drop={drop}, {duration_ms}ms)",
+    })
+
+    return {
+        "target_id": target_id,
+        "slug": slug,
+        "status": status,
+        "source_file_name": file_name,
+        "downloaded_bytes": downloaded_size,
+        "duration_ms": duration_ms,
+        "error": error_msg,
+    }
 
 
 def _list_folder(folder_id: str) -> list[dict]:

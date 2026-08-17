@@ -31,15 +31,19 @@ from pydantic import BaseModel, Field, field_validator
 
 from auth import CurrentUser, require_roles
 from backup_service import (
+    abort_restore,
     abort_running,
     cleanup_stuck_running,
     decrypt_uri,
     encrypt_uri,
     get_running_process,
+    is_restoring,
     is_running,
+    list_target_backups_on_drive,
     mask_uri,
     run_all_active,
     run_backup_for_target,
+    run_restore_for_target,
     test_drive_access,
 )
 
@@ -153,6 +157,8 @@ def _serialize_target(t: dict) -> dict:
         "created_by": t.get("created_by"),
         # Iter 50.8 — refleja si hay un proceso mongodump ACTIVO ahora mismo
         "is_running_now": is_running(tid) if tid else False,
+        # Iter 51 — refleja si hay un mongorestore ACTIVO ahora mismo
+        "is_restoring_now": is_restoring(tid) if tid else False,
     }
 
 
@@ -471,6 +477,153 @@ async def reset_stuck(
     db = request.app.state.db
     count = await cleanup_stuck_running(db)
     return {"reset_count": count}
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Restore (Iter 51)
+# ═══════════════════════════════════════════════════════════════════
+class RestoreRequest(BaseModel):
+    drive_file_id: str = Field(..., min_length=10, max_length=200)
+    drop: bool = Field(
+        default=False,
+        description=(
+            "Si es True, mongorestore ejecuta con --drop: borra cada "
+            "colección antes de restaurar (reemplazo total). Si es False, "
+            "hace merge: los docs con _id duplicado se saltan silenciosamente."
+        ),
+    )
+    confirm: str = Field(
+        default="",
+        description="Debe ser 'RESTAURAR' para confirmar la operación destructiva.",
+    )
+
+
+@backup_router.get("/targets/{target_id}/available-restores")
+async def list_available_restores(
+    target_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    """
+    Iter 51 — Lista los archives .archive.gz en Drive disponibles para
+    restaurar este target. Ordenados por fecha DESC (más reciente primero).
+    """
+    db = request.app.state.db
+    t = await db.backup_targets.find_one({"id": target_id, "deleted_at": None})
+    if not t:
+        raise HTTPException(status_code=404, detail="Target no encontrado")
+    try:
+        # to_thread para no bloquear el event loop en la llamada síncrona a Drive
+        import asyncio as _a
+        files = await _a.to_thread(list_target_backups_on_drive, t["name"], 60)
+        return {"target_id": target_id, "slug": t["name"], "backups": files}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"No se pudo listar backups en Drive: {e}")
+
+
+@backup_router.post("/targets/{target_id}/restore")
+async def restore_target(
+    target_id: str,
+    body: RestoreRequest,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    """
+    Iter 51 — Restore fire-and-forget de un target desde un archivo de Drive.
+
+    Guardrails:
+      - Requiere `confirm == "RESTAURAR"` (case-sensitive).
+      - 409 si ya hay un backup O un restore corriendo para el target.
+      - Fire-and-forget: retorna 202-like con {started:true} en < 200 ms.
+        El estado se refleja en `is_restoring_now` y via GET /restores.
+    """
+    if body.confirm != "RESTAURAR":
+        raise HTTPException(
+            status_code=400,
+            detail="Debe escribir exactamente 'RESTAURAR' para confirmar.",
+        )
+
+    db = request.app.state.db
+    t = await db.backup_targets.find_one({"id": target_id, "deleted_at": None})
+    if not t:
+        raise HTTPException(status_code=404, detail="Target no encontrado")
+
+    if is_running(target_id):
+        raise HTTPException(
+            status_code=409,
+            detail="Hay un backup en curso para este target. Espera o abórtalo.",
+        )
+    if is_restoring(target_id):
+        raise HTTPException(
+            status_code=409,
+            detail="Ya hay un restore en curso para este target.",
+        )
+
+    admin_user_id = getattr(user, "user_id", "unknown")
+
+    async def _bg_restore() -> None:
+        try:
+            await run_restore_for_target(
+                db, t, body.drive_file_id, body.drop, admin_user_id=admin_user_id
+            )
+        except Exception:
+            pass
+
+    import asyncio as _a
+    _a.create_task(_bg_restore(), name=f"restore:{target_id}")
+
+    return {
+        "started": True,
+        "target_id": target_id,
+        "slug": t.get("name"),
+        "drive_file_id": body.drive_file_id,
+        "drop": body.drop,
+        "message": "Restore iniciado en background. Auto-refresh en 5 s.",
+    }
+
+
+@backup_router.post("/targets/{target_id}/restore/abort")
+async def abort_restore_endpoint(
+    target_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    """Iter 51 — Aborta un mongorestore en curso."""
+    db = request.app.state.db
+    t = await db.backup_targets.find_one({"id": target_id, "deleted_at": None})
+    if not t:
+        raise HTTPException(status_code=404, detail="Target no encontrado")
+    was_running = is_restoring(target_id)
+    killed = await abort_restore(target_id)
+    return {"aborted": killed, "was_running": was_running}
+
+
+@backup_router.get("/targets/{target_id}/restores")
+async def list_target_restores(
+    target_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+    limit: int = 30,
+) -> dict:
+    """Iter 51 — Historial de restores para este target."""
+    db = request.app.state.db
+    limit = max(1, min(limit, 100))
+    cur = (
+        db.backup_restores.find({"target_id": target_id}, {"_id": 0})
+        .sort("started_at", -1)
+        .limit(limit)
+    )
+    restores = await cur.to_list(length=limit)
+    # Serializa datetimes
+    for r in restores:
+        for k in ("started_at", "finished_at"):
+            if r.get(k):
+                r[k] = r[k].isoformat() if hasattr(r[k], "isoformat") else r[k]
+    return {
+        "target_id": target_id,
+        "restores": restores,
+        "is_restoring_now": is_restoring(target_id),
+    }
 
 
 @backup_router.post("/run-all")

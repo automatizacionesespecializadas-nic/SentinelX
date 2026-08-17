@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -33,12 +33,52 @@ _scheduler: AsyncIOScheduler | None = None
 
 
 async def _daily_job(db):
-    """Job disparado por APScheduler cada día. Llama a run_all_active."""
+    """Job disparado por APScheduler cada día. Llama a run_all_active.
+
+    Iter 51 — Lock distribuido en MongoDB para prevenir duplicados:
+    Si otro proceso (pod redundante durante deploy, worker duplicado del
+    reloader, etc.) ya obtuvo el lock con `_id=daily-YYYY-MM-DD`, este
+    job termina inmediatamente sin correr backups. TTL de 25 h en el
+    lock para auto-cleanup y permitir que corra al día siguiente.
+    """
     from backup_service import run_all_active
+    from pymongo.errors import DuplicateKeyError
+
+    now_local = datetime.now(CENTRAL_TZ)
+    lock_id = f"daily-{now_local.strftime('%Y-%m-%d')}"
+
+    # Asegurar índice TTL (idempotente, barato)
+    try:
+        await db.backup_scheduler_locks.create_index(
+            "expires_at", expireAfterSeconds=0, name="ttl_expires"
+        )
+    except Exception:
+        pass
+
+    # Intento de adquisición atómica del lock
+    try:
+        await db.backup_scheduler_locks.insert_one({
+            "_id": lock_id,
+            "acquired_at": datetime.now(timezone.utc),
+            "expires_at": datetime.now(timezone.utc) + timedelta(hours=25),
+            "holder_pid": os.getpid(),
+            "hostname": os.uname().nodename if hasattr(os, "uname") else "unknown",
+        })
+    except DuplicateKeyError:
+        log.warning(
+            "[backup-scheduler] Lock %s ya adquirido por otro proceso. "
+            "Salteando esta corrida para evitar duplicado.",
+            lock_id,
+        )
+        return
+    except Exception as e:
+        # Fallo de red o DB — mejor correr que perder el backup
+        log.exception("[backup-scheduler] Fallo adquiriendo lock (%s), corriendo igual", e)
 
     log.info(
-        "[backup-scheduler] Corrida diaria disparada a %s local",
-        datetime.now(CENTRAL_TZ).isoformat(),
+        "[backup-scheduler] Corrida diaria disparada a %s local (lock=%s)",
+        now_local.isoformat(),
+        lock_id,
     )
     try:
         results = await run_all_active(db)

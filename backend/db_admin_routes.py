@@ -851,3 +851,154 @@ async def get_audit_entry(
     if not entry:
         raise HTTPException(status_code=404, detail="Audit entry no encontrada")
     return _serialize_doc(entry)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Restore de registros eliminados (Iter 51)
+# ══════════════════════════════════════════════════════════════════════════
+class UndoDeleteRequest(BaseModel):
+    confirm: str = Field(
+        default="",
+        description="Debe ser 'RESTAURAR' (case-sensitive) para confirmar.",
+    )
+
+
+@db_admin_router.post("/audit/{audit_id}/restore")
+async def restore_from_audit(
+    audit_id: str,
+    body: UndoDeleteRequest,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> Dict[str, Any]:
+    """
+    Iter 51 — Re-inserta los `backup_docs` capturados por una operación
+    delete previa. Diseñado para deshacer un delete accidental.
+
+    Comportamiento:
+      - Requiere `confirm == "RESTAURAR"` (case-sensitive).
+      - Lee `backup_docs` del audit entry: si vacío, 400.
+      - `insert_many(ordered=False)` — si algún doc ya existe por _id
+        (alguien lo recreó), se omite silenciosamente y se reporta en el
+        response. NO falla la operación entera.
+      - Registra la operación en el propio audit log (`action=restore_docs`).
+      - Sólo super_admin, mismo guard que /delete.
+    """
+    if body.confirm != "RESTAURAR":
+        raise HTTPException(
+            status_code=400,
+            detail="Debe escribir exactamente 'RESTAURAR' para confirmar.",
+        )
+
+    db = request.app.state.db
+    entry = await db.db_admin_audit.find_one({"id": audit_id}, {"_id": 0})
+    if not entry:
+        raise HTTPException(status_code=404, detail="Audit entry no encontrada")
+
+    # La entry debe ser de una operación con backup_docs (i.e. un delete)
+    backup_docs: List[Dict[str, Any]] = entry.get("backup_docs") or []
+    if not backup_docs:
+        raise HTTPException(
+            status_code=400,
+            detail="Este audit no tiene backup_docs para restaurar.",
+        )
+
+    collection_name = entry.get("collection")
+    if not collection_name:
+        raise HTTPException(
+            status_code=400,
+            detail="Audit entry sin collection: no se puede determinar destino.",
+        )
+
+    # Deep-copy con conversión: los _id vienen como string (via _serialize_doc)
+    # y debemos re-hidratarlos a ObjectId cuando corresponda para que
+    # el insert respete el _id original y así prevenir duplicados si el
+    # usuario recreó el registro con el _id string.
+    from bson import ObjectId
+    from bson.errors import InvalidId
+
+    docs_to_insert: List[Dict[str, Any]] = []
+    for d in backup_docs:
+        doc = dict(d)  # copia superficial (los backup_docs ya son serializables)
+        raw_id = doc.get("_id")
+        if isinstance(raw_id, str):
+            # Intenta convertir a ObjectId; si no es válido, se queda como string.
+            try:
+                doc["_id"] = ObjectId(raw_id)
+            except (InvalidId, TypeError):
+                # dejar como string — algunas colecciones usan uuid string
+                pass
+        docs_to_insert.append(doc)
+
+    inserted_count = 0
+    skipped_count = 0
+    skipped_ids: List[str] = []
+    error_msg: Optional[str] = None
+
+    if docs_to_insert:
+        try:
+            res = await db[collection_name].insert_many(
+                docs_to_insert, ordered=False
+            )
+            inserted_count = len(res.inserted_ids)
+        except Exception as e:
+            # BulkWriteError con writeErrors por _id duplicado — extraemos
+            # cuántos SÍ se insertaron vs cuántos se saltaron.
+            details = getattr(e, "details", None) or {}
+            inserted_count = int(details.get("nInserted", 0) or 0)
+            write_errors = details.get("writeErrors") or []
+            skipped_count = len(write_errors)
+            for we in write_errors[:20]:
+                skipped_ids.append(str(we.get("op", {}).get("_id", "?")))
+            # Sólo consideramos "error real" si no hubo NINGÚN insert
+            if inserted_count == 0 and skipped_count == 0:
+                error_msg = str(e)[:400]
+
+    # Registro en el audit
+    restore_audit = {
+        "id": str(uuid.uuid4()),
+        "admin_id": user.user_id,
+        "admin_empresa_id": user.empresa_id,
+        "admin_role": user.role,
+        "action": "restore_docs",
+        "collection": collection_name,
+        "filter_json": "{}",
+        "filter_effective": {"source_audit_id": audit_id},
+        "matched_count": len(docs_to_insert),
+        "deleted_count": 0,
+        "inserted_count": inserted_count,
+        "skipped_count": skipped_count,
+        "backup_docs": None,  # no re-guardar (evitar bucle)
+        "tenant_empresa_id": entry.get("tenant_empresa_id"),
+        "global_scope": entry.get("global_scope", False),
+        "executed_at": datetime.now(timezone.utc).isoformat(),
+        "note": (
+            f"RESTORE_DOCS from audit {audit_id} → "
+            f"inserted={inserted_count} skipped={skipped_count}"
+        ),
+    }
+    try:
+        await db.db_admin_audit.insert_one(restore_audit)
+    except Exception as e:
+        # Best-effort audit — no bloqueamos la respuesta principal
+        error_msg = (error_msg or "") + f" (audit persist failed: {e})"
+
+    if error_msg:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Restore parcial: inserted={inserted_count}, error={error_msg}",
+        )
+
+    return {
+        "success": True,
+        "audit_id": restore_audit["id"],
+        "source_audit_id": audit_id,
+        "collection": collection_name,
+        "attempted": len(docs_to_insert),
+        "inserted_count": inserted_count,
+        "skipped_count": skipped_count,
+        "skipped_ids_sample": skipped_ids[:20],
+        "message": (
+            f"Restaurados {inserted_count} de {len(docs_to_insert)} documentos "
+            f"({skipped_count} omitidos por _id duplicado)."
+        ),
+    }

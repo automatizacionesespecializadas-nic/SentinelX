@@ -79,6 +79,10 @@ type AuditEntry = {
   global_scope: boolean;
   executed_at: string;
   backup_docs?: any[];
+  action?: string; // "delete" | "restore_docs" | "backup" | "restore"
+  note?: string;
+  inserted_count?: number;
+  skipped_count?: number;
 };
 
 type Empresa = {
@@ -253,6 +257,17 @@ function DbAdminQueryPanel() {
   const [auditTotal, setAuditTotal] = useState(0);
   const [expandedAudit, setExpandedAudit] = useState<string | null>(null);
 
+  // Iter 51 — Restore docs (undo delete) modal state
+  const [restoreDocsAudit, setRestoreDocsAudit] = useState<AuditEntry | null>(null);
+  const [restoreDocsConfirm, setRestoreDocsConfirm] = useState("");
+  const [restoreDocsBusy, setRestoreDocsBusy] = useState(false);
+  const [restoreDocsError, setRestoreDocsError] = useState<string | null>(null);
+  const [restoreDocsResult, setRestoreDocsResult] = useState<{
+    inserted_count: number;
+    skipped_count: number;
+    message: string;
+  } | null>(null);
+
   // Row expansion en tabla de resultados
   const [expandedRow, setExpandedRow] = useState<number | null>(null);
 
@@ -402,6 +417,55 @@ function DbAdminQueryPanel() {
       /* silent */
     }
   }, [isSuperAdmin]);
+
+  // Iter 51 — Undo delete (restore docs desde audit backup_docs)
+  const openRestoreDocs = useCallback(async (a: AuditEntry) => {
+    setRestoreDocsAudit(a);
+    setRestoreDocsConfirm("");
+    setRestoreDocsError(null);
+    setRestoreDocsResult(null);
+  }, []);
+
+  const submitRestoreDocs = useCallback(async () => {
+    if (!restoreDocsAudit) return;
+    if (restoreDocsConfirm !== "RESTAURAR") {
+      setRestoreDocsError("Debes escribir exactamente 'RESTAURAR' para confirmar.");
+      return;
+    }
+    setRestoreDocsBusy(true);
+    setRestoreDocsError(null);
+    try {
+      const res = await api.post<{
+        success: boolean;
+        collection: string;
+        attempted: number;
+        inserted_count: number;
+        skipped_count: number;
+        skipped_ids_sample: string[];
+        message: string;
+      }>(`/db-admin/audit/${restoreDocsAudit.id}/restore`, {
+        confirm: "RESTAURAR",
+      });
+      if (!res.ok) throw new Error(res.error);
+      setRestoreDocsResult({
+        inserted_count: res.data.inserted_count,
+        skipped_count: res.data.skipped_count,
+        message: res.data.message,
+      });
+      await loadAudit(); // refresca audit para reflejar la operación
+    } catch (e: any) {
+      setRestoreDocsError(String(e?.message || e));
+    } finally {
+      setRestoreDocsBusy(false);
+    }
+  }, [restoreDocsAudit, restoreDocsConfirm, loadAudit]);
+
+  const closeRestoreDocs = useCallback(() => {
+    setRestoreDocsAudit(null);
+    setRestoreDocsConfirm("");
+    setRestoreDocsError(null);
+    setRestoreDocsResult(null);
+  }, []);
 
   useEffect(() => {
     if (isSuperAdmin) {
@@ -1140,6 +1204,32 @@ function DbAdminQueryPanel() {
                   ID: {a.id} · Matched: {a.matched_count} · Admin:{" "}
                   {a.admin_id.slice(0, 8)}…
                 </Text>
+                {a.note && (
+                  <Text style={[s.hint, { fontStyle: "italic" }]}>{a.note}</Text>
+                )}
+                {a.deleted_count > 0 && a.action !== "restore_docs" && (
+                  <TouchableOpacity
+                    onPress={(e) => {
+                      e.stopPropagation?.();
+                      openRestoreDocs(a);
+                    }}
+                    style={{
+                      marginTop: 8,
+                      alignSelf: "flex-start",
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 4,
+                      backgroundColor: "#f59e0b",
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderRadius: 6,
+                    }}
+                  >
+                    <Text style={{ color: "#fff", fontSize: 11, fontWeight: "700" }}>
+                      ↺ Restaurar {a.deleted_count} registros
+                    </Text>
+                  </TouchableOpacity>
+                )}
               </View>
             )}
           </Pressable>
@@ -1304,6 +1394,133 @@ function DbAdminQueryPanel() {
           </View>
         </View>
       )}
+
+      {/* Iter 51 — Modal de restore de registros eliminados */}
+      <Modal
+        visible={restoreDocsAudit !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => !restoreDocsBusy && closeRestoreDocs()}
+      >
+        <View style={s.modalOverlay}>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => !restoreDocsBusy && closeRestoreDocs()}
+          />
+          <View
+            style={[s.modalSheet, { maxWidth: 520 }]}
+            onStartShouldSetResponder={() => true}
+          >
+            <View style={s.row}>
+              <Text style={[s.modalTitle, { color: "#f59e0b" }]}>
+                ↺ Restaurar registros eliminados
+              </Text>
+            </View>
+
+            {restoreDocsAudit && !restoreDocsResult && (
+              <>
+                <Text style={s.hint}>
+                  Se re-insertarán{" "}
+                  <Text style={{ color: "#f59e0b", fontWeight: "700" }}>
+                    {restoreDocsAudit.deleted_count} documentos
+                  </Text>{" "}
+                  en la colección{" "}
+                  <Text style={{ fontWeight: "700" }}>
+                    {restoreDocsAudit.collection}
+                  </Text>
+                  .
+                </Text>
+                <Text style={s.hint}>
+                  Los _id originales se preservarán. Documentos que ya fueron
+                  recreados con el mismo _id se omitirán silenciosamente
+                  (idempotente).
+                </Text>
+
+                <Text style={[s.fieldLabel, { marginTop: 12 }]}>
+                  Escribe{" "}
+                  <Text style={{ color: "#f59e0b" }}>RESTAURAR</Text> para
+                  confirmar:
+                </Text>
+                <TextInput
+                  value={restoreDocsConfirm}
+                  onChangeText={setRestoreDocsConfirm}
+                  placeholder="RESTAURAR"
+                  placeholderTextColor="#64748b"
+                  autoCapitalize="characters"
+                  style={s.input}
+                />
+                {restoreDocsError && (
+                  <Text style={[s.hint, { color: "#dc2626" }]}>
+                    {restoreDocsError}
+                  </Text>
+                )}
+              </>
+            )}
+
+            {restoreDocsResult && (
+              <View
+                style={{
+                  padding: 12,
+                  backgroundColor: "#10b98122",
+                  borderRadius: 8,
+                  marginTop: 8,
+                }}
+              >
+                <Text style={{ color: "#10b981", fontWeight: "700", fontSize: 14 }}>
+                  ✅ Restore completado
+                </Text>
+                <Text style={{ color: "#e2e8f0", fontSize: 12, marginTop: 4 }}>
+                  {restoreDocsResult.message}
+                </Text>
+                {restoreDocsResult.skipped_count > 0 && (
+                  <Text
+                    style={{ color: "#94a3b8", fontSize: 11, marginTop: 4 }}
+                  >
+                    Se omitieron {restoreDocsResult.skipped_count} documentos
+                    por _id duplicado (ya existían).
+                  </Text>
+                )}
+              </View>
+            )}
+
+            <View style={[s.row, { marginTop: 12, gap: 8, justifyContent: "flex-end" }]}>
+              <Pressable
+                onPress={closeRestoreDocs}
+                disabled={restoreDocsBusy}
+                style={s.btnSecondary}
+              >
+                <Text style={s.btnText}>
+                  {restoreDocsResult ? "Cerrar" : "Cancelar"}
+                </Text>
+              </Pressable>
+              {!restoreDocsResult && (
+                <Pressable
+                  onPress={submitRestoreDocs}
+                  disabled={restoreDocsBusy || restoreDocsConfirm !== "RESTAURAR"}
+                  style={[
+                    {
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 6,
+                      paddingHorizontal: 14,
+                      paddingVertical: 8,
+                      borderRadius: 6,
+                      backgroundColor: "#f59e0b",
+                    },
+                    (restoreDocsBusy || restoreDocsConfirm !== "RESTAURAR") &&
+                      s.btnDisabled,
+                  ]}
+                >
+                  {restoreDocsBusy ? (
+                    <ActivityIndicator color="#fff" size="small" />
+                  ) : null}
+                  <Text style={s.btnText}>Confirmar restore</Text>
+                </Pressable>
+              )}
+            </View>
+          </View>
+        </View>
+      </Modal>
     </ScrollView>
   );
 }

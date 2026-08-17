@@ -37,10 +37,12 @@ import {
   CloudOff,
   Clock,
   Database,
+  Download,
   HardDrive,
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Settings,
   Trash2,
   X,
@@ -66,6 +68,30 @@ type BackupTarget = {
   created_at: string;
   updated_at: string;
   is_running_now: boolean;
+  is_restoring_now?: boolean;
+};
+
+type DriveBackup = {
+  id: string;
+  name: string;
+  size: number;
+  createdTime: string;
+};
+
+type RestoreEntry = {
+  id: string;
+  started_at: string;
+  finished_at: string;
+  duration_ms: number;
+  status: string;
+  source_file_id: string;
+  source_file_name: string | null;
+  downloaded_bytes: number;
+  drop: boolean;
+  admin_user_id: string;
+  error: string | null;
+  mongorestore_rc: number | null;
+  mongorestore_stderr_tail: string | null;
 };
 
 type BackupRun = {
@@ -175,6 +201,17 @@ export default function BackupsManager() {
   const [historyById, setHistoryById] = useState<Record<string, BackupRun[]>>({});
   const [loadingHistoryId, setLoadingHistoryId] = useState<string | null>(null);
 
+  // Iter 51 — Restore modal state
+  const [restoreOpen, setRestoreOpen] = useState<BackupTarget | null>(null);
+  const [restoreLoading, setRestoreLoading] = useState(false);
+  const [restoreBackups, setRestoreBackups] = useState<DriveBackup[]>([]);
+  const [restoreSelected, setRestoreSelected] = useState<DriveBackup | null>(null);
+  const [restoreDrop, setRestoreDrop] = useState(false);
+  const [restoreConfirmText, setRestoreConfirmText] = useState("");
+  const [restoreSubmitting, setRestoreSubmitting] = useState(false);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const [restoreHistory, setRestoreHistory] = useState<RestoreEntry[]>([]);
+
   // ═══════════════════════════════════════════════════════════════
   // Data loaders
   // ═══════════════════════════════════════════════════════════════
@@ -247,13 +284,13 @@ export default function BackupsManager() {
   // se está guardando. Esto elimina el "Failed to fetch" que ocurría cuando
   // el POST /targets colisionaba con un GET /targets del polling.
   useEffect(() => {
-    if (formOpen || formSaving || deleteTarget2 !== null) return;
+    if (formOpen || formSaving || deleteTarget2 !== null || restoreOpen !== null) return;
     const t = setInterval(() => {
       loadHealth();
       loadTargets();
     }, 5000);
     return () => clearInterval(t);
-  }, [loadHealth, loadTargets, formOpen, formSaving, deleteTarget2]);
+  }, [loadHealth, loadTargets, formOpen, formSaving, deleteTarget2, restoreOpen]);
 
   // ═══════════════════════════════════════════════════════════════
   // Actions
@@ -463,6 +500,79 @@ export default function BackupsManager() {
     const next = expandedId === t.id ? null : t.id;
     setExpandedId(next);
     if (next && !historyById[t.id]) loadHistory(t.id);
+  };
+
+  // ═══════════════════════════════════════════════════════════════
+  // Iter 51 — Restore de backup (mongorestore desde Drive)
+  // ═══════════════════════════════════════════════════════════════
+  const openRestore = async (t: BackupTarget) => {
+    setRestoreOpen(t);
+    setRestoreSelected(null);
+    setRestoreDrop(false);
+    setRestoreConfirmText("");
+    setRestoreError(null);
+    setRestoreBackups([]);
+    setRestoreHistory([]);
+    setRestoreLoading(true);
+    try {
+      const [avail, hist] = await Promise.all([
+        api.get<{ backups: DriveBackup[] }>(
+          `/db-admin/backups/targets/${t.id}/available-restores`,
+        ),
+        api.get<{ restores: RestoreEntry[] }>(
+          `/db-admin/backups/targets/${t.id}/restores?limit=10`,
+        ),
+      ]);
+      if (avail.ok) setRestoreBackups(avail.data.backups);
+      else setRestoreError(avail.error);
+      if (hist.ok) setRestoreHistory(hist.data.restores);
+    } catch (e: any) {
+      setRestoreError(String(e?.message || e));
+    } finally {
+      setRestoreLoading(false);
+    }
+  };
+
+  const closeRestore = () => {
+    setRestoreOpen(null);
+    setRestoreBackups([]);
+    setRestoreHistory([]);
+    setRestoreSelected(null);
+    setRestoreDrop(false);
+    setRestoreConfirmText("");
+    setRestoreError(null);
+  };
+
+  const submitRestore = async () => {
+    if (!restoreOpen || !restoreSelected) return;
+    if (restoreConfirmText !== "RESTAURAR") {
+      setRestoreError("Debes escribir exactamente 'RESTAURAR' para confirmar.");
+      return;
+    }
+    setRestoreSubmitting(true);
+    setRestoreError(null);
+    try {
+      const res = await api.post<{ started: boolean; message: string }>(
+        `/db-admin/backups/targets/${restoreOpen.id}/restore`,
+        {
+          drive_file_id: restoreSelected.id,
+          drop: restoreDrop,
+          confirm: "RESTAURAR",
+        },
+      );
+      if (!res.ok) throw new Error(res.error);
+      setRunResult({
+        target: restoreOpen.display_name,
+        ok: true,
+        msg: `Restore iniciado desde ${restoreSelected.name}. Auto-refresh en 5 s.`,
+      });
+      closeRestore();
+      await loadTargets();
+    } catch (e: any) {
+      setRestoreError(String(e?.message || e));
+    } finally {
+      setRestoreSubmitting(false);
+    }
   };
 
   // ═══════════════════════════════════════════════════════════════
@@ -725,6 +835,24 @@ export default function BackupsManager() {
               <Pressable onPress={() => openEdit(t)} style={[s.btnMini, s.btnMiniSecondary]}>
                 <Settings size={12} color="#fff" />
                 <Text style={s.btnMiniText}>Editar</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => openRestore(t)}
+                disabled={isRunning || !!t.is_restoring_now}
+                style={[
+                  s.btnMini,
+                  s.btnMiniWarn,
+                  (isRunning || !!t.is_restoring_now) && s.btnDisabled,
+                ]}
+              >
+                {t.is_restoring_now ? (
+                  <ActivityIndicator size="small" color="#fff" />
+                ) : (
+                  <RotateCcw size={12} color="#fff" />
+                )}
+                <Text style={s.btnMiniText}>
+                  {t.is_restoring_now ? "Restaurando…" : "Restaurar"}
+                </Text>
               </Pressable>
               <Pressable onPress={() => toggleActive(t)} style={[s.btnMini, s.btnMiniGhost]}>
                 <Text style={s.btnMiniGhostText}>
@@ -1008,6 +1136,182 @@ export default function BackupsManager() {
           </View>
         </View>
       </Modal>
+
+      {/* Iter 51 — Modal de restore desde Google Drive */}
+      <Modal
+        visible={restoreOpen !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => !restoreSubmitting && closeRestore()}
+      >
+        <View style={s.modalOverlay} pointerEvents="box-none">
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => !restoreSubmitting && closeRestore()}
+          />
+          <View
+            style={[s.modalSheet, { maxHeight: 620, maxWidth: 560 }]}
+            onStartShouldSetResponder={() => true}
+          >
+            <View style={s.rowTight}>
+              <RotateCcw size={18} color="#f59e0b" />
+              <Text style={s.modalTitle}>
+                Restaurar {restoreOpen?.display_name || ""}
+              </Text>
+            </View>
+            <Text style={s.hint}>
+              Descarga un backup .archive.gz desde Google Drive y ejecuta
+              mongorestore contra el URI del target. La operación puede
+              tardar varios minutos.
+            </Text>
+
+            <ScrollView style={{ maxHeight: 380 }}>
+              {restoreLoading ? (
+                <View style={{ padding: 16, alignItems: "center" }}>
+                  <ActivityIndicator />
+                  <Text style={s.hint}>Cargando backups de Drive…</Text>
+                </View>
+              ) : restoreBackups.length === 0 ? (
+                <Text style={[s.hint, { color: "#dc2626" }]}>
+                  No hay backups disponibles en Drive para este target.
+                </Text>
+              ) : (
+                <>
+                  <Text style={s.fieldLabel}>1. Selecciona un backup:</Text>
+                  {restoreBackups.map((b) => {
+                    const selected = restoreSelected?.id === b.id;
+                    return (
+                      <Pressable
+                        key={b.id}
+                        onPress={() => setRestoreSelected(b)}
+                        style={{
+                          padding: 8,
+                          marginVertical: 3,
+                          borderRadius: 6,
+                          borderWidth: 1,
+                          borderColor: selected ? "#f59e0b" : "#334155",
+                          backgroundColor: selected ? "#f59e0b22" : "transparent",
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            fontWeight: selected ? "700" : "400",
+                            color: selected ? "#f59e0b" : "#e2e8f0",
+                          }}
+                        >
+                          {b.name}
+                        </Text>
+                        <Text style={{ fontSize: 10, color: "#94a3b8" }}>
+                          {fmtBytes(b.size)} · {new Date(b.createdTime).toLocaleString()}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+
+                  <View style={{ marginTop: 12 }}>
+                    <Text style={s.fieldLabel}>2. Modo de restore:</Text>
+                    <View style={s.rowTight}>
+                      <Switch
+                        value={restoreDrop}
+                        onValueChange={setRestoreDrop}
+                        trackColor={{ true: "#dc2626", false: "#475569" }}
+                      />
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ fontSize: 12, fontWeight: "600" }}>
+                          {restoreDrop ? "🔴 Con --drop (destructivo)" : "🟢 Sin --drop (merge)"}
+                        </Text>
+                        <Text style={{ fontSize: 10, color: "#94a3b8" }}>
+                          {restoreDrop
+                            ? "BORRA cada colección antes de restaurar. Reemplazo total."
+                            : "Inserta docs. Los _id duplicados se saltan silenciosamente."}
+                        </Text>
+                      </View>
+                    </View>
+                  </View>
+
+                  <View style={{ marginTop: 12 }}>
+                    <Text style={s.fieldLabel}>
+                      3. Escribe <Text style={{ color: "#f59e0b" }}>RESTAURAR</Text> para confirmar:
+                    </Text>
+                    <TextInput
+                      value={restoreConfirmText}
+                      onChangeText={setRestoreConfirmText}
+                      placeholder="RESTAURAR"
+                      placeholderTextColor="#64748b"
+                      autoCapitalize="characters"
+                      style={s.input}
+                    />
+                  </View>
+
+                  {restoreError && (
+                    <View
+                      style={{
+                        marginTop: 8,
+                        padding: 8,
+                        backgroundColor: "#dc262622",
+                        borderRadius: 6,
+                      }}
+                    >
+                      <Text style={{ color: "#f87171", fontSize: 11 }}>{restoreError}</Text>
+                    </View>
+                  )}
+
+                  {restoreHistory.length > 0 && (
+                    <View style={{ marginTop: 12 }}>
+                      <Text style={s.fieldLabel}>Restores anteriores:</Text>
+                      {restoreHistory.slice(0, 5).map((r) => (
+                        <Text
+                          key={r.id}
+                          style={{ fontSize: 10, color: "#94a3b8", marginTop: 2 }}
+                        >
+                          {r.status === "success" ? "✅" : "❌"}{" "}
+                          {new Date(r.started_at).toLocaleString()} ·{" "}
+                          {r.source_file_name || "?"} · drop={String(r.drop)} ·{" "}
+                          {r.duration_ms}ms
+                        </Text>
+                      ))}
+                    </View>
+                  )}
+                </>
+              )}
+            </ScrollView>
+
+            <View style={s.buttonRow}>
+              <Pressable
+                onPress={closeRestore}
+                disabled={restoreSubmitting}
+                style={s.btnSecondary}
+              >
+                <Text style={s.btnText}>Cancelar</Text>
+              </Pressable>
+              <Pressable
+                onPress={submitRestore}
+                disabled={
+                  restoreSubmitting ||
+                  !restoreSelected ||
+                  restoreConfirmText !== "RESTAURAR"
+                }
+                style={[
+                  s.btnMiniWarn,
+                  { paddingHorizontal: 12, paddingVertical: 8 },
+                  (restoreSubmitting ||
+                    !restoreSelected ||
+                    restoreConfirmText !== "RESTAURAR") &&
+                    s.btnDisabled,
+                ]}
+              >
+                {restoreSubmitting ? (
+                  <ActivityIndicator size="small" color="#fff" />
+                ) : (
+                  <Download size={12} color="#fff" />
+                )}
+                <Text style={s.btnText}>Iniciar restore</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </ScrollView>
   );
 }
@@ -1133,6 +1437,7 @@ const styles = (isDark: boolean) =>
       borderColor: isDark ? "#475569" : "#cbd5e1",
     },
     btnMiniDanger: { backgroundColor: "#dc2626" },
+    btnMiniWarn: { backgroundColor: "#f59e0b" },
     btnMiniText: { color: "#fff", fontSize: 11, fontWeight: "600" },
     btnMiniGhostText: {
       color: isDark ? "#e2e8f0" : "#334155",
