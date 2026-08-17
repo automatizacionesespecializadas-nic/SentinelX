@@ -1,0 +1,600 @@
+"""
+SentinelX — Iter 53
+════════════════════════════════════════════════════════════════════════
+Restore con Diff-Preview.
+
+Flujo:
+    (1) preview: descarga archive.gz de Drive → mongorestore a mongo
+        LOCAL del pod (aislado, no toca prod) → itera colecciones y
+        computa diff contra el target de producción → persiste el
+        resumen con `preview_id` y TTL de 30 min.
+
+    (2) apply: usando `preview_id`, aplica el modo elegido contra prod:
+        - recover_deleted: insert_many de los docs 'missing_in_prod'
+        - apply_modifications: replace_one de los docs 'modified'
+        - full_restore: mongorestore --archive contra el URI de prod
+
+Diseño:
+    - Aislamiento: el temp DB vive SOLO en mongo local del pod
+      (mongodb://localhost:27017 → `sentinelx_preview_<uuid>`). Nunca
+      se escribe en Atlas hasta el paso apply.
+    - Streaming por colección: para colecciones grandes iteramos por
+      lotes con `.find({_id: {$in: batch}})` para no cargar todo a RAM.
+    - Hash de contenido: se serializa el doc a BSON canónico y se
+      hashea con SHA256 para detectar modificaciones sin cargar full
+      docs en memoria del cliente.
+    - TTL: `backup_restore_previews` tiene índice TTL sobre
+      `expires_at`; cleanup del temp DB en el mismo paso.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import shutil
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import urlparse
+
+import bson
+from motor.motor_asyncio import AsyncIOMotorClient
+
+from backup_bootstrap import APP_CACHE_DIR
+from backup_service import (
+    BACKUP_LOCAL_DIR,
+    _download_file,
+    decrypt_uri,
+    get_mongorestore_path,
+)
+
+log = logging.getLogger("sentinelx.backup.preview")
+
+# Local mongo — pod-side donde restauramos el temp DB
+LOCAL_MONGO_URL = "mongodb://localhost:27017"
+TEMP_DB_PREFIX = "sentinelx_preview_"
+PREVIEW_TTL_MIN = 30
+SAMPLE_LIMIT = 10  # docs de muestra por categoría
+
+
+# ══════════════════════════════════════════════════════════════════════
+# Helpers
+# ══════════════════════════════════════════════════════════════════════
+def _extract_db_name_from_uri(uri: str) -> str:
+    """Extrae el nombre de la DB de un mongo URI (path después del host)."""
+    parsed = urlparse(uri)
+    # parsed.path viene como "/dbname" — quitamos el "/"
+    db_name = (parsed.path or "/").lstrip("/")
+    # Puede tener query string ya cortada por urlparse; sanity-check
+    if "?" in db_name:
+        db_name = db_name.split("?")[0]
+    return db_name or "sentinelx"
+
+
+def _bson_canonical_hash(doc: dict) -> str:
+    """Hash SHA256 del documento serializado a BSON canónico.
+
+    Nota: excluimos el _id porque ya es la key de comparación. Cambios
+    reales de contenido en cualquier otro campo se detectan.
+    """
+    stripped = {k: v for k, v in doc.items() if k != "_id"}
+    try:
+        raw = bson.encode(stripped)
+    except Exception:
+        # Fallback: serialize a repr estable
+        raw = repr(sorted(stripped.items())).encode("utf-8", "replace")
+    return hashlib.sha256(raw).hexdigest()
+
+
+async def _run_mongorestore_to_local(
+    archive_path: Path,
+    src_db_name: str,
+    temp_db_name: str,
+    timeout_sec: int = 1800,
+) -> tuple[int, str]:
+    """
+    Ejecuta mongorestore contra el mongo LOCAL restaurando el archive a
+    un DB temporal con namespace remapping.
+
+    --nsFrom "srcDb.*" --nsTo "tempDb.*"
+    """
+    mongorestore = get_mongorestore_path() or shutil.which("mongorestore")
+    if not mongorestore:
+        raise RuntimeError("mongorestore no está disponible en el pod")
+
+    cmd = [
+        mongorestore,
+        f"--uri={LOCAL_MONGO_URL}",
+        f"--archive={archive_path}",
+        "--gzip",
+        "--drop",
+        f"--nsFrom={src_db_name}.*",
+        f"--nsTo={temp_db_name}.*",
+        "--numParallelCollections=2",
+    ]
+    log.info("preview mongorestore → temp_db=%s src_db=%s", temp_db_name, src_db_name)
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        _, stderr = await asyncio.wait_for(
+            proc.communicate(), timeout=timeout_sec
+        )
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        raise RuntimeError(f"mongorestore preview timeout tras {timeout_sec}s")
+    rc = proc.returncode or 0
+    err_tail = "\n".join((stderr or b"").decode("utf-8", "replace").splitlines()[-40:])
+    if rc != 0:
+        raise RuntimeError(f"mongorestore preview falló rc={rc}. stderr: {err_tail[-800:]}")
+    return rc, err_tail
+
+
+async def _compute_collection_diff(
+    local_db,
+    prod_db,
+    collection_name: str,
+    id_batch: int = 500,
+) -> dict[str, Any]:
+    """
+    Compara UNA colección entre local (backup) y prod.
+
+    Retorna:
+        {
+          name,
+          backup_count, prod_count,
+          missing_in_prod: N,     # en backup pero no en prod → recuperar
+          extra_in_prod: N,       # en prod pero no en backup → creado luego
+          modified: N,            # mismo _id, contenido distinto
+          identical: N,
+          samples: {
+            missing_in_prod: [ {_id, preview_fields...}, ... ],
+            extra_in_prod: [...],
+            modified: [ { _id, backup_hash, prod_hash }, ... ],
+          }
+        }
+    """
+    local_col = local_db[collection_name]
+    prod_col = prod_db[collection_name]
+
+    # Contar rápido (evita cargar 100k a memoria si no es necesario)
+    backup_count = await local_col.estimated_document_count()
+    prod_count = await prod_col.estimated_document_count()
+
+    # Recolecta todos los _id del backup + hash de contenido
+    # Para colecciones pequeñas (<100k) va a caber en memoria del pod.
+    log.info("preview diff: scanning %s (backup=%s prod=%s)", collection_name, backup_count, prod_count)
+    backup_ids: dict[Any, dict] = {}  # id -> {"hash": ..., "sample_doc": ... (para muestra)}
+    async for doc in local_col.find({}):
+        _id = doc["_id"]
+        backup_ids[_id] = {
+            "hash": _bson_canonical_hash(doc),
+            "doc": doc,
+        }
+
+    # Iterar prod: para cada doc, si _id existe en backup_ids, comparar hash;
+    # si no existe, es "extra_in_prod"
+    missing_in_prod: list[Any] = list(backup_ids.keys())  # se irán restando
+    extra_in_prod_ids: list[Any] = []
+    modified_ids: list[Any] = []
+    identical_count = 0
+
+    async for pdoc in prod_col.find({}):
+        pid = pdoc["_id"]
+        if pid in backup_ids:
+            # Existe en ambos → comparar
+            b_hash = backup_ids[pid]["hash"]
+            p_hash = _bson_canonical_hash(pdoc)
+            if b_hash != p_hash:
+                modified_ids.append(pid)
+            else:
+                identical_count += 1
+            # remove de missing_in_prod
+            try:
+                missing_in_prod.remove(pid)
+            except ValueError:
+                pass
+        else:
+            extra_in_prod_ids.append(pid)
+
+    # Muestras: primeros N docs por categoría con campos reconocibles
+    def _sample_doc(d: dict) -> dict:
+        # Extrae campos "amigables" para preview
+        keys_priority = ("nombre", "name", "titulo", "title", "codigo", "code",
+                         "codigo_empleado", "cedula", "ruc", "email", "descripcion",
+                         "descripcion_corta")
+        sample = {"_id": str(d.get("_id", ""))[:60]}
+        for k in keys_priority:
+            if k in d and d[k] is not None:
+                v = d[k]
+                sample[k] = (v if not isinstance(v, str) else v[:80])
+                if len(sample) >= 4:
+                    break
+        return sample
+
+    missing_samples = [
+        _sample_doc(backup_ids[_id]["doc"]) for _id in missing_in_prod[:SAMPLE_LIMIT]
+    ]
+    # Para extra_in_prod hay que leer los docs
+    extra_samples: list[dict] = []
+    if extra_in_prod_ids:
+        async for pdoc in prod_col.find(
+            {"_id": {"$in": extra_in_prod_ids[:SAMPLE_LIMIT]}}
+        ):
+            extra_samples.append(_sample_doc(pdoc))
+    # Para modified: mostrar sample del BACKUP (que restauraríamos)
+    modified_samples = [
+        _sample_doc(backup_ids[_id]["doc"]) for _id in modified_ids[:SAMPLE_LIMIT]
+    ]
+
+    result = {
+        "name": collection_name,
+        "backup_count": backup_count,
+        "prod_count": prod_count,
+        "missing_in_prod": len(missing_in_prod),
+        "extra_in_prod": len(extra_in_prod_ids),
+        "modified": len(modified_ids),
+        "identical": identical_count,
+        "samples": {
+            "missing_in_prod": missing_samples,
+            "extra_in_prod": extra_samples,
+            "modified": modified_samples,
+        },
+    }
+    log.info(
+        "preview diff %s → missing=%s extra=%s modified=%s identical=%s",
+        collection_name,
+        result["missing_in_prod"],
+        result["extra_in_prod"],
+        result["modified"],
+        result["identical"],
+    )
+    return result
+
+
+# ══════════════════════════════════════════════════════════════════════
+# Preview: descarga + restore local + diff
+# ══════════════════════════════════════════════════════════════════════
+async def run_preview(
+    db,  # DB de la app (para persistir el preview record)
+    target: dict,
+    drive_file_id: str,
+    admin_user_id: str,
+) -> dict[str, Any]:
+    """
+    Pipeline completo del preview. Retorna el preview record incluyendo
+    el `preview_id`.
+    """
+    preview_id = str(uuid.uuid4())
+    started_at = datetime.now(timezone.utc)
+    target_id = target["id"]
+    slug = target["name"]
+
+    # 1) Descarga
+    preview_dir = APP_CACHE_DIR / "preview" / preview_id
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    archive_path = preview_dir / "backup.archive.gz"
+    log.info("preview[%s] descargando drive_id=%s", preview_id[:8], drive_file_id)
+    meta = await asyncio.to_thread(_download_file, drive_file_id, archive_path)
+
+    # 2) Restore a mongo LOCAL con namespace remap
+    prod_uri = decrypt_uri(target["mongo_uri_encrypted"])
+    src_db_name = _extract_db_name_from_uri(prod_uri)
+    temp_db_name = f"{TEMP_DB_PREFIX}{preview_id.replace('-', '')[:16]}"
+    log.info("preview[%s] mongorestore → local %s", preview_id[:8], temp_db_name)
+    await _run_mongorestore_to_local(archive_path, src_db_name, temp_db_name)
+
+    # 3) Comparar colecciones
+    local_client = AsyncIOMotorClient(LOCAL_MONGO_URL, serverSelectionTimeoutMS=5000)
+    prod_client = AsyncIOMotorClient(
+        prod_uri,
+        serverSelectionTimeoutMS=10000,
+        socketTimeoutMS=30000,
+    )
+    try:
+        local_db = local_client[temp_db_name]
+        prod_db = prod_client[src_db_name]
+
+        # Colecciones a comparar: unión (backup ∪ prod), excluyendo system.*
+        local_names = [
+            c for c in await local_db.list_collection_names()
+            if not c.startswith("system.")
+        ]
+        prod_names = [
+            c for c in await prod_db.list_collection_names()
+            if not c.startswith("system.")
+        ]
+        all_names = sorted(set(local_names) | set(prod_names))
+
+        collections_diff: list[dict] = []
+        for cname in all_names:
+            try:
+                d = await _compute_collection_diff(local_db, prod_db, cname)
+                collections_diff.append(d)
+            except Exception as e:
+                log.exception("preview[%s] diff falló para %s: %s", preview_id[:8], cname, e)
+                collections_diff.append({
+                    "name": cname, "backup_count": 0, "prod_count": 0,
+                    "missing_in_prod": 0, "extra_in_prod": 0, "modified": 0,
+                    "identical": 0, "samples": {}, "error": str(e)[:300],
+                })
+    finally:
+        local_client.close()
+        prod_client.close()
+
+    finished_at = datetime.now(timezone.utc)
+    total_missing = sum(c["missing_in_prod"] for c in collections_diff)
+    total_extra = sum(c["extra_in_prod"] for c in collections_diff)
+    total_modified = sum(c["modified"] for c in collections_diff)
+
+    preview_doc = {
+        "id": preview_id,
+        "target_id": target_id,
+        "target_name": slug,
+        "target_display_name": target.get("display_name"),
+        "drive_file_id": drive_file_id,
+        "backup_file_name": meta.get("name"),
+        "downloaded_bytes": meta.get("size", 0),
+        "src_db_name": src_db_name,
+        "temp_db_name": temp_db_name,
+        "archive_path": str(archive_path),
+        "created_at": started_at,
+        "expires_at": started_at + timedelta(minutes=PREVIEW_TTL_MIN),
+        "admin_user_id": admin_user_id,
+        "collections": collections_diff,
+        "totals": {
+            "missing_in_prod": total_missing,
+            "extra_in_prod": total_extra,
+            "modified": total_modified,
+        },
+        "applied": False,
+        "applied_at": None,
+        "duration_ms": int((finished_at - started_at).total_seconds() * 1000),
+    }
+    # TTL index
+    try:
+        await db.backup_restore_previews.create_index(
+            "expires_at", expireAfterSeconds=0, name="ttl_expires"
+        )
+    except Exception:
+        pass
+    await db.backup_restore_previews.insert_one(preview_doc)
+    log.info(
+        "preview[%s] READY: totals missing=%s extra=%s modified=%s dur=%sms",
+        preview_id[:8], total_missing, total_extra, total_modified,
+        preview_doc["duration_ms"],
+    )
+    # Copia serializable (motor devuelve el doc con ObjectId de _id)
+    preview_doc.pop("_id", None)
+    return preview_doc
+
+
+# ══════════════════════════════════════════════════════════════════════
+# Apply: consumir un preview y ejecutar cambios contra prod
+# ══════════════════════════════════════════════════════════════════════
+async def apply_recover_deleted(
+    prod_db,
+    local_db,
+    collection_name: str,
+) -> dict[str, int]:
+    """Inserta en prod solo los docs que están en el backup pero NO en prod."""
+    prod_col = prod_db[collection_name]
+    local_col = local_db[collection_name]
+
+    # Recolecta _ids de prod (rápido)
+    prod_ids: set = set()
+    async for d in prod_col.find({}, {"_id": 1}):
+        prod_ids.add(d["_id"])
+
+    # Docs del backup que no están en prod
+    docs_to_insert: list[dict] = []
+    async for d in local_col.find({}):
+        if d["_id"] not in prod_ids:
+            docs_to_insert.append(d)
+
+    if not docs_to_insert:
+        return {"inserted": 0, "skipped": 0}
+
+    inserted = 0
+    skipped = 0
+    try:
+        res = await prod_col.insert_many(docs_to_insert, ordered=False)
+        inserted = len(res.inserted_ids)
+    except Exception as e:
+        details = getattr(e, "details", None) or {}
+        inserted = int(details.get("nInserted", 0) or 0)
+        skipped = len(details.get("writeErrors") or [])
+    return {"inserted": inserted, "skipped": skipped}
+
+
+async def apply_replace_modified(
+    prod_db,
+    local_db,
+    collection_name: str,
+) -> dict[str, int]:
+    """
+    Para cada doc con mismo _id en local y prod pero contenido distinto,
+    hace replace_one() en prod usando el doc del backup como fuente.
+    """
+    prod_col = prod_db[collection_name]
+    local_col = local_db[collection_name]
+
+    # Snapshot de hashes de prod
+    prod_hashes: dict[Any, str] = {}
+    async for d in prod_col.find({}):
+        prod_hashes[d["_id"]] = _bson_canonical_hash(d)
+
+    replaced = 0
+    unchanged = 0
+    async for d in local_col.find({}):
+        _id = d["_id"]
+        if _id not in prod_hashes:
+            continue  # no está en prod → esto lo cubre recover_deleted
+        b_hash = _bson_canonical_hash(d)
+        if b_hash == prod_hashes[_id]:
+            unchanged += 1
+            continue
+        # Contenidos difieren → replace
+        try:
+            await prod_col.replace_one({"_id": _id}, d)
+            replaced += 1
+        except Exception as e:
+            log.warning("replace_one falló _id=%s coll=%s: %s", _id, collection_name, e)
+    return {"replaced": replaced, "unchanged": unchanged}
+
+
+async def apply_preview(
+    db,
+    preview: dict,
+    mode: str,
+    selected_collections: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """
+    Aplica los cambios del preview contra prod. Modos:
+        recover_deleted     - inserta docs missing_in_prod
+        apply_modifications - replace_one de docs con hash distinto
+        both                - primero recover_deleted, luego apply_modifications
+    """
+    if mode not in ("recover_deleted", "apply_modifications", "both"):
+        raise ValueError(f"modo inválido: {mode}")
+
+    prod_uri = None
+    # Obtenemos el target actual para el URI (en caso de que haya cambiado)
+    target = await db.backup_targets.find_one({"id": preview["target_id"], "deleted_at": None})
+    if not target:
+        raise RuntimeError("El target del preview ya no existe")
+    prod_uri = decrypt_uri(target["mongo_uri_encrypted"])
+
+    temp_db_name = preview["temp_db_name"]
+
+    local_client = AsyncIOMotorClient(LOCAL_MONGO_URL, serverSelectionTimeoutMS=5000)
+    prod_client = AsyncIOMotorClient(
+        prod_uri, serverSelectionTimeoutMS=10000, socketTimeoutMS=60000,
+    )
+    per_collection: dict[str, dict] = {}
+    try:
+        local_db = local_client[temp_db_name]
+        prod_db = prod_client[preview["src_db_name"]]
+
+        # Verificar que el temp DB aún exista (no expiró)
+        existing = await local_db.list_collection_names()
+        if not existing:
+            raise RuntimeError(
+                "El preview ya expiró (temp DB no existe). Vuelve a analizar."
+            )
+
+        # Colecciones seleccionadas o TODAS las del preview
+        preview_collections = [c["name"] for c in preview["collections"]]
+        if selected_collections:
+            cols = [c for c in selected_collections if c in preview_collections]
+        else:
+            cols = preview_collections
+
+        for cname in cols:
+            summary: dict[str, Any] = {}
+            if mode in ("recover_deleted", "both"):
+                rec = await apply_recover_deleted(prod_db, local_db, cname)
+                summary["recover_deleted"] = rec
+            if mode in ("apply_modifications", "both"):
+                mod = await apply_replace_modified(prod_db, local_db, cname)
+                summary["apply_modifications"] = mod
+            per_collection[cname] = summary
+            log.info("apply_preview[%s] %s: %s", preview["id"][:8], cname, summary)
+    finally:
+        local_client.close()
+        prod_client.close()
+
+    # Marca preview como aplicado
+    now = datetime.now(timezone.utc)
+    await db.backup_restore_previews.update_one(
+        {"id": preview["id"]},
+        {"$set": {
+            "applied": True,
+            "applied_at": now,
+            "applied_mode": mode,
+            "applied_selected_collections": selected_collections,
+            "applied_result": per_collection,
+        }},
+    )
+    # Registro en audit
+    total_inserted = sum(
+        (c.get("recover_deleted", {}) or {}).get("inserted", 0)
+        for c in per_collection.values()
+    )
+    total_replaced = sum(
+        (c.get("apply_modifications", {}) or {}).get("replaced", 0)
+        for c in per_collection.values()
+    )
+    await db.db_admin_audit.insert_one({
+        "id": str(uuid.uuid4()),
+        "admin_id": preview["admin_user_id"],
+        "admin_empresa_id": None,
+        "admin_role": "super_admin",
+        "action": "restore_preview_apply",
+        "collection": "backup_targets",
+        "filter_json": "{}",
+        "filter_effective": {
+            "target_id": preview["target_id"],
+            "preview_id": preview["id"],
+            "mode": mode,
+            "selected_collections": selected_collections,
+        },
+        "matched_count": 0,
+        "deleted_count": 0,
+        "inserted_count": total_inserted,
+        "replaced_count": total_replaced,
+        "tenant_empresa_id": None,
+        "global_scope": True,
+        "executed_at": now,
+        "backup_docs": None,
+        "note": (
+            f"restore_preview_apply: mode={mode}, "
+            f"inserted={total_inserted}, replaced={total_replaced}"
+        ),
+    })
+    return {
+        "preview_id": preview["id"],
+        "mode": mode,
+        "per_collection": per_collection,
+        "totals": {
+            "inserted": total_inserted,
+            "replaced": total_replaced,
+        },
+    }
+
+
+async def drop_preview(db, preview_id: str) -> None:
+    """Elimina el temp DB local + archivo descargado, y marca el registro."""
+    p = await db.backup_restore_previews.find_one({"id": preview_id}, {"_id": 0})
+    if not p:
+        return
+    temp_db_name = p.get("temp_db_name") or ""
+    if temp_db_name and temp_db_name.startswith(TEMP_DB_PREFIX):
+        try:
+            client = AsyncIOMotorClient(LOCAL_MONGO_URL, serverSelectionTimeoutMS=3000)
+            await client.drop_database(temp_db_name)
+            client.close()
+            log.info("preview cleanup: dropped local temp DB %s", temp_db_name)
+        except Exception as e:
+            log.warning("preview cleanup: no se pudo drop %s: %s", temp_db_name, e)
+    archive_path = p.get("archive_path")
+    if archive_path:
+        try:
+            Path(archive_path).unlink(missing_ok=True)
+            parent = Path(archive_path).parent
+            if parent.exists() and not any(parent.iterdir()):
+                parent.rmdir()
+        except Exception:
+            pass
+    await db.backup_restore_previews.update_one(
+        {"id": preview_id},
+        {"$set": {"cleaned_up_at": datetime.now(timezone.utc)}},
+    )

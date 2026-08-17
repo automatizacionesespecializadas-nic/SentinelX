@@ -38,6 +38,7 @@ import {
   Clock,
   Database,
   Download,
+  Eye,
   HardDrive,
   Play,
   Plus,
@@ -92,6 +93,44 @@ type RestoreEntry = {
   error: string | null;
   mongorestore_rc: number | null;
   mongorestore_stderr_tail: string | null;
+};
+
+// Iter 53 — Diff-Preview Restore
+type CollectionDiff = {
+  name: string;
+  backup_count: number;
+  prod_count: number;
+  missing_in_prod: number;
+  extra_in_prod: number;
+  modified: number;
+  identical: number;
+  samples: {
+    missing_in_prod?: Record<string, any>[];
+    extra_in_prod?: Record<string, any>[];
+    modified?: Record<string, any>[];
+  };
+  error?: string;
+};
+
+type RestorePreview = {
+  id: string;
+  target_id: string;
+  target_display_name: string | null;
+  drive_file_id: string;
+  backup_file_name: string | null;
+  status: "running" | "ready" | "failed";
+  error: string | null;
+  collections: CollectionDiff[];
+  totals: {
+    missing_in_prod: number;
+    extra_in_prod: number;
+    modified: number;
+  };
+  applied: boolean;
+  applied_at: string | null;
+  duration_ms: number;
+  expires_at: string;
+  temp_db_name?: string;
 };
 
 type BackupRun = {
@@ -211,6 +250,21 @@ export default function BackupsManager() {
   const [restoreSubmitting, setRestoreSubmitting] = useState(false);
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [restoreHistory, setRestoreHistory] = useState<RestoreEntry[]>([]);
+
+  // Iter 53 — Diff-Preview Restore state
+  // Fases del modal: 'pick' (elegir archive) → 'analyzing' (poll) → 'diff' (ver
+  // resumen y elegir modo) → 'applying' → 'done'.
+  type Phase = "pick" | "analyzing" | "diff" | "applying" | "done";
+  const [phase, setPhase] = useState<Phase>("pick");
+  const [preview, setPreview] = useState<RestorePreview | null>(null);
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const [applyMode, setApplyMode] = useState<
+    "recover_deleted" | "apply_modifications" | "both" | "full_restore"
+  >("recover_deleted");
+  const [selectedCols, setSelectedCols] = useState<Set<string>>(new Set());
+  const [applyConfirm, setApplyConfirm] = useState("");
+  const [applyResult, setApplyResult] = useState<any>(null);
+  const [expandedColl, setExpandedColl] = useState<string | null>(null);
 
   // ═══════════════════════════════════════════════════════════════
   // Data loaders
@@ -503,10 +557,17 @@ export default function BackupsManager() {
   };
 
   // ═══════════════════════════════════════════════════════════════
-  // Iter 51 — Restore de backup (mongorestore desde Drive)
+  // Iter 51/53 — Restore de backup (diff-preview + apply)
   // ═══════════════════════════════════════════════════════════════
   const openRestore = async (t: BackupTarget) => {
     setRestoreOpen(t);
+    setPhase("pick");
+    setPreview(null);
+    setPreviewId(null);
+    setApplyMode("recover_deleted");
+    setSelectedCols(new Set());
+    setApplyConfirm("");
+    setApplyResult(null);
     setRestoreSelected(null);
     setRestoreDrop(false);
     setRestoreConfirmText("");
@@ -534,45 +595,133 @@ export default function BackupsManager() {
   };
 
   const closeRestore = () => {
+    // Iter 53 — Si hay un preview no aplicado, descártalo (drop del temp DB)
+    if (previewId && !applyResult) {
+      api.delete(`/db-admin/backups/restore-preview/${previewId}`).catch(() => {});
+    }
     setRestoreOpen(null);
+    setPhase("pick");
+    setPreview(null);
+    setPreviewId(null);
     setRestoreBackups([]);
     setRestoreHistory([]);
     setRestoreSelected(null);
     setRestoreDrop(false);
     setRestoreConfirmText("");
     setRestoreError(null);
+    setSelectedCols(new Set());
+    setApplyConfirm("");
+    setApplyResult(null);
   };
 
-  const submitRestore = async () => {
+  // Iter 53 — Fase 1: iniciar análisis diff-preview
+  const startAnalysis = async () => {
     if (!restoreOpen || !restoreSelected) return;
-    if (restoreConfirmText !== "RESTAURAR") {
-      setRestoreError("Debes escribir exactamente 'RESTAURAR' para confirmar.");
-      return;
-    }
     setRestoreSubmitting(true);
     setRestoreError(null);
     try {
-      const res = await api.post<{ started: boolean; message: string }>(
-        `/db-admin/backups/targets/${restoreOpen.id}/restore`,
-        {
-          drive_file_id: restoreSelected.id,
-          drop: restoreDrop,
-          confirm: "RESTAURAR",
-        },
+      const res = await api.post<{ preview_id: string; message: string }>(
+        `/db-admin/backups/targets/${restoreOpen.id}/restore-preview`,
+        { drive_file_id: restoreSelected.id },
       );
       if (!res.ok) throw new Error(res.error);
-      setRunResult({
-        target: restoreOpen.display_name,
-        ok: true,
-        msg: `Restore iniciado desde ${restoreSelected.name}. Auto-refresh en 5 s.`,
-      });
-      closeRestore();
-      await loadTargets();
+      setPreviewId(res.data.preview_id);
+      setPhase("analyzing");
     } catch (e: any) {
       setRestoreError(String(e?.message || e));
     } finally {
       setRestoreSubmitting(false);
     }
+  };
+
+  // Iter 53 — Poll del preview mientras phase === "analyzing"
+  useEffect(() => {
+    if (phase !== "analyzing" || !previewId) return;
+    let cancelled = false;
+    const pollOnce = async () => {
+      try {
+        const res = await api.get<RestorePreview>(
+          `/db-admin/backups/restore-preview/${previewId}`,
+        );
+        if (cancelled) return;
+        if (!res.ok) throw new Error(res.error);
+        const p = res.data;
+        if (p.status === "ready") {
+          setPreview(p);
+          // Por default, marca sólo colecciones con missing_in_prod > 0
+          const initial = new Set<string>();
+          p.collections.forEach((c) => {
+            if (c.missing_in_prod > 0) initial.add(c.name);
+          });
+          setSelectedCols(initial);
+          setPhase("diff");
+        } else if (p.status === "failed") {
+          setRestoreError(p.error || "Análisis falló");
+          setPhase("pick");
+        }
+      } catch (e: any) {
+        if (!cancelled) {
+          setRestoreError(String(e?.message || e));
+          setPhase("pick");
+        }
+      }
+    };
+    const timer = setInterval(pollOnce, 3000);
+    pollOnce();
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [phase, previewId]);
+
+  // Iter 53 — Fase 3: aplicar cambios
+  const applyPreview = async () => {
+    if (!preview || !previewId) return;
+    if (applyConfirm !== "APLICAR") {
+      setRestoreError("Debes escribir exactamente 'APLICAR' para confirmar.");
+      return;
+    }
+    setPhase("applying");
+    setRestoreError(null);
+    try {
+      if (applyMode === "full_restore") {
+        // Reutiliza el endpoint clásico de mongorestore contra prod
+        const res = await api.post<{ started: boolean }>(
+          `/db-admin/backups/targets/${preview.target_id}/restore`,
+          {
+            drive_file_id: preview.drive_file_id,
+            drop: restoreDrop,
+            confirm: "RESTAURAR",
+          },
+        );
+        if (!res.ok) throw new Error(res.error);
+        setApplyResult({ full_restore: true, drop: restoreDrop });
+      } else {
+        const res = await api.post<any>(
+          `/db-admin/backups/restore-preview/${previewId}/apply`,
+          {
+            mode: applyMode,
+            collections: Array.from(selectedCols),
+            confirm: "APLICAR",
+          },
+        );
+        if (!res.ok) throw new Error(res.error);
+        setApplyResult(res.data);
+      }
+      setPhase("done");
+    } catch (e: any) {
+      setRestoreError(String(e?.message || e));
+      setPhase("diff"); // vuelve a diff para reintentar
+    }
+  };
+
+  const toggleColSelected = (name: string) => {
+    setSelectedCols((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
   };
 
   // ═══════════════════════════════════════════════════════════════
@@ -1137,20 +1286,24 @@ export default function BackupsManager() {
         </View>
       </Modal>
 
-      {/* Iter 51 — Modal de restore desde Google Drive */}
+      {/* Iter 53 — Modal de restore con diff-preview multi-fase */}
       <Modal
         visible={restoreOpen !== null}
         transparent
         animationType="fade"
-        onRequestClose={() => !restoreSubmitting && closeRestore()}
+        onRequestClose={() =>
+          phase !== "analyzing" && phase !== "applying" && closeRestore()
+        }
       >
         <View style={s.modalOverlay} pointerEvents="box-none">
           <Pressable
             style={StyleSheet.absoluteFill}
-            onPress={() => !restoreSubmitting && closeRestore()}
+            onPress={() =>
+              phase !== "analyzing" && phase !== "applying" && closeRestore()
+            }
           />
           <View
-            style={[s.modalSheet, { maxHeight: 620, maxWidth: 560 }]}
+            style={[s.modalSheet, { maxHeight: 720, maxWidth: 680 }]}
             onStartShouldSetResponder={() => true}
           >
             <View style={s.rowTight}>
@@ -1159,104 +1312,60 @@ export default function BackupsManager() {
                 Restaurar {restoreOpen?.display_name || ""}
               </Text>
             </View>
-            <Text style={s.hint}>
-              Descarga un backup .archive.gz desde Google Drive y ejecuta
-              mongorestore contra el URI del target. La operación puede
-              tardar varios minutos.
-            </Text>
 
-            <ScrollView style={{ maxHeight: 380 }}>
-              {restoreLoading ? (
-                <View style={{ padding: 16, alignItems: "center" }}>
-                  <ActivityIndicator />
-                  <Text style={s.hint}>Cargando backups de Drive…</Text>
-                </View>
-              ) : restoreBackups.length === 0 ? (
-                <Text style={[s.hint, { color: "#dc2626" }]}>
-                  No hay backups disponibles en Drive para este target.
+            {/* ═════════ FASE 1: PICK — Elegir backup ═════════ */}
+            {phase === "pick" && (
+              <>
+                <Text style={s.hint}>
+                  Selecciona un backup de Drive. Al presionar &quot;Analizar&quot;,
+                  descargaremos el archive y lo compararemos contra producción
+                  ANTES de aplicar cambios — no se toca nada aún.
                 </Text>
-              ) : (
-                <>
-                  <Text style={s.fieldLabel}>1. Selecciona un backup:</Text>
-                  {restoreBackups.map((b) => {
-                    const selected = restoreSelected?.id === b.id;
-                    return (
-                      <Pressable
-                        key={b.id}
-                        onPress={() => setRestoreSelected(b)}
-                        style={{
-                          padding: 8,
-                          marginVertical: 3,
-                          borderRadius: 6,
-                          borderWidth: 1,
-                          borderColor: selected ? "#f59e0b" : "#334155",
-                          backgroundColor: selected ? "#f59e0b22" : "transparent",
-                        }}
-                      >
-                        <Text
-                          style={{
-                            fontSize: 12,
-                            fontWeight: selected ? "700" : "400",
-                            color: selected ? "#f59e0b" : "#e2e8f0",
-                          }}
-                        >
-                          {b.name}
-                        </Text>
-                        <Text style={{ fontSize: 10, color: "#94a3b8" }}>
-                          {fmtBytes(b.size)} · {new Date(b.createdTime).toLocaleString()}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-
-                  <View style={{ marginTop: 12 }}>
-                    <Text style={s.fieldLabel}>2. Modo de restore:</Text>
-                    <View style={s.rowTight}>
-                      <Switch
-                        value={restoreDrop}
-                        onValueChange={setRestoreDrop}
-                        trackColor={{ true: "#dc2626", false: "#475569" }}
-                      />
-                      <View style={{ flex: 1 }}>
-                        <Text style={{ fontSize: 12, fontWeight: "600" }}>
-                          {restoreDrop ? "🔴 Con --drop (destructivo)" : "🟢 Sin --drop (merge)"}
-                        </Text>
-                        <Text style={{ fontSize: 10, color: "#94a3b8" }}>
-                          {restoreDrop
-                            ? "BORRA cada colección antes de restaurar. Reemplazo total."
-                            : "Inserta docs. Los _id duplicados se saltan silenciosamente."}
-                        </Text>
-                      </View>
+                <ScrollView style={{ maxHeight: 420 }}>
+                  {restoreLoading ? (
+                    <View style={{ padding: 16, alignItems: "center" }}>
+                      <ActivityIndicator />
+                      <Text style={s.hint}>Cargando backups de Drive…</Text>
                     </View>
-                  </View>
-
-                  <View style={{ marginTop: 12 }}>
-                    <Text style={s.fieldLabel}>
-                      3. Escribe <Text style={{ color: "#f59e0b" }}>RESTAURAR</Text> para confirmar:
+                  ) : restoreBackups.length === 0 ? (
+                    <Text style={[s.hint, { color: "#dc2626" }]}>
+                      No hay backups disponibles en Drive para este target.
                     </Text>
-                    <TextInput
-                      value={restoreConfirmText}
-                      onChangeText={setRestoreConfirmText}
-                      placeholder="RESTAURAR"
-                      placeholderTextColor="#64748b"
-                      autoCapitalize="characters"
-                      style={s.input}
-                    />
-                  </View>
-
-                  {restoreError && (
-                    <View
-                      style={{
-                        marginTop: 8,
-                        padding: 8,
-                        backgroundColor: "#dc262622",
-                        borderRadius: 6,
-                      }}
-                    >
-                      <Text style={{ color: "#f87171", fontSize: 11 }}>{restoreError}</Text>
-                    </View>
+                  ) : (
+                    <>
+                      {restoreBackups.map((b) => {
+                        const sel = restoreSelected?.id === b.id;
+                        return (
+                          <Pressable
+                            key={b.id}
+                            onPress={() => setRestoreSelected(b)}
+                            style={{
+                              padding: 8,
+                              marginVertical: 3,
+                              borderRadius: 6,
+                              borderWidth: 1,
+                              borderColor: sel ? "#f59e0b" : "#334155",
+                              backgroundColor: sel ? "#f59e0b22" : "transparent",
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 12,
+                                fontWeight: sel ? "700" : "400",
+                                color: sel ? "#f59e0b" : "#e2e8f0",
+                              }}
+                            >
+                              {b.name}
+                            </Text>
+                            <Text style={{ fontSize: 10, color: "#94a3b8" }}>
+                              {fmtBytes(b.size)} ·{" "}
+                              {new Date(b.createdTime).toLocaleString()}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </>
                   )}
-
                   {restoreHistory.length > 0 && (
                     <View style={{ marginTop: 12 }}>
                       <Text style={s.fieldLabel}>Restores anteriores:</Text>
@@ -1267,48 +1376,403 @@ export default function BackupsManager() {
                         >
                           {r.status === "success" ? "✅" : "❌"}{" "}
                           {new Date(r.started_at).toLocaleString()} ·{" "}
-                          {r.source_file_name || "?"} · drop={String(r.drop)} ·{" "}
-                          {r.duration_ms}ms
+                          {r.source_file_name || "?"} · {r.duration_ms}ms
                         </Text>
                       ))}
                     </View>
                   )}
-                </>
-              )}
-            </ScrollView>
+                  {restoreError && (
+                    <View style={{ marginTop: 8, padding: 8, backgroundColor: "#dc262622", borderRadius: 6 }}>
+                      <Text style={{ color: "#f87171", fontSize: 11 }}>{restoreError}</Text>
+                    </View>
+                  )}
+                </ScrollView>
+                <View style={s.buttonRow}>
+                  <Pressable onPress={closeRestore} style={s.btnSecondary}>
+                    <Text style={s.btnText}>Cancelar</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={startAnalysis}
+                    disabled={restoreSubmitting || !restoreSelected}
+                    style={[
+                      s.btnMiniWarn,
+                      { paddingHorizontal: 12, paddingVertical: 8 },
+                      (!restoreSelected || restoreSubmitting) && s.btnDisabled,
+                    ]}
+                  >
+                    {restoreSubmitting ? (
+                      <ActivityIndicator size="small" color="#fff" />
+                    ) : (
+                      <Eye size={12} color="#fff" />
+                    )}
+                    <Text style={s.btnText}>Analizar backup</Text>
+                  </Pressable>
+                </View>
+              </>
+            )}
 
-            <View style={s.buttonRow}>
-              <Pressable
-                onPress={closeRestore}
-                disabled={restoreSubmitting}
-                style={s.btnSecondary}
-              >
-                <Text style={s.btnText}>Cancelar</Text>
-              </Pressable>
-              <Pressable
-                onPress={submitRestore}
-                disabled={
-                  restoreSubmitting ||
-                  !restoreSelected ||
-                  restoreConfirmText !== "RESTAURAR"
-                }
-                style={[
-                  s.btnMiniWarn,
-                  { paddingHorizontal: 12, paddingVertical: 8 },
-                  (restoreSubmitting ||
-                    !restoreSelected ||
-                    restoreConfirmText !== "RESTAURAR") &&
-                    s.btnDisabled,
-                ]}
-              >
-                {restoreSubmitting ? (
-                  <ActivityIndicator size="small" color="#fff" />
-                ) : (
-                  <Download size={12} color="#fff" />
+            {/* ═════════ FASE 2: ANALYZING — Descarga + restore local + diff ═════════ */}
+            {phase === "analyzing" && (
+              <View style={{ padding: 30, alignItems: "center" }}>
+                <ActivityIndicator size="large" color="#f59e0b" />
+                <Text style={[s.modalTitle, { marginTop: 12 }]}>Analizando backup…</Text>
+                <Text style={s.hint}>
+                  Descargando desde Drive, restaurando a un DB temporal aislado, y
+                  comparando cada colección contra producción. Puede tardar 30–120 s.
+                </Text>
+              </View>
+            )}
+
+            {/* ═════════ FASE 3: DIFF — Ver diferencias y elegir modo ═════════ */}
+            {phase === "diff" && preview && (
+              <>
+                <Text style={s.hint}>
+                  Archivo:{" "}
+                  <Text style={{ color: "#f59e0b" }}>
+                    {preview.backup_file_name || "?"}
+                  </Text>{" "}
+                  · Análisis: {(preview.duration_ms / 1000).toFixed(1)}s
+                </Text>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    gap: 10,
+                    marginVertical: 6,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <View style={s.chip}>
+                    <Text style={s.chipText}>
+                      +{preview.totals.missing_in_prod} recuperables
+                    </Text>
+                  </View>
+                  <View style={s.chip}>
+                    <Text style={s.chipText}>
+                      ~{preview.totals.modified} modificados
+                    </Text>
+                  </View>
+                  <View style={s.chip}>
+                    <Text style={s.chipText}>
+                      {preview.totals.extra_in_prod} nuevos en prod
+                    </Text>
+                  </View>
+                </View>
+
+                <ScrollView style={{ maxHeight: 300, marginTop: 6 }}>
+                  {preview.collections
+                    .filter(
+                      (c) =>
+                        c.missing_in_prod > 0 ||
+                        c.modified > 0 ||
+                        c.extra_in_prod > 0,
+                    )
+                    .map((c) => {
+                      const checked = selectedCols.has(c.name);
+                      const expanded = expandedColl === c.name;
+                      return (
+                        <View
+                          key={c.name}
+                          style={{
+                            borderWidth: 1,
+                            borderColor: checked ? "#f59e0b" : "#334155",
+                            borderRadius: 6,
+                            marginVertical: 3,
+                            backgroundColor: checked ? "#f59e0b11" : "transparent",
+                          }}
+                        >
+                          <Pressable
+                            onPress={() => toggleColSelected(c.name)}
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              padding: 8,
+                              gap: 8,
+                            }}
+                          >
+                            <Switch
+                              value={checked}
+                              onValueChange={() => toggleColSelected(c.name)}
+                              trackColor={{ true: "#f59e0b", false: "#475569" }}
+                            />
+                            <Text
+                              style={{
+                                flex: 1,
+                                fontSize: 12,
+                                fontWeight: "600",
+                                color: "#e2e8f0",
+                              }}
+                            >
+                              {c.name}
+                            </Text>
+                            <Text style={{ fontSize: 10, color: "#10b981" }}>
+                              +{c.missing_in_prod}
+                            </Text>
+                            <Text style={{ fontSize: 10, color: "#f59e0b" }}>
+                              ~{c.modified}
+                            </Text>
+                            <Text style={{ fontSize: 10, color: "#94a3b8" }}>
+                              /{c.extra_in_prod}
+                            </Text>
+                            <Pressable
+                              onPress={(e) => {
+                                e.stopPropagation?.();
+                                setExpandedColl(expanded ? null : c.name);
+                              }}
+                              style={{ paddingHorizontal: 4 }}
+                            >
+                              {expanded ? (
+                                <ChevronDown size={14} color="#94a3b8" />
+                              ) : (
+                                <ChevronRight size={14} color="#94a3b8" />
+                              )}
+                            </Pressable>
+                          </Pressable>
+                          {expanded && (
+                            <View
+                              style={{
+                                paddingHorizontal: 10,
+                                paddingBottom: 8,
+                                borderTopWidth: 1,
+                                borderTopColor: "#33415555",
+                              }}
+                            >
+                              {c.samples?.missing_in_prod?.length ? (
+                                <>
+                                  <Text
+                                    style={{
+                                      fontSize: 10,
+                                      color: "#10b981",
+                                      marginTop: 4,
+                                      fontWeight: "700",
+                                    }}
+                                  >
+                                    Recuperables (muestra):
+                                  </Text>
+                                  {c.samples.missing_in_prod.map((d, i) => (
+                                    <Text
+                                      key={i}
+                                      style={{ fontSize: 9, color: "#cbd5e1", marginLeft: 8 }}
+                                    >
+                                      • {JSON.stringify(d)}
+                                    </Text>
+                                  ))}
+                                </>
+                              ) : null}
+                              {c.samples?.modified?.length ? (
+                                <>
+                                  <Text
+                                    style={{
+                                      fontSize: 10,
+                                      color: "#f59e0b",
+                                      marginTop: 4,
+                                      fontWeight: "700",
+                                    }}
+                                  >
+                                    Modificados (muestra):
+                                  </Text>
+                                  {c.samples.modified.map((d, i) => (
+                                    <Text
+                                      key={i}
+                                      style={{ fontSize: 9, color: "#cbd5e1", marginLeft: 8 }}
+                                    >
+                                      • {JSON.stringify(d)}
+                                    </Text>
+                                  ))}
+                                </>
+                              ) : null}
+                              {c.samples?.extra_in_prod?.length ? (
+                                <>
+                                  <Text
+                                    style={{
+                                      fontSize: 10,
+                                      color: "#94a3b8",
+                                      marginTop: 4,
+                                      fontWeight: "700",
+                                    }}
+                                  >
+                                    Nuevos en prod (no se tocan):
+                                  </Text>
+                                  {c.samples.extra_in_prod.map((d, i) => (
+                                    <Text
+                                      key={i}
+                                      style={{ fontSize: 9, color: "#94a3b8", marginLeft: 8 }}
+                                    >
+                                      • {JSON.stringify(d)}
+                                    </Text>
+                                  ))}
+                                </>
+                              ) : null}
+                            </View>
+                          )}
+                        </View>
+                      );
+                    })}
+                  {preview.collections.filter(
+                    (c) => c.missing_in_prod || c.modified || c.extra_in_prod,
+                  ).length === 0 && (
+                    <Text style={[s.hint, { color: "#10b981" }]}>
+                      ✅ Todo idéntico entre backup y prod. Nada que restaurar.
+                    </Text>
+                  )}
+                </ScrollView>
+
+                <View style={{ marginTop: 10 }}>
+                  <Text style={s.fieldLabel}>Modo de aplicación:</Text>
+                  {[
+                    { m: "recover_deleted", l: "🟢 Sólo recuperar eliminados", d: "insert de docs faltantes en prod. Ideal para 'borré algo por error'." },
+                    { m: "apply_modifications", l: "🟡 Sólo sobrescribir modificados", d: "replace_one de docs con contenido distinto. Cambios recientes en prod se pierden." },
+                    { m: "both", l: "🟠 Ambos (recuperar + sobrescribir)", d: "recuperar eliminados y sobrescribir modificados." },
+                    { m: "full_restore", l: "🔴 Restore completo (mongorestore)", d: "restore total contra prod. Con --drop opcional." },
+                  ].map((opt) => (
+                    <Pressable
+                      key={opt.m}
+                      onPress={() => setApplyMode(opt.m as any)}
+                      style={{
+                        padding: 6,
+                        marginTop: 3,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: applyMode === opt.m ? "#f59e0b" : "#33415555",
+                        backgroundColor: applyMode === opt.m ? "#f59e0b22" : "transparent",
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          fontWeight: "600",
+                          color: applyMode === opt.m ? "#f59e0b" : "#e2e8f0",
+                        }}
+                      >
+                        {opt.l}
+                      </Text>
+                      <Text style={{ fontSize: 10, color: "#94a3b8" }}>{opt.d}</Text>
+                    </Pressable>
+                  ))}
+                  {applyMode === "full_restore" && (
+                    <View style={[s.rowTight, { marginTop: 6 }]}>
+                      <Switch
+                        value={restoreDrop}
+                        onValueChange={setRestoreDrop}
+                        trackColor={{ true: "#dc2626", false: "#475569" }}
+                      />
+                      <Text style={{ fontSize: 11, color: "#e2e8f0" }}>
+                        {restoreDrop
+                          ? "🔴 Con --drop (BORRA cada colección antes)"
+                          : "🟢 Sin --drop (merge)"}
+                      </Text>
+                    </View>
+                  )}
+                </View>
+
+                <View style={{ marginTop: 10 }}>
+                  <Text style={s.fieldLabel}>
+                    Escribe <Text style={{ color: "#f59e0b" }}>APLICAR</Text> para
+                    confirmar:
+                  </Text>
+                  <TextInput
+                    value={applyConfirm}
+                    onChangeText={setApplyConfirm}
+                    placeholder="APLICAR"
+                    placeholderTextColor="#64748b"
+                    autoCapitalize="characters"
+                    style={s.input}
+                  />
+                </View>
+
+                {restoreError && (
+                  <View style={{ marginTop: 8, padding: 8, backgroundColor: "#dc262622", borderRadius: 6 }}>
+                    <Text style={{ color: "#f87171", fontSize: 11 }}>{restoreError}</Text>
+                  </View>
                 )}
-                <Text style={s.btnText}>Iniciar restore</Text>
-              </Pressable>
-            </View>
+
+                <View style={s.buttonRow}>
+                  <Pressable onPress={closeRestore} style={s.btnSecondary}>
+                    <Text style={s.btnText}>Cancelar</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={applyPreview}
+                    disabled={
+                      applyConfirm !== "APLICAR" ||
+                      (applyMode !== "full_restore" && selectedCols.size === 0)
+                    }
+                    style={[
+                      s.btnMiniWarn,
+                      { paddingHorizontal: 12, paddingVertical: 8 },
+                      (applyConfirm !== "APLICAR" ||
+                        (applyMode !== "full_restore" && selectedCols.size === 0)) &&
+                        s.btnDisabled,
+                    ]}
+                  >
+                    <Download size={12} color="#fff" />
+                    <Text style={s.btnText}>Aplicar</Text>
+                  </Pressable>
+                </View>
+              </>
+            )}
+
+            {/* ═════════ FASE 4: APPLYING ═════════ */}
+            {phase === "applying" && (
+              <View style={{ padding: 30, alignItems: "center" }}>
+                <ActivityIndicator size="large" color="#f59e0b" />
+                <Text style={[s.modalTitle, { marginTop: 12 }]}>Aplicando cambios…</Text>
+                <Text style={s.hint}>
+                  Escribiendo en producción. No cierres esta ventana.
+                </Text>
+              </View>
+            )}
+
+            {/* ═════════ FASE 5: DONE ═════════ */}
+            {phase === "done" && applyResult && (
+              <>
+                <View style={{ padding: 12, backgroundColor: "#10b98122", borderRadius: 8 }}>
+                  <Text style={{ color: "#10b981", fontSize: 14, fontWeight: "700" }}>
+                    ✅ Restore completado
+                  </Text>
+                  {applyResult.full_restore ? (
+                    <Text style={{ color: "#e2e8f0", fontSize: 11, marginTop: 4 }}>
+                      Full mongorestore contra prod {applyResult.drop ? "con --drop" : "sin --drop"}.
+                      Estado disponible en el historial del target.
+                    </Text>
+                  ) : (
+                    <>
+                      <Text style={{ color: "#e2e8f0", fontSize: 11, marginTop: 4 }}>
+                        Modo: {applyResult.mode}
+                      </Text>
+                      <Text style={{ color: "#e2e8f0", fontSize: 11 }}>
+                        Total insertados: {applyResult.totals?.inserted || 0}
+                      </Text>
+                      <Text style={{ color: "#e2e8f0", fontSize: 11 }}>
+                        Total reemplazados: {applyResult.totals?.replaced || 0}
+                      </Text>
+                    </>
+                  )}
+                </View>
+                <ScrollView style={{ maxHeight: 200, marginTop: 8 }}>
+                  {applyResult.per_collection &&
+                    Object.entries(applyResult.per_collection).map(
+                      ([coll, res]: any) => (
+                        <Text
+                          key={coll}
+                          style={{ fontSize: 10, color: "#cbd5e1", marginTop: 2 }}
+                        >
+                          {coll}:{" "}
+                          {res.recover_deleted
+                            ? `+${res.recover_deleted.inserted} insertados`
+                            : ""}
+                          {res.apply_modifications
+                            ? ` ~${res.apply_modifications.replaced} reemplazados`
+                            : ""}
+                        </Text>
+                      ),
+                    )}
+                </ScrollView>
+                <View style={s.buttonRow}>
+                  <Pressable onPress={closeRestore} style={s.btnPrimary}>
+                    <Text style={s.btnText}>Cerrar</Text>
+                  </Pressable>
+                </View>
+              </>
+            )}
           </View>
         </View>
       </Modal>
@@ -1526,6 +1990,15 @@ const styles = (isDark: boolean) =>
       borderRadius: 6,
     },
     btnDisabled: { opacity: 0.4 },
+    chip: {
+      paddingHorizontal: 8,
+      paddingVertical: 4,
+      borderRadius: 12,
+      backgroundColor: "#33415577",
+      borderWidth: 1,
+      borderColor: "#475569",
+    },
+    chipText: { fontSize: 11, color: "#e2e8f0", fontWeight: "600" },
     btnGhost: {
       flexDirection: "row",
       alignItems: "center",

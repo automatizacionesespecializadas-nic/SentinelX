@@ -19,6 +19,7 @@ Requieren super_admin.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import uuid
@@ -46,6 +47,8 @@ from backup_service import (
     run_restore_for_target,
     test_drive_access,
 )
+
+log = logging.getLogger("sentinelx.backup.routes")
 
 backup_router = APIRouter(prefix="/api/v1/db-admin/backups", tags=["backups"])
 
@@ -624,6 +627,215 @@ async def list_target_restores(
         "restores": restores,
         "is_restoring_now": is_restoring(target_id),
     }
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Iter 53 — Diff-Preview Restore
+# ═══════════════════════════════════════════════════════════════════
+class PreviewCreateRequest(BaseModel):
+    drive_file_id: str = Field(..., min_length=10, max_length=200)
+
+
+class PreviewApplyRequest(BaseModel):
+    mode: str = Field(
+        ...,
+        description=(
+            "recover_deleted | apply_modifications | both. "
+            "recover_deleted inserta docs que faltan en prod. "
+            "apply_modifications hace replace_one de docs modificados. "
+            "both hace ambos en secuencia."
+        ),
+    )
+    collections: Optional[list[str]] = Field(
+        default=None,
+        description="Subset de colecciones a aplicar. Si es null, todas.",
+    )
+    confirm: str = Field(
+        default="",
+        description="Debe ser 'APLICAR' para confirmar.",
+    )
+
+
+def _serialize_preview(p: dict) -> dict:
+    """Convierte datetimes a ISO string para el response."""
+    out = dict(p)
+    for k in ("created_at", "expires_at", "applied_at", "cleaned_up_at"):
+        v = out.get(k)
+        if hasattr(v, "isoformat"):
+            out[k] = v.isoformat()
+    return out
+
+
+@backup_router.post("/targets/{target_id}/restore-preview")
+async def create_restore_preview(
+    target_id: str,
+    body: PreviewCreateRequest,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    """
+    Iter 53 — Analiza un backup vs producción y retorna diff resumen.
+
+    Fire-and-forget: la operación puede tomar minutos (descarga + mongorestore
+    a local + diff). Retorna preview_id inmediatamente y el resultado se puede
+    poll con GET /restore-preview/{preview_id}.
+    """
+    db = request.app.state.db
+    t = await db.backup_targets.find_one({"id": target_id, "deleted_at": None})
+    if not t:
+        raise HTTPException(status_code=404, detail="Target no encontrado")
+    if is_running(target_id):
+        raise HTTPException(
+            status_code=409,
+            detail="Hay un backup en curso para este target. Espera a que termine.",
+        )
+    if is_restoring(target_id):
+        raise HTTPException(
+            status_code=409,
+            detail="Hay un restore en curso. Espera a que termine o abórtalo.",
+        )
+    admin_user_id = getattr(user, "user_id", "unknown")
+
+    # Marca provisional inmediata para que el UI tenga con qué mostrar el spinner
+    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+    from restore_preview_service import PREVIEW_TTL_MIN
+    import uuid as _uuid
+    preview_id = str(_uuid.uuid4())
+    now = _dt.now(_tz.utc)
+    initial_doc = {
+        "id": preview_id,
+        "target_id": target_id,
+        "target_name": t.get("name"),
+        "target_display_name": t.get("display_name"),
+        "drive_file_id": body.drive_file_id,
+        "backup_file_name": None,
+        "downloaded_bytes": 0,
+        "src_db_name": None,
+        "temp_db_name": None,
+        "archive_path": None,
+        "created_at": now,
+        "expires_at": now + _td(minutes=PREVIEW_TTL_MIN),
+        "admin_user_id": admin_user_id,
+        "collections": [],
+        "totals": {"missing_in_prod": 0, "extra_in_prod": 0, "modified": 0},
+        "applied": False,
+        "applied_at": None,
+        "duration_ms": 0,
+        "status": "running",
+        "error": None,
+    }
+    await db.backup_restore_previews.insert_one(initial_doc)
+
+    async def _bg_preview() -> None:
+        from restore_preview_service import run_preview
+        try:
+            # Reemplazar el doc con el resultado real (mismo id)
+            result = await run_preview(db, t, body.drive_file_id, admin_user_id)
+            result["status"] = "ready"
+            result["error"] = None
+            await db.backup_restore_previews.replace_one(
+                {"id": result["id"]}, result, upsert=True,
+            )
+            # El id nuevo generado por run_preview será distinto; también
+            # marcamos el inicial como redirigido
+            if result["id"] != preview_id:
+                await db.backup_restore_previews.update_one(
+                    {"id": preview_id},
+                    {"$set": {
+                        "status": "ready",
+                        "redirect_to": result["id"],
+                    }},
+                )
+        except Exception as e:
+            log.exception("preview[%s] falló: %s", preview_id[:8], e)
+            await db.backup_restore_previews.update_one(
+                {"id": preview_id},
+                {"$set": {
+                    "status": "failed",
+                    "error": str(e)[:2000],
+                }},
+            )
+
+    asyncio.create_task(_bg_preview(), name=f"preview:{target_id}")
+
+    return {
+        "started": True,
+        "preview_id": preview_id,
+        "message": "Análisis iniciado. Puede tardar varios minutos.",
+    }
+
+
+@backup_router.get("/restore-preview/{preview_id}")
+async def get_restore_preview(
+    preview_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    """Retorna el estado + diff de un preview (poll-friendly)."""
+    db = request.app.state.db
+    # Primero busca directamente; si tiene redirect_to, sigue el link
+    p = await db.backup_restore_previews.find_one({"id": preview_id}, {"_id": 0})
+    if not p:
+        raise HTTPException(status_code=404, detail="Preview no encontrado o expirado")
+    if p.get("redirect_to"):
+        p2 = await db.backup_restore_previews.find_one(
+            {"id": p["redirect_to"]}, {"_id": 0},
+        )
+        if p2:
+            p = p2
+    return _serialize_preview(p)
+
+
+@backup_router.post("/restore-preview/{preview_id}/apply")
+async def apply_restore_preview(
+    preview_id: str,
+    body: PreviewApplyRequest,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    """Aplica los cambios del preview contra prod."""
+    if body.confirm != "APLICAR":
+        raise HTTPException(
+            status_code=400,
+            detail="Debe escribir exactamente 'APLICAR' para confirmar.",
+        )
+    db = request.app.state.db
+    p = await db.backup_restore_previews.find_one({"id": preview_id}, {"_id": 0})
+    if not p or p.get("status") != "ready":
+        # Sigue redirect si existe
+        if p and p.get("redirect_to"):
+            p = await db.backup_restore_previews.find_one(
+                {"id": p["redirect_to"]}, {"_id": 0},
+            )
+        if not p or p.get("status") != "ready":
+            raise HTTPException(
+                status_code=400,
+                detail="Preview no está listo (status != ready).",
+            )
+    if p.get("applied"):
+        raise HTTPException(
+            status_code=400,
+            detail="Este preview ya fue aplicado previamente.",
+        )
+    from restore_preview_service import apply_preview
+    try:
+        result = await apply_preview(db, p, body.mode, body.collections)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"apply falló: {e}")
+    return result
+
+
+@backup_router.delete("/restore-preview/{preview_id}")
+async def delete_restore_preview(
+    preview_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    """Descarta un preview (drop del temp DB + archive local)."""
+    db = request.app.state.db
+    from restore_preview_service import drop_preview
+    await drop_preview(db, preview_id)
+    return {"discarded": True, "preview_id": preview_id}
 
 
 @backup_router.post("/run-all")
