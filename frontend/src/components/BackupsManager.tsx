@@ -1327,6 +1327,52 @@ export default function BackupsManager() {
                       <ActivityIndicator />
                       <Text style={s.hint}>Cargando backups de Drive…</Text>
                     </View>
+                  ) : restoreError ? (
+                    // Iter 53.1 — Distinguir entre "vacío" y "error de red".
+                    // El mensaje "No hay backups disponibles" previo tapaba
+                    // errores reales de Drive (SSL, timeout, oauth). Ahora
+                    // mostramos el error crudo para diagnosticar en prod.
+                    <View
+                      style={{
+                        padding: 12,
+                        backgroundColor: "#dc262622",
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: "#dc2626",
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: "#f87171",
+                          fontSize: 12,
+                          fontWeight: "700",
+                        }}
+                      >
+                        ❌ No se pudo consultar Google Drive
+                      </Text>
+                      <Text
+                        style={{
+                          color: "#fca5a5",
+                          fontSize: 11,
+                          marginTop: 4,
+                        }}
+                        selectable
+                      >
+                        {restoreError}
+                      </Text>
+                      <Text
+                        style={{
+                          color: "#94a3b8",
+                          fontSize: 10,
+                          marginTop: 6,
+                          fontStyle: "italic",
+                        }}
+                      >
+                        Posibles causas: token OAuth expirado, error SSL
+                        transitorio de Google, o el pod no tiene salida a
+                        internet. Reintenta cerrando y abriendo este modal.
+                      </Text>
+                    </View>
                   ) : restoreBackups.length === 0 ? (
                     <Text style={[s.hint, { color: "#dc2626" }]}>
                       No hay backups disponibles en Drive para este target.

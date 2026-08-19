@@ -58,6 +58,19 @@ TEMP_DB_PREFIX = "sentinelx_preview_"
 PREVIEW_TTL_MIN = 30
 SAMPLE_LIMIT = 10  # docs de muestra por categoría
 
+# Iter 53.1 — Guardrails contra OOM / event-loop stalling.
+# El diff cargaba TODOS los _id + hash a RAM. Para colecciones grandes
+# (>50k docs) esto satura la memoria del pod y K8s lo mata → outward
+# aparece como "Failed to fetch". Ahora procesamos en batches y con
+# yields explícitos entre docs.
+BATCH_SIZE = 500
+LARGE_COLLECTION_THRESHOLD = 50_000  # skip full-content diff arriba de esto
+YIELD_EVERY_N_DOCS = 2000  # asyncio.sleep(0) para no bloquear el loop
+
+# Iter 53.1 — Lock global: sólo 1 preview simultáneo por proceso. Evita
+# que 2 restores concurrentes se peleen por el disk/RAM.
+_PREVIEW_LOCK = asyncio.Lock()
+
 
 # ══════════════════════════════════════════════════════════════════════
 # Helpers
@@ -142,72 +155,132 @@ async def _compute_collection_diff(
     local_db,
     prod_db,
     collection_name: str,
-    id_batch: int = 500,
 ) -> dict[str, Any]:
     """
     Compara UNA colección entre local (backup) y prod.
+
+    Iter 53.1 — Streaming + memory-safe:
+      - Yield explícito cada N docs para no bloquear el event loop.
+      - Skip content-hash cuando cualquiera de las 2 colecciones supera
+        LARGE_COLLECTION_THRESHOLD; se hace sólo count-based diff (missing/
+        extra por _id) que aún es útil para el caso "recover deleted".
 
     Retorna:
         {
           name,
           backup_count, prod_count,
-          missing_in_prod: N,     # en backup pero no en prod → recuperar
-          extra_in_prod: N,       # en prod pero no en backup → creado luego
-          modified: N,            # mismo _id, contenido distinto
-          identical: N,
-          samples: {
-            missing_in_prod: [ {_id, preview_fields...}, ... ],
-            extra_in_prod: [...],
-            modified: [ { _id, backup_hash, prod_hash }, ... ],
-          }
+          missing_in_prod, extra_in_prod, modified, identical,
+          samples: {missing_in_prod:[], extra_in_prod:[], modified:[]},
+          large_collection: bool  # true si se saltó content-diff
         }
     """
     local_col = local_db[collection_name]
     prod_col = prod_db[collection_name]
 
-    # Contar rápido (evita cargar 100k a memoria si no es necesario)
     backup_count = await local_col.estimated_document_count()
     prod_count = await prod_col.estimated_document_count()
 
-    # Recolecta todos los _id del backup + hash de contenido
-    # Para colecciones pequeñas (<100k) va a caber en memoria del pod.
-    log.info("preview diff: scanning %s (backup=%s prod=%s)", collection_name, backup_count, prod_count)
-    backup_ids: dict[Any, dict] = {}  # id -> {"hash": ..., "sample_doc": ... (para muestra)}
+    log.info(
+        "preview diff: scanning %s (backup=%s prod=%s)",
+        collection_name, backup_count, prod_count,
+    )
+
+    is_large = (
+        backup_count > LARGE_COLLECTION_THRESHOLD
+        or prod_count > LARGE_COLLECTION_THRESHOLD
+    )
+
+    # ─────────────────────────────────────────────────────────────
+    # Modo LARGE: sólo count-based diff (missing/extra por _id).
+    # No cargamos contenido → no hashes → 'modified' quedará en 0.
+    # Uso: solo _id para saber quién falta / quién sobra.
+    # ─────────────────────────────────────────────────────────────
+    if is_large:
+        log.warning(
+            "preview[large]: %s (%s+%s docs) → count-based diff only",
+            collection_name, backup_count, prod_count,
+        )
+        backup_ids: set = set()
+        n = 0
+        async for d in local_col.find({}, {"_id": 1}):
+            backup_ids.add(d["_id"])
+            n += 1
+            if n % YIELD_EVERY_N_DOCS == 0:
+                await asyncio.sleep(0)
+
+        prod_ids: set = set()
+        n = 0
+        async for d in prod_col.find({}, {"_id": 1}):
+            prod_ids.add(d["_id"])
+            n += 1
+            if n % YIELD_EVERY_N_DOCS == 0:
+                await asyncio.sleep(0)
+
+        missing_set = backup_ids - prod_ids
+        extra_set = prod_ids - backup_ids
+        identical_est = len(backup_ids & prod_ids)  # aprox (no content-check)
+
+        # Samples: sólo _id (barato)
+        missing_samples = [{"_id": str(x)[:60]} for x in list(missing_set)[:SAMPLE_LIMIT]]
+        extra_samples = [{"_id": str(x)[:60]} for x in list(extra_set)[:SAMPLE_LIMIT]]
+
+        return {
+            "name": collection_name,
+            "backup_count": backup_count,
+            "prod_count": prod_count,
+            "missing_in_prod": len(missing_set),
+            "extra_in_prod": len(extra_set),
+            "modified": 0,  # no medimos content en modo large
+            "identical": identical_est,
+            "samples": {
+                "missing_in_prod": missing_samples,
+                "extra_in_prod": extra_samples,
+                "modified": [],
+            },
+            "large_collection": True,
+        }
+
+    # ─────────────────────────────────────────────────────────────
+    # Modo NORMAL (colección pequeña): content-hash diff completo.
+    # Sigue siendo memory-safe pero permite detectar 'modified'.
+    # ─────────────────────────────────────────────────────────────
+    backup_ids_meta: dict = {}
+    n = 0
     async for doc in local_col.find({}):
         _id = doc["_id"]
-        backup_ids[_id] = {
+        backup_ids_meta[_id] = {
             "hash": _bson_canonical_hash(doc),
             "doc": doc,
         }
+        n += 1
+        if n % YIELD_EVERY_N_DOCS == 0:
+            await asyncio.sleep(0)
 
-    # Iterar prod: para cada doc, si _id existe en backup_ids, comparar hash;
-    # si no existe, es "extra_in_prod"
-    missing_in_prod: list[Any] = list(backup_ids.keys())  # se irán restando
-    extra_in_prod_ids: list[Any] = []
-    modified_ids: list[Any] = []
+    missing_in_prod: list = list(backup_ids_meta.keys())
+    extra_in_prod_ids: list = []
+    modified_ids: list = []
     identical_count = 0
-
+    n = 0
     async for pdoc in prod_col.find({}):
         pid = pdoc["_id"]
-        if pid in backup_ids:
-            # Existe en ambos → comparar
-            b_hash = backup_ids[pid]["hash"]
+        if pid in backup_ids_meta:
+            b_hash = backup_ids_meta[pid]["hash"]
             p_hash = _bson_canonical_hash(pdoc)
             if b_hash != p_hash:
                 modified_ids.append(pid)
             else:
                 identical_count += 1
-            # remove de missing_in_prod
             try:
                 missing_in_prod.remove(pid)
             except ValueError:
                 pass
         else:
             extra_in_prod_ids.append(pid)
+        n += 1
+        if n % YIELD_EVERY_N_DOCS == 0:
+            await asyncio.sleep(0)
 
-    # Muestras: primeros N docs por categoría con campos reconocibles
     def _sample_doc(d: dict) -> dict:
-        # Extrae campos "amigables" para preview
         keys_priority = ("nombre", "name", "titulo", "title", "codigo", "code",
                          "codigo_empleado", "cedula", "ruc", "email", "descripcion",
                          "descripcion_corta")
@@ -221,18 +294,16 @@ async def _compute_collection_diff(
         return sample
 
     missing_samples = [
-        _sample_doc(backup_ids[_id]["doc"]) for _id in missing_in_prod[:SAMPLE_LIMIT]
+        _sample_doc(backup_ids_meta[_id]["doc"]) for _id in missing_in_prod[:SAMPLE_LIMIT]
     ]
-    # Para extra_in_prod hay que leer los docs
-    extra_samples: list[dict] = []
+    extra_samples: list = []
     if extra_in_prod_ids:
         async for pdoc in prod_col.find(
             {"_id": {"$in": extra_in_prod_ids[:SAMPLE_LIMIT]}}
         ):
             extra_samples.append(_sample_doc(pdoc))
-    # Para modified: mostrar sample del BACKUP (que restauraríamos)
     modified_samples = [
-        _sample_doc(backup_ids[_id]["doc"]) for _id in modified_ids[:SAMPLE_LIMIT]
+        _sample_doc(backup_ids_meta[_id]["doc"]) for _id in modified_ids[:SAMPLE_LIMIT]
     ]
 
     result = {
@@ -248,7 +319,10 @@ async def _compute_collection_diff(
             "extra_in_prod": extra_samples,
             "modified": modified_samples,
         },
+        "large_collection": False,
     }
+    # Release refs para GC
+    backup_ids_meta.clear()
     log.info(
         "preview diff %s → missing=%s extra=%s modified=%s identical=%s",
         collection_name,
@@ -272,7 +346,23 @@ async def run_preview(
     """
     Pipeline completo del preview. Retorna el preview record incluyendo
     el `preview_id`.
+
+    Iter 53.1 — Envuelto en _PREVIEW_LOCK: sólo 1 preview simultáneo por
+    proceso. Evita saturación de disco/RAM que provocaba OOM y "Failed
+    to fetch" outward.
     """
+    if _PREVIEW_LOCK.locked():
+        raise RuntimeError(
+            "Ya hay otro análisis de restore en curso en este pod. "
+            "Espera a que termine o cancélalo antes de iniciar otro."
+        )
+    async with _PREVIEW_LOCK:
+        return await _run_preview_locked(db, target, drive_file_id, admin_user_id)
+
+
+async def _run_preview_locked(
+    db, target: dict, drive_file_id: str, admin_user_id: str,
+) -> dict[str, Any]:
     preview_id = str(uuid.uuid4())
     started_at = datetime.now(timezone.utc)
     target_id = target["id"]
