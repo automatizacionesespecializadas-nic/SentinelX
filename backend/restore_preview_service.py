@@ -52,8 +52,11 @@ from backup_service import (
 
 log = logging.getLogger("sentinelx.backup.preview")
 
-# Local mongo — pod-side donde restauramos el temp DB
-LOCAL_MONGO_URL = "mongodb://localhost:27017"
+# Iter 53.3 — El preview usa la MISMA cluster de Atlas del target
+# (mismas credenciales, misma auth), pero con un DB name temporal
+# `sentinelx_preview_<uuid>` para preservar el aislamiento del preview
+# sin depender de un mongo local del pod (que en producción K8s no
+# existe → causaba `connection refused` a localhost:27017).
 TEMP_DB_PREFIX = "sentinelx_preview_"
 PREVIEW_TTL_MIN = 30
 SAMPLE_LIMIT = 10  # docs de muestra por categoría
@@ -86,6 +89,33 @@ def _extract_db_name_from_uri(uri: str) -> str:
     return db_name or "sentinelx"
 
 
+def _make_base_uri(prod_uri: str) -> str:
+    """
+    Iter 53.3 — Retorna la URI de la MISMA cluster que la de producción
+    pero SIN nombre de DB en el path. Esto permite usar la misma
+    conexión (credenciales, TLS, srv resolution) para lecturas de:
+      - la DB de producción (`sentinelx`)
+      - el DB temporal del preview (`sentinelx_preview_<uuid>`)
+    sin exponer accidentalmente el DB name del path.
+
+    Ejemplo:
+      in : mongodb+srv://u:p@cluster.net/sentinelx?retryWrites=true
+      out: mongodb+srv://u:p@cluster.net/?retryWrites=true
+    """
+    parsed = urlparse(prod_uri)
+    # Reconstruir sin el path (o con "/" vacío)
+    scheme = parsed.scheme
+    netloc = parsed.netloc
+    query = parsed.query
+    frag = parsed.fragment
+    rebuilt = f"{scheme}://{netloc}/"
+    if query:
+        rebuilt += f"?{query}"
+    if frag:
+        rebuilt += f"#{frag}"
+    return rebuilt
+
+
 def _bson_canonical_hash(doc: dict) -> str:
     """Hash SHA256 del documento serializado a BSON canónico.
 
@@ -101,15 +131,23 @@ def _bson_canonical_hash(doc: dict) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-async def _run_mongorestore_to_local(
+async def _run_mongorestore_to_temp(
+    dest_uri: str,
     archive_path: Path,
     src_db_name: str,
     temp_db_name: str,
     timeout_sec: int = 1800,
 ) -> tuple[int, str]:
     """
-    Ejecuta mongorestore contra el mongo LOCAL restaurando el archive a
-    un DB temporal con namespace remapping.
+    Iter 53.3 — Ejecuta mongorestore contra la MISMA cluster de producción
+    pero restaurando a un DB temporal con namespace remapping.
+
+    Antes usaba `mongodb://localhost:27017`, lo cual funcionaba en sandbox
+    (mongo local) pero fallaba en producción K8s (no hay mongo local) con
+    `dial tcp 127.0.0.1:27017: connect: connection refused`.
+
+    Ahora usa `dest_uri` (URI de Atlas del target, sin nombre de DB) para
+    escribir a la MISMA cluster pero en una DB temporal aislada.
 
     --nsFrom "srcDb.*" --nsTo "tempDb.*"
     """
@@ -119,7 +157,7 @@ async def _run_mongorestore_to_local(
 
     cmd = [
         mongorestore,
-        f"--uri={LOCAL_MONGO_URL}",
+        f"--uri={dest_uri}",
         f"--archive={archive_path}",
         "--gzip",
         "--drop",
@@ -127,7 +165,10 @@ async def _run_mongorestore_to_local(
         f"--nsTo={temp_db_name}.*",
         "--numParallelCollections=2",
     ]
-    log.info("preview mongorestore → temp_db=%s src_db=%s", temp_db_name, src_db_name)
+    log.info(
+        "preview mongorestore → temp_db=%s src_db=%s dest=<atlas>",
+        temp_db_name, src_db_name,
+    )
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -375,23 +416,30 @@ async def _run_preview_locked(
     log.info("preview[%s] descargando drive_id=%s", preview_id[:8], drive_file_id)
     meta = await asyncio.to_thread(_download_file, drive_file_id, archive_path)
 
-    # 2) Restore a mongo LOCAL con namespace remap
+    # 2) Restore a la MISMA cluster (Atlas) pero en DB temporal aislado
     prod_uri = decrypt_uri(target["mongo_uri_encrypted"])
     src_db_name = _extract_db_name_from_uri(prod_uri)
+    base_uri = _make_base_uri(prod_uri)
     temp_db_name = f"{TEMP_DB_PREFIX}{preview_id.replace('-', '')[:16]}"
-    log.info("preview[%s] mongorestore → local %s", preview_id[:8], temp_db_name)
-    await _run_mongorestore_to_local(archive_path, src_db_name, temp_db_name)
+    log.info(
+        "preview[%s] mongorestore → temp_db=%s (misma cluster que prod)",
+        preview_id[:8], temp_db_name,
+    )
+    await _run_mongorestore_to_temp(base_uri, archive_path, src_db_name, temp_db_name)
 
-    # 3) Comparar colecciones
-    local_client = AsyncIOMotorClient(LOCAL_MONGO_URL, serverSelectionTimeoutMS=5000)
-    prod_client = AsyncIOMotorClient(
-        prod_uri,
+    # 3) Comparar colecciones — un solo client contra la misma cluster,
+    #    pero apuntando a 2 DBs (la de prod real y la temporal del preview).
+    cluster_client = AsyncIOMotorClient(
+        base_uri,
         serverSelectionTimeoutMS=10000,
-        socketTimeoutMS=30000,
+        socketTimeoutMS=60000,
     )
     try:
-        local_db = local_client[temp_db_name]
-        prod_db = prod_client[src_db_name]
+        # `local_db` es en realidad la temp DB en Atlas — mantengo el
+        # nombre `local_db` como abreviatura léxica para "el DB del
+        # backup restaurado" (contrapuesto a `prod_db`).
+        local_db = cluster_client[temp_db_name]
+        prod_db = cluster_client[src_db_name]
 
         # Colecciones a comparar: unión (backup ∪ prod), excluyendo system.*
         local_names = [
@@ -417,8 +465,7 @@ async def _run_preview_locked(
                     "identical": 0, "samples": {}, "error": str(e)[:300],
                 })
     finally:
-        local_client.close()
-        prod_client.close()
+        cluster_client.close()
 
     finished_at = datetime.now(timezone.utc)
     total_missing = sum(c["missing_in_prod"] for c in collections_diff)
@@ -562,17 +609,20 @@ async def apply_preview(
     if not target:
         raise RuntimeError("El target del preview ya no existe")
     prod_uri = decrypt_uri(target["mongo_uri_encrypted"])
+    base_uri = _make_base_uri(prod_uri)
 
     temp_db_name = preview["temp_db_name"]
 
-    local_client = AsyncIOMotorClient(LOCAL_MONGO_URL, serverSelectionTimeoutMS=5000)
-    prod_client = AsyncIOMotorClient(
-        prod_uri, serverSelectionTimeoutMS=10000, socketTimeoutMS=60000,
+    # Iter 53.3 — Un solo client contra la misma cluster (misma que el
+    # backup). Antes había 2 clients (local + prod) porque el temp DB
+    # vivía en localhost:27017; ahora ambos DBs están en la misma Atlas.
+    cluster_client = AsyncIOMotorClient(
+        base_uri, serverSelectionTimeoutMS=10000, socketTimeoutMS=60000,
     )
     per_collection: dict[str, dict] = {}
     try:
-        local_db = local_client[temp_db_name]
-        prod_db = prod_client[preview["src_db_name"]]
+        local_db = cluster_client[temp_db_name]
+        prod_db = cluster_client[preview["src_db_name"]]
 
         # Verificar que el temp DB aún exista (no expiró)
         existing = await local_db.list_collection_names()
@@ -599,8 +649,7 @@ async def apply_preview(
             per_collection[cname] = summary
             log.info("apply_preview[%s] %s: %s", preview["id"][:8], cname, summary)
     finally:
-        local_client.close()
-        prod_client.close()
+        cluster_client.close()
 
     # Marca preview como aplicado
     now = datetime.now(timezone.utc)
@@ -662,17 +711,63 @@ async def apply_preview(
 
 
 async def drop_preview(db, preview_id: str) -> None:
-    """Elimina el temp DB local + archivo descargado, y marca el registro."""
+    """
+    Iter 53.3 — Elimina el temp DB en Atlas + archivo descargado, y marca
+    el registro como cleaned_up.
+
+    Como el temp DB ahora vive en la MISMA cluster de Atlas del target,
+    necesitamos re-derivar `base_uri` desde el target actual para tener
+    credenciales válidas.
+
+    Iter 53.3.1 — Sigue `redirect_to` si el preview inicial (placeholder)
+    fue reemplazado por el resultado real durante `run_preview`. Sin esto,
+    el DELETE con el preview_id inicial no encontraba el temp_db_name y
+    dejaba el temp DB huérfano en la cluster.
+    """
     p = await db.backup_restore_previews.find_one({"id": preview_id}, {"_id": 0})
     if not p:
         return
+    # Sigue el redirect si existe (placeholder → resultado real)
+    if p.get("redirect_to"):
+        p2 = await db.backup_restore_previews.find_one(
+            {"id": p["redirect_to"]}, {"_id": 0},
+        )
+        if p2:
+            # Cleanup del doc real Y del placeholder
+            await _do_drop(db, p2)
+            await db.backup_restore_previews.update_one(
+                {"id": preview_id},
+                {"$set": {"cleaned_up_at": datetime.now(timezone.utc)}},
+            )
+            return
+    # No hay redirect — cleanup directo
+    await _do_drop(db, p)
+
+
+async def _do_drop(db, p: dict) -> None:
+    """Helper: drop del temp DB + archive local + mark cleaned_up."""
+    preview_id = p["id"]
     temp_db_name = p.get("temp_db_name") or ""
     if temp_db_name and temp_db_name.startswith(TEMP_DB_PREFIX):
         try:
-            client = AsyncIOMotorClient(LOCAL_MONGO_URL, serverSelectionTimeoutMS=3000)
-            await client.drop_database(temp_db_name)
-            client.close()
-            log.info("preview cleanup: dropped local temp DB %s", temp_db_name)
+            target = await db.backup_targets.find_one(
+                {"id": p.get("target_id"), "deleted_at": None},
+            )
+            if target:
+                prod_uri = decrypt_uri(target["mongo_uri_encrypted"])
+                base_uri = _make_base_uri(prod_uri)
+                client = AsyncIOMotorClient(base_uri, serverSelectionTimeoutMS=5000)
+                await client.drop_database(temp_db_name)
+                client.close()
+                log.info(
+                    "preview cleanup: dropped temp DB %s from Atlas cluster",
+                    temp_db_name,
+                )
+            else:
+                log.warning(
+                    "preview cleanup: target %s ya no existe; no puedo drop %s",
+                    p.get("target_id"), temp_db_name,
+                )
         except Exception as e:
             log.warning("preview cleanup: no se pudo drop %s: %s", temp_db_name, e)
     archive_path = p.get("archive_path")

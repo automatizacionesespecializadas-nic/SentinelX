@@ -104,6 +104,11 @@ async def _zombie_cleanup_job(db):
     ~10 min). Los marca como 'aborted' con mensaje claro.
 
     Grace period = 60 min: da margen holgado para DBs grandes.
+
+    Iter 53.3 — También limpia previews expirados: cualquier preview con
+    `expires_at < now` y `cleaned_up_at is null` recibe drop del temp DB
+    en Atlas + cleanup del archive local. Safety net contra usuarios que
+    cierren el modal sin trigger del DELETE.
     """
     from backup_service import cleanup_stuck_running
 
@@ -113,6 +118,34 @@ async def _zombie_cleanup_job(db):
             log.warning("[backup-scheduler] Zombie cleanup: %s targets reseteados", count)
     except Exception:
         log.exception("[backup-scheduler] Fallo en zombie cleanup periódico")
+
+    # Iter 53.3 — Cleanup de previews expirados
+    try:
+        from restore_preview_service import drop_preview
+        now = datetime.now(timezone.utc)
+        expired = await db.backup_restore_previews.find(
+            {
+                "expires_at": {"$lt": now},
+                "cleaned_up_at": None,
+                "temp_db_name": {"$ne": None},
+            },
+            {"_id": 0, "id": 1, "temp_db_name": 1},
+        ).to_list(length=100)
+        for p in expired:
+            try:
+                await drop_preview(db, p["id"])
+                log.info(
+                    "[backup-scheduler] Preview expirado limpiado: %s (temp=%s)",
+                    p["id"][:8],
+                    p.get("temp_db_name"),
+                )
+            except Exception as e:
+                log.warning(
+                    "[backup-scheduler] No pude limpiar preview %s: %s",
+                    p["id"][:8], e,
+                )
+    except Exception:
+        log.exception("[backup-scheduler] Fallo en cleanup de previews expirados")
 
 
 def start_scheduler(app) -> AsyncIOScheduler:
