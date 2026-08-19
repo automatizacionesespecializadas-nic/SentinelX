@@ -266,13 +266,79 @@ def reset_drive_client() -> None:
     _drive_svc = None
 
 
+def _drive_call_with_retry(
+    callable_fn,
+    op_name: str,
+    max_attempts: int = 6,
+):
+    """
+    Iter 53.2 — Wrapper genérico de resiliencia SSL para llamadas cortas
+    a la API de Google Drive (list, get metadata, create folder).
+
+    Aplica la MISMA estrategia que `_upload_file` / `_download_file` pero
+    para calls sync que devuelven un dict (no chunked streams):
+      - Retry outer-loop con backoff exponencial (1→2→4→8→16→32 s).
+      - Reset del cliente Drive singleton al detectar SSLError → fuerza
+        nueva conexión HTTPS limpia (evita el bug conocido de httplib2
+        + TLS 1.3 con `record layer failure`).
+      - Catch selectivo: SSLError, socket.error, ConnectionError, HttpError
+        429/5xx → retry. HttpError 4xx no-429 → raise inmediato.
+
+    `callable_fn` debe ser una lambda 0-args que hace la llamada
+    (permite re-crear el request object en cada retry con un svc fresco).
+
+    Retorna el resultado de callable_fn o levanta RuntimeError si se
+    agotan los intentos.
+    """
+    last_exc: Optional[BaseException] = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return callable_fn()
+        except (ssl.SSLError, socket.error, ConnectionError, TimeoutError) as e:
+            last_exc = e
+            log.warning(
+                "Drive[%s] attempt %s/%s SSL/socket: %s — reset y retry",
+                op_name, attempt, max_attempts, str(e)[:200],
+            )
+            reset_drive_client()
+        except HttpError as e:
+            last_exc = e
+            code = getattr(e.resp, "status", 0) if hasattr(e, "resp") else 0
+            if code == 429 or 500 <= code < 600:
+                log.warning(
+                    "Drive[%s] attempt %s/%s HTTP %s — retry",
+                    op_name, attempt, max_attempts, code,
+                )
+            else:
+                # 4xx (403 auth, 404 not-found) — no reintentable
+                log.error("Drive[%s] permanent HTTP %s: %s", op_name, code, e)
+                raise
+        except OSError as e:
+            last_exc = e
+            log.warning(
+                "Drive[%s] attempt %s/%s OSError — reset y retry: %s",
+                op_name, attempt, max_attempts, e,
+            )
+            reset_drive_client()
+
+        if attempt < max_attempts:
+            wait = min(2 ** (attempt - 1), 32) + (attempt * 0.25)
+            log.info("Drive[%s]: esperando %.1fs antes del retry %s", op_name, wait, attempt + 1)
+            time.sleep(wait)
+
+    raise RuntimeError(
+        f"Drive[{op_name}] falló tras {max_attempts} intentos. "
+        f"Último error: {type(last_exc).__name__}: {last_exc}"
+    )
+
+
 def _find_or_create_subfolder(name: str, parent_id: str) -> str:
     """
     Busca (o crea) una subcarpeta con `name` dentro de `parent_id`.
     Devuelve el file_id de la subcarpeta.
+
+    Iter 53.2 — Envuelto en _drive_call_with_retry (SSL resiliente).
     """
-    svc = _drive()
-    # Query: mismo nombre + parent + mime folder + no trashed
     escaped = name.replace("'", "\\'")
     q = (
         f"name = '{escaped}' "
@@ -280,13 +346,18 @@ def _find_or_create_subfolder(name: str, parent_id: str) -> str:
         f"and mimeType = 'application/vnd.google-apps.folder' "
         f"and trashed = false"
     )
-    res = svc.files().list(
-        q=q,
-        fields="files(id,name)",
-        pageSize=10,
-        supportsAllDrives=True,
-        includeItemsFromAllDrives=True,
-    ).execute()
+
+    def _do_list():
+        svc = _drive()
+        return svc.files().list(
+            q=q,
+            fields="files(id,name)",
+            pageSize=10,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        ).execute()
+
+    res = _drive_call_with_retry(_do_list, "find_subfolder")
     files = res.get("files", [])
     if files:
         return files[0]["id"]
@@ -296,9 +367,14 @@ def _find_or_create_subfolder(name: str, parent_id: str) -> str:
         "mimeType": "application/vnd.google-apps.folder",
         "parents": [parent_id],
     }
-    created = svc.files().create(
-        body=meta, fields="id", supportsAllDrives=True
-    ).execute()
+
+    def _do_create():
+        svc = _drive()
+        return svc.files().create(
+            body=meta, fields="id", supportsAllDrives=True
+        ).execute()
+
+    created = _drive_call_with_retry(_do_create, "create_subfolder")
     log.info("Drive: subcarpeta '%s' creada (id=%s)", name, created["id"])
     return created["id"]
 
@@ -516,9 +592,10 @@ def list_target_backups_on_drive(target_slug: str, limit: int = 60) -> list[dict
     Iter 51 — Lista los backups (.archive.gz) disponibles en la subcarpeta
     de Drive de este target. Ordenados por fecha DESC (más reciente primero).
 
+    Iter 53.2 — Retry SSL-resilient (fix "[SSL] record layer failure").
+
     Retorna [{id, name, size, createdTime}, ...]. Máximo `limit` entradas.
     """
-    svc = _drive()
     # Encuentra la subcarpeta del target
     q = (
         f"'{GDRIVE_FOLDER_ID}' in parents and "
@@ -526,19 +603,24 @@ def list_target_backups_on_drive(target_slug: str, limit: int = 60) -> list[dict
         "mimeType = 'application/vnd.google-apps.folder' and "
         "trashed = false"
     )
-    res = svc.files().list(
-        q=q,
-        fields="files(id,name)",
-        pageSize=5,
-        supportsAllDrives=True,
-        includeItemsFromAllDrives=True,
-    ).execute()
+
+    def _find_subfolder():
+        svc = _drive()
+        return svc.files().list(
+            q=q,
+            fields="files(id,name)",
+            pageSize=5,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        ).execute()
+
+    res = _drive_call_with_retry(_find_subfolder, "find_target_folder")
     folders = res.get("files", [])
     if not folders:
         return []
     subfolder_id = folders[0]["id"]
 
-    # Lista archivos .archive.gz en esa subcarpeta
+    # Lista archivos .archive.gz en esa subcarpeta (paginación con retry interno)
     files = _list_folder(subfolder_id)
     archives = [
         f for f in files
@@ -773,18 +855,27 @@ async def run_restore_for_target(
 
 
 def _list_folder(folder_id: str) -> list[dict]:
-    svc = _drive()
+    """Lista archivos en una carpeta de Drive con paginación.
+
+    Iter 53.2 — Cada page-request envuelto en _drive_call_with_retry.
+    """
     files: list[dict] = []
     page_token = None
     while True:
-        res = svc.files().list(
-            q=f"'{folder_id}' in parents and trashed = false",
-            fields="nextPageToken, files(id,name,size,createdTime,mimeType)",
-            pageSize=100,
-            pageToken=page_token,
-            supportsAllDrives=True,
-            includeItemsFromAllDrives=True,
-        ).execute()
+        pt = page_token  # capturar para el closure
+
+        def _do_page():
+            svc = _drive()
+            return svc.files().list(
+                q=f"'{folder_id}' in parents and trashed = false",
+                fields="nextPageToken, files(id,name,size,createdTime,mimeType)",
+                pageSize=100,
+                pageToken=pt,
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True,
+            ).execute()
+
+        res = _drive_call_with_retry(_do_page, "list_folder")
         files.extend(res.get("files", []))
         page_token = res.get("nextPageToken")
         if not page_token:
@@ -846,11 +937,12 @@ def test_drive_access() -> dict:
       1) Sube un archivo dummy pequeño a la carpeta raiz.
       2) Lo borra inmediatamente.
       3) Si ambos pasos OK, el pipeline completo funciona.
+
+    Iter 53.2 — Retry SSL-resilient para no reportar falsos negativos
+    de "sin acceso a Drive" durante errores TLS transitorios.
     """
     from googleapiclient.http import MediaInMemoryUpload
 
-    svc = _drive()
-    # Test escritura (subir + borrar un archivo pequeño)
     media = MediaInMemoryUpload(
         b"sentinelx-backup-health-check", mimetype="text/plain"
     )
@@ -858,14 +950,22 @@ def test_drive_access() -> dict:
         "name": "_sentinelx_health_check.txt",
         "parents": [GDRIVE_FOLDER_ID],
     }
-    f = svc.files().create(
-        body=meta, media_body=media, fields="id,name,parents"
-    ).execute()
+
+    def _do_create():
+        svc = _drive()
+        return svc.files().create(
+            body=meta, media_body=media, fields="id,name,parents"
+        ).execute()
+
+    f = _drive_call_with_retry(_do_create, "healthcheck_create")
     file_id = f["id"]
     try:
-        svc.files().delete(fileId=file_id).execute()
-    except HttpError:
-        # No fatal: el archivo se prunea eventualmente
+        def _do_del():
+            svc = _drive()
+            return svc.files().delete(fileId=file_id).execute()
+        _drive_call_with_retry(_do_del, "healthcheck_delete", max_attempts=3)
+    except Exception:
+        # No fatal: el archivo se prunea eventualmente por retention
         pass
     return {
         "ok": True,
