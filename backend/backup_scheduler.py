@@ -119,7 +119,7 @@ async def _zombie_cleanup_job(db):
     except Exception:
         log.exception("[backup-scheduler] Fallo en zombie cleanup periódico")
 
-    # Iter 53.3 — Cleanup de previews expirados
+    # Iter 53.3+53.4 — Cleanup de previews expirados
     try:
         from restore_preview_service import drop_preview
         now = datetime.now(timezone.utc)
@@ -127,16 +127,23 @@ async def _zombie_cleanup_job(db):
             {
                 "expires_at": {"$lt": now},
                 "cleaned_up_at": None,
-                "temp_db_name": {"$ne": None},
+                # Iter 53.4: matchea tanto formato nuevo (coll_prefix)
+                # como legacy (temp_db_name != null)
+                "$or": [
+                    {"coll_prefix": {"$exists": True, "$ne": None}},
+                    {"temp_db_name": {"$exists": True, "$ne": None}},
+                ],
             },
-            {"_id": 0, "id": 1, "temp_db_name": 1},
+            {"_id": 0, "id": 1, "coll_prefix": 1, "temp_db_name": 1},
         ).to_list(length=100)
         for p in expired:
             try:
                 await drop_preview(db, p["id"])
                 log.info(
-                    "[backup-scheduler] Preview expirado limpiado: %s (temp=%s)",
+                    "[backup-scheduler] Preview expirado limpiado: %s "
+                    "(coll_prefix=%s temp_db=%s)",
                     p["id"][:8],
+                    p.get("coll_prefix"),
                     p.get("temp_db_name"),
                 )
             except Exception as e:

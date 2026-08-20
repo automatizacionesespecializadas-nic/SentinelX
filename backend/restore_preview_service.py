@@ -52,27 +52,53 @@ from backup_service import (
 
 log = logging.getLogger("sentinelx.backup.preview")
 
-# Iter 53.3 — El preview usa la MISMA cluster de Atlas del target
-# (mismas credenciales, misma auth), pero con un DB name temporal
-# `sentinelx_preview_<uuid>` para preservar el aislamiento del preview
-# sin depender de un mongo local del pod (que en producción K8s no
-# existe → causaba `connection refused` a localhost:27017).
-TEMP_DB_PREFIX = "sentinelx_preview_"
+# Iter 53.4 — In-DB collection-prefix aislamiento.
+#
+# HISTORIA (para no repetir errores):
+#   • Iter 53.0: temp DB en mongo local del pod → falló en K8s
+#     porque el pod prod no tiene mongod local.
+#   • Iter 53.3: temp DB en la MISMA cluster de Atlas del target
+#     (`sentinelx_preview_<uuid>`) → falló porque el usuario Atlas
+#     típico tiene `readWrite@sentinelx` (scoped), no
+#     `readWriteAnyDatabase`. Al intentar listCollections sobre otro
+#     DB → HTTP 500 "not authorized on sentinelx_preview_XXX to
+#     execute command listCollections { code: 13, Unauthorized }".
+#   • Iter 53.4: MISMA DB (`sentinelx`), pero cada colección
+#     restaurada con un prefijo único `__sxpreview_<uuid16>__`.
+#     mongorestore remapping via $-substitution:
+#       --nsFrom "sentinelx.$coll" --nsTo "sentinelx.__sxpreview_XXX__$coll"
+#     Ventajas:
+#       - Usa exactamente los mismos permisos que la app ya tiene.
+#       - Zero DB new → zero riesgo Atlas Unauthorized.
+#     Trade-offs:
+#       - Aparecen ~40 colecciones prefixed durante el preview
+#         (visible en Atlas UI pero limpiadas en drop_preview).
+#       - Cleanup DEBE ser 100% determinístico (drop_collection filtered
+#         por prefix exacto).
+COLL_PREFIX_BASE = "__sxpreview_"  # doble underscore señala colección temporal a devs
 PREVIEW_TTL_MIN = 30
 SAMPLE_LIMIT = 10  # docs de muestra por categoría
 
 # Iter 53.1 — Guardrails contra OOM / event-loop stalling.
-# El diff cargaba TODOS los _id + hash a RAM. Para colecciones grandes
-# (>50k docs) esto satura la memoria del pod y K8s lo mata → outward
-# aparece como "Failed to fetch". Ahora procesamos en batches y con
-# yields explícitos entre docs.
 BATCH_SIZE = 500
 LARGE_COLLECTION_THRESHOLD = 50_000  # skip full-content diff arriba de esto
 YIELD_EVERY_N_DOCS = 2000  # asyncio.sleep(0) para no bloquear el loop
 
-# Iter 53.1 — Lock global: sólo 1 preview simultáneo por proceso. Evita
-# que 2 restores concurrentes se peleen por el disk/RAM.
+# Iter 53.1 — Lock global: sólo 1 preview simultáneo por proceso.
 _PREVIEW_LOCK = asyncio.Lock()
+
+
+def _make_coll_prefix(preview_id: str) -> str:
+    """
+    Iter 53.4 — Genera el prefijo determinístico para colecciones del
+    preview: `__sxpreview_<uuid16>__`.
+
+    Total: 22 caracteres. Namespace limit de Mongo es 235 chars, así que
+    queda espacio para nombres de colecciones hasta 213 chars (más que
+    suficiente).
+    """
+    short = preview_id.replace("-", "")[:16]
+    return f"{COLL_PREFIX_BASE}{short}__"
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -135,21 +161,32 @@ async def _run_mongorestore_to_temp(
     dest_uri: str,
     archive_path: Path,
     src_db_name: str,
-    temp_db_name: str,
+    coll_prefix: str,
     timeout_sec: int = 1800,
 ) -> tuple[int, str]:
     """
-    Iter 53.3 — Ejecuta mongorestore contra la MISMA cluster de producción
-    pero restaurando a un DB temporal con namespace remapping.
+    Iter 53.4 — Ejecuta mongorestore contra la MISMA DB de producción
+    pero remapeando CADA colección con un prefijo único.
 
-    Antes usaba `mongodb://localhost:27017`, lo cual funcionaba en sandbox
-    (mongo local) pero fallaba en producción K8s (no hay mongo local) con
-    `dial tcp 127.0.0.1:27017: connect: connection refused`.
+    Antes usaba un DB temporal (`sentinelx_preview_<uuid>`), que fallaba
+    en Atlas con `code:13 Unauthorized` porque el usuario Atlas del
+    target tiene permisos scoped a UNA DB (`readWrite@sentinelx`), no
+    `readWriteAnyDatabase`. Al listCollections sobre otro DB → deny.
 
-    Ahora usa `dest_uri` (URI de Atlas del target, sin nombre de DB) para
-    escribir a la MISMA cluster pero en una DB temporal aislada.
+    Ahora restauramos DENTRO del mismo `sentinelx` DB con:
+      --nsFrom "sentinelx.$coll" --nsTo "sentinelx.__sxpreview_XXX__$coll"
 
-    --nsFrom "srcDb.*" --nsTo "tempDb.*"
+    Ejemplo de remap:
+      sentinelx.usuarios          → sentinelx.__sxpreview_ABC__usuarios
+      sentinelx.audit_log         → sentinelx.__sxpreview_ABC__audit_log
+      sentinelx.backup_targets    → sentinelx.__sxpreview_ABC__backup_targets
+
+    Ventajas:
+      • Usa exactamente los mismos permisos que la app ya usa (rw@sentinelx).
+      • Zero riesgo de Atlas Unauthorized.
+    Trade-offs (aceptables):
+      • Aparecen ~40 colecciones extras durante el preview.
+      • Cleanup DEBE eliminar por prefijo exacto.
     """
     mongorestore = get_mongorestore_path() or shutil.which("mongorestore")
     if not mongorestore:
@@ -160,14 +197,18 @@ async def _run_mongorestore_to_temp(
         f"--uri={dest_uri}",
         f"--archive={archive_path}",
         "--gzip",
-        "--drop",
-        f"--nsFrom={src_db_name}.*",
-        f"--nsTo={temp_db_name}.*",
+        "--drop",  # drop las colecciones prefixed antes (idempotencia)
+        # Iter 53.4 — Sintaxis correcta de mongorestore para captura de
+        # variables: $name$ (con $ al inicio Y al final). El intento
+        # previo con $coll (sin $ final) falla con:
+        #   "invalid renames: Odd number of dollar signs"
+        f"--nsFrom={src_db_name}.$coll$",
+        f"--nsTo={src_db_name}.{coll_prefix}$coll$",
         "--numParallelCollections=2",
     ]
     log.info(
-        "preview mongorestore → temp_db=%s src_db=%s dest=<atlas>",
-        temp_db_name, src_db_name,
+        "preview mongorestore → same_db=%s coll_prefix=%s",
+        src_db_name, coll_prefix,
     )
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -401,6 +442,42 @@ async def run_preview(
         return await _run_preview_locked(db, target, drive_file_id, admin_user_id)
 
 
+async def _compute_collection_diff_prefixed(
+    prod_db,
+    real_name: str,
+    coll_prefix: str,
+) -> dict[str, Any]:
+    """
+    Iter 53.4 — Wrapper de `_compute_collection_diff` que resuelve las
+    referencias de colecciones cuando backup y prod viven en la MISMA DB
+    con distinto prefijo:
+        backup collection: <prefix><real_name>   (restaurado por mongorestore)
+        prod   collection: <real_name>           (la real de la app)
+
+    La implementación real está en `_compute_collection_diff` y espera 2
+    objetos DB independientes. Aquí les damos "vistas": un wrapper mínimo
+    que traduce col[name] → prod_db[<prefix><name>] para el "local_db",
+    y col[name] → prod_db[name] para el "prod_db".
+    """
+    class _PrefixedDBView:
+        """Vista mínima que resuelve col[X] → real_db[<prefix>X]."""
+        def __init__(self, real_db, prefix: str):
+            self._db = real_db
+            self._prefix = prefix
+
+        def __getitem__(self, name: str):
+            return self._db[f"{self._prefix}{name}"]
+
+        async def list_collection_names(self):
+            all_names = await self._db.list_collection_names()
+            n = len(self._prefix)
+            return [c[n:] for c in all_names if c.startswith(self._prefix)]
+
+    backup_view = _PrefixedDBView(prod_db, coll_prefix)
+    result = await _compute_collection_diff(backup_view, prod_db, real_name)
+    return result
+
+
 async def _run_preview_locked(
     db, target: dict, drive_file_id: str, admin_user_id: str,
 ) -> dict[str, Any]:
@@ -416,49 +493,59 @@ async def _run_preview_locked(
     log.info("preview[%s] descargando drive_id=%s", preview_id[:8], drive_file_id)
     meta = await asyncio.to_thread(_download_file, drive_file_id, archive_path)
 
-    # 2) Restore a la MISMA cluster (Atlas) pero en DB temporal aislado
+    # 2) Restore DENTRO de la misma DB de prod con prefijo por colección
+    #    (Iter 53.4 — evita Atlas Unauthorized que rompía Iter 53.3)
     prod_uri = decrypt_uri(target["mongo_uri_encrypted"])
     src_db_name = _extract_db_name_from_uri(prod_uri)
     base_uri = _make_base_uri(prod_uri)
-    temp_db_name = f"{TEMP_DB_PREFIX}{preview_id.replace('-', '')[:16]}"
+    coll_prefix = _make_coll_prefix(preview_id)
     log.info(
-        "preview[%s] mongorestore → temp_db=%s (misma cluster que prod)",
-        preview_id[:8], temp_db_name,
+        "preview[%s] mongorestore → same_db=%s coll_prefix=%s",
+        preview_id[:8], src_db_name, coll_prefix,
     )
-    await _run_mongorestore_to_temp(base_uri, archive_path, src_db_name, temp_db_name)
+    await _run_mongorestore_to_temp(base_uri, archive_path, src_db_name, coll_prefix)
 
-    # 3) Comparar colecciones — un solo client contra la misma cluster,
-    #    pero apuntando a 2 DBs (la de prod real y la temporal del preview).
+    # 3) Comparar colecciones — un solo client, misma DB, sólo cambia
+    #    el nombre de las colecciones (prefixed vs no prefixed).
     cluster_client = AsyncIOMotorClient(
         base_uri,
         serverSelectionTimeoutMS=10000,
         socketTimeoutMS=60000,
     )
     try:
-        # `local_db` es en realidad la temp DB en Atlas — mantengo el
-        # nombre `local_db` como abreviatura léxica para "el DB del
-        # backup restaurado" (contrapuesto a `prod_db`).
-        local_db = cluster_client[temp_db_name]
         prod_db = cluster_client[src_db_name]
 
-        # Colecciones a comparar: unión (backup ∪ prod), excluyendo system.*
-        local_names = [
-            c for c in await local_db.list_collection_names()
+        # Todas las colecciones del preview (con prefijo) — son las que
+        # acaba de crear mongorestore.
+        all_colls = await prod_db.list_collection_names()
+        preview_colls = [c for c in all_colls if c.startswith(coll_prefix)]
+
+        # Colecciones "reales" en prod (excluye system.* y las del preview
+        # actual y de previews previos que no se hayan limpiado).
+        real_colls = [
+            c for c in all_colls
             if not c.startswith("system.")
+            and not c.startswith(COLL_PREFIX_BASE)
         ]
-        prod_names = [
-            c for c in await prod_db.list_collection_names()
-            if not c.startswith("system.")
-        ]
-        all_names = sorted(set(local_names) | set(prod_names))
+
+        # Unión de colecciones a comparar: mapeamos preview→real por prefijo
+        preview_bare_names = {c[len(coll_prefix):] for c in preview_colls}
+        all_names = sorted(set(real_colls) | preview_bare_names)
 
         collections_diff: list[dict] = []
         for cname in all_names:
             try:
-                d = await _compute_collection_diff(local_db, prod_db, cname)
+                # backup collection view: sentinelx.__sxpreview_XXX__coll
+                # prod   collection view: sentinelx.coll
+                d = await _compute_collection_diff_prefixed(
+                    prod_db, cname, coll_prefix,
+                )
                 collections_diff.append(d)
             except Exception as e:
-                log.exception("preview[%s] diff falló para %s: %s", preview_id[:8], cname, e)
+                log.exception(
+                    "preview[%s] diff falló para %s: %s",
+                    preview_id[:8], cname, e,
+                )
                 collections_diff.append({
                     "name": cname, "backup_count": 0, "prod_count": 0,
                     "missing_in_prod": 0, "extra_in_prod": 0, "modified": 0,
@@ -481,7 +568,11 @@ async def _run_preview_locked(
         "backup_file_name": meta.get("name"),
         "downloaded_bytes": meta.get("size", 0),
         "src_db_name": src_db_name,
-        "temp_db_name": temp_db_name,
+        # Iter 53.4 — coll_prefix reemplaza al viejo temp_db_name (no
+        # existe más un DB temporal). Mantengo temp_db_name como null
+        # para compat con docs viejos en curso (drop_preview lo checa).
+        "temp_db_name": None,
+        "coll_prefix": coll_prefix,
         "archive_path": str(archive_path),
         "created_at": started_at,
         "expires_at": started_at + timedelta(minutes=PREVIEW_TTL_MIN),
@@ -611,24 +702,37 @@ async def apply_preview(
     prod_uri = decrypt_uri(target["mongo_uri_encrypted"])
     base_uri = _make_base_uri(prod_uri)
 
-    temp_db_name = preview["temp_db_name"]
+    # Iter 53.4 — coll_prefix es la fuente de verdad; temp_db_name puede
+    # estar en None (docs nuevos) o con nombre legacy (docs de Iter 53.3).
+    coll_prefix = preview.get("coll_prefix")
+    if not coll_prefix:
+        raise RuntimeError(
+            "El preview no tiene coll_prefix (formato viejo). Vuelve a "
+            "generar el preview."
+        )
 
-    # Iter 53.3 — Un solo client contra la misma cluster (misma que el
-    # backup). Antes había 2 clients (local + prod) porque el temp DB
-    # vivía en localhost:27017; ahora ambos DBs están en la misma Atlas.
     cluster_client = AsyncIOMotorClient(
         base_uri, serverSelectionTimeoutMS=10000, socketTimeoutMS=60000,
     )
     per_collection: dict[str, dict] = {}
     try:
-        local_db = cluster_client[temp_db_name]
         prod_db = cluster_client[preview["src_db_name"]]
+        # Vista prefijada para las colecciones del backup restaurado.
+        class _PrefixedDBView:
+            def __init__(self, real_db, prefix):
+                self._db = real_db
+                self._prefix = prefix
+            def __getitem__(self, name: str):
+                return self._db[f"{self._prefix}{name}"]
+        local_db = _PrefixedDBView(prod_db, coll_prefix)
 
-        # Verificar que el temp DB aún exista (no expiró)
-        existing = await local_db.list_collection_names()
-        if not existing:
+        # Verificar que las colecciones del preview aún existan (no expiró)
+        all_colls = await prod_db.list_collection_names()
+        preview_colls_exist = [c for c in all_colls if c.startswith(coll_prefix)]
+        if not preview_colls_exist:
             raise RuntimeError(
-                "El preview ya expiró (temp DB no existe). Vuelve a analizar."
+                "El preview ya expiró (colecciones no existen). Vuelve a "
+                "analizar el backup."
             )
 
         # Colecciones seleccionadas o TODAS las del preview
@@ -745,10 +849,25 @@ async def drop_preview(db, preview_id: str) -> None:
 
 
 async def _do_drop(db, p: dict) -> None:
-    """Helper: drop del temp DB + archive local + mark cleaned_up."""
+    """
+    Helper: drop de las colecciones prefijadas + archive local + mark
+    cleaned_up.
+
+    Iter 53.4 — Ahora drop-ea colecciones dentro de `sentinelx` (mismo
+    DB de la app) que matcheen el `coll_prefix` de este preview. Zero
+    riesgo de tocar la DB de prod real por accidente porque el prefijo
+    es único por preview_id.
+
+    Legacy: si el doc tiene `temp_db_name` (Iter 53.3 residuo), intenta
+    drop del DB entero como fallback — no debería ocurrir en prod pero
+    protege contra rollback.
+    """
     preview_id = p["id"]
-    temp_db_name = p.get("temp_db_name") or ""
-    if temp_db_name and temp_db_name.startswith(TEMP_DB_PREFIX):
+    coll_prefix = p.get("coll_prefix")
+    src_db_name = p.get("src_db_name")
+    legacy_temp_db = p.get("temp_db_name")
+
+    if coll_prefix and src_db_name:
         try:
             target = await db.backup_targets.find_one(
                 {"id": p.get("target_id"), "deleted_at": None},
@@ -757,19 +876,56 @@ async def _do_drop(db, p: dict) -> None:
                 prod_uri = decrypt_uri(target["mongo_uri_encrypted"])
                 base_uri = _make_base_uri(prod_uri)
                 client = AsyncIOMotorClient(base_uri, serverSelectionTimeoutMS=5000)
-                await client.drop_database(temp_db_name)
+                real_db = client[src_db_name]
+                # Enumera y drop-ea SÓLO las colecciones con el prefijo exacto
+                # de este preview (defensivo: nunca matcheamos por sub-string).
+                all_colls = await real_db.list_collection_names()
+                to_drop = [c for c in all_colls if c.startswith(coll_prefix)]
+                for c in to_drop:
+                    try:
+                        await real_db.drop_collection(c)
+                    except Exception as e:
+                        log.warning(
+                            "preview cleanup: no pude drop %s.%s: %s",
+                            src_db_name, c, e,
+                        )
                 client.close()
                 log.info(
-                    "preview cleanup: dropped temp DB %s from Atlas cluster",
-                    temp_db_name,
+                    "preview cleanup: dropped %s colecciones con prefijo '%s' en '%s'",
+                    len(to_drop), coll_prefix, src_db_name,
                 )
             else:
                 log.warning(
-                    "preview cleanup: target %s ya no existe; no puedo drop %s",
-                    p.get("target_id"), temp_db_name,
+                    "preview cleanup: target %s ya no existe; no puedo drop coll_prefix %s",
+                    p.get("target_id"), coll_prefix,
                 )
         except Exception as e:
-            log.warning("preview cleanup: no se pudo drop %s: %s", temp_db_name, e)
+            log.warning(
+                "preview cleanup: no se pudo drop coll_prefix %s: %s",
+                coll_prefix, e,
+            )
+    elif legacy_temp_db and legacy_temp_db.startswith("sentinelx_preview_"):
+        # Iter 53.3 legacy — drop del DB entero
+        try:
+            target = await db.backup_targets.find_one(
+                {"id": p.get("target_id"), "deleted_at": None},
+            )
+            if target:
+                prod_uri = decrypt_uri(target["mongo_uri_encrypted"])
+                base_uri = _make_base_uri(prod_uri)
+                client = AsyncIOMotorClient(base_uri, serverSelectionTimeoutMS=5000)
+                await client.drop_database(legacy_temp_db)
+                client.close()
+                log.info(
+                    "preview cleanup [legacy]: dropped temp DB %s",
+                    legacy_temp_db,
+                )
+        except Exception as e:
+            log.warning(
+                "preview cleanup [legacy]: no se pudo drop %s: %s",
+                legacy_temp_db, e,
+            )
+
     archive_path = p.get("archive_path")
     if archive_path:
         try:
