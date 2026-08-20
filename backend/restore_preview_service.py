@@ -1255,6 +1255,40 @@ async def _run_preview_locked(
     total_extra = sum(c["extra_in_prod"] for c in collections_diff)
     total_modified = sum(c["modified"] for c in collections_diff)
 
+    # Iter 55.2 — Diagnóstico automático para casos ambiguos
+    # (backup y prod idénticos)
+    diagnostic: Optional[str] = None
+    total_backup_docs = sum(c.get("backup_count", 0) for c in collections_diff)
+    total_prod_docs = sum(c.get("prod_count", 0) for c in collections_diff)
+    if total_missing == 0 and total_modified == 0 and total_extra == 0:
+        if total_prod_docs == 0 and total_backup_docs > 0:
+            diagnostic = (
+                "⚠️ Prod aparece con 0 documentos en TODAS las colecciones. "
+                "Esto puede indicar que la conexión Atlas está fallando "
+                "silenciosamente o que los permisos del user no permiten "
+                "'find' en las colecciones."
+            )
+        elif total_backup_docs == 0:
+            diagnostic = (
+                "⚠️ El archive del backup está vacío (0 docs). "
+                "Verifica que el backup se completó correctamente."
+            )
+        else:
+            diagnostic = (
+                f"ℹ️ El archive contiene {total_backup_docs} docs y prod "
+                f"también tiene {total_prod_docs} docs, todos coincidentes. "
+                f"Si esperabas ver cambios, verifica: (1) que el backup se "
+                f"tomó ANTES de las modificaciones que hiciste en prod, "
+                f"(2) que el archive seleccionado es el correcto. "
+                f"Backup file: {meta.get('name', '?')}"
+            )
+    log.info(
+        "preview[%s] diff totals: backup=%s prod=%s | missing=%s modified=%s extra=%s | %s",
+        preview_id[:8], total_backup_docs, total_prod_docs,
+        total_missing, total_modified, total_extra,
+        diagnostic or "OK",
+    )
+
     preview_doc = {
         "id": preview_id,
         "target_id": target_id,
@@ -1280,7 +1314,11 @@ async def _run_preview_locked(
             "missing_in_prod": total_missing,
             "extra_in_prod": total_extra,
             "modified": total_modified,
+            # Iter 55.2 — Agregar counts absolutos para diagnóstico
+            "total_backup_docs": total_backup_docs,
+            "total_prod_docs": total_prod_docs,
         },
+        "diagnostic": diagnostic,  # Iter 55.2
         "applied": False,
         "applied_at": None,
         "duration_ms": int((finished_at - started_at).total_seconds() * 1000),

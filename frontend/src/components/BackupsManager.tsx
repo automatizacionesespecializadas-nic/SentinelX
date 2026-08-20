@@ -1578,6 +1578,52 @@ export default function BackupsManager() {
                   </View>
                 </View>
 
+                {/* Iter 55.2 — Counts absolutos SIEMPRE visibles */}
+                {(preview.totals as any).total_backup_docs != null && (
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      gap: 12,
+                      marginTop: 4,
+                      marginBottom: 6,
+                      paddingHorizontal: 8,
+                      paddingVertical: 6,
+                      backgroundColor: "#33415522",
+                      borderRadius: 6,
+                    }}
+                  >
+                    <Text style={{ fontSize: 10, color: "#94a3b8" }}>
+                      📦 Backup: <Text style={{ color: "#e2e8f0", fontWeight: "700" }}>
+                        {(preview.totals as any).total_backup_docs.toLocaleString()}
+                      </Text> docs
+                    </Text>
+                    <Text style={{ fontSize: 10, color: "#94a3b8" }}>
+                      🏭 Prod: <Text style={{ color: "#e2e8f0", fontWeight: "700" }}>
+                        {(preview.totals as any).total_prod_docs.toLocaleString()}
+                      </Text> docs
+                    </Text>
+                    <Text style={{ fontSize: 10, color: "#94a3b8" }}>
+                      Δ: <Text
+                        style={{
+                          color:
+                            (preview.totals as any).total_backup_docs !==
+                            (preview.totals as any).total_prod_docs
+                              ? "#f59e0b"
+                              : "#10b981",
+                          fontWeight: "700",
+                        }}
+                      >
+                        {((preview.totals as any).total_prod_docs -
+                          (preview.totals as any).total_backup_docs > 0 ? "+" : "")}
+                        {(
+                          (preview.totals as any).total_prod_docs -
+                          (preview.totals as any).total_backup_docs
+                        ).toLocaleString()}
+                      </Text>
+                    </Text>
+                  </View>
+                )}
+
                 <ScrollView style={{ maxHeight: 300, marginTop: 6 }}>
                   {preview.collections
                     .filter(
@@ -1778,9 +1824,46 @@ export default function BackupsManager() {
                   {preview.collections.filter(
                     (c) => c.missing_in_prod || c.modified || c.extra_in_prod,
                   ).length === 0 && (
-                    <Text style={[s.hint, { color: "#10b981" }]}>
-                      ✅ Todo idéntico entre backup y prod. Nada que restaurar.
-                    </Text>
+                    <View
+                      style={{
+                        padding: 10,
+                        borderRadius: 8,
+                        backgroundColor: "#10b98115",
+                        borderColor: "#10b981",
+                        borderWidth: 1,
+                        marginTop: 6,
+                      }}
+                    >
+                      <Text style={{ color: "#10b981", fontSize: 12, fontWeight: "700" }}>
+                        ✅ Todo idéntico entre backup y prod.
+                      </Text>
+                      {/* Iter 55.2 — Diagnóstico automático + counts */}
+                      {(preview as any).diagnostic && (
+                        <Text
+                          style={{
+                            color: "#94a3b8",
+                            fontSize: 10,
+                            marginTop: 6,
+                            lineHeight: 14,
+                          }}
+                        >
+                          {(preview as any).diagnostic}
+                        </Text>
+                      )}
+                      {(preview.totals as any).total_backup_docs != null && (
+                        <Text style={{ color: "#64748b", fontSize: 10, marginTop: 4 }}>
+                          📦 Backup: {(preview.totals as any).total_backup_docs} docs
+                          {" · "}
+                          🏭 Prod: {(preview.totals as any).total_prod_docs} docs
+                        </Text>
+                      )}
+                      <Text style={{ color: "#64748b", fontSize: 9, marginTop: 6 }}>
+                        💡 Tip: Si borraste registros en prod y esperabas verlos aquí,
+                        verifica que el backup fue tomado ANTES del borrado. El nombre
+                        del archive incluye fecha/hora: elige un backup ANTERIOR a la fecha
+                        en que hiciste los cambios.
+                      </Text>
+                    </View>
                   )}
                 </ScrollView>
 
