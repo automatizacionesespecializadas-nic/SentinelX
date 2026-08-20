@@ -370,6 +370,8 @@ async def run_mongorestore_to_embedded(
     archive_path: Path,
     em: EmbeddedMongod,
     timeout_sec: int = 1800,
+    ns_include: Optional[list[str]] = None,
+    parallel_collections: int = 4,
 ) -> tuple[int, str, str]:
     """
     Iter 55 — Ejecuta mongorestore contra el mongod embebido.
@@ -377,6 +379,12 @@ async def run_mongorestore_to_embedded(
     NO usa --drop, --nsFrom/--nsTo — restaura el archive EXACTO tal
     cual venía (mismo db name que el original). El mongod local no
     tiene restricciones de permisos.
+
+    Iter 55.6 — `ns_include` permite restaurar solo colecciones
+    específicas (formato "dbname.collname" o solo "collname" y se
+    autocompleta). Esto acelera el flujo de apply drásticamente
+    (restaurar 79 docs en vez de 854k) y reduce el riesgo de OOM
+    en el mongod embebido dentro del pod K8s.
 
     Retorna: (rc, stdout, stderr)
     """
@@ -386,10 +394,16 @@ async def run_mongorestore_to_embedded(
         f"--archive={archive_path}",
         "--gzip",
         "--drop",  # ← seguro en local: puede listar sin restricciones
-        "--numParallelCollections=4",
+        f"--numParallelCollections={parallel_collections}",
         "--verbose",
     ]
-    log.info("[embedded_mongod] mongorestore → %s", em.uri)
+    if ns_include:
+        for ns in ns_include:
+            cmd.extend(["--nsInclude", ns])
+    log.info(
+        "[embedded_mongod] mongorestore → %s (ns_include=%s, parallel=%s)",
+        em.uri, ns_include, parallel_collections,
+    )
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,

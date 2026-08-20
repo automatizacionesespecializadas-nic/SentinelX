@@ -803,6 +803,44 @@ export default function BackupsManager() {
           delete_extras: "extra",
         };
         const category = categoryForMode[applyMode];
+
+        // Iter 55.6 — Validación pre-apply: si el usuario eligió colecciones
+        // sin diffs relevantes para el modo actual, prevenir el apply para
+        // evitar el confuso "0 insertados" y guiar al usuario.
+        if (applyMode !== "both" && applyMode !== "all_safe") {
+          const cols = Array.from(selectedCols);
+          const targetCollections = cols.length > 0
+            ? cols
+            : preview.collections.map((c) => c.name);
+          const fieldForMode: Record<string, keyof CollectionDiff> = {
+            recover_deleted: "missing_in_prod",
+            apply_modifications: "modified",
+            delete_extras: "extra_in_prod",
+          };
+          const field = fieldForMode[applyMode];
+          const relevantCount = preview.collections
+            .filter((c) => targetCollections.includes(c.name))
+            .reduce((sum, c) => sum + ((c[field] as number) || 0), 0);
+          if (relevantCount === 0) {
+            const modeLabel: Record<string, string> = {
+              recover_deleted: "recuperar (missing_in_prod)",
+              apply_modifications: "sobrescribir (modified)",
+              delete_extras: "borrar (extra_in_prod)",
+            };
+            const collsWithData = preview.collections
+              .filter((c) => ((c[field] as number) || 0) > 0)
+              .map((c) => `${c.name} (${c[field]})`);
+            const suggestion = collsWithData.length > 0
+              ? ` Las colecciones con datos para este modo son: ${collsWithData.slice(0, 5).join(", ")}${collsWithData.length > 5 ? "…" : ""}.`
+              : " Ninguna colección del backup tiene documentos para este modo.";
+            setRestoreError(
+              `Las colecciones ${cols.length > 0 ? "seleccionadas" : "del backup"} no tienen documentos para ${modeLabel[applyMode] || applyMode}.${suggestion}`,
+            );
+            setPhase("diff");
+            return;
+          }
+        }
+
         let document_ids: Record<string, string[]> | null = null;
         if (category && Object.keys(granularSel).length > 0) {
           document_ids = {};
@@ -2177,11 +2215,31 @@ export default function BackupsManager() {
             {/* ═════════ FASE 5: DONE ═════════ */}
             {phase === "done" && applyResult && (
               <>
-                <View style={{ padding: 12, backgroundColor: "#10b98122", borderRadius: 8 }}>
-                  <Text style={{ color: "#10b981", fontSize: 14, fontWeight: "700" }}>
-                    ✅ Restore completado
+                <View
+                  style={{
+                    padding: 12,
+                    backgroundColor: applyResult.no_op
+                      ? "#f59e0b22"
+                      : "#10b98122",
+                    borderRadius: 8,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: applyResult.no_op ? "#f59e0b" : "#10b981",
+                      fontSize: 14,
+                      fontWeight: "700",
+                    }}
+                  >
+                    {applyResult.no_op
+                      ? "⚠️ Sin cambios aplicados"
+                      : "✅ Restore completado"}
                   </Text>
-                  {applyResult.full_restore ? (
+                  {applyResult.no_op && applyResult.no_op_reason ? (
+                    <Text style={{ color: "#fde68a", fontSize: 11, marginTop: 6 }}>
+                      {applyResult.no_op_reason}
+                    </Text>
+                  ) : applyResult.full_restore ? (
                     <Text style={{ color: "#e2e8f0", fontSize: 11, marginTop: 4 }}>
                       Full mongorestore contra prod {applyResult.drop ? "con --drop" : "sin --drop"}.
                       Estado disponible en el historial del target.
@@ -2197,6 +2255,11 @@ export default function BackupsManager() {
                       <Text style={{ color: "#e2e8f0", fontSize: 11 }}>
                         Total reemplazados: {applyResult.totals?.replaced || 0}
                       </Text>
+                      {(applyResult.totals?.deleted ?? 0) > 0 && (
+                        <Text style={{ color: "#e2e8f0", fontSize: 11 }}>
+                          Total borrados: {applyResult.totals?.deleted}
+                        </Text>
+                      )}
                     </>
                   )}
                 </View>

@@ -106,7 +106,10 @@ from contextlib import asynccontextmanager
 
 
 @asynccontextmanager
-async def _restore_archive_to_embedded(preview_doc: dict):
+async def _restore_archive_to_embedded(
+    preview_doc: dict,
+    ns_include: Optional[list[str]] = None,
+):
     """
     Iter 55 — Context manager: arranca mongod embebido, restaura el
     archive del preview, yields (local_db, archive_db_name), y al salir
@@ -117,6 +120,12 @@ async def _restore_archive_to_embedded(preview_doc: dict):
     el apply, el archive local se pierde. Aquí lo re-descargamos de
     Drive automáticamente usando el `drive_file_id` guardado en el
     preview record.
+
+    Iter 55.6 — `ns_include` permite restaurar SOLO las colecciones
+    listadas (formato "dbname.collname"). Con esto, el flujo de apply
+    puede restaurar 79 docs en lugar de 854k, evitando OOM del mongod
+    embebido en el pod K8s. Además, retry con paralelización reducida
+    si falla con "socket unexpectedly closed" o similar (típico OOM).
 
     Uso:
         async with _restore_archive_to_embedded(preview) as (local_db, db_name):
@@ -168,13 +177,40 @@ async def _restore_archive_to_embedded(preview_doc: dict):
 
     em = await start_embedded_mongod(preview_doc["id"])
     try:
+        # Iter 55.6 — Restore con retry: si el mongod embebido se muere
+        # con "socket unexpectedly closed" (típico OOM en pods K8s con
+        # límites de memoria), reintentar con paralelización 1.
         rc, _stdout, mr_stderr = await run_mongorestore_to_embedded(
             mongorestore, archive_path, em,
+            ns_include=ns_include,
+            parallel_collections=4,
         )
+        if rc != 0 and (
+            "socket was unexpectedly closed" in mr_stderr
+            or "EOF" in mr_stderr
+            or "connection(" in mr_stderr
+        ):
+            log.warning(
+                "preview[%s] mongorestore embebido murió (rc=%s). "
+                "Reintentando con paralelización 1…",
+                preview_doc["id"][:8], rc,
+            )
+            # Detener y arrancar mongod nuevo para retry limpio
+            try:
+                await stop_embedded_mongod(em)
+            except Exception:
+                pass
+            em = await start_embedded_mongod(preview_doc["id"])
+            rc, _stdout, mr_stderr = await run_mongorestore_to_embedded(
+                mongorestore, archive_path, em,
+                ns_include=ns_include,
+                parallel_collections=1,
+                timeout_sec=2400,
+            )
         if rc != 0:
             raise RuntimeError(
                 f"mongorestore al mongod embebido falló rc={rc}: "
-                f"{mr_stderr[-300:]}"
+                f"{mr_stderr[-500:]}"
             )
         client = AsyncIOMotorClient(em.uri, serverSelectionTimeoutMS=5000)
         db_name = preview_doc.get("archive_db_name") or preview_doc.get("src_db_name")
@@ -1741,8 +1777,18 @@ async def apply_preview(
         # archive) sobre src_db_name (fallback del URI que puede estar mal).
         _prod_db_name = preview.get("archive_db_name") or preview["src_db_name"]
         prod_db = cluster_client[_prod_db_name]
-        # Iter 55 — Levantar mongod embebido + restaurar archive
-        async with _restore_archive_to_embedded(preview) as (local_db, _db_name):
+
+        # Iter 55.6 — Restaurar SOLO las colecciones que vamos a aplicar
+        # al mongod embebido. Reduce 854k → 79 docs típico y evita OOM.
+        ns_include_list = [f"{_prod_db_name}.{c}" for c in cols]
+        log.info(
+            "apply_preview[%s] restore filtrado con ns_include=%s",
+            preview["id"][:8], ns_include_list,
+        )
+        # Iter 55 — Levantar mongod embebido + restaurar archive (filtrado)
+        async with _restore_archive_to_embedded(
+            preview, ns_include=ns_include_list,
+        ) as (local_db, _db_name):
             for cname in cols:
                 summary: dict[str, Any] = {}
                 doc_ids_raw = (
@@ -1845,6 +1891,28 @@ async def apply_preview(
             "deleted": total_deleted,
             "skipped_delete": total_skipped_delete,
         },
+        # Iter 55.6 — Warning explícito cuando el apply no hizo cambios.
+        # Esto pasa cuando el usuario selecciona colecciones sin diffs
+        # relevantes para el modo elegido (ej: recover_deleted sobre
+        # una colección con 0 missing_in_prod).
+        "no_op": (
+            total_inserted == 0
+            and total_replaced == 0
+            and total_deleted == 0
+        ),
+        "no_op_reason": (
+            (
+                f"No se aplicó ningún cambio. Las colecciones seleccionadas "
+                f"({', '.join(cols[:5])}{'…' if len(cols) > 5 else ''}) no "
+                f"tienen documentos para procesar en modo '{mode}'. "
+                f"Revisa el diff y selecciona las colecciones que tengan "
+                f"el ícono correspondiente al modo (recuperables/modificados/nuevos)."
+            )
+            if total_inserted == 0
+            and total_replaced == 0
+            and total_deleted == 0
+            else None
+        ),
     }
 
 
