@@ -1600,3 +1600,60 @@ contenía `tdc.*` → matcheaba 0 colecciones → archive "vacío".
 - `/app/backend/restore_preview_service.py`
 - `/app/frontend/src/components/BackupsManager.tsx`
 
+
+## Iter 54 — Fase A + B: Selección granular de docs (2026-08-20 tarde)
+### Feature request del usuario
+"Elegir docs individuales para recuperar/revertir; buscador por campo; preview
+visual field-by-field; rollback de nuevos en prod con doble confirmación."
+
+### Fase A — Backend foundational
+1. **`_compute_collection_diff`** extendido para guardar hasta 5000 `_ids`
+   por categoría (`missing_ids`, `extra_ids`, `modified_ids`) + flag
+   `ids_truncated`. Permite paginación + selección granular en la UI.
+2. **`list_docs_paginated()`** nuevo — retorna docs paginados de una
+   categoría con búsqueda case-insensitive en cualquier campo string.
+3. **`get_doc_detail()`** nuevo — retorna side-by-side backup vs prod
+   + `diff_fields` field-by-field (change: modified|added|removed).
+4. **`apply_delete_extras()`** nuevo — modo destructivo con safety guard:
+   requiere `document_ids` no vacío + verifica que ninguno esté en el
+   backup (evita borrar docs que en realidad SÍ existen en el snapshot).
+5. **`apply_recover_deleted` y `apply_replace_modified`** aceptan
+   `document_ids: list[Any]` opcional para procesar solo esos docs.
+6. **`apply_preview()`** acepta `document_ids_by_collection` selectivo +
+   nuevo modo "delete_extras" con doble confirmación (`confirm='BORRAR'` +
+   `confirm_delete='CONFIRMO BORRAR'`).
+
+### Endpoints nuevos
+- `GET /restore-preview/{id}/collections/{coll}/docs?category=<...>&search=<...>&page=<n>&limit=<n>`
+- `GET /restore-preview/{id}/collections/{coll}/docs/{doc_id}`
+- `POST /restore-preview/{id}/apply` — extendido con `document_ids` y `confirm_delete`
+
+### Fase B — UI
+- `PreviewDocsExplorer.tsx` (nuevo): submodal full-screen con tabs
+  (Recuperables/Modificados/Nuevos), buscador con debounce 300ms,
+  paginación, checkboxes por doc individual, botones bulk (página/todos/limpiar).
+- `DocDetailModal.tsx` (nuevo): modal side-by-side con banner de status,
+  lista de campos con diff highlighted (🟡 modif / ➕ added / ➖ removed),
+  y JSON completo de backup vs prod.
+- `BackupsManager.tsx` extendido:
+  - Nuevo state `granularSel` mapea collName → {missing, modified, extra}
+  - Botón "🔍 Ver todos los documentos" en cada colección expandida
+  - Nuevo modo "🔴 Borrar nuevos en prod" con doble confirmación en UI
+  - `applyPreview()` envía `document_ids` cuando hay selección granular
+
+### Validación (testing_agent iter 32, 17/17 PASS)
+- Paginación missing/modified/extra + category inválida (400)
+- Search case-insensitive ("maria" matchea "Maria")
+- Detalle: status correcto, diff_fields solo lista campos realmente distintos
+- Apply granular NO afecta docs no seleccionados
+- delete_extras safety guard: si un id enviado ESTÁ en backup → skipped (no borra)
+
+### Archivos modificados/creados
+- `/app/backend/restore_preview_service.py`
+- `/app/backend/backup_routes.py`
+- `/app/frontend/src/components/BackupsManager.tsx`
+- `/app/frontend/src/components/backup/PreviewDocsExplorer.tsx` (nuevo)
+- `/app/frontend/src/components/backup/DocDetailModal.tsx` (nuevo)
+
+
+

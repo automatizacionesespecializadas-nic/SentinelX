@@ -77,12 +77,18 @@ log = logging.getLogger("sentinelx.backup.preview")
 #         por prefix exacto).
 COLL_PREFIX_BASE = "__sxpreview_"  # doble underscore señala colección temporal a devs
 PREVIEW_TTL_MIN = 30
-SAMPLE_LIMIT = 10  # docs de muestra por categoría
+SAMPLE_LIMIT = 10  # docs de muestra por categoría (compat con UI vieja)
 
 # Iter 53.1 — Guardrails contra OOM / event-loop stalling.
 BATCH_SIZE = 500
 LARGE_COLLECTION_THRESHOLD = 50_000  # skip full-content diff arriba de esto
 YIELD_EVERY_N_DOCS = 2000  # asyncio.sleep(0) para no bloquear el loop
+
+# Iter 54 — Fase A: guardar hasta N _ids por categoría en el preview_doc
+# para permitir paginación + búsqueda + selección granular en el frontend.
+# 5000 ids ≈ 120KB (24 bytes/id) → seguro para el 16MB doc limit de Mongo
+# incluso con 100+ colecciones.
+MAX_IDS_STORED_PER_CATEGORY = 5000
 
 # Iter 53.1 — Lock global: sólo 1 preview simultáneo por proceso.
 _PREVIEW_LOCK = asyncio.Lock()
@@ -155,6 +161,45 @@ def _bson_canonical_hash(doc: dict) -> str:
         # Fallback: serialize a repr estable
         raw = repr(sorted(stripped.items())).encode("utf-8", "replace")
     return hashlib.sha256(raw).hexdigest()
+
+
+def _id_to_storable(_id: Any) -> Any:
+    """
+    Iter 54 — Convierte un _id a un formato JSON-serializable y
+    Mongo-storable (dentro del preview doc). ObjectId → str; otros
+    tipos primitivos se preservan.
+    """
+    from bson import ObjectId
+    if isinstance(_id, ObjectId):
+        return {"__oid": str(_id)}
+    if isinstance(_id, (str, int, float, bool)):
+        return _id
+    if _id is None:
+        return None
+    # Fallback: string
+    return str(_id)
+
+
+def _storable_to_id(stored: Any) -> Any:
+    """
+    Iter 54 — Reverso de `_id_to_storable`: reconstruye el _id original
+    para queries contra Mongo.
+    """
+    from bson import ObjectId
+    if isinstance(stored, dict) and "__oid" in stored:
+        try:
+            return ObjectId(stored["__oid"])
+        except Exception:
+            return stored["__oid"]
+    return stored
+
+
+def _id_display(_id: Any) -> str:
+    """Retorna el _id formateado para mostrar en UI (safe)."""
+    from bson import ObjectId
+    if isinstance(_id, ObjectId):
+        return str(_id)
+    return str(_id)[:80] if _id is not None else ""
 
 
 async def _run_mongorestore_to_temp(
@@ -550,8 +595,8 @@ async def _compute_collection_diff(
         identical_est = len(backup_ids & prod_ids)  # aprox (no content-check)
 
         # Samples: sólo _id (barato)
-        missing_samples = [{"_id": str(x)[:60]} for x in list(missing_set)[:SAMPLE_LIMIT]]
-        extra_samples = [{"_id": str(x)[:60]} for x in list(extra_set)[:SAMPLE_LIMIT]]
+        missing_samples = [{"_id": _id_display(x)} for x in list(missing_set)[:SAMPLE_LIMIT]]
+        extra_samples = [{"_id": _id_display(x)} for x in list(extra_set)[:SAMPLE_LIMIT]]
 
         return {
             "name": collection_name,
@@ -565,6 +610,20 @@ async def _compute_collection_diff(
                 "missing_in_prod": missing_samples,
                 "extra_in_prod": extra_samples,
                 "modified": [],
+            },
+            # Iter 54 — Guardamos _ids storables (truncados a MAX)
+            # para paginación + selección granular.
+            "missing_ids": [
+                _id_to_storable(x) for x in list(missing_set)[:MAX_IDS_STORED_PER_CATEGORY]
+            ],
+            "extra_ids": [
+                _id_to_storable(x) for x in list(extra_set)[:MAX_IDS_STORED_PER_CATEGORY]
+            ],
+            "modified_ids": [],
+            "ids_truncated": {
+                "missing": len(missing_set) > MAX_IDS_STORED_PER_CATEGORY,
+                "extra": len(extra_set) > MAX_IDS_STORED_PER_CATEGORY,
+                "modified": False,
             },
             "large_collection": True,
         }
@@ -647,6 +706,22 @@ async def _compute_collection_diff(
             "missing_in_prod": missing_samples,
             "extra_in_prod": extra_samples,
             "modified": modified_samples,
+        },
+        # Iter 54 — Guardamos _ids storables (truncados) para paginación
+        # y selección granular en el frontend.
+        "missing_ids": [
+            _id_to_storable(x) for x in missing_in_prod[:MAX_IDS_STORED_PER_CATEGORY]
+        ],
+        "extra_ids": [
+            _id_to_storable(x) for x in extra_in_prod_ids[:MAX_IDS_STORED_PER_CATEGORY]
+        ],
+        "modified_ids": [
+            _id_to_storable(x) for x in modified_ids[:MAX_IDS_STORED_PER_CATEGORY]
+        ],
+        "ids_truncated": {
+            "missing": len(missing_in_prod) > MAX_IDS_STORED_PER_CATEGORY,
+            "extra": len(extra_in_prod_ids) > MAX_IDS_STORED_PER_CATEGORY,
+            "modified": len(modified_ids) > MAX_IDS_STORED_PER_CATEGORY,
         },
         "large_collection": False,
     }
@@ -867,8 +942,15 @@ async def apply_recover_deleted(
     prod_db,
     local_db,
     collection_name: str,
+    document_ids: Optional[list[Any]] = None,
 ) -> dict[str, int]:
-    """Inserta en prod solo los docs que están en el backup pero NO en prod."""
+    """
+    Inserta en prod solo los docs que están en el backup pero NO en prod.
+
+    Iter 54 — Si `document_ids` viene con una lista, sólo procesa esos
+    _ids específicos (selección granular). Si es None, procesa TODOS los
+    missing (comportamiento legacy).
+    """
     prod_col = prod_db[collection_name]
     local_col = local_db[collection_name]
 
@@ -877,9 +959,14 @@ async def apply_recover_deleted(
     async for d in prod_col.find({}, {"_id": 1}):
         prod_ids.add(d["_id"])
 
-    # Docs del backup que no están en prod
+    # Iter 54 — Si document_ids está definido, filtrar solo esos
+    query = {}
+    if document_ids:
+        query = {"_id": {"$in": document_ids}}
+
+    # Docs del backup que no están en prod (y opcionalmente en document_ids)
     docs_to_insert: list[dict] = []
-    async for d in local_col.find({}):
+    async for d in local_col.find(query):
         if d["_id"] not in prod_ids:
             docs_to_insert.append(d)
 
@@ -902,10 +989,14 @@ async def apply_replace_modified(
     prod_db,
     local_db,
     collection_name: str,
+    document_ids: Optional[list[Any]] = None,
 ) -> dict[str, int]:
     """
     Para cada doc con mismo _id en local y prod pero contenido distinto,
     hace replace_one() en prod usando el doc del backup como fuente.
+
+    Iter 54 — Si `document_ids` viene con una lista, sólo procesa esos
+    _ids específicos (selección granular).
     """
     prod_col = prod_db[collection_name]
     local_col = local_db[collection_name]
@@ -915,9 +1006,14 @@ async def apply_replace_modified(
     async for d in prod_col.find({}):
         prod_hashes[d["_id"]] = _bson_canonical_hash(d)
 
+    # Iter 54 — filtrar solo los _ids seleccionados si vienen
+    query = {}
+    if document_ids:
+        query = {"_id": {"$in": document_ids}}
+
     replaced = 0
     unchanged = 0
-    async for d in local_col.find({}):
+    async for d in local_col.find(query):
         _id = d["_id"]
         if _id not in prod_hashes:
             continue  # no está en prod → esto lo cubre recover_deleted
@@ -934,19 +1030,85 @@ async def apply_replace_modified(
     return {"replaced": replaced, "unchanged": unchanged}
 
 
+async def apply_delete_extras(
+    prod_db,
+    local_db,
+    collection_name: str,
+    document_ids: Optional[list[Any]] = None,
+) -> dict[str, int]:
+    """
+    Iter 54 — PELIGROSO: borra en prod los docs que están en prod pero
+    NO en el backup ("extra_in_prod"). Esto es un rollback fuerte:
+    revierte inserciones posteriores al backup.
+
+    REQUIERE selección explícita: si `document_ids` es None o vacía,
+    NO borra nada (safety guard).
+    """
+    prod_col = prod_db[collection_name]
+    local_col = local_db[collection_name]
+
+    if not document_ids:
+        log.warning(
+            "apply_delete_extras: called with empty document_ids for %s → skip",
+            collection_name,
+        )
+        return {"deleted": 0, "skipped": 0, "safety_skip": 1}
+
+    # Verificar: los _ids que vamos a borrar DEBEN NO estar en el backup.
+    # Si alguno está en el backup, hubo error en el frontend — no borrar.
+    backup_ids_present: set = set()
+    async for d in local_col.find(
+        {"_id": {"$in": document_ids}}, {"_id": 1}
+    ):
+        backup_ids_present.add(d["_id"])
+
+    safe_to_delete = [i for i in document_ids if i not in backup_ids_present]
+    unsafe_count = len(document_ids) - len(safe_to_delete)
+
+    if unsafe_count > 0:
+        log.warning(
+            "apply_delete_extras[%s]: %s de %s _ids solicitados SÍ están "
+            "en el backup — se saltan para prevenir pérdida de datos.",
+            collection_name, unsafe_count, len(document_ids),
+        )
+
+    if not safe_to_delete:
+        return {"deleted": 0, "skipped": unsafe_count}
+
+    try:
+        res = await prod_col.delete_many({"_id": {"$in": safe_to_delete}})
+        return {"deleted": res.deleted_count, "skipped": unsafe_count}
+    except Exception as e:
+        log.error("delete_many falló coll=%s: %s", collection_name, e)
+        return {"deleted": 0, "skipped": unsafe_count, "error": str(e)[:200]}
+
+
 async def apply_preview(
     db,
     preview: dict,
     mode: str,
     selected_collections: Optional[list[str]] = None,
+    document_ids_by_collection: Optional[dict[str, list[Any]]] = None,
 ) -> dict[str, Any]:
     """
     Aplica los cambios del preview contra prod. Modos:
         recover_deleted     - inserta docs missing_in_prod
         apply_modifications - replace_one de docs con hash distinto
+        delete_extras       - Iter 54: BORRA docs extra_in_prod
+                              (rollback fuerte, requiere document_ids)
         both                - primero recover_deleted, luego apply_modifications
+        all_safe            - Iter 54: recover_deleted + apply_modifications
+                              (todos los cambios NO destructivos)
+
+    Iter 54 — `document_ids_by_collection` permite selección granular:
+        {"usuarios": [id1, id2], "empresas": [id3]}
+    Si se provee, solo procesa esos _ids específicos en cada colección.
+    Si es None, procesa TODOS los cambios de la categoría del modo.
     """
-    if mode not in ("recover_deleted", "apply_modifications", "both"):
+    if mode not in (
+        "recover_deleted", "apply_modifications", "delete_extras",
+        "both", "all_safe",
+    ):
         raise ValueError(f"modo inválido: {mode}")
 
     prod_uri = None
@@ -1009,12 +1171,32 @@ async def apply_preview(
 
         for cname in cols:
             summary: dict[str, Any] = {}
-            if mode in ("recover_deleted", "both"):
-                rec = await apply_recover_deleted(prod_db, local_db, cname)
+            # Iter 54 — Docs específicos para esta colección (si vienen)
+            doc_ids_raw = (
+                document_ids_by_collection.get(cname)
+                if document_ids_by_collection else None
+            )
+            # Convertir de storable a _id real de Mongo
+            doc_ids = (
+                [_storable_to_id(x) for x in doc_ids_raw]
+                if doc_ids_raw else None
+            )
+            if mode in ("recover_deleted", "both", "all_safe"):
+                rec = await apply_recover_deleted(
+                    prod_db, local_db, cname, document_ids=doc_ids,
+                )
                 summary["recover_deleted"] = rec
-            if mode in ("apply_modifications", "both"):
-                mod = await apply_replace_modified(prod_db, local_db, cname)
+            if mode in ("apply_modifications", "both", "all_safe"):
+                mod = await apply_replace_modified(
+                    prod_db, local_db, cname, document_ids=doc_ids,
+                )
                 summary["apply_modifications"] = mod
+            if mode == "delete_extras":
+                # Safety: siempre requiere document_ids explícito
+                delr = await apply_delete_extras(
+                    prod_db, local_db, cname, document_ids=doc_ids,
+                )
+                summary["delete_extras"] = delr
             per_collection[cname] = summary
             log.info("apply_preview[%s] %s: %s", preview["id"][:8], cname, summary)
     finally:
@@ -1041,6 +1223,15 @@ async def apply_preview(
         (c.get("apply_modifications", {}) or {}).get("replaced", 0)
         for c in per_collection.values()
     )
+    # Iter 54 — Nuevo: total deleted (modo delete_extras)
+    total_deleted = sum(
+        (c.get("delete_extras", {}) or {}).get("deleted", 0)
+        for c in per_collection.values()
+    )
+    total_skipped_delete = sum(
+        (c.get("delete_extras", {}) or {}).get("skipped", 0)
+        for c in per_collection.values()
+    )
     await db.db_admin_audit.insert_one({
         "id": str(uuid.uuid4()),
         "admin_id": preview["admin_user_id"],
@@ -1054,9 +1245,13 @@ async def apply_preview(
             "preview_id": preview["id"],
             "mode": mode,
             "selected_collections": selected_collections,
+            "document_ids_by_collection": {
+                # persistir solo counts para no saturar el audit
+                k: len(v) for k, v in (document_ids_by_collection or {}).items()
+            } if document_ids_by_collection else None,
         },
         "matched_count": 0,
-        "deleted_count": 0,
+        "deleted_count": total_deleted,
         "inserted_count": total_inserted,
         "replaced_count": total_replaced,
         "tenant_empresa_id": None,
@@ -1065,7 +1260,8 @@ async def apply_preview(
         "backup_docs": None,
         "note": (
             f"restore_preview_apply: mode={mode}, "
-            f"inserted={total_inserted}, replaced={total_replaced}"
+            f"inserted={total_inserted}, replaced={total_replaced}, "
+            f"deleted={total_deleted}"
         ),
     })
     return {
@@ -1075,6 +1271,8 @@ async def apply_preview(
         "totals": {
             "inserted": total_inserted,
             "replaced": total_replaced,
+            "deleted": total_deleted,
+            "skipped_delete": total_skipped_delete,
         },
     }
 
@@ -1224,3 +1422,292 @@ async def _do_drop(db, p: dict) -> None:
         {"id": preview_id},
         {"$set": {"cleaned_up_at": datetime.now(timezone.utc)}},
     )
+
+
+
+# ══════════════════════════════════════════════════════════════════════
+# Iter 54 — FASE A: Endpoints granulares para paginación + detalle
+# ══════════════════════════════════════════════════════════════════════
+
+def _bson_safe_serialize(doc: Any) -> Any:
+    """
+    Serializa un doc de Mongo (con ObjectId, datetime, Decimal128, etc.)
+    a JSON-safe primitives. Preserva estructura anidada.
+    """
+    from bson import ObjectId
+    from bson.decimal128 import Decimal128
+    from datetime import datetime as _dt
+
+    if isinstance(doc, dict):
+        return {k: _bson_safe_serialize(v) for k, v in doc.items()}
+    if isinstance(doc, list):
+        return [_bson_safe_serialize(x) for x in doc]
+    if isinstance(doc, ObjectId):
+        return str(doc)
+    if isinstance(doc, Decimal128):
+        return str(doc.to_decimal())
+    if isinstance(doc, _dt):
+        return doc.isoformat()
+    if isinstance(doc, bytes):
+        return f"<bytes:{len(doc)}>"
+    return doc
+
+
+async def list_docs_paginated(
+    db,
+    preview: dict,
+    coll_name: str,
+    category: str,          # "missing" | "modified" | "extra"
+    search: Optional[str] = None,
+    page: int = 1,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """
+    Iter 54 — Retorna docs paginados de una categoría (missing/modified/
+    extra) de una colección del preview.
+
+    - `missing` y `modified`: docs vienen de la colección BACKUP prefixed
+      (los datos históricos).
+    - `extra`: docs vienen de PROD (los que están en prod pero no en backup).
+
+    Búsqueda: si `search` está definido, hace match case-insensitive en
+    los campos de texto del doc.
+    """
+    if category not in ("missing", "modified", "extra"):
+        raise ValueError(f"category inválida: {category}")
+
+    coll_prefix = preview.get("coll_prefix")
+    if not coll_prefix:
+        raise RuntimeError("preview no tiene coll_prefix")
+
+    # Encontrar la config de la colección en el preview
+    coll_entry = next(
+        (c for c in preview.get("collections", []) if c["name"] == coll_name),
+        None,
+    )
+    if not coll_entry:
+        raise RuntimeError(f"colección {coll_name} no está en el preview")
+
+    # Extraer los ids de esta categoría
+    stored_ids = coll_entry.get(f"{category}_ids") or []
+    # Convertir a _ids reales
+    real_ids = [_storable_to_id(x) for x in stored_ids]
+
+    if not real_ids:
+        return {
+            "docs": [],
+            "total": 0,
+            "page": page,
+            "limit": limit,
+            "total_pages": 0,
+            "category": category,
+            "coll": coll_name,
+            "ids_truncated": coll_entry.get("ids_truncated", {}).get(category, False),
+        }
+
+    # Obtener target + URI
+    target = await db.backup_targets.find_one(
+        {"id": preview["target_id"], "deleted_at": None}
+    )
+    if not target:
+        raise RuntimeError("target ya no existe")
+    prod_uri = decrypt_uri(target["mongo_uri_encrypted"])
+    base_uri = _make_base_uri(prod_uri)
+
+    cluster_client = AsyncIOMotorClient(
+        base_uri, serverSelectionTimeoutMS=10000, socketTimeoutMS=60000,
+    )
+    try:
+        prod_db = cluster_client[preview["src_db_name"]]
+        # Determinar en qué colección buscar según la categoría
+        if category == "extra":
+            # docs en prod (no en backup) → busca en la real
+            source_col = prod_db[coll_name]
+        else:
+            # missing/modified → busca en la prefixed (backup)
+            source_col = prod_db[f"{coll_prefix}{coll_name}"]
+
+        # Construir query
+        query: dict[str, Any] = {"_id": {"$in": real_ids}}
+
+        # Iter 54 — Búsqueda: filtra ids por match textual en cualquier
+        # campo. Para eficiencia, si search viene, filtramos los ids
+        # después de leer los docs (no siempre hay índices de texto).
+        matched_docs: list[dict] = []
+        cursor = source_col.find(query)
+        if search:
+            search_lower = search.lower()
+            async for d in cursor:
+                # Match textual case-insensitive en cualquier campo string
+                if _doc_matches_search(d, search_lower):
+                    matched_docs.append(d)
+        else:
+            async for d in cursor:
+                matched_docs.append(d)
+
+        # Ordenar por _id (estable para paginación consistente)
+        matched_docs.sort(key=lambda d: str(d.get("_id", "")))
+
+        total = len(matched_docs)
+        start = max(0, (page - 1) * limit)
+        end = start + limit
+        page_docs = matched_docs[start:end]
+
+        # Serializar a JSON-safe
+        serialized = [_bson_safe_serialize(d) for d in page_docs]
+
+        return {
+            "docs": serialized,
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "total_pages": (total + limit - 1) // limit if total > 0 else 0,
+            "category": category,
+            "coll": coll_name,
+            "ids_truncated": coll_entry.get("ids_truncated", {}).get(category, False),
+        }
+    finally:
+        cluster_client.close()
+
+
+def _doc_matches_search(doc: Any, search_lower: str) -> bool:
+    """Match case-insensitive de `search_lower` en cualquier valor string del doc."""
+    if isinstance(doc, dict):
+        for v in doc.values():
+            if _doc_matches_search(v, search_lower):
+                return True
+    elif isinstance(doc, list):
+        for v in doc:
+            if _doc_matches_search(v, search_lower):
+                return True
+    elif isinstance(doc, str):
+        if search_lower in doc.lower():
+            return True
+    elif isinstance(doc, (int, float)):
+        if search_lower in str(doc):
+            return True
+    return False
+
+
+async def get_doc_detail(
+    db,
+    preview: dict,
+    coll_name: str,
+    doc_id_str: str,
+) -> dict[str, Any]:
+    """
+    Iter 54 — Retorna el detalle side-by-side de UN doc (backup vs prod)
+    con lista de campos diferentes.
+
+    doc_id_str: representación string del _id (ObjectId o str primitivo).
+    """
+    coll_prefix = preview.get("coll_prefix")
+    if not coll_prefix:
+        raise RuntimeError("preview no tiene coll_prefix")
+
+    # Resolver el _id real: intenta ObjectId, luego string
+    from bson import ObjectId
+    real_id: Any
+    try:
+        real_id = ObjectId(doc_id_str)
+    except Exception:
+        real_id = doc_id_str
+
+    target = await db.backup_targets.find_one(
+        {"id": preview["target_id"], "deleted_at": None}
+    )
+    if not target:
+        raise RuntimeError("target ya no existe")
+    prod_uri = decrypt_uri(target["mongo_uri_encrypted"])
+    base_uri = _make_base_uri(prod_uri)
+
+    cluster_client = AsyncIOMotorClient(
+        base_uri, serverSelectionTimeoutMS=10000, socketTimeoutMS=60000,
+    )
+    try:
+        prod_db = cluster_client[preview["src_db_name"]]
+        backup_col = prod_db[f"{coll_prefix}{coll_name}"]
+        prod_col = prod_db[coll_name]
+
+        # Intentar ambos tipos (ObjectId y string) si el primero falla
+        backup_doc = await backup_col.find_one({"_id": real_id})
+        prod_doc = await prod_col.find_one({"_id": real_id})
+
+        # Fallback: si real_id es str y no encontró, intentar como ObjectId
+        if not backup_doc and not prod_doc and isinstance(real_id, str):
+            try:
+                oid = ObjectId(doc_id_str)
+                backup_doc = await backup_col.find_one({"_id": oid})
+                prod_doc = await prod_col.find_one({"_id": oid})
+            except Exception:
+                pass
+
+        # Serializar
+        b_serialized = _bson_safe_serialize(backup_doc) if backup_doc else None
+        p_serialized = _bson_safe_serialize(prod_doc) if prod_doc else None
+
+        # Calcular field-by-field diff
+        diff_fields = _compute_field_diff(b_serialized, p_serialized)
+
+        return {
+            "coll": coll_name,
+            "doc_id": doc_id_str,
+            "backup": b_serialized,
+            "prod": p_serialized,
+            "diff_fields": diff_fields,
+            "status": (
+                "missing_in_prod" if backup_doc and not prod_doc
+                else "extra_in_prod" if prod_doc and not backup_doc
+                else "modified" if backup_doc and prod_doc and b_serialized != p_serialized
+                else "identical"
+            ),
+        }
+    finally:
+        cluster_client.close()
+
+
+def _compute_field_diff(
+    backup: Optional[dict],
+    prod: Optional[dict],
+) -> list[dict]:
+    """
+    Iter 54 — Calcula lista field-by-field de diferencias entre dos docs
+    ya serializados.
+
+    Retorna: [
+        {"field": "nombre", "backup": "Juan", "prod": "Juana", "change": "modified"},
+        {"field": "email", "backup": "x@y", "prod": None, "change": "removed_in_prod"},
+        {"field": "phone", "backup": None, "prod": "1234", "change": "added_in_prod"},
+    ]
+    """
+    if not backup and not prod:
+        return []
+    if not backup:
+        return [{"field": k, "backup": None, "prod": v, "change": "added_in_prod"}
+                for k, v in prod.items()]
+    if not prod:
+        return [{"field": k, "backup": v, "prod": None, "change": "removed_in_prod"}
+                for k, v in backup.items()]
+
+    all_keys = set(backup.keys()) | set(prod.keys())
+    diff: list[dict] = []
+    for key in sorted(all_keys):
+        b_val = backup.get(key)
+        p_val = prod.get(key)
+        if key not in prod:
+            diff.append({
+                "field": key, "backup": b_val, "prod": None,
+                "change": "removed_in_prod",
+            })
+        elif key not in backup:
+            diff.append({
+                "field": key, "backup": None, "prod": p_val,
+                "change": "added_in_prod",
+            })
+        elif b_val != p_val:
+            diff.append({
+                "field": key, "backup": b_val, "prod": p_val,
+                "change": "modified",
+            })
+        # else: identical, skip
+    return diff

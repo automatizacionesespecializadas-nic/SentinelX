@@ -51,6 +51,9 @@ import {
 import { api } from "@/src/api/client";
 import { useTheme } from "@/src/context/ThemeContext";
 import { colors as themeColors } from "@/src/theme";
+import PreviewDocsExplorer, {
+  type SelectionMap,
+} from "./backup/PreviewDocsExplorer";
 
 type BackupTarget = {
   id: string;
@@ -259,12 +262,26 @@ export default function BackupsManager() {
   const [preview, setPreview] = useState<RestorePreview | null>(null);
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [applyMode, setApplyMode] = useState<
-    "recover_deleted" | "apply_modifications" | "both" | "full_restore"
+    | "recover_deleted"
+    | "apply_modifications"
+    | "both"
+    | "delete_extras"
+    | "full_restore"
   >("recover_deleted");
   const [selectedCols, setSelectedCols] = useState<Set<string>>(new Set());
   const [applyConfirm, setApplyConfirm] = useState("");
   const [applyResult, setApplyResult] = useState<any>(null);
   const [expandedColl, setExpandedColl] = useState<string | null>(null);
+
+  // Iter 54 — Selección granular por doc (por colección + categoría)
+  // Estructura: { [collName]: { missing: Set, modified: Set, extra: Set } }
+  type GranularSel = Record<
+    string,
+    { missing: Set<string>; modified: Set<string>; extra: Set<string> }
+  >;
+  const [granularSel, setGranularSel] = useState<GranularSel>({});
+  const [explorerColl, setExplorerColl] = useState<string | null>(null);
+  const [deleteExtrasConfirm, setDeleteExtrasConfirm] = useState("");
 
   // ═══════════════════════════════════════════════════════════════
   // Data loaders
@@ -612,6 +629,10 @@ export default function BackupsManager() {
     setSelectedCols(new Set());
     setApplyConfirm("");
     setApplyResult(null);
+    // Iter 54 — cleanup granular
+    setGranularSel({});
+    setExplorerColl(null);
+    setDeleteExtrasConfirm("");
   };
 
   // Iter 53 — Fase 1: iniciar análisis diff-preview
@@ -691,7 +712,17 @@ export default function BackupsManager() {
   // Iter 53 — Fase 3: aplicar cambios
   const applyPreview = async () => {
     if (!preview || !previewId) return;
-    if (applyConfirm !== "APLICAR") {
+    // Iter 54 — Confirmación depende del modo
+    if (applyMode === "delete_extras") {
+      if (applyConfirm !== "BORRAR") {
+        setRestoreError("Modo peligroso: escribe exactamente 'BORRAR' en el campo de confirmación.");
+        return;
+      }
+      if (deleteExtrasConfirm !== "CONFIRMO BORRAR") {
+        setRestoreError("Segunda confirmación requerida: escribe 'CONFIRMO BORRAR'.");
+        return;
+      }
+    } else if (applyMode !== "full_restore" && applyConfirm !== "APLICAR") {
       setRestoreError("Debes escribir exactamente 'APLICAR' para confirmar.");
       return;
     }
@@ -711,13 +742,42 @@ export default function BackupsManager() {
         if (!res.ok) throw new Error(res.error);
         setApplyResult({ full_restore: true, drop: restoreDrop });
       } else {
+        // Iter 54 — Compilar document_ids desde la selección granular.
+        // Si el user seleccionó docs individuales, enviamos solo esos.
+        // Si no, enviamos null (procesa TODOS los cambios de la categoría).
+        const categoryForMode: Record<string, "missing" | "modified" | "extra"> = {
+          recover_deleted: "missing",
+          apply_modifications: "modified",
+          delete_extras: "extra",
+        };
+        const category = categoryForMode[applyMode];
+        let document_ids: Record<string, string[]> | null = null;
+        if (category && Object.keys(granularSel).length > 0) {
+          document_ids = {};
+          for (const [coll, cats] of Object.entries(granularSel)) {
+            const ids = Array.from(cats[category] || []);
+            if (ids.length > 0) document_ids[coll] = ids;
+          }
+          if (Object.keys(document_ids).length === 0) document_ids = null;
+        }
+        // Para delete_extras es OBLIGATORIO tener docs seleccionados
+        if (applyMode === "delete_extras" && !document_ids) {
+          throw new Error(
+            "Debes seleccionar docs individuales para el modo 'Borrar nuevos en prod'."
+          );
+        }
+
+        const payload: any = {
+          mode: applyMode,
+          collections: Array.from(selectedCols),
+          confirm: applyMode === "delete_extras" ? "BORRAR" : "APLICAR",
+        };
+        if (document_ids) payload.document_ids = document_ids;
+        if (applyMode === "delete_extras") payload.confirm_delete = deleteExtrasConfirm;
+
         const res = await api.post<any>(
           `/db-admin/backups/restore-preview/${previewId}/apply`,
-          {
-            mode: applyMode,
-            collections: Array.from(selectedCols),
-            confirm: "APLICAR",
-          },
+          payload,
         );
         if (!res.ok) throw new Error(res.error);
         setApplyResult(res.data);
@@ -1662,6 +1722,54 @@ export default function BackupsManager() {
                                   ))}
                                 </>
                               ) : null}
+                              {/* Iter 54 — Selección granular */}
+                              <Pressable
+                                onPress={() => setExplorerColl(c.name)}
+                                style={{
+                                  marginTop: 8,
+                                  padding: 8,
+                                  borderRadius: 6,
+                                  borderWidth: 1,
+                                  borderColor: "#8b5cf6",
+                                  backgroundColor: "#8b5cf611",
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  gap: 6,
+                                }}
+                              >
+                                <Eye size={12} color="#8b5cf6" />
+                                <Text
+                                  style={{
+                                    color: "#8b5cf6",
+                                    fontSize: 11,
+                                    fontWeight: "700",
+                                  }}
+                                >
+                                  Ver todos los documentos y seleccionar
+                                </Text>
+                              </Pressable>
+                              {(() => {
+                                const sel = granularSel[c.name];
+                                if (!sel) return null;
+                                const total =
+                                  sel.missing.size +
+                                  sel.modified.size +
+                                  sel.extra.size;
+                                if (total === 0) return null;
+                                return (
+                                  <Text
+                                    style={{
+                                      fontSize: 10,
+                                      color: "#8b5cf6",
+                                      marginTop: 4,
+                                      textAlign: "center",
+                                    }}
+                                  >
+                                    ✓ {sel.missing.size} recuperables · {sel.modified.size} modif · {sel.extra.size} extras seleccionados
+                                  </Text>
+                                );
+                              })()}
                             </View>
                           )}
                         </View>
@@ -1682,6 +1790,7 @@ export default function BackupsManager() {
                     { m: "recover_deleted", l: "🟢 Sólo recuperar eliminados", d: "insert de docs faltantes en prod. Ideal para 'borré algo por error'." },
                     { m: "apply_modifications", l: "🟡 Sólo sobrescribir modificados", d: "replace_one de docs con contenido distinto. Cambios recientes en prod se pierden." },
                     { m: "both", l: "🟠 Ambos (recuperar + sobrescribir)", d: "recuperar eliminados y sobrescribir modificados." },
+                    { m: "delete_extras", l: "🔴 Borrar 'nuevos en prod'", d: "PELIGROSO: borra en prod los docs que están en prod pero no en backup. Requiere selección granular + doble confirmación." },
                     { m: "full_restore", l: "🔴 Restore completo (mongorestore)", d: "restore total contra prod. Con --drop opcional." },
                   ].map((opt) => (
                     <Pressable
@@ -1725,18 +1834,72 @@ export default function BackupsManager() {
                 </View>
 
                 <View style={{ marginTop: 10 }}>
-                  <Text style={s.fieldLabel}>
-                    Escribe <Text style={{ color: "#f59e0b" }}>APLICAR</Text> para
-                    confirmar:
-                  </Text>
-                  <TextInput
-                    value={applyConfirm}
-                    onChangeText={setApplyConfirm}
-                    placeholder="APLICAR"
-                    placeholderTextColor="#64748b"
-                    autoCapitalize="characters"
-                    style={s.input}
-                  />
+                  {applyMode === "delete_extras" ? (
+                    <>
+                      <View
+                        style={{
+                          backgroundColor: "#ef444422",
+                          borderColor: "#ef4444",
+                          borderWidth: 1,
+                          padding: 8,
+                          borderRadius: 6,
+                          marginBottom: 8,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            color: "#f87171",
+                            fontSize: 11,
+                            fontWeight: "700",
+                          }}
+                        >
+                          ⚠️ ACCIÓN DESTRUCTIVA
+                        </Text>
+                        <Text style={{ color: "#fca5a5", fontSize: 10, marginTop: 4 }}>
+                          Vas a BORRAR permanentemente en producción los documentos que seleccionaste como “extras” (creados después del backup).
+                          Esto NO se puede deshacer sin otro restore. Requiere doble confirmación.
+                        </Text>
+                      </View>
+                      <Text style={s.fieldLabel}>
+                        Escribe <Text style={{ color: "#ef4444" }}>BORRAR</Text> para confirmar:
+                      </Text>
+                      <TextInput
+                        value={applyConfirm}
+                        onChangeText={setApplyConfirm}
+                        placeholder="BORRAR"
+                        placeholderTextColor="#64748b"
+                        autoCapitalize="characters"
+                        style={s.input}
+                      />
+                      <Text style={[s.fieldLabel, { marginTop: 8 }]}>
+                        Segunda confirmación (escribe{" "}
+                        <Text style={{ color: "#ef4444" }}>CONFIRMO BORRAR</Text>):
+                      </Text>
+                      <TextInput
+                        value={deleteExtrasConfirm}
+                        onChangeText={setDeleteExtrasConfirm}
+                        placeholder="CONFIRMO BORRAR"
+                        placeholderTextColor="#64748b"
+                        autoCapitalize="characters"
+                        style={s.input}
+                      />
+                    </>
+                  ) : (
+                    <>
+                      <Text style={s.fieldLabel}>
+                        Escribe <Text style={{ color: "#f59e0b" }}>APLICAR</Text> para
+                        confirmar:
+                      </Text>
+                      <TextInput
+                        value={applyConfirm}
+                        onChangeText={setApplyConfirm}
+                        placeholder="APLICAR"
+                        placeholderTextColor="#64748b"
+                        autoCapitalize="characters"
+                        style={s.input}
+                      />
+                    </>
+                  )}
                 </View>
 
                 {restoreError && (
@@ -1751,20 +1914,51 @@ export default function BackupsManager() {
                   </Pressable>
                   <Pressable
                     onPress={applyPreview}
-                    disabled={
-                      applyConfirm !== "APLICAR" ||
-                      (applyMode !== "full_restore" && selectedCols.size === 0)
-                    }
+                    disabled={(() => {
+                      if (applyMode === "delete_extras") {
+                        // Requiere ambas confirmaciones + selección granular de extras
+                        if (applyConfirm !== "BORRAR") return true;
+                        if (deleteExtrasConfirm !== "CONFIRMO BORRAR") return true;
+                        const totalExtras = Object.values(granularSel).reduce(
+                          (acc, s) => acc + s.extra.size,
+                          0,
+                        );
+                        return totalExtras === 0;
+                      }
+                      if (applyMode === "full_restore") {
+                        return applyConfirm !== "APLICAR";
+                      }
+                      return applyConfirm !== "APLICAR" || selectedCols.size === 0;
+                    })()}
                     style={[
-                      s.btnMiniWarn,
+                      applyMode === "delete_extras"
+                        ? { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 4, backgroundColor: "#dc2626", paddingHorizontal: 12, paddingVertical: 8, borderRadius: 6 }
+                        : s.btnMiniWarn,
                       { paddingHorizontal: 12, paddingVertical: 8 },
-                      (applyConfirm !== "APLICAR" ||
-                        (applyMode !== "full_restore" && selectedCols.size === 0)) &&
-                        s.btnDisabled,
+                      (() => {
+                        if (applyMode === "delete_extras") {
+                          const totalExtras = Object.values(granularSel).reduce(
+                            (acc, s) => acc + s.extra.size,
+                            0,
+                          );
+                          return (applyConfirm !== "BORRAR" ||
+                            deleteExtrasConfirm !== "CONFIRMO BORRAR" ||
+                            totalExtras === 0) && s.btnDisabled;
+                        }
+                        return (applyConfirm !== "APLICAR" ||
+                          (applyMode !== "full_restore" && selectedCols.size === 0)) &&
+                          s.btnDisabled;
+                      })(),
                     ]}
                   >
-                    <Download size={12} color="#fff" />
-                    <Text style={s.btnText}>Aplicar</Text>
+                    {applyMode === "delete_extras" ? (
+                      <Trash2 size={12} color="#fff" />
+                    ) : (
+                      <Download size={12} color="#fff" />
+                    )}
+                    <Text style={s.btnText}>
+                      {applyMode === "delete_extras" ? "BORRAR" : "Aplicar"}
+                    </Text>
                   </Pressable>
                 </View>
               </>
@@ -1835,6 +2029,37 @@ export default function BackupsManager() {
             )}
           </View>
         </View>
+
+        {/* Iter 54 — Submodal Explorer granular */}
+        {explorerColl && previewId && preview && (
+          <PreviewDocsExplorer
+            visible={!!explorerColl}
+            onClose={() => setExplorerColl(null)}
+            previewId={previewId}
+            collName={explorerColl}
+            counts={(() => {
+              const c = preview.collections.find((x) => x.name === explorerColl);
+              return {
+                missing_in_prod: c?.missing_in_prod ?? 0,
+                modified: c?.modified ?? 0,
+                extra_in_prod: c?.extra_in_prod ?? 0,
+              };
+            })()}
+            initialSelection={
+              granularSel[explorerColl] ?? {
+                missing: new Set(),
+                modified: new Set(),
+                extra: new Set(),
+              }
+            }
+            onSelectionChange={(sel: SelectionMap) => {
+              setGranularSel((prev) => ({
+                ...prev,
+                [explorerColl]: sel,
+              }));
+            }}
+          />
+        )}
       </Modal>
     </ScrollView>
   );

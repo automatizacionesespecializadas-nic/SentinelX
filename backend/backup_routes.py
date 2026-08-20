@@ -640,19 +640,40 @@ class PreviewApplyRequest(BaseModel):
     mode: str = Field(
         ...,
         description=(
-            "recover_deleted | apply_modifications | both. "
+            "recover_deleted | apply_modifications | delete_extras | both | all_safe. "
             "recover_deleted inserta docs que faltan en prod. "
             "apply_modifications hace replace_one de docs modificados. "
-            "both hace ambos en secuencia."
+            "delete_extras BORRA docs que están en prod pero no en backup "
+            "(PELIGROSO, requiere document_ids). "
+            "both = recover_deleted + apply_modifications. "
+            "all_safe = both (idem, alias)."
         ),
     )
     collections: Optional[list[str]] = Field(
         default=None,
         description="Subset de colecciones a aplicar. Si es null, todas.",
     )
+    document_ids: Optional[dict[str, list[Any]]] = Field(
+        default=None,
+        description=(
+            "Iter 54 — Selección granular por doc: "
+            "{'coll1': [id1, id2], 'coll2': [id3]}. "
+            "Si es null, procesa TODOS los docs de la categoría en cada colección."
+        ),
+    )
     confirm: str = Field(
         default="",
-        description="Debe ser 'APLICAR' para confirmar.",
+        description=(
+            "Confirmación textual. Modos no destructivos: 'APLICAR'. "
+            "delete_extras: requiere 'BORRAR' + confirmación doble."
+        ),
+    )
+    confirm_delete: str = Field(
+        default="",
+        description=(
+            "Iter 54 — Segunda confirmación SOLO para delete_extras: "
+            "debe ser 'CONFIRMO BORRAR'."
+        ),
     )
 
 
@@ -794,11 +815,38 @@ async def apply_restore_preview(
     user: CurrentUser = Depends(require_roles("super_admin")),
 ) -> dict:
     """Aplica los cambios del preview contra prod."""
-    if body.confirm != "APLICAR":
-        raise HTTPException(
-            status_code=400,
-            detail="Debe escribir exactamente 'APLICAR' para confirmar.",
-        )
+    # Iter 54 — Confirmación depende del modo
+    if body.mode == "delete_extras":
+        if body.confirm != "BORRAR":
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Modo delete_extras: escribe exactamente 'BORRAR' "
+                    "en el campo confirm."
+                ),
+            )
+        if body.confirm_delete != "CONFIRMO BORRAR":
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Modo delete_extras requiere doble confirmación: "
+                    "escribe 'CONFIRMO BORRAR' en el campo confirm_delete."
+                ),
+            )
+        if not body.document_ids or not any(body.document_ids.values()):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Modo delete_extras requiere document_ids explícitos. "
+                    "No se permite borrado masivo por colección completa."
+                ),
+            )
+    else:
+        if body.confirm != "APLICAR":
+            raise HTTPException(
+                status_code=400,
+                detail="Debe escribir exactamente 'APLICAR' para confirmar.",
+            )
     db = request.app.state.db
     p = await db.backup_restore_previews.find_one({"id": preview_id}, {"_id": 0})
     if not p:
@@ -829,7 +877,9 @@ async def apply_restore_preview(
         )
     from restore_preview_service import apply_preview
     try:
-        result = await apply_preview(db, p, body.mode, body.collections)
+        result = await apply_preview(
+            db, p, body.mode, body.collections, body.document_ids,
+        )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"apply falló: {e}")
     return result
@@ -846,6 +896,106 @@ async def delete_restore_preview(
     from restore_preview_service import drop_preview
     await drop_preview(db, preview_id)
     return {"discarded": True, "preview_id": preview_id}
+
+
+# ══════════════════════════════════════════════════════════════════
+# Iter 54 — FASE A: Paginación granular + detalle side-by-side
+# ══════════════════════════════════════════════════════════════════
+
+async def _resolve_preview_or_404(db, preview_id: str) -> dict:
+    """Resuelve un preview siguiendo redirect_to. 404 si no existe."""
+    p = await db.backup_restore_previews.find_one({"id": preview_id}, {"_id": 0})
+    if not p:
+        raise HTTPException(status_code=404, detail="Preview no encontrado o expirado")
+    if p.get("redirect_to"):
+        p2 = await db.backup_restore_previews.find_one(
+            {"id": p["redirect_to"]}, {"_id": 0},
+        )
+        if p2:
+            return p2
+    return p
+
+
+@backup_router.get("/restore-preview/{preview_id}/collections/{coll_name}/docs")
+async def list_preview_docs_paginated(
+    preview_id: str,
+    coll_name: str,
+    request: Request,
+    category: str = "missing",  # "missing" | "modified" | "extra"
+    search: str = "",
+    page: int = 1,
+    limit: int = 20,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    """
+    Iter 54 — Retorna docs paginados de una categoría en una colección
+    del preview. Permite búsqueda case-insensitive en cualquier campo
+    string del doc.
+
+    Query params:
+      - category: "missing" (borrados en prod) | "modified" | "extra" (nuevos en prod)
+      - search: texto a buscar en los docs
+      - page: página (1-indexed)
+      - limit: docs por página (max 100)
+    """
+    if page < 1:
+        page = 1
+    if limit < 1 or limit > 100:
+        limit = 20
+    if category not in ("missing", "modified", "extra"):
+        raise HTTPException(
+            status_code=400,
+            detail="category debe ser 'missing', 'modified' o 'extra'",
+        )
+    db = request.app.state.db
+    p = await _resolve_preview_or_404(db, preview_id)
+    if p.get("status") != "ready":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Preview no está listo (status={p.get('status')})",
+        )
+    from restore_preview_service import list_docs_paginated
+    try:
+        result = await list_docs_paginated(
+            db, p, coll_name, category,
+            search=search or None, page=page, limit=limit,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    return result
+
+
+@backup_router.get(
+    "/restore-preview/{preview_id}/collections/{coll_name}/docs/{doc_id}"
+)
+async def get_preview_doc_detail(
+    preview_id: str,
+    coll_name: str,
+    doc_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    """
+    Iter 54 — Retorna el detalle side-by-side de UN doc:
+      { backup: {...}, prod: {...}, diff_fields: [...], status: "modified" }
+
+    doc_id: string del _id (ObjectId como hex string o valor primitivo).
+    """
+    db = request.app.state.db
+    p = await _resolve_preview_or_404(db, preview_id)
+    if p.get("status") != "ready":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Preview no está listo (status={p.get('status')})",
+        )
+    from restore_preview_service import get_doc_detail
+    try:
+        result = await get_doc_detail(db, p, coll_name, doc_id)
+    except RuntimeError as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    return result
 
 
 @backup_router.post("/run-all")

@@ -1,0 +1,41 @@
+{
+  "summary": "Iter 54 (Fase A + B) — Selección granular de docs en Restore Preview COMPLETAMENTE VALIDADA. Se creó /app/backend/tests/test_iteration54_granular_restore.py con 17 tests (7 pagination/search, 3 doc detail, 2 apply granular, 5 delete_extras). Ejecución: 17/17 PASS en 2.84s. Cubre: (1) paginación por categoría missing/modified/extra + invalid category → 400 + page=2/limit=5 con total_pages correcto, (2) búsqueda case-insensitive ('maria' matchea 'Maria') + no-match retorna docs=[] total=0, (3) detalle side-by-side: status='missing_in_prod' con prod=null, status='modified' con diff_fields listando SOLO 'saldo' (no 'nombre' que es identical), status='extra_in_prod' con backup=null, (4) apply recover_deleted granular con document_ids=[card_005] inserta SOLO ese (card_002 sigue borrado), apply_modifications granular restaura sólo card_003 y card_006 queda intacto, (5) delete_extras: sin document_ids → 400, confirm != 'BORRAR' → 400, confirm_delete != 'CONFIRMO BORRAR' → 400, happy path borra card_004 (deleted=1), safety guard cuando se envía card_001 (existe en backup) + card_004 → deleted=1 skipped=1 y card_001 NO se borra. Estrategia: se inyectó un preview ficticio con coll_prefix + missing_ids/extra_ids/modified_ids en `backup_restore_previews` + un `backup_targets` con URI cifrado apuntando a mongo local (evitando mongodump/mongorestore reales, ya validados en Iter 53). Todos los endpoints del router (`/collections/{coll}/docs`, `/collections/{coll}/docs/{doc_id}`, `/apply` extendido) responden correctamente y validan super_admin auth.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iteration54_granular_restore.py",
+    "/app/test_reports/pytest/iteration_32_results.xml"
+  ],
+  "action_items": [
+    "Ninguno — Fase A + B funcionan como se especificó. Todos los escenarios críticos (pagination, search, doc detail, apply granular, delete_extras con doble confirmación + safety guard) pasan al primer intento."
+  ],
+  "critical_code_review_comments": [
+    "Safety guard de apply_delete_extras es correcto: verifica que cada _id solicitado NO exista en la colección BACKUP prefixed antes de borrar. Si un _id está en backup → se skippea con contador `skipped` (código en restore_preview_service.py:1057-1076). Test test_delete_extras_safety_guard lo verifica end-to-end con card_001 (presente en backup) + card_004 (extra) → deleted=1, skipped=1, card_001 intacto en prod.",
+    "Validación de confirmaciones en backup_routes.py:819-843 es correcta y bloquea antes de tocar DB: verifica mode=='delete_extras' → confirm=='BORRAR' → confirm_delete=='CONFIRMO BORRAR' → document_ids no vacío. Cualquier fallo → HTTPException(400) sin efectos colaterales.",
+    "list_docs_paginated respeta correctamente el ordering + pagination: ordena por str(_id) antes de slicing, garantizando páginas consistentes entre requests.",
+    "_compute_field_diff sólo emite entradas para campos que difieren (modified/added_in_prod/removed_in_prod). Campos idénticos no aparecen en diff_fields → test_detail_modified valida esto: 'nombre' (idéntico) no está en la lista, sólo 'saldo'.",
+    "apply_recover_deleted con document_ids filtra por $in en el find del backup Y verifica que _id no esté ya en prod (double-check). Correcto para prevenir duplicados en carreras.",
+    "apply_replace_modified también verifica hash antes de reemplazar: si el doc de prod ya matchea el del backup, cuenta como 'unchanged' sin escribir. Buena optimización idempotente.",
+    "Menor observación (no bloqueante): el response de apply_preview no incluye `deleted` en `totals` (sólo `inserted` y `replaced`). Cuando `mode='delete_extras'`, el total de borrados sólo aparece en per_collection[coll]['delete_extras']['deleted']. El UI puede derivarlo, pero sería más simétrico agregar `totals.deleted` en un futuro. NO afecta la correctness."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iteration54_granular_restore.py (nuevo test suite: 17 tests)"
+  ],
+  "success_rate": {
+    "backend": "100% (17/17 tests): 5 pagination + 2 search + 3 doc detail + 2 apply granular + 5 delete_extras. Duración total: 2.84s.",
+    "frontend": "N/A (backend-only testing)"
+  },
+  "seed_data_creation": "Fixture module-scoped autouse crea temporalmente en `sentinelx`: (1) colección `__sxpreview_test54_tarjetas_test54` con 3 docs (card_001..003 según spec), (2) colección `tarjetas_test54` con 3 docs post-backup (card_001 idéntico, card_003 modified saldo=999, card_004 extra), (3) doc en `backup_targets` con URI cifrado apuntando a mongo local, (4) doc en `backup_restore_previews` con id fijo + coll_prefix + collections[0] con missing_ids/extra_ids/modified_ids/ids_truncated. Cada test destructivo (`test_apply_*`, `test_delete_extras_*`) llama a helpers `_reset_prod()` + `_reset_preview_applied()` para asegurar independencia. Teardown al final del módulo dropea las colecciones test + borra los docs de backup_targets/backup_restore_previews. Estado post-suite == estado inicial (nada tocado en colecciones reales de sentinelx).",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Iter 54 Fase A + B implementados y verificados end-to-end contra el endpoint público. Test file de referencia: /app/backend/tests/test_iteration54_granular_restore.py. Los 3 endpoints nuevos (GET /docs paginado, GET /docs/{doc_id} detalle, POST /apply extendido con document_ids + mode=delete_extras) están cubiertos con happy paths + edge cases + safety guards. Si Fase C agrega, ej. batch commit multi-target o rollback, extender este file agregando nuevas TestClass (el fixture seed sirve para todas). Los helpers `_reset_prod` y `_reset_preview_applied` permiten aislar cada test sin re-seed completo.",
+  "rca_of_issue": "N/A — no se encontraron bugs. La feature funciona conforme al spec del review_request en los 5 grupos de escenarios exigidos."
+}
