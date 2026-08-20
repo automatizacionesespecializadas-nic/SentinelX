@@ -48,6 +48,7 @@ from backup_service import (
     _download_file,
     decrypt_uri,
     get_mongorestore_path,
+    mask_uri,
 )
 
 log = logging.getLogger("sentinelx.backup.preview")
@@ -834,6 +835,20 @@ async def _compute_collection_diff(
     local_col = local_db[collection_name]
     prod_col = prod_db[collection_name]
 
+    # Iter 55.4 — DIAGNOSTIC: exponer el address real de cada cliente
+    # asociado a estas 2 colecciones (backup local vs prod)
+    try:
+        _local_addr = getattr(local_col.database.client, "address", None)
+        _prod_addr = getattr(prod_col.database.client, "address", None)
+        _local_dbn = local_col.database.name
+        _prod_dbn = prod_col.database.name
+        log.warning(
+            "🔎 DIFF DIAGNOSTIC coll=%r → local(backup)=%s/%s  vs  prod=%s/%s",
+            collection_name, _local_addr, _local_dbn, _prod_addr, _prod_dbn,
+        )
+    except Exception:
+        pass
+
     backup_count = await local_col.estimated_document_count()
     # Iter 55.3 — Contar prod con try/except explícito para detectar
     # errores de permisos silenciosos.
@@ -1168,6 +1183,31 @@ async def _run_preview_locked(
     src_db_name = _extract_db_name_from_uri(prod_uri)
     base_uri = _make_base_uri(prod_uri)
 
+    # ═══════════════════════════════════════════════════════════════════
+    # Iter 55.4 — DIAGNOSTIC LOGS (debug DEV-vs-PROD)
+    # ═══════════════════════════════════════════════════════════════════
+    try:
+        _parsed_prod = urlparse(prod_uri)
+        _parsed_base = urlparse(base_uri)
+        _prod_host = _parsed_prod.hostname or "?"
+        _base_host = _parsed_base.hostname or "?"
+        _prod_scheme = _parsed_prod.scheme or "?"
+    except Exception:
+        _prod_host = _base_host = _prod_scheme = "?"
+
+    log.warning(
+        "🔎 preview[%s] TARGET DIAGNOSTIC → target_id=%s name=%r "
+        "prod_uri_masked=%s scheme=%s prod_host=%s base_host=%s src_db_name=%s",
+        preview_id[:8],
+        target.get("id"),
+        target.get("name"),
+        mask_uri(prod_uri),
+        _prod_scheme,
+        _prod_host,
+        _base_host,
+        src_db_name,
+    )
+
     from embedded_mongod import (
         start_embedded_mongod, stop_embedded_mongod,
         run_mongorestore_to_embedded,
@@ -1260,6 +1300,45 @@ async def _run_preview_locked(
         )
         try:
             prod_db = prod_client[src_db_name]
+
+            # Iter 55.4 — DIAGNOSTIC: exponer explícitamente contra qué
+            # host se está conectando el prod_client, y qué DB usa.
+            try:
+                _pc_address = getattr(prod_client, "address", None)
+                # motor client expone HOST/PORT tras primera operación.
+                # Forzamos una operación barata para materializar.
+                _server_info = await prod_client.server_info()
+                _pc_nodes = list(prod_client.nodes) if hasattr(prod_client, "nodes") else []
+            except Exception as _e:
+                _pc_address = f"<no-address: {type(_e).__name__}: {str(_e)[:100]}>"
+                _server_info = {"error": str(_e)[:200]}
+                _pc_nodes = []
+            log.warning(
+                "🔎 preview[%s] PROD CLIENT DIAGNOSTIC → base_uri_host=%s "
+                "src_db_name=%s pc_address=%s pc_nodes=%s server_version=%s",
+                preview_id[:8],
+                _base_host,
+                src_db_name,
+                _pc_address,
+                _pc_nodes,
+                _server_info.get("version", "?") if isinstance(_server_info, dict) else "?",
+            )
+            # Además: contar 1 colección conocida directamente para verificar
+            # que se está leyendo la BD correcta.
+            try:
+                _sample_coll = restored_colls[0] if restored_colls else None
+                if _sample_coll:
+                    _pc_sample_count = await prod_db[_sample_coll].estimated_document_count()
+                    log.warning(
+                        "🔎 preview[%s] SAMPLE PROD COUNT → db=%r coll=%r count=%s",
+                        preview_id[:8], src_db_name, _sample_coll, _pc_sample_count,
+                    )
+            except Exception as _e:
+                log.warning(
+                    "🔎 preview[%s] SAMPLE PROD COUNT falló: %s: %s",
+                    preview_id[:8], type(_e).__name__, str(_e)[:200],
+                )
+
             collections_diff: list[dict] = []
             for cname in restored_colls:
                 try:
