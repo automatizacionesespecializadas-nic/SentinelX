@@ -1,11 +1,16 @@
 """
-SentinelX — Embedded mongod for Restore Preview (Iter 55)
+SentinelX — Embedded mongod for Restore Preview (Iter 55.1)
 ═══════════════════════════════════════════════════════════
 
 Levanta un mongod PRIVADO en el pod K8s para restaurar el archive
 sin tocar Atlas. Esto es necesario porque el user Atlas de producción
 tiene un rol restrictivo (scoped-per-collection) que NO permite crear
 colecciones con nombres nuevos como `__sxpreview_XXX__usuarios`.
+
+Iter 55.1 — AUTO-DOWNLOAD del binario mongod si no existe en el pod:
+  1. Buscar mongod en /usr/bin, /app/backend/bin/linux-<arch>, /tmp/mongod-cache
+  2. Si no existe, descargar desde MongoDB.com (~85MB comprimido)
+  3. Extraer y cachear en /tmp/mongod-cache/mongod
 
 Flujo:
   1. `start_embedded_mongod(preview_id)` → arranca mongod en puerto
@@ -21,25 +26,173 @@ Ventajas:
   - Zero necesidad de listCollections en Atlas
   - Compatible con CUALQUIER rol Atlas (mínimo find + count)
   - El mongod local no tiene autenticación (bind localhost, ephemeral)
+  - AUTO-BOOTSTRAP: descarga mongod automáticamente si no está instalado
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 import os
+import platform
 import random
 import shutil
 import socket
+import tarfile
 import tempfile
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 log = logging.getLogger("sentinelx.backup.embedded_mongod")
 
-MONGOD_BIN = "/usr/bin/mongod"
+# Iter 55.1 — Múltiples paths donde buscar el binario mongod
+MONGOD_CACHE_DIR = Path("/tmp/mongod-cache")
+MONGOD_CACHE_BIN = MONGOD_CACHE_DIR / "mongod"
+
+# MongoDB Community 7.0.14 — stable, LTS
+MONGOD_VERSION = "7.0.14"
+MONGOD_DOWNLOAD_URLS = {
+    "x86_64": (
+        f"https://fastdl.mongodb.org/linux/"
+        f"mongodb-linux-x86_64-ubuntu2204-{MONGOD_VERSION}.tgz"
+    ),
+    "aarch64": (
+        f"https://fastdl.mongodb.org/linux/"
+        f"mongodb-linux-aarch64-ubuntu2204-{MONGOD_VERSION}.tgz"
+    ),
+}
+
 MIN_PORT = 27100
 MAX_PORT = 27999
+
+# Lock global para prevenir descargas concurrentes del mismo binario
+_download_lock = asyncio.Lock()
+
+
+def _resolve_mongod_binary() -> Optional[str]:
+    """
+    Iter 55.1 — Busca el binario mongod en varios paths conocidos.
+    Retorna el path si existe y es ejecutable, o None.
+    """
+    candidates = [
+        "/usr/bin/mongod",
+        "/usr/local/bin/mongod",
+        f"/app/backend/bin/linux-{platform.machine()}/mongod",
+        str(MONGOD_CACHE_BIN),
+    ]
+    for path in candidates:
+        if os.path.exists(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+async def _download_and_extract_mongod() -> str:
+    """
+    Iter 55.1 — Descarga MongoDB tarball, extrae solo el binario mongod,
+    y lo guarda en /tmp/mongod-cache/mongod.
+
+    Es idempotente: si ya existe, no re-descarga.
+    Usa un lock para prevenir descargas paralelas.
+    """
+    async with _download_lock:
+        # Doble-check después del lock
+        if MONGOD_CACHE_BIN.exists() and os.access(MONGOD_CACHE_BIN, os.X_OK):
+            log.info(
+                "[embedded_mongod] mongod ya en cache: %s", MONGOD_CACHE_BIN,
+            )
+            return str(MONGOD_CACHE_BIN)
+
+        arch = platform.machine()
+        if arch not in MONGOD_DOWNLOAD_URLS:
+            raise RuntimeError(
+                f"Arquitectura {arch} no soportada. Soportadas: "
+                f"{list(MONGOD_DOWNLOAD_URLS.keys())}"
+            )
+        url = MONGOD_DOWNLOAD_URLS[arch]
+
+        MONGOD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tarball_path = MONGOD_CACHE_DIR / "mongodb.tgz"
+
+        log.info(
+            "[embedded_mongod] Descargando mongod v%s (arch=%s) desde %s...",
+            MONGOD_VERSION, arch, url,
+        )
+
+        def _do_download():
+            # Download con user-agent y timeout
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "SentinelX/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                with open(tarball_path, "wb") as f:
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+
+        try:
+            await asyncio.to_thread(_do_download)
+            log.info(
+                "[embedded_mongod] Download OK (%s MB). Extrayendo mongod…",
+                tarball_path.stat().st_size // 1024 // 1024,
+            )
+        except Exception as e:
+            log.error("[embedded_mongod] Falló download: %s", e)
+            tarball_path.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"No se pudo descargar mongod desde MongoDB.com: {e}. "
+                f"Verifica que el pod tenga acceso a internet."
+            )
+
+        # Extraer solo el binario mongod
+        def _do_extract():
+            with tarfile.open(tarball_path, "r:gz") as tar:
+                # Encontrar el mongod dentro del tarball
+                mongod_member = None
+                for member in tar.getmembers():
+                    if member.name.endswith("/bin/mongod"):
+                        mongod_member = member
+                        break
+                if not mongod_member:
+                    raise RuntimeError("Tarball no contiene bin/mongod")
+                # Extraer solo ese archivo
+                mongod_member.name = "mongod"  # rename para el extract
+                tar.extract(mongod_member, path=str(MONGOD_CACHE_DIR))
+                # Hacer ejecutable
+                MONGOD_CACHE_BIN.chmod(0o755)
+
+        try:
+            await asyncio.to_thread(_do_extract)
+        finally:
+            # Limpiar tarball (ya no lo necesitamos)
+            tarball_path.unlink(missing_ok=True)
+
+        # Verificar
+        if not MONGOD_CACHE_BIN.exists():
+            raise RuntimeError(
+                f"Extracción falló: {MONGOD_CACHE_BIN} no existe post-extract"
+            )
+        log.info(
+            "[embedded_mongod] mongod extraído a %s (%s MB)",
+            MONGOD_CACHE_BIN,
+            MONGOD_CACHE_BIN.stat().st_size // 1024 // 1024,
+        )
+        return str(MONGOD_CACHE_BIN)
+
+
+async def get_mongod_bin() -> str:
+    """
+    Iter 55.1 — Retorna path a mongod, descargándolo si es necesario.
+    """
+    existing = _resolve_mongod_binary()
+    if existing:
+        log.debug("[embedded_mongod] usando mongod existente: %s", existing)
+        return existing
+    log.info("[embedded_mongod] mongod no encontrado; descargando…")
+    return await _download_and_extract_mongod()
 
 
 @dataclass
@@ -78,11 +231,11 @@ async def start_embedded_mongod(
     - log: /tmp/preview-<id>/mongod.log
     - port: aleatorio en [27100, 27999]
     - bind: 127.0.0.1 (nunca expuesto)
-    - --nojournal para arranque rápido (los datos son transitorios)
     - --wiredTigerCacheSizeGB=0.25 para no saturar RAM del pod
+
+    Iter 55.1 — Auto-descarga mongod si no está en /usr/bin.
     """
-    if not os.path.exists(MONGOD_BIN):
-        raise RuntimeError(f"mongod no está instalado en {MONGOD_BIN}")
+    mongod_bin = await get_mongod_bin()
 
     base_dir = Path(tempfile.gettempdir()) / f"preview-{preview_id[:16]}"
     data_dir = base_dir / "data"
@@ -96,7 +249,7 @@ async def start_embedded_mongod(
     port = _find_free_port()
 
     cmd = [
-        MONGOD_BIN,
+        mongod_bin,
         "--port", str(port),
         "--bind_ip", "127.0.0.1",
         "--dbpath", str(data_dir),
@@ -107,8 +260,8 @@ async def start_embedded_mongod(
     ]
 
     log.info(
-        "[embedded_mongod] Starting mongod on port=%s dbpath=%s",
-        port, data_dir,
+        "[embedded_mongod] Starting mongod (bin=%s) on port=%s dbpath=%s",
+        mongod_bin, port, data_dir,
     )
     proc = await asyncio.create_subprocess_exec(
         *cmd,

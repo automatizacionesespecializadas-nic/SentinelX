@@ -1775,6 +1775,35 @@ modificaciones simuladas en prod (delete/update/insert):
   `get_doc_detail` para usar el mongod embebido
 
 
+
+
+## Iter 55.1 — AUTO-DOWNLOAD de mongod (2026-08-20 tarde)
+### Problema
+El pod DEV tiene `mongod` en `/usr/bin/mongod` pero el pod PRODUCCIÓN K8s
+NO lo tiene. Iter 55 falló con "mongod no está instalado en /usr/bin/mongod".
+
+### Fix
+`/app/backend/embedded_mongod.py` — Auto-download del binario mongod:
+1. **Búsqueda multi-path**: `/usr/bin/mongod`, `/usr/local/bin/mongod`,
+   `/app/backend/bin/linux-<arch>/mongod`, `/tmp/mongod-cache/mongod`
+2. **Auto-download** desde https://fastdl.mongodb.org/linux/mongodb-linux-<arch>-ubuntu2204-7.0.14.tgz
+3. **Extract** solo el binario `mongod` (no todo el tar)
+4. **Cache** en `/tmp/mongod-cache/mongod` (persiste durante la vida del pod)
+5. **Lock global** para prevenir descargas paralelas concurrentes
+6. **Prewarm** al startup del backend: `asyncio.create_task(_prewarm_mongod())`
+
+Soporta `x86_64` y `aarch64` (ubuntu2204 builds).
+
+### Validación local
+- ✅ Dev: usa `/usr/bin/mongod` existente (no descarga)
+- ✅ Simulando prod (monkey-patch para forzar cache): descarga 170MB en ~10s, arranca correctamente
+- ✅ Test E2E completo del endpoint `/restore-preview`: 41 colecciones detectadas en 30s
+
+### Archivos modificados
+- `/app/backend/embedded_mongod.py` (auto-download logic)
+- `/app/backend/server.py` (prewarm en startup)
+
+
 - `/app/backend/restore_preview_service.py`
 - `/app/backend/backup_routes.py`
 - `/app/backend/backup_service.py`

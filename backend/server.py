@@ -116,6 +116,22 @@ async def startup_event():
     import asyncio as _asyncio
     _asyncio.create_task(_prewarm_drive())
 
+    # Iter 55.1 — PRE-DOWNLOAD del binario mongod si el pod NO lo tiene
+    # instalado. Necesario para el flujo de Restore Preview (mongod
+    # embebido). Sin esto, el user recibe error "mongod no está instalado
+    # en /usr/bin/mongod" al intentar hacer preview. La descarga es ~85MB
+    # y se cachea en /tmp/mongod-cache/mongod (persiste mientras el pod
+    # esté vivo).
+    async def _prewarm_mongod():
+        try:
+            from embedded_mongod import get_mongod_bin
+            path = await get_mongod_bin()
+            print(f"[mongod-prewarm] mongod disponible en {path}")
+        except Exception as e:
+            print(f"[mongod-prewarm] falló (no crítico, se reintentará on-demand): {e}")
+
+    _asyncio.create_task(_prewarm_mongod())
+
     logging.info("Sentinel X API started. Seed completed.")
 
 
