@@ -1715,6 +1715,66 @@ del usuario.
 - Regresión E2E preview + regresión granular Iter 54 (17/17)
 
 ### Archivos modificados
+
+
+## Iter 55 — mongod EMBEBIDO (arquitectura definitiva) (2026-08-20 tarde)
+
+### Root cause DEFINITIVO
+Los approaches anteriores (Iter 53.x / 54.x) intentaban restaurar el archive
+a **colecciones prefixed en la MISMA DB de prod** (ej. `sentinelx.__sxpreview_XXX__usuarios`).
+
+Esto FALLA con el rol Atlas de producción de `sentinel-mobile-1` porque:
+- El rol es **scoped-per-collection EXACTA** (solo permite operaciones sobre
+  las colecciones nativas nombradas: usuarios, armas, alertas_panico, etc.)
+- NO permite `find` ni `count` sobre colecciones con nombres arbitrarios
+  como `__sxpreview_b3fa636655404819__alertas_panico`
+- El error se manifestaba como: `not authorized on sentinelx to execute
+  command { find: "__sxpreview_..."}`
+
+### Solución (Iter 55): mongod embebido en el pod K8s
+Nuevo módulo `/app/backend/embedded_mongod.py`:
+- `start_embedded_mongod(preview_id)`: arranca mongod v7.0.40 (ya
+  instalado en el pod) en puerto random 27100-27999, bind localhost
+- Data en `/tmp/preview-<id>/data`, log en mongod.log
+- Params: `--wiredTigerCacheSizeGB=0.25` para no saturar RAM del pod
+- `stop_embedded_mongod(em)`: shutdown limpio + rmtree del data
+
+**Flow del preview:**
+1. Descarga archive.gz desde Drive
+2. Arranca mongod embebido en el pod (~2-4s)
+3. Restaura archive AHÍ (mongorestore local, cero restricciones)
+4. Descubre db name + colecciones via `list_collection_names` LOCAL
+5. Diff: lee del local + compara con prod (solo find sobre colecciones nativas)
+6. Al final: para mongod embebido + limpia data dir
+
+**Post-preview (apply, list_docs, get_doc_detail):**
+Context manager `_restore_archive_to_embedded(preview)` que arranca
+mongod embebido on-demand cuando se necesita leer del backup.
+Trade-off: ~5-10s overhead por request (aceptable para operaciones
+de restauración que son ocasionales).
+
+### Ventajas
+- **CERO** necesidad de crear colecciones en Atlas
+- **CERO** listCollections en Atlas
+- Compatible con CUALQUIER rol Atlas (incluso el más restrictivo)
+- Cleanup automático al finalizar (no deja basura en el pod)
+
+### Validación manual end-to-end
+Con setup real (usuarios, armas, historial_gps + colección vacía),
+modificaciones simuladas en prod (delete/update/insert):
+- ✅ 4 colecciones detectadas (incluyendo la vacía)
+- ✅ Diff correcto: missing=1, extra=1, modified=1
+- ✅ `list_docs_paginated` retorna docs correctos
+- ✅ `get_doc_detail` retorna diff field-by-field correcto
+- ✅ Cleanup automático (data dir removido, proceso muerto)
+
+### Archivos creados/modificados
+- `/app/backend/embedded_mongod.py` (nuevo, ~230 líneas)
+- `/app/backend/restore_preview_service.py`: refactor de
+  `_run_preview_locked`, `apply_preview`, `list_docs_paginated`,
+  `get_doc_detail` para usar el mongod embebido
+
+
 - `/app/backend/restore_preview_service.py`
 - `/app/backend/backup_routes.py`
 - `/app/backend/backup_service.py`

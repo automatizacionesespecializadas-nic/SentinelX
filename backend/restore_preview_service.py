@@ -90,6 +90,69 @@ YIELD_EVERY_N_DOCS = 2000  # asyncio.sleep(0) para no bloquear el loop
 # incluso con 100+ colecciones.
 MAX_IDS_STORED_PER_CATEGORY = 5000
 
+
+# ══════════════════════════════════════════════════════════════════════
+# Iter 55 — Context manager para restaurar archive en mongod embebido
+# ══════════════════════════════════════════════════════════════════════
+# Se usa desde apply_preview, list_docs_paginated, y get_doc_detail para
+# tener acceso a los docs del backup SIN persistir colecciones en Atlas.
+#
+# Trade-off: cada uso arranca + restaura + para mongod (~5-10s overhead).
+# Alternativa: cachear el mongod embebido por preview_id durante N min.
+# Por ahora vamos con el approach simple; se puede optimizar después.
+
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def _restore_archive_to_embedded(preview_doc: dict):
+    """
+    Iter 55 — Context manager: arranca mongod embebido, restaura el
+    archive del preview, yields (local_db, archive_db_name), y al salir
+    detiene mongod + limpia data.
+
+    Uso:
+        async with _restore_archive_to_embedded(preview) as (local_db, db_name):
+            docs = local_db["usuarios"].find({...})
+    """
+    from embedded_mongod import (
+        start_embedded_mongod, stop_embedded_mongod,
+        run_mongorestore_to_embedded,
+    )
+    archive_path = Path(preview_doc["archive_path"])
+    if not archive_path.exists():
+        raise RuntimeError(
+            f"Archive del preview no existe en disco ({archive_path}). "
+            "El TTL puede haber expirado, o el pod fue reiniciado."
+        )
+
+    mongorestore = get_mongorestore_path() or shutil.which("mongorestore")
+    if not mongorestore:
+        raise RuntimeError("mongorestore no está disponible en el pod")
+
+    em = await start_embedded_mongod(preview_doc["id"])
+    try:
+        rc, _stdout, mr_stderr = await run_mongorestore_to_embedded(
+            mongorestore, archive_path, em,
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"mongorestore al mongod embebido falló rc={rc}: "
+                f"{mr_stderr[-300:]}"
+            )
+        client = AsyncIOMotorClient(em.uri, serverSelectionTimeoutMS=5000)
+        db_name = preview_doc.get("archive_db_name") or preview_doc.get("src_db_name")
+        local_db = client[db_name]
+        try:
+            yield local_db, db_name
+        finally:
+            client.close()
+    finally:
+        try:
+            await stop_embedded_mongod(em)
+        except Exception as e:
+            log.warning("stop_embedded_mongod failed: %s", e)
+
 # Iter 53.1 — Lock global: sólo 1 preview simultáneo por proceso.
 _PREVIEW_LOCK = asyncio.Lock()
 
@@ -1035,74 +1098,157 @@ async def _run_preview_locked(
     log.info("preview[%s] descargando drive_id=%s", preview_id[:8], drive_file_id)
     meta = await asyncio.to_thread(_download_file, drive_file_id, archive_path)
 
-    # 2) Restore DENTRO de la misma DB de prod con prefijo por colección
-    #    (Iter 53.4 — evita Atlas Unauthorized que rompía Iter 53.3)
+    # ═══════════════════════════════════════════════════════════════════
+    # Iter 55 — Nueva arquitectura con mongod EMBEBIDO en el pod
+    # ═══════════════════════════════════════════════════════════════════
+    # HISTORIA:
+    #   Iter 53.4 → restore a prefixed collections en la MISMA DB de prod.
+    #   Iter 54.2 → restore one-by-one con verify via find_one.
+    #   AMBAS FALLAN si el rol Atlas es scoped-per-collection EXACTO
+    #   (no permite crear NI leer colecciones con nombres arbitrarios
+    #   como `__sxpreview_XXX__usuarios`).
+    #
+    # Iter 55 → Levantamos un mongod embebido en el pod K8s. Restauramos
+    # el archive AHÍ. Luego leemos de este mongod local + comparamos
+    # contra prod (solo find + count sobre colecciones NATIVAS, permisos
+    # que sí tiene cualquier rol readWrite@sentinelx).
+    #
+    # Ventajas:
+    #   - Cero necesidad de crear colecciones en Atlas.
+    #   - Cero necesidad de listCollections en Atlas.
+    #   - Cero necesidad de --nsFrom/--nsTo remapping.
+    #   - Cualquier rol Atlas (incluso el más restrictivo) funciona.
     prod_uri = decrypt_uri(target["mongo_uri_encrypted"])
     src_db_name = _extract_db_name_from_uri(prod_uri)
     base_uri = _make_base_uri(prod_uri)
-    coll_prefix = _make_coll_prefix(preview_id)
-    log.info(
-        "preview[%s] mongorestore → same_db=%s coll_prefix=%s",
-        preview_id[:8], src_db_name, coll_prefix,
+
+    from embedded_mongod import (
+        start_embedded_mongod, stop_embedded_mongod,
+        run_mongorestore_to_embedded,
     )
-    # Iter 53.5 — mongorestore devuelve la lista de colecciones
-    # restauradas (parseada de su stderr) → evitamos llamar
-    # list_collection_names sobre Atlas, que puede rechazarse con
-    # `code:13 Unauthorized` si el rol es scoped-per-collection.
-    # Iter 53.8 — También retorna el DB name REAL detectado del archive
-    # (puede diferir del `src_db_name` esperado si el backup fue creado
-    # con otro db name distinto al target actual).
-    _, _, restored_colls, effective_db_name = await _run_mongorestore_to_temp(
-        base_uri, archive_path, src_db_name, coll_prefix,
-    )
-    if not restored_colls:
-        raise RuntimeError(
-            "El backup parece estar vacío (0 colecciones detectadas). "
-            "Verifica: (1) que el archive .gz de Drive sea válido y no esté "
-            "corrupto, (2) que el user Atlas tenga rol readWrite sobre la "
-            "base '{}', (3) que el binary mongorestore esté disponible. "
-            "Revisa los logs del backend para el output detallado.".format(src_db_name)
-        )
+    log.info("preview[%s] arrancando mongod embebido…", preview_id[:8])
+    em = await start_embedded_mongod(preview_id)
     log.info(
-        "preview[%s] restauradas %s colecciones (via mongorestore stderr, "
-        "effective_db=%s vs expected_db=%s)",
-        preview_id[:8], len(restored_colls), effective_db_name, src_db_name,
+        "preview[%s] mongod embebido listo → port=%s", preview_id[:8], em.port,
     )
 
-    # 3) Comparar colecciones. Iter 53.5: usamos ÚNICAMENTE la lista
-    #    devuelta por mongorestore. NO llamamos list_collection_names
-    #    sobre prod_db porque el rol Atlas puede rechazarlo.
-    #    Trade-off: "extra_in_prod" (colecciones nuevas creadas después
-    #    del backup) NO se detectan. Es aceptable — el use-case principal
-    #    es recuperar docs eliminados, no descubrir tablas nuevas.
-    cluster_client = AsyncIOMotorClient(
-        base_uri,
-        serverSelectionTimeoutMS=10000,
-        socketTimeoutMS=60000,
-    )
     try:
-        prod_db = cluster_client[src_db_name]
-        all_names = sorted(restored_colls)
+        # 2) Restaurar archive AL LOCAL (mongod embebido, sin restricciones)
+        mongorestore = get_mongorestore_path() or shutil.which("mongorestore")
+        if not mongorestore:
+            raise RuntimeError("mongorestore no está disponible en el pod")
 
-        collections_diff: list[dict] = []
-        for cname in all_names:
-            try:
-                d = await _compute_collection_diff_prefixed(
-                    prod_db, cname, coll_prefix,
-                )
-                collections_diff.append(d)
-            except Exception as e:
-                log.exception(
-                    "preview[%s] diff falló para %s: %s",
-                    preview_id[:8], cname, e,
-                )
-                collections_diff.append({
-                    "name": cname, "backup_count": 0, "prod_count": 0,
-                    "missing_in_prod": 0, "extra_in_prod": 0, "modified": 0,
-                    "identical": 0, "samples": {}, "error": str(e)[:300],
-                })
+        rc, mr_stdout, mr_stderr = await run_mongorestore_to_embedded(
+            mongorestore, archive_path, em,
+        )
+        if rc != 0:
+            log.error(
+                "preview[%s] mongorestore local rc=%s stderr_tail: %s",
+                preview_id[:8], rc, mr_stderr[-800:],
+            )
+            raise RuntimeError(
+                f"mongorestore al mongod embebido falló rc={rc}. "
+                f"stderr: {mr_stderr[-400:]}"
+            )
+        log.info(
+            "preview[%s] mongorestore local OK rc=0 (archive restaurado)",
+            preview_id[:8],
+        )
+
+        # 3) Descubrir el DB name del archive (leyendo del mongod local
+        #    → sin listCollections en Atlas)
+        from motor.motor_asyncio import AsyncIOMotorClient as _AIMC
+        local_client = _AIMC(em.uri, serverSelectionTimeoutMS=5000)
+        # Iter 55 — listDatabases y listCollections funcionan en local
+        # (no autenticado, cualquier user tiene todos los permisos).
+        all_dbs = await local_client.list_database_names()
+        candidate_dbs = [
+            n for n in all_dbs
+            if n not in ("admin", "local", "config")
+        ]
+        if not candidate_dbs:
+            raise RuntimeError(
+                "El archive no contiene ninguna base de datos válida. "
+                "Puede estar corrupto o vacío."
+            )
+        # Preferir la que coincida con `src_db_name` del target; sino la
+        # primera con más colecciones.
+        effective_db_name = (
+            src_db_name if src_db_name in candidate_dbs
+            else max(candidate_dbs, key=lambda n: 0)  # placeholder
+        )
+        if effective_db_name != src_db_name:
+            # Volver a decidir con más info
+            best = None
+            best_count = -1
+            for name in candidate_dbs:
+                colls = await local_client[name].list_collection_names()
+                if len(colls) > best_count:
+                    best = name
+                    best_count = len(colls)
+            effective_db_name = best or candidate_dbs[0]
+            log.warning(
+                "preview[%s] MISMATCH: URI apunta a db=%r pero archive "
+                "contiene db=%r. Usando %r.",
+                preview_id[:8], src_db_name, effective_db_name, effective_db_name,
+            )
+
+        local_db = local_client[effective_db_name]
+        # Iter 55 — listCollections LOCAL (sin restricciones)
+        restored_colls = sorted(await local_db.list_collection_names())
+        log.info(
+            "preview[%s] archive contiene db=%r con %s colecciones",
+            preview_id[:8], effective_db_name, len(restored_colls),
+        )
+
+        if not restored_colls:
+            raise RuntimeError(
+                "El archive no contiene colecciones. Puede estar vacío."
+            )
+
+        # 4) Diff — leemos de local (backup) y comparamos con prod (Atlas)
+        prod_client = AsyncIOMotorClient(
+            base_uri,
+            serverSelectionTimeoutMS=10000,
+            socketTimeoutMS=60000,
+        )
+        try:
+            prod_db = prod_client[src_db_name]
+            collections_diff: list[dict] = []
+            for cname in restored_colls:
+                try:
+                    d = await _compute_collection_diff(
+                        local_db, prod_db, cname,
+                    )
+                    collections_diff.append(d)
+                except Exception as e:
+                    log.exception(
+                        "preview[%s] diff falló para %s: %s",
+                        preview_id[:8], cname, e,
+                    )
+                    collections_diff.append({
+                        "name": cname, "backup_count": 0, "prod_count": 0,
+                        "missing_in_prod": 0, "extra_in_prod": 0, "modified": 0,
+                        "identical": 0, "samples": {}, "error": str(e)[:300],
+                    })
+        finally:
+            prod_client.close()
+        local_client.close()
+
     finally:
-        cluster_client.close()
+        # Iter 55 — SIEMPRE detener y limpiar el mongod embebido
+        # (independientemente de si el flujo tuvo éxito o falla)
+        log.info(
+            "preview[%s] deteniendo mongod embebido port=%s",
+            preview_id[:8], em.port,
+        )
+        try:
+            await stop_embedded_mongod(em)
+        except Exception as e:
+            log.warning(
+                "preview[%s] falló stop_embedded_mongod: %s",
+                preview_id[:8], e,
+            )
 
     finished_at = datetime.now(timezone.utc)
     total_missing = sum(c["missing_in_prod"] for c in collections_diff)
@@ -1118,11 +1264,13 @@ async def _run_preview_locked(
         "backup_file_name": meta.get("name"),
         "downloaded_bytes": meta.get("size", 0),
         "src_db_name": src_db_name,
-        # Iter 53.4 — coll_prefix reemplaza al viejo temp_db_name (no
-        # existe más un DB temporal). Mantengo temp_db_name como null
-        # para compat con docs viejos en curso (drop_preview lo checa).
+        # Iter 55 — Ya NO usamos coll_prefix (approach retirado).
+        # El archive queda persistido en disco; cuando se necesita
+        # apply o list_docs, se levanta un mongod embebido temporal
+        # y se restaura el archive on-demand.
         "temp_db_name": None,
-        "coll_prefix": coll_prefix,
+        "coll_prefix": None,
+        "archive_db_name": effective_db_name,  # Iter 55 — db name dentro del archive
         "archive_path": str(archive_path),
         "created_at": started_at,
         "expires_at": started_at + timedelta(minutes=PREVIEW_TTL_MIN),
@@ -1339,86 +1487,56 @@ async def apply_preview(
     prod_uri = decrypt_uri(target["mongo_uri_encrypted"])
     base_uri = _make_base_uri(prod_uri)
 
-    # Iter 53.4 — coll_prefix es la fuente de verdad; temp_db_name puede
-    # estar en None (docs nuevos) o con nombre legacy (docs de Iter 53.3).
-    coll_prefix = preview.get("coll_prefix")
-    if not coll_prefix:
+    # Iter 55 — Ya no usamos coll_prefix. En su lugar, arrancamos un
+    # mongod embebido on-demand, restauramos el archive, y leemos los
+    # docs del backup desde ahí.
+    preview_collections = [c["name"] for c in preview["collections"]]
+    if not preview_collections:
         raise RuntimeError(
-            "El preview no tiene coll_prefix (formato viejo). Vuelve a "
-            "generar el preview."
+            "El preview no tiene colecciones. Vuelve a analizar el backup."
         )
 
+    # Colecciones seleccionadas o TODAS las del preview
+    if selected_collections:
+        cols = [c for c in selected_collections if c in preview_collections]
+    else:
+        cols = preview_collections
+
+    per_collection: dict[str, dict] = {}
     cluster_client = AsyncIOMotorClient(
         base_uri, serverSelectionTimeoutMS=10000, socketTimeoutMS=60000,
     )
-    per_collection: dict[str, dict] = {}
     try:
         prod_db = cluster_client[preview["src_db_name"]]
-        # Vista prefijada para las colecciones del backup restaurado.
-        class _PrefixedDBView:
-            def __init__(self, real_db, prefix):
-                self._db = real_db
-                self._prefix = prefix
-            def __getitem__(self, name: str):
-                return self._db[f"{self._prefix}{name}"]
-        local_db = _PrefixedDBView(prod_db, coll_prefix)
-
-        # Iter 53.5 — Verificar existencia SIN listCollections: hacemos
-        # find_one() en una colección prefixed conocida. Si Atlas rechaza
-        # con Unauthorized, sabemos que el preview expiró o los perms
-        # cambiaron. Evita el rol scoped-per-collection bloqueando
-        # listCollections.
-        preview_collections = [c["name"] for c in preview["collections"]]
-        if not preview_collections:
-            raise RuntimeError(
-                "El preview no tiene colecciones. Vuelve a analizar el backup."
-            )
-        try:
-            probe_coll = preview_collections[0]
-            _ = await prod_db[f"{coll_prefix}{probe_coll}"].find_one({}, {"_id": 1})
-        except Exception as e:
-            raise RuntimeError(
-                f"No se puede acceder a colecciones del preview "
-                f"(coll_prefix={coll_prefix}). Puede haber expirado o falta "
-                f"de permisos. Vuelve a analizar. Detalle: {e}"
-            )
-
-        # Colecciones seleccionadas o TODAS las del preview
-        if selected_collections:
-            cols = [c for c in selected_collections if c in preview_collections]
-        else:
-            cols = preview_collections
-
-        for cname in cols:
-            summary: dict[str, Any] = {}
-            # Iter 54 — Docs específicos para esta colección (si vienen)
-            doc_ids_raw = (
-                document_ids_by_collection.get(cname)
-                if document_ids_by_collection else None
-            )
-            # Convertir de storable a _id real de Mongo
-            doc_ids = (
-                [_storable_to_id(x) for x in doc_ids_raw]
-                if doc_ids_raw else None
-            )
-            if mode in ("recover_deleted", "both", "all_safe"):
-                rec = await apply_recover_deleted(
-                    prod_db, local_db, cname, document_ids=doc_ids,
+        # Iter 55 — Levantar mongod embebido + restaurar archive
+        async with _restore_archive_to_embedded(preview) as (local_db, _db_name):
+            for cname in cols:
+                summary: dict[str, Any] = {}
+                doc_ids_raw = (
+                    document_ids_by_collection.get(cname)
+                    if document_ids_by_collection else None
                 )
-                summary["recover_deleted"] = rec
-            if mode in ("apply_modifications", "both", "all_safe"):
-                mod = await apply_replace_modified(
-                    prod_db, local_db, cname, document_ids=doc_ids,
+                doc_ids = (
+                    [_storable_to_id(x) for x in doc_ids_raw]
+                    if doc_ids_raw else None
                 )
-                summary["apply_modifications"] = mod
-            if mode == "delete_extras":
-                # Safety: siempre requiere document_ids explícito
-                delr = await apply_delete_extras(
-                    prod_db, local_db, cname, document_ids=doc_ids,
-                )
-                summary["delete_extras"] = delr
-            per_collection[cname] = summary
-            log.info("apply_preview[%s] %s: %s", preview["id"][:8], cname, summary)
+                if mode in ("recover_deleted", "both", "all_safe"):
+                    rec = await apply_recover_deleted(
+                        prod_db, local_db, cname, document_ids=doc_ids,
+                    )
+                    summary["recover_deleted"] = rec
+                if mode in ("apply_modifications", "both", "all_safe"):
+                    mod = await apply_replace_modified(
+                        prod_db, local_db, cname, document_ids=doc_ids,
+                    )
+                    summary["apply_modifications"] = mod
+                if mode == "delete_extras":
+                    delr = await apply_delete_extras(
+                        prod_db, local_db, cname, document_ids=doc_ids,
+                    )
+                    summary["delete_extras"] = delr
+                per_collection[cname] = summary
+                log.info("apply_preview[%s] %s: %s", preview["id"][:8], cname, summary)
     finally:
         cluster_client.close()
 
@@ -1696,9 +1814,8 @@ async def list_docs_paginated(
     if category not in ("missing", "modified", "extra"):
         raise ValueError(f"category inválida: {category}")
 
-    coll_prefix = preview.get("coll_prefix")
-    if not coll_prefix:
-        raise RuntimeError("preview no tiene coll_prefix")
+    # Iter 55 — Ya no usamos coll_prefix; los docs del backup viven en
+    # un mongod embebido on-demand.
 
     # Encontrar la config de la colección en el preview
     coll_entry = next(
@@ -1710,7 +1827,6 @@ async def list_docs_paginated(
 
     # Extraer los ids de esta categoría
     stored_ids = coll_entry.get(f"{category}_ids") or []
-    # Convertir a _ids reales
     real_ids = [_storable_to_id(x) for x in stored_ids]
 
     if not real_ids:
@@ -1739,31 +1855,31 @@ async def list_docs_paginated(
     )
     try:
         prod_db = cluster_client[preview["src_db_name"]]
-        # Determinar en qué colección buscar según la categoría
-        if category == "extra":
-            # docs en prod (no en backup) → busca en la real
-            source_col = prod_db[coll_name]
-        else:
-            # missing/modified → busca en la prefixed (backup)
-            source_col = prod_db[f"{coll_prefix}{coll_name}"]
 
-        # Construir query
+        # Determinar la fuente de los docs
+        # - "extra": docs en prod (no en backup) → source es prod
+        # - "missing" / "modified": docs en backup → source es mongod embebido
         query: dict[str, Any] = {"_id": {"$in": real_ids}}
-
-        # Iter 54 — Búsqueda: filtra ids por match textual en cualquier
-        # campo. Para eficiencia, si search viene, filtramos los ids
-        # después de leer los docs (no siempre hay índices de texto).
         matched_docs: list[dict] = []
-        cursor = source_col.find(query)
-        if search:
-            search_lower = search.lower()
-            async for d in cursor:
-                # Match textual case-insensitive en cualquier campo string
-                if _doc_matches_search(d, search_lower):
+
+        async def _collect_matches(cursor):
+            if search:
+                search_lower = search.lower()
+                async for d in cursor:
+                    if _doc_matches_search(d, search_lower):
+                        matched_docs.append(d)
+            else:
+                async for d in cursor:
                     matched_docs.append(d)
+
+        if category == "extra":
+            source_col = prod_db[coll_name]
+            await _collect_matches(source_col.find(query))
         else:
-            async for d in cursor:
-                matched_docs.append(d)
+            # Levantar mongod embebido + restaurar archive on-demand
+            async with _restore_archive_to_embedded(preview) as (local_db, _dbn):
+                source_col = local_db[coll_name]
+                await _collect_matches(source_col.find(query))
 
         # Ordenar por _id (estable para paginación consistente)
         matched_docs.sort(key=lambda d: str(d.get("_id", "")))
@@ -1821,9 +1937,8 @@ async def get_doc_detail(
 
     doc_id_str: representación string del _id (ObjectId o str primitivo).
     """
-    coll_prefix = preview.get("coll_prefix")
-    if not coll_prefix:
-        raise RuntimeError("preview no tiene coll_prefix")
+    # Iter 55 — Ya no usamos coll_prefix. Levantamos mongod embebido
+    # on-demand para leer el backup.
 
     # Resolver el _id real: intenta ObjectId, luego string
     from bson import ObjectId
@@ -1846,21 +1961,24 @@ async def get_doc_detail(
     )
     try:
         prod_db = cluster_client[preview["src_db_name"]]
-        backup_col = prod_db[f"{coll_prefix}{coll_name}"]
         prod_col = prod_db[coll_name]
 
-        # Intentar ambos tipos (ObjectId y string) si el primero falla
-        backup_doc = await backup_col.find_one({"_id": real_id})
-        prod_doc = await prod_col.find_one({"_id": real_id})
+        # Iter 55 — Levantar mongod embebido + restaurar archive on-demand
+        async with _restore_archive_to_embedded(preview) as (local_db, _db_name):
+            backup_col = local_db[coll_name]
 
-        # Fallback: si real_id es str y no encontró, intentar como ObjectId
-        if not backup_doc and not prod_doc and isinstance(real_id, str):
-            try:
-                oid = ObjectId(doc_id_str)
-                backup_doc = await backup_col.find_one({"_id": oid})
-                prod_doc = await prod_col.find_one({"_id": oid})
-            except Exception:
-                pass
+            # Intentar ambos tipos (ObjectId y string) si el primero falla
+            backup_doc = await backup_col.find_one({"_id": real_id})
+            prod_doc = await prod_col.find_one({"_id": real_id})
+
+            # Fallback: si real_id es str y no encontró, intentar como ObjectId
+            if not backup_doc and not prod_doc and isinstance(real_id, str):
+                try:
+                    oid = ObjectId(doc_id_str)
+                    backup_doc = await backup_col.find_one({"_id": oid})
+                    prod_doc = await prod_col.find_one({"_id": oid})
+                except Exception:
+                    pass
 
         # Serializar
         b_serialized = _bson_safe_serialize(backup_doc) if backup_doc else None
