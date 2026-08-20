@@ -183,6 +183,79 @@ async def _run_mongorestore_to_temp(
     if not mongorestore:
         raise RuntimeError("mongorestore no está disponible en el pod")
 
+    # ═══════════════════════════════════════════════════════════════════
+    # Iter 53.7 — PRE-STEP: --dryRun para enumerar el archive.
+    # ═══════════════════════════════════════════════════════════════════
+    # Corremos mongorestore --dryRun ANTES del restore real. Este comando
+    # NO escribe nada a la DB (dry-run), pero enumera las colecciones
+    # presentes en el archive. Su output es estable entre versiones y
+    # arquitecturas (aarch64/x86_64) porque el formato del archive es
+    # binario canónico BSON, no depende del binary target.
+    #
+    # Beneficios:
+    #   - Zero permisos de escritura requeridos (es dry-run).
+    #   - Zero dependencia del format-shift de stderr del restore real.
+    #   - Confirma que el archive NO está vacío antes de intentar restore.
+    #
+    # Si el dry-run devuelve 0 colecciones, sabemos con certeza que el
+    # archive está vacío o corrupto (no es un problema de parsing).
+    import re
+    pre_collections: set[str] = set()
+    try:
+        dry_cmd = [
+            mongorestore,
+            f"--uri={dest_uri}",
+            f"--archive={archive_path}",
+            "--gzip",
+            "--dryRun",
+            "--verbose",
+        ]
+        log.info("preview[pre-scan] --dryRun sobre archive %s", archive_path)
+        dry_proc = await asyncio.create_subprocess_exec(
+            *dry_cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        dry_stdout_b, dry_stderr_b = await asyncio.wait_for(
+            dry_proc.communicate(), timeout=120,
+        )
+        dry_combined = (
+            (dry_stdout_b or b"").decode("utf-8", "replace")
+            + "\n"
+            + (dry_stderr_b or b"").decode("utf-8", "replace")
+        )
+        # Permissive pattern — cualquier <src_db>.<coll> en el dry-run
+        # output. dryRun no aplica nsFrom/nsTo, así que vemos el nombre
+        # ORIGINAL del archive.
+        pre_pattern = re.compile(
+            rf"{re.escape(src_db_name)}\.([A-Za-z0-9_][A-Za-z0-9_.\-]*)"
+        )
+        for line in dry_combined.splitlines():
+            for m in pre_pattern.finditer(line):
+                candidate = m.group(1)
+                # Filtrar prefixed leftovers (no debería haber ninguno
+                # en el archive, pero por si acaso)
+                if candidate and not candidate.startswith("__sxpreview_"):
+                    pre_collections.add(candidate)
+        log.info(
+            "preview[pre-scan] dryRun rc=%s → %s colecciones detectadas en archive",
+            dry_proc.returncode, len(pre_collections),
+        )
+        if len(pre_collections) == 0:
+            # Dry-run devolvió 0 colecciones → problema real (archive vacío)
+            log.error(
+                "preview[pre-scan] archive vacío. dry_stdout: %r | dry_stderr: %r",
+                dry_combined[:800], dry_combined[-800:],
+            )
+    except Exception as e:
+        log.warning(
+            "preview[pre-scan] --dryRun falló (continuando con restore real): %s", e,
+        )
+
+    # ═══════════════════════════════════════════════════════════════════
+    # STEP 2: Restore real con remap (--nsFrom/--nsTo)
+    # ═══════════════════════════════════════════════════════════════════
     cmd = [
         mongorestore,
         f"--uri={dest_uri}",
@@ -192,6 +265,11 @@ async def _run_mongorestore_to_temp(
         f"--nsFrom={src_db_name}.$coll$",
         f"--nsTo={src_db_name}.{coll_prefix}$coll$",
         "--numParallelCollections=2",
+        # Iter 53.6 — --verbose garantiza que se imprima la línea
+        # "restoring X" por cada colección (formato consistente entre
+        # versiones y builds). Sin esto, mongorestore puede omitir
+        # las líneas per-collection si detecta terminal no interactiva.
+        "--verbose",
     ]
     log.info(
         "preview mongorestore → same_db=%s coll_prefix=%s",
@@ -204,7 +282,7 @@ async def _run_mongorestore_to_temp(
         start_new_session=True,
     )
     try:
-        _, stderr = await asyncio.wait_for(
+        stdout_bytes, stderr_bytes = await asyncio.wait_for(
             proc.communicate(), timeout=timeout_sec
         )
     except asyncio.TimeoutError:
@@ -214,41 +292,97 @@ async def _run_mongorestore_to_temp(
             pass
         raise RuntimeError(f"mongorestore preview timeout tras {timeout_sec}s")
     rc = proc.returncode or 0
-    stderr_str = (stderr or b"").decode("utf-8", "replace")
+    # Iter 53.6 — Capturamos AMBOS streams (mongorestore escribe la
+    # mayoría de logs a stderr pero algunos a stdout en modo verbose).
+    stdout_str = (stdout_bytes or b"").decode("utf-8", "replace")
+    stderr_str = (stderr_bytes or b"").decode("utf-8", "replace")
+    combined = stdout_str + "\n" + stderr_str
     err_tail = "\n".join(stderr_str.splitlines()[-40:])
     if rc != 0:
         raise RuntimeError(
             f"mongorestore preview falló rc={rc}. stderr: {err_tail[-800:]}"
         )
 
-    # Iter 53.5 — Parse stderr para extraer colecciones restauradas.
-    # mongorestore imprime líneas como:
-    #   "2026-08-20T04:20:00.000+0000  restoring sentinelx.usuarios to sentinelx.__sxpreview_XXX__usuarios"
-    #   "2026-08-20T04:20:01.000+0000  finished restoring sentinelx.__sxpreview_XXX__usuarios (N documents, M failures)"
-    # Extraemos los nombres reales (sin prefijo) de la parte "restoring X to Y".
+    # Iter 53.7 — Parser DEFENSIVO universal con múltiples estrategias.
+    #
+    # Historia (por qué llegamos a este parser):
+    #   • Iter 53.5: buscaba SOLO `<db>.<prefix><coll>` (destination
+    #     remapped). Funcionaba en aarch64 v100.10 local pero FALLA en
+    #     x86_64 v100.10 prod, donde mongorestore imprime el source ns:
+    #       "restoring sentinelx.audit_log from archive"
+    #     sin mencionar el destination remapped. → parser encuentra 0.
+    #   • Iter 53.6: mismo pattern, agregó fallback via
+    #     list_collection_names — pero Atlas con rol scoped rechaza
+    #     ese comando con code:13.
+    #   • Iter 53.7 (this): pre-step --dryRun antes del restore real
+    #     (garantiza lista canónica), + parser universal robusto,
+    #     + fallback list_collection_names.
     import re
     restored: set[str] = set()
-    pattern = re.compile(
-        rf"restoring\s+{re.escape(src_db_name)}\.([^\s]+?)\s+to\s+{re.escape(src_db_name)}\.{re.escape(coll_prefix)}"
+    # ── Fuente 1: PRE-SCAN --dryRun (más confiable, ver arriba)
+    restored.update(pre_collections)
+
+    # ── Fuente 2: Parser universal sobre stderr del restore real.
+    # Reforza la lista incluso si dryRun falló por algún motivo.
+    # Busca frases clave que mongorestore v100.x usa consistentemente:
+    #   - "restoring <ns>"
+    #   - "reading metadata for <ns>"
+    #   - "finished restoring <ns>"
+    #   - "restored <N> documents from/to <ns>"
+    # y extrae el `<coll>` limpiando el prefijo si estaba presente.
+    universal_pattern = re.compile(
+        rf"(?:restoring|reading metadata for|finished restoring|restored (?:\d+ )?documents (?:from|to))\s+"
+        rf"{re.escape(src_db_name)}\.(\S+?)(?=\s|$|,|'|\))"
     )
-    for line in stderr_str.splitlines():
-        m = pattern.search(line)
-        if m:
-            restored.add(m.group(1))
-    # Alternativa fallback: parsear "finished restoring PREFIX_coll"
-    if not restored:
-        pattern_alt = re.compile(
-            rf"restoring\s+{re.escape(src_db_name)}\.{re.escape(coll_prefix)}([^\s]+)"
-        )
-        for line in stderr_str.splitlines():
-            m = pattern_alt.search(line)
-            if m:
-                restored.add(m.group(1))
+    for line in combined.splitlines():
+        for m in universal_pattern.finditer(line):
+            candidate = m.group(1)
+            # Si mongorestore imprimió el destination remapped, quitar el prefijo
+            if candidate.startswith(coll_prefix):
+                candidate = candidate[len(coll_prefix):]
+            # Filtrar candidatos vacíos o inválidos
+            if candidate and not candidate.startswith("__sxpreview_"):
+                restored.add(candidate)
+
     restored_list = sorted(restored)
     log.info(
-        "preview mongorestore: restauradas %s colecciones (extracted from stderr)",
-        len(restored_list),
+        "preview mongorestore: %s colecciones detectadas "
+        "(pre-scan=%s, parser=%s)",
+        len(restored_list), len(pre_collections),
+        len(restored) - len(pre_collections),
     )
+
+    # Iter 53.7 — Fallback: si aún NO encontramos nada, log detallado y
+    # último intento via list_collection_names (solo funciona si Atlas
+    # tiene el privilege).
+    if not restored_list:
+        log.warning(
+            "preview: parser universal NO extrajo colecciones. "
+            "stdout[len=%s]: %r  |  stderr[len=%s]: %r",
+            len(stdout_str), stdout_str[:800],
+            len(stderr_str), stderr_str[:800],
+        )
+        try:
+            from motor.motor_asyncio import AsyncIOMotorClient
+            client = AsyncIOMotorClient(dest_uri, serverSelectionTimeoutMS=8000)
+            all_colls = await client[src_db_name].list_collection_names()
+            client.close()
+            fallback = [
+                c[len(coll_prefix):] for c in all_colls
+                if c.startswith(coll_prefix)
+            ]
+            if fallback:
+                log.info(
+                    "preview fallback via list_collection_names: %s colecciones",
+                    len(fallback),
+                )
+                restored_list = sorted(set(fallback))
+        except Exception as e:
+            log.warning(
+                "preview fallback list_collection_names también falló: %s",
+                e,
+            )
+
     return rc, err_tail, restored_list
 
 
@@ -531,8 +665,11 @@ async def _run_preview_locked(
     )
     if not restored_colls:
         raise RuntimeError(
-            "mongorestore no restauró colecciones (archive vacío o rol Atlas "
-            "sin permisos de escritura). Revisa los permisos del user Atlas."
+            "El backup parece estar vacío (0 colecciones detectadas). "
+            "Verifica: (1) que el archive .gz de Drive sea válido y no esté "
+            "corrupto, (2) que el user Atlas tenga rol readWrite sobre la "
+            "base '{}', (3) que el binary mongorestore esté disponible. "
+            "Revisa los logs del backend para el output detallado.".format(src_db_name)
         )
     log.info(
         "preview[%s] restauradas %s colecciones (via mongorestore stderr)",

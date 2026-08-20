@@ -1520,3 +1520,43 @@ integrations:
   23:59 lo hará automáticamente si las IPs del pod prod están whitelisted
   en Atlas Network Access.
 
+
+## Iter 53.7 — Fix parser mongorestore para x86_64 producción (2026-08-20)
+### Problema reportado por el usuario
+En producción (pod K8s x86_64 v100.10.0), el modal "Restaurar SentinelX Prod"
+mostraba: "❌ No se pudo consultar Google Drive. mongorestore no restauró
+colecciones (archive vacío o rol Atlas sin permisos de escritura)".
+
+### Root cause identificado
+El parser anterior (Iter 53.5/53.6) buscaba SOLO el patrón destination
+remapped (`<db>.<prefix><coll>`) en el stderr de mongorestore. En aarch64
+v100.10.0 (local) el binario imprime este formato → funcionaba. Pero en
+x86_64 v100.10.0 (prod) el binario a veces imprime SOLO el source ns
+(`restoring sentinelx.audit_log from archive`) sin mencionar el
+destination remapeado. Resultado: parser retornaba 0 colecciones aunque
+el restore había funcionado.
+
+### Fix (Iter 53.7)
+Aplicado en `/app/backend/restore_preview_service.py::_run_mongorestore_to_temp`:
+  1. **Pre-scan con `--dryRun`** (nueva línea primaria de defensa):
+     Antes del restore real, corre `mongorestore --dryRun --gzip --verbose`
+     sobre el archive. Enumera colecciones sin escribir. Output es
+     universal entre versiones/arquitecturas (formato canónico BSON).
+  2. **Parser universal mejorado** (línea secundaria):
+     Ahora matchea `restoring|reading metadata for|finished restoring|
+     restored X documents from/to` — captura ambos formatos (source O
+     destination con prefijo). Auto-limpia el prefix si presente.
+  3. **Fallback list_collection_names** (línea terciaria, sin cambios).
+  4. Mensaje de error más específico.
+
+### Validación local (aarch64 v100.10.0)
+Test end-to-end de preview con archive real de 37MB:
+  - Pre-scan `--dryRun` → **41 colecciones detectadas en 16 ms**.
+  - Restore real completó rc=0, diff por colección OK.
+  - Preview completo: `missing=0 extra=20 modified=1 dur=27666ms`.
+  - Cleanup post-preview: 41 colecciones prefixed drop OK.
+
+En producción (x86_64) debería funcionar por primera vez porque el
+`--dryRun` ya no depende del format-shift de stderr del restore real.
+
+

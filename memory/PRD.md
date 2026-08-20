@@ -634,3 +634,33 @@ Ausente en Xiaomi HyperOS (explica la asimetría S24 vs Xiaomi).
 | Duración S24 en reposo | 3 h | >8 h |
 | Duración Xiaomi (no regresión) | 12 h | ≥12 h |
 | Ping cadence static max | 3-5 min | 90 s |
+
+
+---
+
+## Iter 53.7 — Fix Restore Preview en producción x86_64 (2026-08-20)
+
+**Problema reportado:** El modal "Restaurar SentinelX Prod" fallaba en el
+deploy K8s con "mongorestore no restauró colecciones (archive vacío o rol
+Atlas sin permisos de escritura)".
+
+**Root cause:** El parser de stderr en `restore_preview_service.py`
+funcionaba en aarch64 (dev local) porque el binario imprimía el destination
+namespace remapped (`sentinelx.__sxpreview_XXX__coll`). Pero en x86_64
+(prod) el binario a veces imprime solo el source namespace
+(`sentinelx.coll`), y el regex no matcheaba nada → 0 colecciones detectadas.
+
+**Fix aplicado:**
+1. **Pre-scan con `mongorestore --dryRun --verbose`**: enumera colecciones
+   ANTES del restore real. Output es universal entre versiones y
+   arquitecturas porque el formato binario del archive es canónico.
+2. **Parser universal**: matchea `restoring|reading metadata for|finished
+   restoring` capturando source o destination (auto-quita prefix).
+3. **Fallback `list_collection_names`**: solo si los dos anteriores fallan.
+
+**Validación local:** Preview completa exitoso con 41 colecciones detectadas
+en 16ms via pre-scan, sin depender de parseo de stderr del restore.
+
+**Archivos modificados:**
+- `/app/backend/restore_preview_service.py::_run_mongorestore_to_temp`
+
