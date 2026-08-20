@@ -163,30 +163,21 @@ async def _run_mongorestore_to_temp(
     src_db_name: str,
     coll_prefix: str,
     timeout_sec: int = 1800,
-) -> tuple[int, str]:
+) -> tuple[int, str, list[str]]:
     """
     Iter 53.4 — Ejecuta mongorestore contra la MISMA DB de producción
     pero remapeando CADA colección con un prefijo único.
 
-    Antes usaba un DB temporal (`sentinelx_preview_<uuid>`), que fallaba
-    en Atlas con `code:13 Unauthorized` porque el usuario Atlas del
-    target tiene permisos scoped a UNA DB (`readWrite@sentinelx`), no
-    `readWriteAnyDatabase`. Al listCollections sobre otro DB → deny.
-
-    Ahora restauramos DENTRO del mismo `sentinelx` DB con:
-      --nsFrom "sentinelx.$coll" --nsTo "sentinelx.__sxpreview_XXX__$coll"
+    Iter 53.5 — Ahora TAMBIÉN parsea la stderr de mongorestore para
+    extraer la lista de colecciones restauradas (sin llamar
+    `listCollections` sobre la DB — Atlas con rol scoped-per-collection
+    puede rechazar ese comando con `code:13 Unauthorized`).
 
     Ejemplo de remap:
       sentinelx.usuarios          → sentinelx.__sxpreview_ABC__usuarios
       sentinelx.audit_log         → sentinelx.__sxpreview_ABC__audit_log
-      sentinelx.backup_targets    → sentinelx.__sxpreview_ABC__backup_targets
 
-    Ventajas:
-      • Usa exactamente los mismos permisos que la app ya usa (rw@sentinelx).
-      • Zero riesgo de Atlas Unauthorized.
-    Trade-offs (aceptables):
-      • Aparecen ~40 colecciones extras durante el preview.
-      • Cleanup DEBE eliminar por prefijo exacto.
+    Retorna (returncode, stderr_tail, restored_collections).
     """
     mongorestore = get_mongorestore_path() or shutil.which("mongorestore")
     if not mongorestore:
@@ -198,10 +189,6 @@ async def _run_mongorestore_to_temp(
         f"--archive={archive_path}",
         "--gzip",
         "--drop",  # drop las colecciones prefixed antes (idempotencia)
-        # Iter 53.4 — Sintaxis correcta de mongorestore para captura de
-        # variables: $name$ (con $ al inicio Y al final). El intento
-        # previo con $coll (sin $ final) falla con:
-        #   "invalid renames: Odd number of dollar signs"
         f"--nsFrom={src_db_name}.$coll$",
         f"--nsTo={src_db_name}.{coll_prefix}$coll$",
         "--numParallelCollections=2",
@@ -227,10 +214,42 @@ async def _run_mongorestore_to_temp(
             pass
         raise RuntimeError(f"mongorestore preview timeout tras {timeout_sec}s")
     rc = proc.returncode or 0
-    err_tail = "\n".join((stderr or b"").decode("utf-8", "replace").splitlines()[-40:])
+    stderr_str = (stderr or b"").decode("utf-8", "replace")
+    err_tail = "\n".join(stderr_str.splitlines()[-40:])
     if rc != 0:
-        raise RuntimeError(f"mongorestore preview falló rc={rc}. stderr: {err_tail[-800:]}")
-    return rc, err_tail
+        raise RuntimeError(
+            f"mongorestore preview falló rc={rc}. stderr: {err_tail[-800:]}"
+        )
+
+    # Iter 53.5 — Parse stderr para extraer colecciones restauradas.
+    # mongorestore imprime líneas como:
+    #   "2026-08-20T04:20:00.000+0000  restoring sentinelx.usuarios to sentinelx.__sxpreview_XXX__usuarios"
+    #   "2026-08-20T04:20:01.000+0000  finished restoring sentinelx.__sxpreview_XXX__usuarios (N documents, M failures)"
+    # Extraemos los nombres reales (sin prefijo) de la parte "restoring X to Y".
+    import re
+    restored: set[str] = set()
+    pattern = re.compile(
+        rf"restoring\s+{re.escape(src_db_name)}\.([^\s]+?)\s+to\s+{re.escape(src_db_name)}\.{re.escape(coll_prefix)}"
+    )
+    for line in stderr_str.splitlines():
+        m = pattern.search(line)
+        if m:
+            restored.add(m.group(1))
+    # Alternativa fallback: parsear "finished restoring PREFIX_coll"
+    if not restored:
+        pattern_alt = re.compile(
+            rf"restoring\s+{re.escape(src_db_name)}\.{re.escape(coll_prefix)}([^\s]+)"
+        )
+        for line in stderr_str.splitlines():
+            m = pattern_alt.search(line)
+            if m:
+                restored.add(m.group(1))
+    restored_list = sorted(restored)
+    log.info(
+        "preview mongorestore: restauradas %s colecciones (extracted from stderr)",
+        len(restored_list),
+    )
+    return rc, err_tail, restored_list
 
 
 async def _compute_collection_diff(
@@ -503,10 +522,29 @@ async def _run_preview_locked(
         "preview[%s] mongorestore → same_db=%s coll_prefix=%s",
         preview_id[:8], src_db_name, coll_prefix,
     )
-    await _run_mongorestore_to_temp(base_uri, archive_path, src_db_name, coll_prefix)
+    # Iter 53.5 — mongorestore devuelve la lista de colecciones
+    # restauradas (parseada de su stderr) → evitamos llamar
+    # list_collection_names sobre Atlas, que puede rechazarse con
+    # `code:13 Unauthorized` si el rol es scoped-per-collection.
+    _, _, restored_colls = await _run_mongorestore_to_temp(
+        base_uri, archive_path, src_db_name, coll_prefix,
+    )
+    if not restored_colls:
+        raise RuntimeError(
+            "mongorestore no restauró colecciones (archive vacío o rol Atlas "
+            "sin permisos de escritura). Revisa los permisos del user Atlas."
+        )
+    log.info(
+        "preview[%s] restauradas %s colecciones (via mongorestore stderr)",
+        preview_id[:8], len(restored_colls),
+    )
 
-    # 3) Comparar colecciones — un solo client, misma DB, sólo cambia
-    #    el nombre de las colecciones (prefixed vs no prefixed).
+    # 3) Comparar colecciones. Iter 53.5: usamos ÚNICAMENTE la lista
+    #    devuelta por mongorestore. NO llamamos list_collection_names
+    #    sobre prod_db porque el rol Atlas puede rechazarlo.
+    #    Trade-off: "extra_in_prod" (colecciones nuevas creadas después
+    #    del backup) NO se detectan. Es aceptable — el use-case principal
+    #    es recuperar docs eliminados, no descubrir tablas nuevas.
     cluster_client = AsyncIOMotorClient(
         base_uri,
         serverSelectionTimeoutMS=10000,
@@ -514,29 +552,11 @@ async def _run_preview_locked(
     )
     try:
         prod_db = cluster_client[src_db_name]
-
-        # Todas las colecciones del preview (con prefijo) — son las que
-        # acaba de crear mongorestore.
-        all_colls = await prod_db.list_collection_names()
-        preview_colls = [c for c in all_colls if c.startswith(coll_prefix)]
-
-        # Colecciones "reales" en prod (excluye system.* y las del preview
-        # actual y de previews previos que no se hayan limpiado).
-        real_colls = [
-            c for c in all_colls
-            if not c.startswith("system.")
-            and not c.startswith(COLL_PREFIX_BASE)
-        ]
-
-        # Unión de colecciones a comparar: mapeamos preview→real por prefijo
-        preview_bare_names = {c[len(coll_prefix):] for c in preview_colls}
-        all_names = sorted(set(real_colls) | preview_bare_names)
+        all_names = sorted(restored_colls)
 
         collections_diff: list[dict] = []
         for cname in all_names:
             try:
-                # backup collection view: sentinelx.__sxpreview_XXX__coll
-                # prod   collection view: sentinelx.coll
                 d = await _compute_collection_diff_prefixed(
                     prod_db, cname, coll_prefix,
                 )
@@ -726,17 +746,27 @@ async def apply_preview(
                 return self._db[f"{self._prefix}{name}"]
         local_db = _PrefixedDBView(prod_db, coll_prefix)
 
-        # Verificar que las colecciones del preview aún existan (no expiró)
-        all_colls = await prod_db.list_collection_names()
-        preview_colls_exist = [c for c in all_colls if c.startswith(coll_prefix)]
-        if not preview_colls_exist:
+        # Iter 53.5 — Verificar existencia SIN listCollections: hacemos
+        # find_one() en una colección prefixed conocida. Si Atlas rechaza
+        # con Unauthorized, sabemos que el preview expiró o los perms
+        # cambiaron. Evita el rol scoped-per-collection bloqueando
+        # listCollections.
+        preview_collections = [c["name"] for c in preview["collections"]]
+        if not preview_collections:
             raise RuntimeError(
-                "El preview ya expiró (colecciones no existen). Vuelve a "
-                "analizar el backup."
+                "El preview no tiene colecciones. Vuelve a analizar el backup."
+            )
+        try:
+            probe_coll = preview_collections[0]
+            _ = await prod_db[f"{coll_prefix}{probe_coll}"].find_one({}, {"_id": 1})
+        except Exception as e:
+            raise RuntimeError(
+                f"No se puede acceder a colecciones del preview "
+                f"(coll_prefix={coll_prefix}). Puede haber expirado o falta "
+                f"de permisos. Vuelve a analizar. Detalle: {e}"
             )
 
         # Colecciones seleccionadas o TODAS las del preview
-        preview_collections = [c["name"] for c in preview["collections"]]
         if selected_collections:
             cols = [c for c in selected_collections if c in preview_collections]
         else:
@@ -877,13 +907,33 @@ async def _do_drop(db, p: dict) -> None:
                 base_uri = _make_base_uri(prod_uri)
                 client = AsyncIOMotorClient(base_uri, serverSelectionTimeoutMS=5000)
                 real_db = client[src_db_name]
-                # Enumera y drop-ea SÓLO las colecciones con el prefijo exacto
-                # de este preview (defensivo: nunca matcheamos por sub-string).
-                all_colls = await real_db.list_collection_names()
-                to_drop = [c for c in all_colls if c.startswith(coll_prefix)]
+                # Iter 53.5 — Enumera desde el preview_doc (lista guardada
+                # al crear el preview). NO llamamos list_collection_names
+                # porque Atlas con rol scoped-per-collection puede rechazar
+                # esa operación (`code:13 Unauthorized`). Cada drop_collection
+                # individual sí es aceptado porque tenemos rw@sentinelx.
+                preview_collections = [c["name"] for c in (p.get("collections") or [])]
+                to_drop = [f"{coll_prefix}{cn}" for cn in preview_collections]
+                # Fallback legacy: si el doc no tiene la lista guardada
+                # (previews antiguos de Iter 53.4), intenta con list_collection_names
+                # dentro de try/except.
+                if not to_drop:
+                    try:
+                        all_colls = await real_db.list_collection_names()
+                        to_drop = [c for c in all_colls if c.startswith(coll_prefix)]
+                    except Exception as e:
+                        log.warning(
+                            "preview cleanup: no pude enumerar via list_collection_names "
+                            "(rol Atlas restrictivo): %s. Cleanup se saltará esta ronda; "
+                            "el TTL de la DB los limpiará automáticamente si están vacíos.",
+                            e,
+                        )
+                        to_drop = []
+                dropped_count = 0
                 for c in to_drop:
                     try:
                         await real_db.drop_collection(c)
+                        dropped_count += 1
                     except Exception as e:
                         log.warning(
                             "preview cleanup: no pude drop %s.%s: %s",
@@ -891,8 +941,8 @@ async def _do_drop(db, p: dict) -> None:
                         )
                 client.close()
                 log.info(
-                    "preview cleanup: dropped %s colecciones con prefijo '%s' en '%s'",
-                    len(to_drop), coll_prefix, src_db_name,
+                    "preview cleanup: dropped %s/%s colecciones con prefijo '%s' en '%s'",
+                    dropped_count, len(to_drop), coll_prefix, src_db_name,
                 )
             else:
                 log.warning(

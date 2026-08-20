@@ -1,0 +1,32 @@
+{
+  "summary": "Re-ejecución completa del test suite test_iteration53_restore_preview.py tras el fix aplicado en backup_routes.py L803-819 (apply_restore_preview ahora sigue redirect_to INCONDICIONALMENTE antes del check de status). RESULTADO: 10/10 tests PASS en 26.35s. Los 2 tests que fallaban en iteration_29 (test_08 apply recover_deleted, test_09 post-apply verification) ahora pasan correctamente. Cleanup validado: 0 colecciones prefixed __sxpreview_* residuales en sentinelx tras el test. Bug de redirect_to inversion CONFIRMADO como resuelto.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iteration53_restore_preview.py",
+    "/app/test_reports/pytest/iteration_30_results.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "Fix aplicado correctamente en backup_routes.py L806-819: el bloque `if p.get('redirect_to'): ... p = p_real` está antes del check `if p.get('status') != 'ready'`, replicando el patrón de get_restore_preview. Consistencia entre get/apply/drop restaurada.",
+    "Comentario inline (L806-813) documenta claramente el bug histórico y la razón del cambio — buena práctica para futuros mantenedores."
+  ],
+  "updated_files": [],
+  "success_rate": {
+    "backend": "100% (10/10 tests). Login, list targets, available restores, delete 3 audit_log docs, create preview, poll ready, diff detects missing_in_prod=3, apply recover_deleted inserted=3, verify docs restored con _id originales, cleanup drop preview — todos PASS.",
+    "frontend": "N/A (backend-only testing)"
+  },
+  "seed_data_creation": "Ninguna. El test borra 3 docs de audit_log y luego los restaura vía apply recover_deleted; estado final == estado inicial de la DB.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Iteración 53 (restore-preview con stderr parsing) e Iteración 53.5.1 (fix redirect_to en apply_restore_preview) COMPLETAMENTE VALIDADAS. Flow end-to-end: create preview -> poll -> diff -> apply recover_deleted -> verify -> cleanup funciona al 100%. No hay colecciones prefixed residuales. Endpoint POST /api/v1/db-admin/backups/restore-preview/{id}/apply ya no falla con 'El preview no tiene coll_prefix'. Test drive_file_id se selecciona dinámicamente vía /available-restores (target 'sentinelx-local-test').",
+  "rca_of_issue": "Bug de iteration_29 (redirect_to inversion en apply_restore_preview) RESUELTO. El fix mueve el bloque de follow-redirect antes del check de status, igual que hace get_restore_preview y drop_preview. Verificado por 10/10 tests pass, incluyendo test_08 (apply inserted=3) y test_09 (audit_log recupera 3 docs con _id originales)."
+}

@@ -1,0 +1,51 @@
+{
+  "summary": "Iter 53.5 (eliminación de listCollections) validado parcialmente. La extracción de colecciones desde stderr de mongorestore FUNCIONA correctamente: preview crea coll_prefix, extrae 41 colecciones, y el diff detecta audit_log missing_in_prod=3 tras borrar 3 docs. Cleanup (drop_preview) también funciona (sigue redirect_to correctamente). SIN EMBARGO, se descubrió un BUG separado y crítico en apply_restore_preview (backup_routes.py L803-814): la lógica de redirect_to está invertida y NO sigue el redirect cuando el placeholder está status='ready'. Resultado: el apply SIEMPRE falla con 500 'El preview no tiene coll_prefix (formato viejo)'. 8/10 tests pass, 2 fallan (apply + verificación post-apply).",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "POST /api/v1/db-admin/backups/restore-preview/{preview_id}/apply",
+        "issue": "Redirect-to handling roto. El endpoint intenta seguir redirect_to SOLO cuando status != 'ready' (líneas 804-810 backup_routes.py). Pero el placeholder creado por create_restore_preview se marca status='ready' + redirect_to=<real_id> tras run_preview success. Resultado: apply lee el placeholder (sin coll_prefix, collections=[]) y falla con 'El preview no tiene coll_prefix (formato viejo)'. Comparar con get_restore_preview (L777-786) que sigue redirect_to SIEMPRE si está presente — ese es el patrón correcto.",
+        "priority": "CRITICAL"
+      }
+    ],
+    "minor": [
+      {
+        "endpoint": "cleanup general",
+        "issue": "41 colecciones huérfanas con prefix __sxpreview_02fa29271a014515__ quedan en sentinelx de una iteración previa (no del test actual). El TTL sobre backup_restore_previews solo limpia el doc, no las colecciones prefixed. Considerar tarea de cleanup periódica que barra colecciones prefixed sin preview activo."
+      }
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iteration53_restore_preview.py",
+    "/app/test_reports/pytest/iteration53_results.xml"
+  ],
+  "action_items": [
+    "FIX CRÍTICO: En /app/backend/backup_routes.py apply_restore_preview (~L803), replicar el patrón de get_restore_preview: `if p and p.get('redirect_to'): p = await db.backup_restore_previews.find_one({'id': p['redirect_to']}, {'_id':0}) or p`. Ejecutar ANTES del check de status/coll_prefix. Sin este fix, TODO apply falla en prod.",
+    "Restaurar 3 docs de sentinelx.audit_log que quedaron borrados por el test (ids en state test_04). O correr el test_iteration53 nuevamente tras el fix del apply — restaurará los docs vía recover_deleted.",
+    "Considerar cleanup batch de las 41 colecciones huérfanas con prefix '__sxpreview_02fa29271a014515__' en sentinelx.",
+    "Iter 53.5 core (stderr parsing para restored_colls) queda validado: no requiere cambios. La captura vía regex `restoring sentinelx.$coll to sentinelx.<prefix>...` funciona bien con mongorestore local."
+  ],
+  "critical_code_review_comments": [
+    "apply_restore_preview (backup_routes.py L803-814): la condición `if not p or p.get('status') != 'ready'` protege el redirect solo en caso de status distinto, pero el placeholder es marcado status='ready' inmediatamente tras run_preview. Debe seguir el patrón de get_restore_preview: primero seguir redirect_to incondicionalmente, luego validar status.",
+    "restore_preview_service.py _run_mongorestore_to_temp: la regex de fallback `restoring sentinelx.<prefix>...` funciona, pero considerar también parsear stdout (a veces mongorestore imprime 'restoring' en stdout no stderr según versión). En sandbox se capturaron 41 colecciones desde stderr — OK.",
+    "restore_preview_service.py drop_preview vs backup_routes: buena consistencia — drop_preview sigue redirect_to correctamente; el bug está aislado a apply_restore_preview."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iteration53_restore_preview.py (nuevo)"
+  ],
+  "success_rate": {
+    "backend": "80% (8/10 tests). Preview creation/poll/diff/cleanup PASS; apply FAIL por bug de redirect_to.",
+    "frontend": "N/A (backend-only testing)"
+  },
+  "seed_data_creation": "Ninguno. Test borra 3 docs de audit_log de la data existente (para validar diff detecta missing_in_prod=3); los docs deben restaurarse al re-correr el test tras el fix del apply.",
+  "retest_needed": true,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Tras el fix del apply endpoint (seguir redirect_to incondicionalmente), re-correr `pytest /app/backend/tests/test_iteration53_restore_preview.py -v`. Los 10 tests deben pasar. El drive_file_id se selecciona dinámicamente del /available-restores; target 'sentinelx-local-test' con id a6c90eca-0ca6-4b14-ac56-bd91f08a735f. Iter 53.5 core (extracción de collections desde stderr de mongorestore) YA VALIDADO — no necesita re-validación conceptual, sólo el flow completo end-to-end tras el fix del apply.",
+  "rca_of_issue": "BUG en apply_restore_preview (backup_routes.py L803-814). RCA: create_restore_preview crea un doc placeholder con status='running' y luego el bg task lo actualiza a status='ready' + redirect_to=<real_id> tras que run_preview genere el doc real. La condición actual `if not p or p.get('status') != 'ready': if p.get('redirect_to'): ...` solo sigue el redirect cuando status NO es ready — pero el placeholder termina siendo ready, así que el redirect nunca se sigue. Reproducción: crear preview + apply → 500 'El preview no tiene coll_prefix'. Mitigación (2 líneas): mover el bloque `if p and p.get('redirect_to'): p = await db.backup_restore_previews.find_one({'id': p['redirect_to']}, {'_id':0}) or p` FUERA de la condición de status, ejecutándolo primero, tal como hace get_restore_preview (L780-785)."
+}

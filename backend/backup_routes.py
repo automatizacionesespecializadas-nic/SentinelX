@@ -801,17 +801,27 @@ async def apply_restore_preview(
         )
     db = request.app.state.db
     p = await db.backup_restore_previews.find_one({"id": preview_id}, {"_id": 0})
-    if not p or p.get("status") != "ready":
-        # Sigue redirect si existe
-        if p and p.get("redirect_to"):
-            p = await db.backup_restore_previews.find_one(
-                {"id": p["redirect_to"]}, {"_id": 0},
-            )
-        if not p or p.get("status") != "ready":
-            raise HTTPException(
-                status_code=400,
-                detail="Preview no está listo (status != ready).",
-            )
+    if not p:
+        raise HTTPException(status_code=404, detail="Preview no encontrado o expirado")
+    # Iter 53.5.1 — Sigue `redirect_to` INCONDICIONALMENTE si existe.
+    # El placeholder inicial (creado por create_restore_preview) queda
+    # con `status='ready'` + `redirect_to=<real_id>` cuando el bg task
+    # termina; el doc "real" con `coll_prefix` y `collections` está en
+    # el registro apuntado por redirect_to. Sin seguir el redirect,
+    # apply_preview recibía el placeholder y devolvía 500 "El preview
+    # no tiene coll_prefix (formato viejo)". Bug detectado por
+    # testing_agent iteration_29.
+    if p.get("redirect_to"):
+        p_real = await db.backup_restore_previews.find_one(
+            {"id": p["redirect_to"]}, {"_id": 0},
+        )
+        if p_real:
+            p = p_real
+    if p.get("status") != "ready":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Preview no está listo (status={p.get('status')}).",
+        )
     if p.get("applied"):
         raise HTTPException(
             status_code=400,
