@@ -163,7 +163,7 @@ async def _run_mongorestore_to_temp(
     src_db_name: str,
     coll_prefix: str,
     timeout_sec: int = 1800,
-) -> tuple[int, str, list[str]]:
+) -> tuple[int, str, list[str], str]:
     """
     Iter 53.4 — Ejecuta mongorestore contra la MISMA DB de producción
     pero remapeando CADA colección con un prefijo único.
@@ -173,18 +173,25 @@ async def _run_mongorestore_to_temp(
     `listCollections` sobre la DB — Atlas con rol scoped-per-collection
     puede rechazar ese comando con `code:13 Unauthorized`).
 
+    Iter 53.8 — Auto-detecta el DB name REAL del archive (usando el
+    pre-scan --dryRun). Si el archive contiene un db name distinto al
+    esperado (ej. archive fue creado dumpeando `tdc` pero el URI target
+    apunta a `sentinelx`), USA el db name real del archive para el
+    remap. Retorna el db name usado para que el caller lo persista.
+
     Ejemplo de remap:
       sentinelx.usuarios          → sentinelx.__sxpreview_ABC__usuarios
       sentinelx.audit_log         → sentinelx.__sxpreview_ABC__audit_log
 
-    Retorna (returncode, stderr_tail, restored_collections).
+    Retorna (returncode, stderr_tail, restored_collections, effective_db_name).
     """
     mongorestore = get_mongorestore_path() or shutil.which("mongorestore")
     if not mongorestore:
         raise RuntimeError("mongorestore no está disponible en el pod")
 
     # ═══════════════════════════════════════════════════════════════════
-    # Iter 53.7 — PRE-STEP: --dryRun para enumerar el archive.
+    # Iter 53.8 — PRE-STEP: --dryRun UNIVERSAL para enumerar el archive
+    # y auto-detectar el DB name real dentro del archive.
     # ═══════════════════════════════════════════════════════════════════
     # Corremos mongorestore --dryRun ANTES del restore real. Este comando
     # NO escribe nada a la DB (dry-run), pero enumera las colecciones
@@ -192,19 +199,43 @@ async def _run_mongorestore_to_temp(
     # arquitecturas (aarch64/x86_64) porque el formato del archive es
     # binario canónico BSON, no depende del binary target.
     #
-    # Beneficios:
-    #   - Zero permisos de escritura requeridos (es dry-run).
-    #   - Zero dependencia del format-shift de stderr del restore real.
-    #   - Confirma que el archive NO está vacío antes de intentar restore.
-    #
-    # Si el dry-run devuelve 0 colecciones, sabemos con certeza que el
-    # archive está vacío o corrupto (no es un problema de parsing).
+    # Iter 53.8 — Ahora usamos un pattern UNIVERSAL que descubre CUALQUIER
+    # `<db>.<coll>` en el archive. Antes solo buscábamos por el `src_db_name`
+    # esperado (derivado del URI del target), pero el archive puede contener
+    # un db name DIFERENTE (ej. target URI = `sentinelx` pero archive
+    # dumpeado de `tdc`). Ahora detectamos y usamos el db name REAL.
     import re
     pre_collections: set[str] = set()
+    detected_db: Optional[str] = None
+    db_coll_map: dict[str, set[str]] = {}
     try:
+        # Iter 53.8 — timeout reducido de 120s → 45s. Si --dryRun tarda
+        # más que eso, es porque Atlas está inaccesible; mejor fallar
+        # rápido que colgar el backend por 2 minutos.
+        # Iter 53.8 — Añadir serverSelectionTimeoutMS=5000 al URI para
+        # que mongorestore no se cuelgue esperando conexión Atlas.
+        # Iter 53.8.1 — Defensive: si el URI no tiene "/" antes del "?",
+        # agregarlo. Ej: "mongodb://host:port" → "mongodb://host:port/".
+        # Esto previene URIs mal-formados si el caller pasa un URI raw.
+        fast_uri = dest_uri
+        # Asegurar path presente
+        if "://" in fast_uri:
+            scheme_and_rest = fast_uri.split("://", 1)
+            after_scheme = scheme_and_rest[1]
+            # Si no hay "/" en la parte post-scheme, o el "?" viene antes
+            # del "/", agregar "/" al final del host
+            if "/" not in after_scheme:
+                fast_uri = fast_uri + "/"
+            elif "?" in after_scheme and after_scheme.index("?") < after_scheme.index("/"):
+                # URI raro: host?query sin path — recuperable
+                host_part, query_part = after_scheme.split("?", 1)
+                fast_uri = f"{scheme_and_rest[0]}://{host_part}/?{query_part}"
+        if "serverSelectionTimeoutMS" not in fast_uri:
+            sep = "&" if "?" in fast_uri else "?"
+            fast_uri = f"{fast_uri}{sep}serverSelectionTimeoutMS=8000"
         dry_cmd = [
             mongorestore,
-            f"--uri={dest_uri}",
+            f"--uri={fast_uri}",
             f"--archive={archive_path}",
             "--gzip",
             "--dryRun",
@@ -218,51 +249,112 @@ async def _run_mongorestore_to_temp(
             start_new_session=True,
         )
         dry_stdout_b, dry_stderr_b = await asyncio.wait_for(
-            dry_proc.communicate(), timeout=120,
+            dry_proc.communicate(), timeout=45,
         )
         dry_combined = (
             (dry_stdout_b or b"").decode("utf-8", "replace")
             + "\n"
             + (dry_stderr_b or b"").decode("utf-8", "replace")
         )
-        # Permissive pattern — cualquier <src_db>.<coll> en el dry-run
-        # output. dryRun no aplica nsFrom/nsTo, así que vemos el nombre
-        # ORIGINAL del archive.
-        pre_pattern = re.compile(
-            rf"{re.escape(src_db_name)}\.([A-Za-z0-9_][A-Za-z0-9_.\-]*)"
+        # Iter 53.8 — UNIVERSAL pattern: captura CUALQUIER <db>.<coll>
+        # dentro de líneas que efectivamente refieren a namespaces.
+        # Excluir dbs de sistema y prefixed sxpreview leftovers.
+        universal_pre_pattern = re.compile(
+            r"\b([a-zA-Z_][A-Za-z0-9_-]{0,63})"     # db name
+            r"\."
+            r"([A-Za-z_][A-Za-z0-9_.\-]{0,120})"    # coll name
+            r"\b"
         )
+        SYSTEM_DBS = {"admin", "local", "config"}
         for line in dry_combined.splitlines():
-            for m in pre_pattern.finditer(line):
-                candidate = m.group(1)
-                # Filtrar prefixed leftovers (no debería haber ninguno
-                # en el archive, pero por si acaso)
-                if candidate and not candidate.startswith("__sxpreview_"):
-                    pre_collections.add(candidate)
+            # Solo procesar líneas que mongorestore genera para namespaces reales
+            if not any(kw in line for kw in (
+                "archive prelude", "found collection", "reading metadata",
+                "would restore", "restoring", "don't know what to do with",
+            )):
+                continue
+            for m in universal_pre_pattern.finditer(line):
+                db_cand = m.group(1)
+                coll_cand = m.group(2)
+                # Filtros defensivos
+                if db_cand in SYSTEM_DBS:
+                    continue
+                if coll_cand.startswith("__sxpreview_"):
+                    continue
+                # Excluir false positives comunes (nombres de opciones/URL fragments)
+                if db_cand in {"gz", "archive", "collection", "com", "net", "org"}:
+                    continue
+                db_coll_map.setdefault(db_cand, set()).add(coll_cand)
+
+        # Elegir el db name más frecuente en el archive
+        if db_coll_map:
+            # Preferir src_db_name si aparece en el archive
+            if src_db_name in db_coll_map:
+                detected_db = src_db_name
+            else:
+                # Elegir el db con más colecciones (más probable ser el "real")
+                detected_db = max(
+                    db_coll_map.keys(),
+                    key=lambda d: len(db_coll_map[d]),
+                )
+                if detected_db != src_db_name:
+                    log.warning(
+                        "preview[pre-scan] MISMATCH: URI apunta a db=%r pero "
+                        "archive contiene db=%r con %s colecciones. "
+                        "Otras dbs en archive: %s. Usando %r.",
+                        src_db_name, detected_db,
+                        len(db_coll_map[detected_db]),
+                        {d: len(cs) for d, cs in db_coll_map.items()},
+                        detected_db,
+                    )
+            pre_collections = db_coll_map[detected_db]
+
         log.info(
-            "preview[pre-scan] dryRun rc=%s → %s colecciones detectadas en archive",
-            dry_proc.returncode, len(pre_collections),
+            "preview[pre-scan] dryRun rc=%s → db=%r %s colecciones "
+            "(dbs vistos: %s)",
+            dry_proc.returncode, detected_db, len(pre_collections),
+            {d: len(cs) for d, cs in db_coll_map.items()},
         )
         if len(pre_collections) == 0:
             # Dry-run devolvió 0 colecciones → problema real (archive vacío)
             log.error(
-                "preview[pre-scan] archive vacío. dry_stdout: %r | dry_stderr: %r",
-                dry_combined[:800], dry_combined[-800:],
+                "preview[pre-scan] archive vacío. rc=%s dry_stdout[head]: %r | dry_stderr[head]: %r",
+                dry_proc.returncode, dry_combined[:600], dry_combined[-600:],
             )
+    except asyncio.TimeoutError:
+        log.error(
+            "preview[pre-scan] --dryRun TIMEOUT tras 45s. Atlas puede "
+            "estar inaccesible o hay problema de red."
+        )
+        try:
+            dry_proc.kill()
+        except (ProcessLookupError, UnboundLocalError):
+            pass
     except Exception as e:
         log.warning(
             "preview[pre-scan] --dryRun falló (continuando con restore real): %s", e,
         )
 
+    # Iter 53.8 — Si detectamos un db name diferente, USARLO para el remap
+    effective_db = detected_db or src_db_name
+
     # ═══════════════════════════════════════════════════════════════════
-    # STEP 2: Restore real con remap (--nsFrom/--nsTo)
+    # STEP 2: Restore real con remap (--nsFrom/--nsTo) usando el DB
+    # name REAL detectado en el archive.
     # ═══════════════════════════════════════════════════════════════════
+    # Añadir timeout al URI del restore real también
+    restore_uri = dest_uri
+    if "serverSelectionTimeoutMS" not in restore_uri:
+        sep = "&" if "?" in restore_uri else "?"
+        restore_uri = f"{restore_uri}{sep}serverSelectionTimeoutMS=15000"
+
     cmd = [
         mongorestore,
-        f"--uri={dest_uri}",
+        f"--uri={restore_uri}",
         f"--archive={archive_path}",
         "--gzip",
         "--drop",  # drop las colecciones prefixed antes (idempotencia)
-        f"--nsFrom={src_db_name}.$coll$",
+        f"--nsFrom={effective_db}.$coll$",
         f"--nsTo={src_db_name}.{coll_prefix}$coll$",
         "--numParallelCollections=2",
         # Iter 53.6 — --verbose garantiza que se imprima la línea
@@ -272,8 +364,8 @@ async def _run_mongorestore_to_temp(
         "--verbose",
     ]
     log.info(
-        "preview mongorestore → same_db=%s coll_prefix=%s",
-        src_db_name, coll_prefix,
+        "preview mongorestore → src_db=%s → dest_db=%s coll_prefix=%s",
+        effective_db, src_db_name, coll_prefix,
     )
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -330,9 +422,11 @@ async def _run_mongorestore_to_temp(
     #   - "finished restoring <ns>"
     #   - "restored <N> documents from/to <ns>"
     # y extrae el `<coll>` limpiando el prefijo si estaba presente.
+    # Iter 53.8 — Actualizar el universal_pattern para usar `effective_db`
+    # (que puede diferir de `src_db_name` si el archive tenía otro db name).
     universal_pattern = re.compile(
         rf"(?:restoring|reading metadata for|finished restoring|restored (?:\d+ )?documents (?:from|to))\s+"
-        rf"{re.escape(src_db_name)}\.(\S+?)(?=\s|$|,|'|\))"
+        rf"(?:{re.escape(effective_db)}|{re.escape(src_db_name)})\.(\S+?)(?=\s|$|,|'|\))"
     )
     for line in combined.splitlines():
         for m in universal_pattern.finditer(line):
@@ -347,9 +441,9 @@ async def _run_mongorestore_to_temp(
     restored_list = sorted(restored)
     log.info(
         "preview mongorestore: %s colecciones detectadas "
-        "(pre-scan=%s, parser=%s)",
+        "(pre-scan=%s, parser=%s, effective_db=%s)",
         len(restored_list), len(pre_collections),
-        len(restored) - len(pre_collections),
+        len(restored) - len(pre_collections), effective_db,
     )
 
     # Iter 53.7 — Fallback: si aún NO encontramos nada, log detallado y
@@ -383,7 +477,7 @@ async def _run_mongorestore_to_temp(
                 e,
             )
 
-    return rc, err_tail, restored_list
+    return rc, err_tail, restored_list, effective_db
 
 
 async def _compute_collection_diff(
@@ -660,7 +754,10 @@ async def _run_preview_locked(
     # restauradas (parseada de su stderr) → evitamos llamar
     # list_collection_names sobre Atlas, que puede rechazarse con
     # `code:13 Unauthorized` si el rol es scoped-per-collection.
-    _, _, restored_colls = await _run_mongorestore_to_temp(
+    # Iter 53.8 — También retorna el DB name REAL detectado del archive
+    # (puede diferir del `src_db_name` esperado si el backup fue creado
+    # con otro db name distinto al target actual).
+    _, _, restored_colls, effective_db_name = await _run_mongorestore_to_temp(
         base_uri, archive_path, src_db_name, coll_prefix,
     )
     if not restored_colls:
@@ -672,8 +769,9 @@ async def _run_preview_locked(
             "Revisa los logs del backend para el output detallado.".format(src_db_name)
         )
     log.info(
-        "preview[%s] restauradas %s colecciones (via mongorestore stderr)",
-        preview_id[:8], len(restored_colls),
+        "preview[%s] restauradas %s colecciones (via mongorestore stderr, "
+        "effective_db=%s vs expected_db=%s)",
+        preview_id[:8], len(restored_colls), effective_db_name, src_db_name,
     )
 
     # 3) Comparar colecciones. Iter 53.5: usamos ÚNICAMENTE la lista

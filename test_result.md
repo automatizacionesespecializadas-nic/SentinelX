@@ -1560,3 +1560,43 @@ En producción (x86_64) debería funcionar por primera vez porque el
 `--dryRun` ya no depende del format-shift de stderr del restore real.
 
 
+
+
+
+## Iter 53.8 — Auto-detect archive DB name mismatch (2026-08-20 tarde)
+### Problema reportado por el usuario (segunda ronda)
+"Todos los respaldos de TDC que he hecho me dicen que están vacíos, y en
+SentinelX me da errores. Además después de hacer el respaldo la APP se cae,
+reinicia el servicio, o me dice 'Failed to fetch'."
+
+### Root cause identificado
+Iter 53.7 arregló el parsing del stderr pero NO el problema real: el
+`src_db_name` era derivado del URI del target. Si el target TDC tenía URI
+apuntando a `sentinelx` (o cualquier otra db distinta al archive real),
+el mongorestore usaba `--nsFrom=sentinelx.$coll$` sobre un archive que
+contenía `tdc.*` → matcheaba 0 colecciones → archive "vacío".
+
+### Fix aplicado (Iter 53.8)
+`/app/backend/restore_preview_service.py::_run_mongorestore_to_temp`:
+  1. **Pre-scan UNIVERSAL con `--dryRun`**: Nueva regex captura CUALQUIER
+     `<db>.<coll>` en el output.
+  2. **Auto-detección del DB name real del archive**: si difiere del
+     `src_db_name`, loguea warning y USA el detectado para el remap.
+  3. **Timeout reducido**: --dryRun 120s→45s + `serverSelectionTimeoutMS=8000`.
+     Previene backend hang si Atlas está inaccesible.
+  4. **URI normalización defensiva** para prevenir URIs mal-formados.
+  5. **Retorno de 4-tuple**: `(rc, err_tail, restored, effective_db)`.
+  6. **UI (BackupsManager.tsx)**: silently reset state si el poll devuelve
+     "Preview no encontrado o expirado".
+
+### Validación (testing_agent iter 31, 13/13 PASS)
+  - `test_autodetect_db_mismatch`: archive dumpeado de `tdc_test` con
+    src_db=`sentinelx` → auto-detecta `tdc_test` + restaura 2 colecciones.
+  - `test_autodetect_db_matching`: mismo pero src_db=`tdc_test` (regresión).
+  - `test_empty_archive`: retorna `[]` sin crash.
+  - 10/10 E2E tests del flujo `/restore-preview` (regresión OK).
+
+### Archivos modificados
+- `/app/backend/restore_preview_service.py`
+- `/app/frontend/src/components/BackupsManager.tsx`
+

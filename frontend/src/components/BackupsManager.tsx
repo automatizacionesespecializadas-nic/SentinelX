@@ -661,8 +661,22 @@ export default function BackupsManager() {
         }
       } catch (e: any) {
         if (!cancelled) {
-          setRestoreError(String(e?.message || e));
-          setPhase("pick");
+          const msg = String(e?.message || e);
+          // Si el preview expiró/no existe, resetear todo el estado
+          // silenciosamente (el user puede volver a analizar).
+          if (
+            msg.includes("Preview no encontrado") ||
+            msg.includes("no encontrado o expirado") ||
+            msg.includes("404")
+          ) {
+            setPreviewId(null);
+            setPreview(null);
+            setPhase("pick");
+            // No mostramos error — es un cleanup silencioso
+          } else {
+            setRestoreError(msg);
+            setPhase("pick");
+          }
         }
       }
     };

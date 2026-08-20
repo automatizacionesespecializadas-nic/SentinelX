@@ -1,0 +1,48 @@
+{
+  "summary": "Iter 53.8 (backend only) — Auto-detección del DB name real del archive en `_run_mongorestore_to_temp` COMPLETAMENTE VALIDADA. Se creó `test_iteration53_8_autodetect_db.py` con 3 escenarios (mismatch, matching, empty). Los 3 tests unitarios PASAN. Además se re-ejecutó `test_iteration53_restore_preview.py` (10/10 PASS) sin regresión en el flujo API end-to-end. Total: 13/13 tests OK. La 4-tupla `(rc, err_tail, restored_collections, effective_db)` funciona correctamente. El caller `_run_preview_locked` desempaqueta y persiste bien. Log 'MISMATCH: URI apunta a db=... pero archive contiene db=...' se dispara y usa el db name real del archive para --nsFrom. Cleanup del DELETE endpoint quita todas las colecciones prefixed. Nota menor de robustez: si `dest_uri` llega SIN slash antes de query (ej. `mongodb://host:port`), mongorestore falla con 'must have a / before the query ?' al concatenar `serverSelectionTimeoutMS`. En producción esto NO afecta porque `_run_preview_locked` siempre pasa el output de `_make_base_uri()` (que añade `/`), pero sería más robusto normalizar el URI dentro de `_run_mongorestore_to_temp` también.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {
+        "endpoint": "restore_preview_service._run_mongorestore_to_temp",
+        "issue": "Cuando `dest_uri` no incluye '/' antes del '?' (p.ej. `mongodb://localhost:27017`), la concatenación `f\"{dest_uri}{sep}serverSelectionTimeoutMS=...\"` produce `mongodb://localhost:27017?serverSelectionTimeoutMS=8000` y mongorestore rechaza con 'must have a / before the query ?'. En prod NO afecta porque el caller pasa `_make_base_uri(prod_uri)` que ya añade '/'. Recomendación defensiva: normalizar el URI (asegurar '/' antes de query) dentro de `_run_mongorestore_to_temp`."
+      }
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iteration53_8_autodetect_db.py",
+    "/app/backend/tests/test_iteration53_restore_preview.py",
+    "/app/test_reports/pytest/iteration_31_autodetect.xml",
+    "/app/test_reports/pytest/iteration_31_e2e.xml"
+  ],
+  "action_items": [
+    "(Opcional / mejora de robustez, no bloquea prod) En `restore_preview_service._run_mongorestore_to_temp`, normalizar `dest_uri` para asegurar '/' antes del query string antes de anexar `serverSelectionTimeoutMS`. Ejemplo: `if parsed.path == '': uri += '/'`. Evita fallos si algún caller futuro pasa un URI crudo `mongodb://host:port`.",
+    "(Ninguno más — fix de auto-detección funciona en los 3 escenarios exigidos)"
+  ],
+  "critical_code_review_comments": [
+    "Auto-detect via --dryRun UNIVERSAL regex funciona: detecta correctamente `db_coll_map`, prefiere `src_db_name` si aparece en archive, sino elige el db con más colecciones. Log 'MISMATCH: URI apunta a db=... pero archive contiene db=...' se dispara con claridad para debugging.",
+    "El pattern `universal_pre_pattern` filtra system dbs (admin/local/config) y prefixed sxpreview leftovers. Filtro adicional contra false positives comunes ('gz', 'archive', 'net', 'org', etc.) es sensato.",
+    "El timeout reducido a 45s en --dryRun + `serverSelectionTimeoutMS=8000` en URI es adecuado para fallar rápido cuando Atlas no es accesible (evita 'Failed to fetch' del frontend).",
+    "La 4-tupla `(rc, err_tail, restored_collections, effective_db)` se desempaqueta correctamente en `_run_preview_locked` (linea 745). No hay side-effects rotos.",
+    "Fallback list_collection_names sigue presente cuando el parser universal encuentra 0. Robusto ante formatos raros de stderr.",
+    "MENOR: En caso de archive VACÍO, `_run_mongorestore_to_temp` retorna `(0, '', [], src_db_name)` sin raise (comportamiento verificado por test_empty_archive_returns_empty_list). El caller `_run_preview_locked` sí levanta 'El backup parece estar vacío...' con mensaje claro (linea 749-755)."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iteration53_8_autodetect_db.py (nuevo test suite unitario para auto-detección)"
+  ],
+  "success_rate": {
+    "backend": "100% (13/13 tests): 3 unitarios de auto-detect (mismatch/matching/empty) + 10 E2E del flujo restore-preview via API. Duración total ~32s.",
+    "frontend": "N/A (backend-only testing)"
+  },
+  "seed_data_creation": "Los tests unitarios crean temporalmente las DBs `tdc_test` y `tdc_test_empty` en mongo local, hacen mongodump/mongorestore, y limpian todo en teardown (drop_database + drop de colecciones prefixed __sxpreview_* en `sentinelx`). El test E2E borra 3 docs de audit_log y los restaura via apply recover_deleted. Estado post-tests == estado inicial.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Iter 53.8 auto-detect del db name real del archive dentro de `_run_mongorestore_to_temp` funciona en los 3 escenarios exigidos por el usuario: (1) mismatch archive-db≠URI-db → efectivo=archive-db, colecciones restauradas correctamente con prefijo en la DB del URI, (2) matching → mismo resultado sin regresión, (3) empty archive → retorna lista vacía sin crash. Test file: /app/backend/tests/test_iteration53_8_autodetect_db.py. E2E via API endpoint /api/v1/db-admin/backups/targets/{tid}/restore-preview también pasa 10/10.",
+  "rca_of_issue": "Bug original (0 colecciones detectadas al restaurar TDC): mongorestore's --nsFrom={src_db}.$coll$ nunca matcheaba porque src_db se derivaba del URI del target (ej. 'sentinelx') mientras el archive contenía otro db (ej. 'tdc'). Fix Iter 53.8 (verificado): pre-scan con --dryRun+verbose que descubre CUALQUIER <db>.<coll> con regex universal, elige el db con más colecciones (preferido src_db_name si aparece), y USA ese effective_db para el --nsFrom real. Adicionalmente, timeouts (45s dryRun, serverSelectionTimeoutMS=8000/15000) hacen que fallas de red se manifiesten rápido, evitando cuelgues del backend y por ende 'Failed to fetch' desde el frontend."
+}
