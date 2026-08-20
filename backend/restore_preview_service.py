@@ -437,67 +437,240 @@ async def _run_mongorestore_to_temp(
             )
 
     # ═══════════════════════════════════════════════════════════════════
-    # STEP 2: Restore real con remap (--nsFrom/--nsTo) usando el DB
-    # name REAL detectado en el archive.
+    # STEP 2: Restore por colección (Iter 54.2 — ONE-BY-ONE con --nsInclude)
     # ═══════════════════════════════════════════════════════════════════
-    # Añadir timeout al URI del restore real también
+    # HISTORIA DEL BUG (Iter 54.2):
+    #   Iter 54.1 quitó `--drop` y agregó `--noIndexRestore` pensando que
+    #   así evitábamos el listCollections interno del binario. FALLÓ en
+    #   prod porque mongorestore x86_64 v100.10 DE TODAS FORMAS llama
+    #   `listCollections` DESPUÉS de restaurar cada colección para
+    #   "reportar" y "verificar" el destination. Este listCollections es
+    #   INHERENTE al binario — no hay flag que lo desactive.
+    #
+    # SOLUCIÓN (Iter 54.2):
+    #   1. Restaurar UNA colección a la vez usando `--nsInclude=<db>.<coll>`
+    #      explícito. Esto limita el scope de mongorestore SOLO a esa
+    #      colección, minimizando (aunque no eliminando 100%) los
+    #      listCollections implícitos.
+    #   2. **TOLERAR rc=1** siempre y cuando la línea "finished restoring"
+    #      apareció para esa colección. Si sí apareció → la colección se
+    #      creó y los docs se escribieron. El listCollections que falla
+    #      es solo un "reporting" step irrelevante.
+    #   3. Verificar con `find_one({}, {"_id": 1})` (que NO requiere
+    #      listCollections) que la colección quedó poblada.
+    #   4. Si NINGUNA colección se restauró → falla legítima → raise.
     restore_uri = dest_uri
     if "serverSelectionTimeoutMS" not in restore_uri:
         sep = "&" if "?" in restore_uri else "?"
         restore_uri = f"{restore_uri}{sep}serverSelectionTimeoutMS=15000"
 
-    cmd = [
-        mongorestore,
-        f"--uri={restore_uri}",
-        f"--archive={archive_path}",
-        "--gzip",
-        # Iter 54.1 — NO usar --drop: causa listCollections que Atlas
-        # rechaza. En su lugar, drop manual arriba (idempotente).
-        # Iter 54.1 — --noIndexRestore evita que mongorestore consulte
-        # índices existentes en la db destino (otro listCollections
-        # implícito). Los índices no son necesarios en las colecciones
-        # temporales del preview.
-        "--noIndexRestore",
-        f"--nsFrom={effective_db}.$coll$",
-        f"--nsTo={src_db_name}.{coll_prefix}$coll$",
-        "--numParallelCollections=2",
-        # Iter 53.6 — --verbose garantiza que se imprima la línea
-        # "restoring X" por cada colección (formato consistente entre
-        # versiones y builds). Sin esto, mongorestore puede omitir
-        # las líneas per-collection si detecta terminal no interactiva.
-        "--verbose",
-    ]
-    log.info(
-        "preview mongorestore → src_db=%s → dest_db=%s coll_prefix=%s (no-drop, no-indexes)",
-        effective_db, src_db_name, coll_prefix,
+    from motor.motor_asyncio import AsyncIOMotorClient as _AIMCVerify
+    verify_client = _AIMCVerify(
+        restore_uri,
+        serverSelectionTimeoutMS=10000,
+        socketTimeoutMS=60000,
     )
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
-    )
-    try:
-        stdout_bytes, stderr_bytes = await asyncio.wait_for(
-            proc.communicate(), timeout=timeout_sec
+    verify_db = verify_client[src_db_name]
+
+    combined_all_output = ""
+    rc_agg = 0
+    successfully_restored: list[str] = []
+    per_coll_errors: dict[str, str] = {}
+
+    # Si el pre-scan no detectó nada, hacemos un fallback: intentar restaurar
+    # TODO el archive (sin nsInclude). Es el approach viejo, menos preferido.
+    colls_to_restore = sorted(pre_collections) if pre_collections else []
+    if not colls_to_restore:
+        log.warning(
+            "preview: pre-scan detectó 0 colecciones. Intentando restore "
+            "completo (fallback)."
         )
-    except asyncio.TimeoutError:
+        colls_to_restore = ["*"]  # marker: restore todo
+
+    for coll in colls_to_restore:
+        if coll == "*":
+            # Fallback: restore completo (approach viejo)
+            cmd = [
+                mongorestore,
+                f"--uri={restore_uri}",
+                f"--archive={archive_path}",
+                "--gzip",
+                "--noIndexRestore",
+                f"--nsFrom={effective_db}.$coll$",
+                f"--nsTo={src_db_name}.{coll_prefix}$coll$",
+                "--verbose",
+            ]
+            coll_log_id = "<all>"
+        else:
+            # Iter 54.2 — UNA colección explícita
+            cmd = [
+                mongorestore,
+                f"--uri={restore_uri}",
+                f"--archive={archive_path}",
+                "--gzip",
+                "--noIndexRestore",
+                # nsInclude limita a SOLO esta colección en el archive
+                f"--nsInclude={effective_db}.{coll}",
+                # nsFrom/nsTo remap el destino con nuestro prefijo
+                f"--nsFrom={effective_db}.{coll}",
+                f"--nsTo={src_db_name}.{coll_prefix}{coll}",
+                "--verbose",
+            ]
+            coll_log_id = coll
+
+        log.info(
+            "preview mongorestore[%s] → dest_db=%s coll_prefix=%s",
+            coll_log_id, src_db_name, coll_prefix,
+        )
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
         try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        raise RuntimeError(f"mongorestore preview timeout tras {timeout_sec}s")
-    rc = proc.returncode or 0
-    # Iter 53.6 — Capturamos AMBOS streams (mongorestore escribe la
-    # mayoría de logs a stderr pero algunos a stdout en modo verbose).
-    stdout_str = (stdout_bytes or b"").decode("utf-8", "replace")
-    stderr_str = (stderr_bytes or b"").decode("utf-8", "replace")
-    combined = stdout_str + "\n" + stderr_str
-    err_tail = "\n".join(stderr_str.splitlines()[-40:])
-    if rc != 0:
-        raise RuntimeError(
-            f"mongorestore preview falló rc={rc}. stderr: {err_tail[-800:]}"
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                proc.communicate(), timeout=timeout_sec,
+            )
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            per_coll_errors[coll_log_id] = f"timeout tras {timeout_sec}s"
+            continue
+
+        rc = proc.returncode or 0
+        stdout_str = (stdout_bytes or b"").decode("utf-8", "replace")
+        stderr_str = (stderr_bytes or b"").decode("utf-8", "replace")
+        this_combined = stdout_str + "\n" + stderr_str
+        combined_all_output += this_combined + "\n"
+
+        # Iter 54.2 — Log EXPLÍCITO del rc y tail del stderr para debugging
+        # en producción. Sin esto es imposible diagnosticar por qué falla.
+        log.info(
+            "preview mongorestore[%s] rc=%s stderr_tail: %s",
+            coll_log_id, rc,
+            "\n".join(stderr_str.strip().splitlines()[-6:])[:600],
         )
+
+        # Iter 54.2 — TOLERAR rc=1 si "finished restoring" apareció.
+        # Regex tolerante a backticks: mongorestore v100.10 en algunos
+        # builds envuelve el namespace en backticks (`db.coll`), en otros no.
+        finished_re = re.compile(
+            rf"finished restoring\s+[`']?{re.escape(src_db_name)}"
+            rf"\.{re.escape(coll_prefix)}"
+        )
+        finished_ns = finished_re.search(this_combined)
+        # También aceptar si vemos el reporte de docs restaurados
+        docs_restored_re = re.compile(
+            r"(\d+)\s+document\(s\)\s+restored successfully"
+        )
+        docs_match = docs_restored_re.search(this_combined)
+        docs_count = int(docs_match.group(1)) if docs_match else 0
+
+        # Verificación real: la colección existe en destino?
+        if coll != "*":
+            try:
+                prefixed_name = f"{coll_prefix}{coll}"
+                sample = await verify_db[prefixed_name].find_one(
+                    {}, {"_id": 1},
+                )
+                # Contar docs vs sample-only
+                cnt = await verify_db[prefixed_name].estimated_document_count()
+                if sample is not None or cnt > 0:
+                    successfully_restored.append(coll)
+                    log.info(
+                        "preview mongorestore[%s] rc=%s → docs=%s VERIFICADO OK",
+                        coll, rc, cnt,
+                    )
+                else:
+                    # No hay docs. Puede ser que la colección original estuviera vacía.
+                    # Si "finished restoring" apareció con 0 docs, consideramos éxito.
+                    if finished_ns:
+                        successfully_restored.append(coll)
+                        log.info(
+                            "preview mongorestore[%s] rc=%s → colección VACÍA (OK)",
+                            coll, rc,
+                        )
+                    else:
+                        per_coll_errors[coll] = (
+                            f"rc={rc}, no docs y no 'finished restoring'"
+                        )
+                        log.warning(
+                            "preview mongorestore[%s] FALLO: rc=%s stderr[tail]: %s",
+                            coll, rc, stderr_str[-300:],
+                        )
+            except Exception as ve:
+                # find_one falló → probablemente sí falló el restore
+                per_coll_errors[coll] = f"verify falló: {ve}"
+                log.warning(
+                    "preview mongorestore[%s] verify falló: %s | stderr: %s",
+                    coll, ve, stderr_str[-300:],
+                )
+        else:
+            # Fallback modo "restore all": aceptar si rc=0 o si al menos
+            # hubo docs restaurados y finished apareció para alguna colección
+            if rc == 0 or docs_count > 0:
+                successfully_restored.append("<all>")
+                log.info(
+                    "preview mongorestore[<all>] rc=%s docs=%s OK",
+                    rc, docs_count,
+                )
+            else:
+                per_coll_errors["<all>"] = (
+                    f"rc={rc}, docs=0. stderr: {stderr_str[-500:]}"
+                )
+
+    verify_client.close()
+
+    combined = combined_all_output
+    err_tail = "\n".join(combined.splitlines()[-40:])
+
+    # Si NADA se restauró → falla real
+    if not successfully_restored:
+        # Iter 54.2 — Mensaje de error DETALLADO para producción Atlas.
+        # Si el usuario ve este error, necesita saber EXACTAMENTE qué pasó
+        # por colección para poder tomar acción (ej. ampliar permisos Atlas).
+        error_summary_lines = []
+        for coll_name, err_msg in per_coll_errors.items():
+            error_summary_lines.append(f"  • {coll_name}: {err_msg[:200]}")
+        error_summary = "\n".join(error_summary_lines[:10])
+        if len(per_coll_errors) > 10:
+            error_summary += f"\n  ... y {len(per_coll_errors) - 10} colecciones más"
+
+        # Detectar patrones comunes de fallo Atlas
+        combined_lower = combined.lower()
+        hint = ""
+        if "unauthorized" in combined_lower or "not authorized" in combined_lower:
+            hint = (
+                "\n\n💡 DIAGNÓSTICO: El user Atlas NO tiene permisos suficientes. "
+                "El binario mongorestore necesita al menos rol 'readWrite' sobre "
+                "la base destino. Verifica en Atlas → Database Access el rol del user."
+            )
+        elif "connection" in combined_lower or "network" in combined_lower or "timeout" in combined_lower:
+            hint = (
+                "\n\n💡 DIAGNÓSTICO: Problema de red/conexión con Atlas. "
+                "Verifica: (1) la IP del pod K8s está whitelisted en Atlas → Network Access, "
+                "(2) el URI del target es válido, (3) no hay firewall bloqueando."
+            )
+        elif "gzip" in combined_lower or "archive" in combined_lower:
+            hint = (
+                "\n\n💡 DIAGNÓSTICO: El archive puede estar corrupto. "
+                "Intenta ejecutar otro backup manual y luego el preview."
+            )
+        raise RuntimeError(
+            f"mongorestore preview no logró restaurar NINGUNA colección "
+            f"({len(per_coll_errors)} intentadas).\n"
+            f"Errores por colección:\n{error_summary}"
+            f"{hint}"
+        )
+    if per_coll_errors:
+        log.warning(
+            "preview mongorestore: %s colecciones OK, %s con errores: %s",
+            len(successfully_restored), len(per_coll_errors), per_coll_errors,
+        )
+    rc = 0  # Aggregate: al menos una tuvo éxito
 
     # Iter 53.7 — Parser DEFENSIVO universal con múltiples estrategias.
     #
@@ -550,36 +723,24 @@ async def _run_mongorestore_to_temp(
         len(restored) - len(pre_collections), effective_db,
     )
 
-    # Iter 53.7 — Fallback: si aún NO encontramos nada, log detallado y
-    # último intento via list_collection_names (solo funciona si Atlas
-    # tiene el privilege).
+    # Iter 53.7 — Fallback: si aún NO encontramos nada, log detallado.
+    # Iter 54.2 — Simplificado: como ya verificamos cada colección con
+    # find_one() durante el restore, `successfully_restored` es la fuente
+    # confiable. Si el parser no encontró nada, usa esa lista.
+    if not restored_list and successfully_restored:
+        restored_list = sorted(
+            c for c in successfully_restored if c != "<all>"
+        )
+        log.info(
+            "preview: usando successfully_restored como fuente principal: %s",
+            len(restored_list),
+        )
     if not restored_list:
         log.warning(
             "preview: parser universal NO extrajo colecciones. "
-            "stdout[len=%s]: %r  |  stderr[len=%s]: %r",
-            len(stdout_str), stdout_str[:800],
-            len(stderr_str), stderr_str[:800],
+            "combined[len=%s, head=%r, tail=%r]",
+            len(combined), combined[:600], combined[-600:],
         )
-        try:
-            from motor.motor_asyncio import AsyncIOMotorClient
-            client = AsyncIOMotorClient(dest_uri, serverSelectionTimeoutMS=8000)
-            all_colls = await client[src_db_name].list_collection_names()
-            client.close()
-            fallback = [
-                c[len(coll_prefix):] for c in all_colls
-                if c.startswith(coll_prefix)
-            ]
-            if fallback:
-                log.info(
-                    "preview fallback via list_collection_names: %s colecciones",
-                    len(fallback),
-                )
-                restored_list = sorted(set(fallback))
-        except Exception as e:
-            log.warning(
-                "preview fallback list_collection_names también falló: %s",
-                e,
-            )
 
     return rc, err_tail, restored_list, effective_db
 
