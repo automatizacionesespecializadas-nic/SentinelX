@@ -1299,7 +1299,23 @@ async def _run_preview_locked(
             socketTimeoutMS=60000,
         )
         try:
-            prod_db = prod_client[src_db_name]
+            # ═══════════════════════════════════════════════════════════
+            # Iter 55.4 — FIX CRÍTICO DEV-vs-PROD:
+            # Usamos `effective_db_name` (el nombre REAL de la DB dentro
+            # del archive) para AMBOS clientes. Antes usábamos
+            # `src_db_name` para prod, que caía al fallback "sentinelx"
+            # cuando el URI del target no traía /dbname en la ruta, lo
+            # que provocaba consultar una DB inexistente en Atlas y
+            # generar diffs incorrectos.
+            # ═══════════════════════════════════════════════════════════
+            if effective_db_name != src_db_name:
+                log.warning(
+                    "🔎 preview[%s] DB NAME MISMATCH resolved → "
+                    "src_db_name(from URI)=%r  effective_db_name(from archive)=%r "
+                    "→ usando effective_db_name para AMBOS clientes.",
+                    preview_id[:8], src_db_name, effective_db_name,
+                )
+            prod_db = prod_client[effective_db_name]
 
             # Iter 55.4 — DIAGNOSTIC: exponer explícitamente contra qué
             # host se está conectando el prod_client, y qué DB usa.
@@ -1686,7 +1702,10 @@ async def apply_preview(
         base_uri, serverSelectionTimeoutMS=10000, socketTimeoutMS=60000,
     )
     try:
-        prod_db = cluster_client[preview["src_db_name"]]
+        # Iter 55.4 — Priorizar archive_db_name (nombre real dentro del
+        # archive) sobre src_db_name (fallback del URI que puede estar mal).
+        _prod_db_name = preview.get("archive_db_name") or preview["src_db_name"]
+        prod_db = cluster_client[_prod_db_name]
         # Iter 55 — Levantar mongod embebido + restaurar archive
         async with _restore_archive_to_embedded(preview) as (local_db, _db_name):
             for cname in cols:
@@ -2033,7 +2052,9 @@ async def list_docs_paginated(
         base_uri, serverSelectionTimeoutMS=10000, socketTimeoutMS=60000,
     )
     try:
-        prod_db = cluster_client[preview["src_db_name"]]
+        # Iter 55.4 — Priorizar archive_db_name para reflejar la DB real.
+        _prod_db_name = preview.get("archive_db_name") or preview["src_db_name"]
+        prod_db = cluster_client[_prod_db_name]
 
         # Determinar la fuente de los docs
         # - "extra": docs en prod (no en backup) → source es prod
@@ -2139,7 +2160,9 @@ async def get_doc_detail(
         base_uri, serverSelectionTimeoutMS=10000, socketTimeoutMS=60000,
     )
     try:
-        prod_db = cluster_client[preview["src_db_name"]]
+        # Iter 55.4 — Priorizar archive_db_name para reflejar la DB real.
+        _prod_db_name = preview.get("archive_db_name") or preview["src_db_name"]
+        prod_db = cluster_client[_prod_db_name]
         prod_col = prod_db[coll_name]
 
         # Iter 55 — Levantar mongod embebido + restaurar archive on-demand
