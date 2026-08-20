@@ -1155,6 +1155,42 @@ async def run_backup_for_target(db, target: dict) -> dict:
             _prune_local, subfolder_local, LOCAL_RETENTION_DAYS
         )
         status = "success"
+
+        # Iter 54.1 — POST-UPLOAD VERIFICATION (fix eventual consistency)
+        # Google Drive puede tomar 2-10 segundos en indexar un file recién
+        # subido → aparece disponible en files.get() pero NO en files.list()
+        # inmediatamente. Esperar hasta que aparezca en el listing (o
+        # timeout) evita el bug "restore muestra lista vacía justo después
+        # del backup exitoso".
+        if remote_file_id:
+            log.info(
+                "Backup[%s] verificando disponibilidad en listing Drive "
+                "(eventual consistency)...", slug,
+            )
+            for attempt in range(5):
+                try:
+                    listed = await asyncio.to_thread(
+                        list_target_backups_on_drive, slug, 5,
+                    )
+                    if any(f["id"] == remote_file_id for f in listed):
+                        log.info(
+                            "Backup[%s] file visible en listing tras %s intento(s)",
+                            slug, attempt + 1,
+                        )
+                        break
+                    await asyncio.sleep(2)
+                except Exception as e:
+                    log.warning(
+                        "Backup[%s] verify list attempt %s falló: %s",
+                        slug, attempt + 1, e,
+                    )
+                    await asyncio.sleep(2)
+            else:
+                log.warning(
+                    "Backup[%s] file %s NO apareció en listing tras 5 "
+                    "intentos. El usuario puede necesitar refrescar el modal "
+                    "de restore.", slug, remote_file_id,
+                )
     except asyncio.CancelledError:
         # Iter 50.8 — Marcamos como "aborted" para diferenciar del "failed" real
         status = "aborted"

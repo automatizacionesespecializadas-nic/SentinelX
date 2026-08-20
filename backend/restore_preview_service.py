@@ -384,6 +384,59 @@ async def _run_mongorestore_to_temp(
     effective_db = detected_db or src_db_name
 
     # ═══════════════════════════════════════════════════════════════════
+    # Iter 54.1 — PRE-DROP MANUAL de colecciones prefixed anteriores
+    # ═══════════════════════════════════════════════════════════════════
+    # ROOT CAUSE del error "Unauthorized listCollections":
+    # El binario mongorestore, al recibir `--drop`, llama internamente al
+    # comando `listCollections` para saber qué existe y dropearlo. En
+    # Atlas con rol scoped-per-collection, este comando devuelve
+    # Unauthorized (code:13) y ROMPE el restore.
+    #
+    # SOLUCIÓN (Six Sigma DMAIC):
+    #   1. Quitar --drop del comando mongorestore.
+    #   2. Drop manual con `drop_collection` (no requiere listCollections).
+    #   3. Añadir --noIndexRestore para que el restore no vuelva a llamar
+    #      listCollections al comparar índices contra prod.
+    #   4. Los índices no se necesitan en el preview (colecciones
+    #      transitorias). Al hacer apply, los docs se copian a la
+    #      colección real que YA tiene sus índices.
+    if pre_collections:
+        try:
+            from motor.motor_asyncio import AsyncIOMotorClient as _AIMC
+            drop_client = _AIMC(
+                dest_uri,
+                serverSelectionTimeoutMS=8000,
+                socketTimeoutMS=30000,
+            )
+            drop_db = drop_client[src_db_name]
+            drop_count = 0
+            for coll_name in pre_collections:
+                prefixed = f"{coll_prefix}{coll_name}"
+                try:
+                    await drop_db.drop_collection(prefixed)
+                    drop_count += 1
+                except Exception as e:
+                    # Si la colección no existe, silencioso.
+                    # Si es Unauthorized, log y continua (probablemente rol
+                    # scoped-per-collection sin drop tampoco). Estas
+                    # colecciones normalmente no existen aún.
+                    log.debug(
+                        "preview[pre-drop] %s.%s falló (esperado si nueva): %s",
+                        src_db_name, prefixed, str(e)[:100],
+                    )
+            drop_client.close()
+            log.info(
+                "preview[pre-drop] intentó drop de %s colecciones prefixed "
+                "anteriores (drops OK: %s)",
+                len(pre_collections), drop_count,
+            )
+        except Exception as e:
+            log.warning(
+                "preview[pre-drop] falló conexión para drop manual: %s. "
+                "Continuando (colecciones probablemente no existían).", e,
+            )
+
+    # ═══════════════════════════════════════════════════════════════════
     # STEP 2: Restore real con remap (--nsFrom/--nsTo) usando el DB
     # name REAL detectado en el archive.
     # ═══════════════════════════════════════════════════════════════════
@@ -398,7 +451,13 @@ async def _run_mongorestore_to_temp(
         f"--uri={restore_uri}",
         f"--archive={archive_path}",
         "--gzip",
-        "--drop",  # drop las colecciones prefixed antes (idempotencia)
+        # Iter 54.1 — NO usar --drop: causa listCollections que Atlas
+        # rechaza. En su lugar, drop manual arriba (idempotente).
+        # Iter 54.1 — --noIndexRestore evita que mongorestore consulte
+        # índices existentes en la db destino (otro listCollections
+        # implícito). Los índices no son necesarios en las colecciones
+        # temporales del preview.
+        "--noIndexRestore",
         f"--nsFrom={effective_db}.$coll$",
         f"--nsTo={src_db_name}.{coll_prefix}$coll$",
         "--numParallelCollections=2",
@@ -409,7 +468,7 @@ async def _run_mongorestore_to_temp(
         "--verbose",
     ]
     log.info(
-        "preview mongorestore → src_db=%s → dest_db=%s coll_prefix=%s",
+        "preview mongorestore → src_db=%s → dest_db=%s coll_prefix=%s (no-drop, no-indexes)",
         effective_db, src_db_name, coll_prefix,
     )
     proc = await asyncio.create_subprocess_exec(

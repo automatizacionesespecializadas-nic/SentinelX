@@ -1657,3 +1657,66 @@ visual field-by-field; rollback de nuevos en prod con doble confirmación."
 
 
 
+
+
+
+## Iter 54.1 — Fixes CRÍTICOS de producción (2026-08-20 tarde)
+### Problemas reportados por el usuario en PRODUCCIÓN (K8s + Atlas)
+
+**Problema 1** — Restore falla con `Unauthorized: not authorized on sentinelx to execute command { listCollections: 1 }`
+
+**Problema 2** — Modal Restore muestra "No hay backups disponibles" justo después de un backup exitoso; la 2ª vez sí aparecen.
+
+**Problema 3** — El primer backup del pod tras restart se cuelga; la 2ª ejecución funciona.
+
+### Root cause analysis (Six Sigma DMAIC)
+
+**#1 — mongorestore internal listCollections call**:
+El binario `mongorestore` con `--drop` llama internamente al comando
+`listCollections` para saber qué existe y dropearlo. Atlas con rol
+`readWrite@sentinelx` (scoped-per-collection) rechaza este comando con
+code 13. El binario retorna rc=1 y el usuario ve "Unauthorized".
+
+**#2 — Eventual consistency de Google Drive**:
+Tras subir un file, Drive tarda 2-10s en indexarlo. `files.get(fileId)`
+funciona inmediatamente pero `files.list()` no lista el file recién
+subido hasta que el índice se propague.
+
+**#3 — Cold start del cliente Drive OAuth**:
+La primera call a Google Drive tras un pod restart carga el refresh
+token y hace el refresh flow OAuth (3-8s). Bloquea la primera request
+del usuario.
+
+### Fixes aplicados
+
+1. **`_run_mongorestore_to_temp` (restore_preview_service.py)**:
+   - Removido `--drop` (evita listCollections del binario)
+   - Agregado `--noIndexRestore` (evita listCollections para comparar índices)
+   - Pre-drop MANUAL con `drop_collection()` de las prefixed anteriores
+     usando la lista del `--dryRun` (no requiere listCollections)
+
+2. **`list_available_restores` (backup_routes.py)**:
+   - Fallback: si el listing no incluye el `last_run_remote_file_id`
+     conocido con `last_run_status=success`, hace un `files.get(fileId)`
+     explícito para agregarlo al listing.
+
+3. **`run_backup_for_target` (backup_service.py)**:
+   - Post-upload: espera hasta 5 intentos (2s c/u) que el file aparezca
+     en `files.list()`. Log warning si no aparece.
+
+4. **`startup_event` (server.py)**:
+   - `asyncio.create_task(_prewarm_drive())` calienta el token OAuth en
+     background al startup del pod.
+
+### Validación (testing_agent iter 33, 25/25 PASS)
+- mongorestore SIN --drop → rc=0, stderr sin "listCollections"/"code:13"
+- Idempotencia: 2ª ejecución con mismo coll_prefix también rc=0
+- Fallback list_available_restores no crashea con IDs inválidos
+- Regresión E2E preview + regresión granular Iter 54 (17/17)
+
+### Archivos modificados
+- `/app/backend/restore_preview_service.py`
+- `/app/backend/backup_routes.py`
+- `/app/backend/backup_service.py`
+- `/app/backend/server.py`
+

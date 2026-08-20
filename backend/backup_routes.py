@@ -510,6 +510,12 @@ async def list_available_restores(
     """
     Iter 51 — Lista los archives .archive.gz en Drive disponibles para
     restaurar este target. Ordenados por fecha DESC (más reciente primero).
+
+    Iter 54.1 — Fallback contra eventual consistency de Drive: si el
+    listing viene vacío PERO el target tiene `last_run_status=success`
+    con `remote_file_id`, hacemos un `files.get()` explícito y lo
+    añadimos manualmente. Esto arregla el bug "lista vacía justo tras
+    backup exitoso" que veíamos en producción.
     """
     db = request.app.state.db
     t = await db.backup_targets.find_one({"id": target_id, "deleted_at": None})
@@ -519,6 +525,53 @@ async def list_available_restores(
         # to_thread para no bloquear el event loop en la llamada síncrona a Drive
         import asyncio as _a
         files = await _a.to_thread(list_target_backups_on_drive, t["name"], 60)
+
+        # Iter 54.1 — Fallback: si el listing viene vacío o no incluye el
+        # último backup exitoso conocido, intentar recuperarlo por ID directo.
+        known_rid = t.get("last_run_remote_file_id")
+        known_status = t.get("last_run_status")
+        listed_ids = {f["id"] for f in files}
+        if (
+            known_rid
+            and known_status == "success"
+            and known_rid not in listed_ids
+        ):
+            log.info(
+                "available-restores[%s]: último backup %s NO está en listing; "
+                "intentando fetch directo",
+                t["name"], known_rid[:10],
+            )
+            try:
+                from backup_service import _drive, _drive_call_with_retry
+
+                def _get_file():
+                    svc = _drive()
+                    return svc.files().get(
+                        fileId=known_rid,
+                        fields="id,name,size,createdTime,mimeType",
+                        supportsAllDrives=True,
+                    ).execute()
+
+                fmeta = await _a.to_thread(
+                    _drive_call_with_retry, _get_file, "get_known_file",
+                )
+                if fmeta and (fmeta.get("name") or "").endswith(".archive.gz"):
+                    files.insert(0, {
+                        "id": fmeta["id"],
+                        "name": fmeta["name"],
+                        "size": int(fmeta.get("size") or t.get("last_run_size_bytes") or 0),
+                        "createdTime": fmeta.get("createdTime"),
+                    })
+                    log.info(
+                        "available-restores[%s]: fallback ADD %s exitoso",
+                        t["name"], known_rid[:10],
+                    )
+            except Exception as fe:
+                log.warning(
+                    "available-restores[%s]: fallback fetch falló: %s",
+                    t["name"], fe,
+                )
+
         return {"target_id": target_id, "slug": t["name"], "backups": files}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"No se pudo listar backups en Drive: {e}")

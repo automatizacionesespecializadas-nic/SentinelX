@@ -97,6 +97,25 @@ async def startup_event():
     except Exception as e:
         print(f"[backup_scheduler] failed to start: {e}")
 
+    # Iter 54.1 — PRE-WARM del cliente Drive OAuth.
+    # ROOT CAUSE: la primera call a Google Drive puede tardar 3-8 segundos
+    # por la inicialización del OAuth flow (refresh de token), causando
+    # que el primer backup del pod se "cuelgue" mientras el frontend
+    # espera el estado. Al pre-warmear en startup, el token está en
+    # cache cuando el user hace la primera acción.
+    async def _prewarm_drive():
+        try:
+            import asyncio as _a
+            from backup_service import test_drive_access
+            await _a.to_thread(test_drive_access)
+            print("[drive-prewarm] OAuth token cargado y Drive accesible")
+        except Exception as e:
+            print(f"[drive-prewarm] falló (no crítico): {e}")
+
+    # Fire-and-forget: no bloqueamos el startup si Drive tarda
+    import asyncio as _asyncio
+    _asyncio.create_task(_prewarm_drive())
+
     logging.info("Sentinel X API started. Seed completed.")
 
 
