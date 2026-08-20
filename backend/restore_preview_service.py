@@ -835,11 +835,34 @@ async def _compute_collection_diff(
     prod_col = prod_db[collection_name]
 
     backup_count = await local_col.estimated_document_count()
-    prod_count = await prod_col.estimated_document_count()
+    # Iter 55.3 — Contar prod con try/except explícito para detectar
+    # errores de permisos silenciosos.
+    prod_count = 0
+    prod_error: Optional[str] = None
+    try:
+        prod_count = await prod_col.estimated_document_count()
+    except Exception as e:
+        prod_error = f"count falló: {type(e).__name__}: {str(e)[:200]}"
+        log.warning(
+            "preview diff: %s prod count falló → %s. Reintentando con find().count",
+            collection_name, prod_error,
+        )
+        try:
+            # Fallback: contar con count_documents ({}) (más lento pero
+            # con permisos distintos en algunos rols scoped)
+            prod_count = await prod_col.count_documents({})
+            prod_error = None
+        except Exception as e2:
+            prod_error = f"count_documents también falló: {type(e2).__name__}: {str(e2)[:200]}"
+            log.error(
+                "preview diff: %s NO se puede leer count de prod: %s",
+                collection_name, prod_error,
+            )
 
     log.info(
-        "preview diff: scanning %s (backup=%s prod=%s)",
+        "preview diff: scanning %s (backup=%s prod=%s)%s",
         collection_name, backup_count, prod_count,
+        f" [ERROR: {prod_error}]" if prod_error else "",
     )
 
     is_large = (
@@ -865,13 +888,24 @@ async def _compute_collection_diff(
             if n % YIELD_EVERY_N_DOCS == 0:
                 await asyncio.sleep(0)
 
+        # Iter 55.3 — Try/except explícito para detectar Unauthorized
+        # o timeouts en prod (rol Atlas restrictivo)
         prod_ids: set = set()
-        n = 0
-        async for d in prod_col.find({}, {"_id": 1}):
-            prod_ids.add(d["_id"])
-            n += 1
-            if n % YIELD_EVERY_N_DOCS == 0:
-                await asyncio.sleep(0)
+        prod_find_error: Optional[str] = None
+        try:
+            n = 0
+            async for d in prod_col.find({}, {"_id": 1}):
+                prod_ids.add(d["_id"])
+                n += 1
+                if n % YIELD_EVERY_N_DOCS == 0:
+                    await asyncio.sleep(0)
+        except Exception as e:
+            prod_find_error = f"{type(e).__name__}: {str(e)[:200]}"
+            log.error(
+                "preview[large]: prod_col.find falló para %s → %s. "
+                "Diff será incompleto.",
+                collection_name, prod_find_error,
+            )
 
         missing_set = backup_ids - prod_ids
         extra_set = prod_ids - backup_ids
@@ -909,6 +943,7 @@ async def _compute_collection_diff(
                 "modified": False,
             },
             "large_collection": True,
+            "prod_error": prod_find_error or prod_error,  # Iter 55.3
         }
 
     # ─────────────────────────────────────────────────────────────
@@ -931,25 +966,35 @@ async def _compute_collection_diff(
     extra_in_prod_ids: list = []
     modified_ids: list = []
     identical_count = 0
-    n = 0
-    async for pdoc in prod_col.find({}):
-        pid = pdoc["_id"]
-        if pid in backup_ids_meta:
-            b_hash = backup_ids_meta[pid]["hash"]
-            p_hash = _bson_canonical_hash(pdoc)
-            if b_hash != p_hash:
-                modified_ids.append(pid)
+    # Iter 55.3 — Try/except explícito para detectar Unauthorized en prod
+    prod_find_error: Optional[str] = None
+    try:
+        n = 0
+        async for pdoc in prod_col.find({}):
+            pid = pdoc["_id"]
+            if pid in backup_ids_meta:
+                b_hash = backup_ids_meta[pid]["hash"]
+                p_hash = _bson_canonical_hash(pdoc)
+                if b_hash != p_hash:
+                    modified_ids.append(pid)
+                else:
+                    identical_count += 1
+                try:
+                    missing_in_prod.remove(pid)
+                except ValueError:
+                    pass
             else:
-                identical_count += 1
-            try:
-                missing_in_prod.remove(pid)
-            except ValueError:
-                pass
-        else:
-            extra_in_prod_ids.append(pid)
-        n += 1
-        if n % YIELD_EVERY_N_DOCS == 0:
-            await asyncio.sleep(0)
+                extra_in_prod_ids.append(pid)
+            n += 1
+            if n % YIELD_EVERY_N_DOCS == 0:
+                await asyncio.sleep(0)
+    except Exception as e:
+        prod_find_error = f"{type(e).__name__}: {str(e)[:200]}"
+        log.error(
+            "preview[normal]: prod_col.find falló para %s → %s. "
+            "Diff será incompleto (missing y modified pueden estar mal).",
+            collection_name, prod_find_error,
+        )
 
     def _sample_doc(d: dict) -> dict:
         keys_priority = ("nombre", "name", "titulo", "title", "codigo", "code",
@@ -1007,6 +1052,7 @@ async def _compute_collection_diff(
             "modified": len(modified_ids) > MAX_IDS_STORED_PER_CATEGORY,
         },
         "large_collection": False,
+        "prod_error": prod_find_error or prod_error,  # Iter 55.3
     }
     # Release refs para GC
     backup_ids_meta.clear()
@@ -1260,7 +1306,23 @@ async def _run_preview_locked(
     diagnostic: Optional[str] = None
     total_backup_docs = sum(c.get("backup_count", 0) for c in collections_diff)
     total_prod_docs = sum(c.get("prod_count", 0) for c in collections_diff)
-    if total_missing == 0 and total_modified == 0 and total_extra == 0:
+    # Iter 55.3 — Detectar errores por colección
+    cols_with_errors = [
+        c["name"] for c in collections_diff if c.get("prod_error")
+    ]
+    if cols_with_errors:
+        first_err = next(
+            (c.get("prod_error") for c in collections_diff if c.get("prod_error")),
+            "unknown",
+        )
+        diagnostic = (
+            f"⚠️ {len(cols_with_errors)} colecciones tuvieron errores al leer "
+            f"de prod. Primer error: {first_err[:200]}. "
+            f"Esto suele indicar que el user Atlas NO tiene permiso 'find' "
+            f"sobre esas colecciones. Verifica el rol en Atlas → Database Access. "
+            f"Colecciones afectadas: {', '.join(cols_with_errors[:10])}"
+        )
+    elif total_missing == 0 and total_modified == 0 and total_extra == 0:
         if total_prod_docs == 0 and total_backup_docs > 0:
             diagnostic = (
                 "⚠️ Prod aparece con 0 documentos en TODAS las colecciones. "

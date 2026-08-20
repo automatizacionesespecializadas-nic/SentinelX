@@ -15,6 +15,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   Linking,
   Modal,
   Platform,
@@ -576,6 +577,47 @@ export default function BackupsManager() {
   // ═══════════════════════════════════════════════════════════════
   // Iter 51/53 — Restore de backup (diff-preview + apply)
   // ═══════════════════════════════════════════════════════════════
+
+  // Iter 55.3 — Diagnóstico del target (conectividad + permisos)
+  const runDiagnose = async (t: BackupTarget) => {
+    try {
+      const res = await api.get<any>(
+        `/db-admin/backups/targets/${t.id}/diagnose`,
+      );
+      if (!res.ok) {
+        Alert.alert("Diagnóstico falló", res.error || "unknown");
+        return;
+      }
+      const r = res.data;
+      // Construir mensaje humano-legible
+      const failedChecks = (r.checks || []).filter((c: any) => c.status === "fail");
+      const collChecks = (r.checks || []).filter((c: any) =>
+        c.check?.startsWith("collection_")
+      );
+      const collsWithData = collChecks.filter((c: any) => c.detail?.has_data);
+      const collsFailing = collChecks.filter((c: any) => c.status === "fail");
+      const totalDocs = collChecks.reduce(
+        (acc: number, c: any) =>
+          acc + (typeof c.detail?.count === "number" ? c.detail.count : 0),
+        0,
+      );
+      const summary =
+        `Target: ${r.target_name} (db=${r.uri_db_name})\n\n` +
+        `📊 Resumen:\n` +
+        `• Colecciones con datos: ${collsWithData.length}/${collChecks.length}\n` +
+        `• Colecciones sin acceso: ${collsFailing.length}\n` +
+        `• Docs totales en colecciones testeadas: ${totalDocs}\n\n` +
+        `⚠️ Checks fallidos: ${failedChecks.length}\n` +
+        (failedChecks.length > 0
+          ? failedChecks.slice(0, 5).map((c: any) => `- ${c.check}: ${c.detail}`).join("\n") + "\n\n"
+          : "\n") +
+        `📝 Conclusión:\n${r.conclusion}`;
+      Alert.alert("Diagnóstico del target", summary);
+    } catch (e: any) {
+      Alert.alert("Error diagnóstico", String(e?.message || e));
+    }
+  };
+
   const openRestore = async (t: BackupTarget) => {
     setRestoreOpen(t);
     setPhase("pick");
@@ -1076,6 +1118,13 @@ export default function BackupsManager() {
                 <Text style={s.btnMiniText}>
                   {t.is_restoring_now ? "Restaurando…" : "Restaurar"}
                 </Text>
+              </Pressable>
+              {/* Iter 55.3 — Diagnóstico */}
+              <Pressable
+                onPress={() => runDiagnose(t)}
+                style={[s.btnMini, { backgroundColor: "#0891b2" }]}
+              >
+                <Text style={s.btnMiniText}>🔍 Diag</Text>
               </Pressable>
               <Pressable onPress={() => toggleActive(t)} style={[s.btnMini, s.btnMiniGhost]}>
                 <Text style={s.btnMiniGhostText}>

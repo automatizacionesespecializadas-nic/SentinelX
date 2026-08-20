@@ -1051,6 +1051,131 @@ async def get_preview_doc_detail(
     return result
 
 
+# Iter 55.3 — Endpoint de diagnóstico para verificar conectividad y
+# permisos del target contra Atlas real. Útil para el usuario debug
+# de por qué el diff no detecta cambios.
+@backup_router.get("/targets/{target_id}/diagnose")
+async def diagnose_target(
+    target_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("super_admin")),
+) -> dict:
+    """
+    Ejecuta pruebas de conectividad + permisos contra el target Atlas:
+    - ping
+    - list_database_names (puede fallar por permisos)
+    - por cada colección "conocida" (usuarios, armas, etc.): count + find 1 doc
+
+    Retorna un reporte con qué funciona y qué no.
+    """
+    db = request.app.state.db
+    t = await db.backup_targets.find_one({"id": target_id, "deleted_at": None})
+    if not t:
+        raise HTTPException(status_code=404, detail="Target no encontrado")
+
+    from backup_service import decrypt_uri
+    from restore_preview_service import _extract_db_name_from_uri, _make_base_uri
+    from motor.motor_asyncio import AsyncIOMotorClient
+
+    uri = decrypt_uri(t["mongo_uri_encrypted"])
+    db_name = _extract_db_name_from_uri(uri)
+    base_uri = _make_base_uri(uri)
+
+    report: dict = {
+        "target_id": target_id,
+        "target_name": t.get("name"),
+        "uri_db_name": db_name,
+        "checks": [],
+    }
+
+    # 1. Ping
+    client = AsyncIOMotorClient(base_uri, serverSelectionTimeoutMS=15000)
+    try:
+        await client.admin.command("ping")
+        report["checks"].append({
+            "check": "ping",
+            "status": "ok",
+            "detail": "Conexión establecida",
+        })
+    except Exception as e:
+        report["checks"].append({
+            "check": "ping",
+            "status": "fail",
+            "detail": f"{type(e).__name__}: {str(e)[:300]}",
+        })
+        report["conclusion"] = "Sin conexión a Atlas. Verifica IP whitelist + credenciales."
+        return report
+
+    # 2. list_databases (opcional, puede fallar por permisos)
+    try:
+        dbs = await client.list_database_names()
+        report["checks"].append({
+            "check": "list_databases",
+            "status": "ok",
+            "detail": f"{len(dbs)} bases visibles",
+            "value": dbs,
+        })
+    except Exception as e:
+        report["checks"].append({
+            "check": "list_databases",
+            "status": "fail",
+            "detail": f"{type(e).__name__}: {str(e)[:200]}. "
+                      f"Normal si el rol es scoped-per-collection.",
+        })
+
+    # 3. Testar find + count en colecciones conocidas
+    known_collections = [
+        "usuarios", "empresas", "armas", "vehiculos", "historial_gps",
+        "audit_log", "alertas_panico", "tarjetas", "transacciones",
+    ]
+    db_target = client[db_name]
+    for coll in known_collections:
+        col = db_target[coll]
+        col_report: dict = {"collection": coll}
+        try:
+            # find_one primero (más barato)
+            sample = await col.find_one({}, {"_id": 1})
+            col_report["find_one"] = "ok" if sample else "empty"
+            col_report["has_data"] = sample is not None
+        except Exception as e:
+            col_report["find_one"] = f"fail: {type(e).__name__}: {str(e)[:100]}"
+        try:
+            cnt = await col.count_documents({}, limit=1000)
+            col_report["count"] = cnt
+        except Exception as e:
+            try:
+                cnt = await col.estimated_document_count()
+                col_report["count"] = cnt
+                col_report["count_method"] = "estimated"
+            except Exception as e2:
+                col_report["count"] = f"fail: {type(e2).__name__}: {str(e2)[:100]}"
+        report["checks"].append({
+            "check": f"collection_{coll}",
+            "status": "ok" if col_report.get("find_one") == "ok"
+                        or col_report.get("find_one") == "empty" else "fail",
+            "detail": col_report,
+        })
+
+    client.close()
+
+    # Conclusión
+    failing = [c for c in report["checks"] if c["status"] == "fail"]
+    if not failing:
+        report["conclusion"] = (
+            f"✅ Todas las verificaciones OK. Diff debería funcionar. "
+            f"Si aún no detecta cambios, verifica: (1) que el backup se "
+            f"tomó ANTES de las modificaciones, (2) que el archive Drive "
+            f"seleccionado es el correcto."
+        )
+    else:
+        report["conclusion"] = (
+            f"⚠️ {len(failing)} checks fallaron. Revisa detalles arriba. "
+            f"Comunes causas: (1) IP no whitelisted en Atlas Network Access, "
+            f"(2) rol Atlas sin permisos 'find' en colecciones."
+        )
+    return report
+
+
 @backup_router.post("/run-all")
 async def run_all(
     request: Request,
