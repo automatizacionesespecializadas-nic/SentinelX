@@ -112,6 +112,12 @@ async def _restore_archive_to_embedded(preview_doc: dict):
     archive del preview, yields (local_db, archive_db_name), y al salir
     detiene mongod + limpia data.
 
+    Iter 55.5 — Auto re-download del archive si no existe en disco.
+    Los pods de K8s son efímeros: si el pod reinicia entre el preview y
+    el apply, el archive local se pierde. Aquí lo re-descargamos de
+    Drive automáticamente usando el `drive_file_id` guardado en el
+    preview record.
+
     Uso:
         async with _restore_archive_to_embedded(preview) as (local_db, db_name):
             docs = local_db["usuarios"].find({...})
@@ -121,10 +127,39 @@ async def _restore_archive_to_embedded(preview_doc: dict):
         run_mongorestore_to_embedded,
     )
     archive_path = Path(preview_doc["archive_path"])
+
+    # Iter 55.5 — Auto re-download si el archive no existe en disco.
+    # Común tras restart del pod (K8s efímero) o si el TTL local expiró.
     if not archive_path.exists():
-        raise RuntimeError(
-            f"Archive del preview no existe en disco ({archive_path}). "
-            "El TTL puede haber expirado, o el pod fue reiniciado."
+        drive_file_id = preview_doc.get("drive_file_id")
+        if not drive_file_id:
+            raise RuntimeError(
+                f"Archive del preview no existe en disco ({archive_path}) "
+                "y no hay drive_file_id en el preview record para recuperarlo. "
+                "Vuelve a analizar el backup para generar un preview nuevo."
+            )
+        log.warning(
+            "preview[%s] archive perdido en disco (%s) → re-descargando de Drive "
+            "file_id=%s",
+            preview_doc["id"][:8], archive_path, drive_file_id[:10] if drive_file_id else "?",
+        )
+        # Aseguramos que el directorio exista
+        archive_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            await asyncio.to_thread(_download_file, drive_file_id, archive_path)
+        except Exception as e:
+            raise RuntimeError(
+                f"No se pudo re-descargar el archive de Drive: "
+                f"{type(e).__name__}: {str(e)[:200]}. "
+                "El backup puede haber sido eliminado, o Drive está inaccesible."
+            ) from e
+        if not archive_path.exists():
+            raise RuntimeError(
+                f"Archive del preview no existe en disco tras re-descarga ({archive_path})."
+            )
+        log.info(
+            "preview[%s] re-descarga OK → %s bytes",
+            preview_doc["id"][:8], archive_path.stat().st_size,
         )
 
     mongorestore = get_mongorestore_path() or shutil.which("mongorestore")

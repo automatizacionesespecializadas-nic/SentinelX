@@ -135,6 +135,12 @@ type RestorePreview = {
   duration_ms: number;
   expires_at: string;
   temp_db_name?: string;
+  // Iter 55.5 — Fire-and-forget apply tracking
+  apply_status?: "running" | "completed" | "failed" | null;
+  apply_error?: string | null;
+  apply_result?: any;
+  apply_started_at?: string | null;
+  apply_finished_at?: string | null;
 };
 
 type BackupRun = {
@@ -752,6 +758,9 @@ export default function BackupsManager() {
   }, [phase, previewId]);
 
   // Iter 53 — Fase 3: aplicar cambios
+  // Iter 55.5 — Fire-and-forget: dispara el apply, no espera resultado
+  // síncrono. El polling en useEffect abajo actualiza el estado y
+  // desemboca en "done" o vuelve a "diff" con error.
   const applyPreview = async () => {
     if (!preview || !previewId) return;
     // Iter 54 — Confirmación depende del modo
@@ -772,7 +781,8 @@ export default function BackupsManager() {
     setRestoreError(null);
     try {
       if (applyMode === "full_restore") {
-        // Reutiliza el endpoint clásico de mongorestore contra prod
+        // Reutiliza el endpoint clásico de mongorestore contra prod.
+        // Este ya es fire-and-forget en el backend.
         const res = await api.post<{ started: boolean }>(
           `/db-admin/backups/targets/${preview.target_id}/restore`,
           {
@@ -782,11 +792,11 @@ export default function BackupsManager() {
           },
         );
         if (!res.ok) throw new Error(res.error);
+        // Full restore no usa preview polling; mostramos "iniciado" directo.
         setApplyResult({ full_restore: true, drop: restoreDrop });
+        setPhase("done");
       } else {
         // Iter 54 — Compilar document_ids desde la selección granular.
-        // Si el user seleccionó docs individuales, enviamos solo esos.
-        // Si no, enviamos null (procesa TODOS los cambios de la categoría).
         const categoryForMode: Record<string, "missing" | "modified" | "extra"> = {
           recover_deleted: "missing",
           apply_modifications: "modified",
@@ -802,7 +812,6 @@ export default function BackupsManager() {
           }
           if (Object.keys(document_ids).length === 0) document_ids = null;
         }
-        // Para delete_extras es OBLIGATORIO tener docs seleccionados
         if (applyMode === "delete_extras" && !document_ids) {
           throw new Error(
             "Debes seleccionar docs individuales para el modo 'Borrar nuevos en prod'."
@@ -817,19 +826,72 @@ export default function BackupsManager() {
         if (document_ids) payload.document_ids = document_ids;
         if (applyMode === "delete_extras") payload.confirm_delete = deleteExtrasConfirm;
 
-        const res = await api.post<any>(
+        // Iter 55.5 — Fire-and-forget. Recibimos `{started: true}`
+        // en < 200ms y el resultado real lo lee el polling useEffect
+        // observando `apply_status` en el preview record.
+        const res = await api.post<{ started: boolean; preview_id: string }>(
           `/db-admin/backups/restore-preview/${previewId}/apply`,
           payload,
         );
         if (!res.ok) throw new Error(res.error);
-        setApplyResult(res.data);
+        // No cambiamos phase aquí — el polling detectará apply_status
+        // y transicionará a "done" o volverá a "diff" con error.
       }
-      setPhase("done");
     } catch (e: any) {
       setRestoreError(String(e?.message || e));
       setPhase("diff"); // vuelve a diff para reintentar
     }
   };
+
+  // Iter 55.5 — Poll del apply_status mientras phase === "applying".
+  // El apply corre en background en el backend porque puede tomar
+  // minutos (levantar mongod embebido + restaurar archive + aplicar
+  // cambios). Este polling reemplaza la espera síncrona que causaba
+  // "Sin respuesta del servidor (15s)" cuando el apply era lento.
+  useEffect(() => {
+    if (phase !== "applying" || !previewId || applyMode === "full_restore") return;
+    let cancelled = false;
+    const pollOnce = async () => {
+      try {
+        const res = await api.get<RestorePreview>(
+          `/db-admin/backups/restore-preview/${previewId}`,
+        );
+        if (cancelled) return;
+        if (!res.ok) throw new Error(res.error);
+        const p = res.data;
+        // apply_status refleja el estado real del task en background
+        if (p.apply_status === "completed") {
+          setApplyResult(p.apply_result || { completed: true });
+          setPhase("done");
+        } else if (p.apply_status === "failed") {
+          setRestoreError(p.apply_error || "El apply falló");
+          setPhase("diff"); // vuelve a diff para permitir reintento
+        }
+        // Si apply_status === "running" o null → seguimos pollear
+      } catch (e: any) {
+        if (!cancelled) {
+          const msg = String(e?.message || e);
+          // Si el preview expiró/no existe, no hay error real
+          if (
+            msg.includes("Preview no encontrado") ||
+            msg.includes("no encontrado o expirado") ||
+            msg.includes("404")
+          ) {
+            // Silencioso: puede ser transitorio. Reintentamos en el próximo tick.
+            return;
+          }
+          // Otros errores de red son transitorios también — no cortamos
+          // el polling. El backend eventualmente reportará status.
+        }
+      }
+    };
+    const timer = setInterval(pollOnce, 3000);
+    pollOnce();
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [phase, previewId, applyMode]);
 
   const toggleColSelected = (name: string) => {
     setSelectedCols((prev) => {
@@ -2103,6 +2165,11 @@ export default function BackupsManager() {
                 <Text style={[s.modalTitle, { marginTop: 12 }]}>Aplicando cambios…</Text>
                 <Text style={s.hint}>
                   Escribiendo en producción. No cierres esta ventana.
+                </Text>
+                <Text style={[s.hint, { marginTop: 8, fontSize: 10, textAlign: "center", opacity: 0.7 }]}>
+                  Esto puede tomar de 30 s hasta varios minutos según el tamaño del backup.
+                  El proceso continúa aunque cierres accidentalmente — podrás ver el resultado
+                  al reabrir el preview.
                 </Text>
               </View>
             )}

@@ -867,7 +867,20 @@ async def apply_restore_preview(
     request: Request,
     user: CurrentUser = Depends(require_roles("super_admin")),
 ) -> dict:
-    """Aplica los cambios del preview contra prod."""
+    """
+    Iter 55.5 — Aplica los cambios del preview contra prod.
+
+    FIRE-AND-FORGET: retorna 202-like en < 100ms. La operación real
+    corre en un task de background porque puede tomar minutos (levantar
+    mongod embebido + restaurar archive + aplicar cambios).
+
+    El estado se refleja en `apply_status` del preview record:
+      - "running"   → apply en curso
+      - "completed" → apply terminó OK (revisa `apply_result`)
+      - "failed"    → apply falló (revisa `apply_error`)
+
+    Poll GET /restore-preview/{preview_id} para ver el resultado.
+    """
     # Iter 54 — Confirmación depende del modo
     if body.mode == "delete_extras":
         if body.confirm != "BORRAR":
@@ -905,13 +918,6 @@ async def apply_restore_preview(
     if not p:
         raise HTTPException(status_code=404, detail="Preview no encontrado o expirado")
     # Iter 53.5.1 — Sigue `redirect_to` INCONDICIONALMENTE si existe.
-    # El placeholder inicial (creado por create_restore_preview) queda
-    # con `status='ready'` + `redirect_to=<real_id>` cuando el bg task
-    # termina; el doc "real" con `coll_prefix` y `collections` está en
-    # el registro apuntado por redirect_to. Sin seguir el redirect,
-    # apply_preview recibía el placeholder y devolvía 500 "El preview
-    # no tiene coll_prefix (formato viejo)". Bug detectado por
-    # testing_agent iteration_29.
     if p.get("redirect_to"):
         p_real = await db.backup_restore_previews.find_one(
             {"id": p["redirect_to"]}, {"_id": 0},
@@ -923,19 +929,73 @@ async def apply_restore_preview(
             status_code=400,
             detail=f"Preview no está listo (status={p.get('status')}).",
         )
-    if p.get("applied"):
+    # Iter 55.5 — Guardrail refinado: bloquea solo si ya se completó OK.
+    # Si el apply anterior falló, permite reintento.
+    if p.get("applied") and p.get("apply_status") == "completed":
         raise HTTPException(
             status_code=400,
-            detail="Este preview ya fue aplicado previamente.",
+            detail="Este preview ya fue aplicado exitosamente.",
         )
-    from restore_preview_service import apply_preview
-    try:
-        result = await apply_preview(
-            db, p, body.mode, body.collections, body.document_ids,
+    if p.get("apply_status") == "running":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Ya hay un apply en curso para este preview. "
+                "Espera a que termine (revisa el estado con GET del preview)."
+            ),
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"apply falló: {e}")
-    return result
+
+    # Marca "running" ANTES de arrancar el task, así el próximo poll
+    # ya lo ve como en curso.
+    now = datetime.now(timezone.utc)
+    real_preview_id = p["id"]
+    await db.backup_restore_previews.update_one(
+        {"id": real_preview_id},
+        {"$set": {
+            "apply_status": "running",
+            "apply_started_at": now,
+            "apply_error": None,
+            "apply_result": None,
+        }},
+    )
+
+    async def _bg_apply() -> None:
+        from restore_preview_service import apply_preview
+        try:
+            result = await apply_preview(
+                db, p, body.mode, body.collections, body.document_ids,
+            )
+            # apply_preview ya marca applied=True + applied_result + applied_at
+            # solo agregamos apply_status
+            await db.backup_restore_previews.update_one(
+                {"id": real_preview_id},
+                {"$set": {
+                    "apply_status": "completed",
+                    "apply_result": result,
+                    "apply_finished_at": datetime.now(timezone.utc),
+                }},
+            )
+            log.info("apply[%s] completed OK", real_preview_id[:8])
+        except Exception as e:
+            log.exception("apply[%s] falló: %s", real_preview_id[:8], e)
+            await db.backup_restore_previews.update_one(
+                {"id": real_preview_id},
+                {"$set": {
+                    "apply_status": "failed",
+                    "apply_error": str(e)[:2000],
+                    "apply_finished_at": datetime.now(timezone.utc),
+                }},
+            )
+
+    asyncio.create_task(_bg_apply(), name=f"apply:{real_preview_id}")
+    return {
+        "started": True,
+        "preview_id": real_preview_id,
+        "message": (
+            "Apply iniciado en background. Poll GET del preview para ver "
+            "el progreso (apply_status)."
+        ),
+    }
 
 
 @backup_router.delete("/restore-preview/{preview_id}")
