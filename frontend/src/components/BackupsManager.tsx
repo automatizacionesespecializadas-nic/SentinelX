@@ -259,6 +259,15 @@ export default function BackupsManager() {
   const [restoreConfirmText, setRestoreConfirmText] = useState("");
   const [restoreSubmitting, setRestoreSubmitting] = useState(false);
   const [restoreError, setRestoreError] = useState<string | null>(null);
+  // Iter 55.7 — Sugerencia de cambio de modo cuando el guardarraíl detecta
+  // que las colecciones seleccionadas no tienen docs para el modo actual
+  // pero SÍ tienen para otro modo (típico: usuario elige "recover_deleted"
+  // sobre docs que en realidad están "modified" en prod).
+  const [suggestedMode, setSuggestedMode] = useState<{
+    mode: "recover_deleted" | "apply_modifications" | "delete_extras";
+    label: string;
+    count: number;
+  } | null>(null);
   const [restoreHistory, setRestoreHistory] = useState<RestoreEntry[]>([]);
 
   // Iter 53 — Diff-Preview Restore state
@@ -779,6 +788,7 @@ export default function BackupsManager() {
     }
     setPhase("applying");
     setRestoreError(null);
+    setSuggestedMode(null);
     try {
       if (applyMode === "full_restore") {
         // Reutiliza el endpoint clásico de mongorestore contra prod.
@@ -827,12 +837,39 @@ export default function BackupsManager() {
               apply_modifications: "sobrescribir (modified)",
               delete_extras: "borrar (extra_in_prod)",
             };
+            // Iter 55.7 — Detectar si las colecciones SELECCIONADAS tienen
+            // datos para OTRO modo. Ejemplo: elegí "recover_deleted" pero
+            // usuarios tiene 1 modified (no missing). En ese caso sugerimos
+            // "apply_modifications" con un botón directo.
+            const altModes: Array<{
+              mode: "recover_deleted" | "apply_modifications" | "delete_extras";
+              field: keyof CollectionDiff;
+              label: string;
+            }> = [
+              { mode: "recover_deleted", field: "missing_in_prod", label: "Sólo recuperar eliminados" },
+              { mode: "apply_modifications", field: "modified", label: "Sólo sobrescribir modificados" },
+              { mode: "delete_extras", field: "extra_in_prod", label: "Borrar 'nuevos en prod'" },
+            ];
+            let bestAlt: typeof suggestedMode = null;
+            for (const alt of altModes) {
+              if (alt.mode === applyMode) continue;
+              const altCount = preview.collections
+                .filter((c) => targetCollections.includes(c.name))
+                .reduce((sum, c) => sum + ((c[alt.field] as number) || 0), 0);
+              if (altCount > 0 && (!bestAlt || altCount > bestAlt.count)) {
+                bestAlt = { mode: alt.mode, label: alt.label, count: altCount };
+              }
+            }
+            setSuggestedMode(bestAlt);
+
             const collsWithData = preview.collections
               .filter((c) => ((c[field] as number) || 0) > 0)
               .map((c) => `${c.name} (${c[field]})`);
-            const suggestion = collsWithData.length > 0
-              ? ` Las colecciones con datos para este modo son: ${collsWithData.slice(0, 5).join(", ")}${collsWithData.length > 5 ? "…" : ""}.`
-              : " Ninguna colección del backup tiene documentos para este modo.";
+            const suggestion = bestAlt
+              ? ` En cambio, tienen ${bestAlt.count} documento(s) para "${bestAlt.label}". Usa el botón abajo para cambiar de modo.`
+              : collsWithData.length > 0
+                ? ` Las colecciones con datos para este modo son: ${collsWithData.slice(0, 5).join(", ")}${collsWithData.length > 5 ? "…" : ""}.`
+                : " Ninguna colección del backup tiene documentos para este modo.";
             setRestoreError(
               `Las colecciones ${cols.length > 0 ? "seleccionadas" : "del backup"} no tienen documentos para ${modeLabel[applyMode] || applyMode}.${suggestion}`,
             );
@@ -981,6 +1018,10 @@ export default function BackupsManager() {
       if (isRelevant(c)) relevant.add(c.name);
     });
     setSelectedCols(relevant);
+    // Iter 55.7 — Al cambiar de modo manualmente, limpiar cualquier
+    // sugerencia/error del guardarraíl previo.
+    setRestoreError(null);
+    setSuggestedMode(null);
   }, [applyMode, phase, preview]);
 
   // ═══════════════════════════════════════════════════════════════
@@ -2180,11 +2221,34 @@ export default function BackupsManager() {
                 {restoreError && (
                   <View style={{ marginTop: 8, padding: 8, backgroundColor: "#dc262622", borderRadius: 6 }}>
                     <Text style={{ color: "#f87171", fontSize: 11 }}>{restoreError}</Text>
-                    {/* Iter 55.6 — Botón de auto-fix para el guardarraíl de "no hay docs" */}
-                    {restoreError.includes("no tienen documentos para") && preview && (
+                    {/* Iter 55.7 — Botón inteligente: cambia de modo Y limpia el error */}
+                    {suggestedMode && (
                       <Pressable
                         onPress={() => {
-                          // Determinar qué colecciones son relevantes al modo actual
+                          // El useEffect de auto-preselección se encargará
+                          // de marcar las colecciones relevantes al nuevo modo.
+                          setApplyMode(suggestedMode.mode);
+                          setRestoreError(null);
+                          setSuggestedMode(null);
+                        }}
+                        style={{
+                          marginTop: 8,
+                          paddingVertical: 8,
+                          paddingHorizontal: 12,
+                          backgroundColor: "#10b981",
+                          borderRadius: 6,
+                          alignSelf: "flex-start",
+                        }}
+                      >
+                        <Text style={{ color: "#0f172a", fontSize: 12, fontWeight: "700" }}>
+                          {`✨ Cambiar a "${suggestedMode.label}" (${suggestedMode.count} docs)`}
+                        </Text>
+                      </Pressable>
+                    )}
+                    {/* Iter 55.6 — Botón fallback: marcar automáticamente colecciones correctas */}
+                    {!suggestedMode && restoreError.includes("no tienen documentos para") && preview && (
+                      <Pressable
+                        onPress={() => {
                           const relevant = new Set<string>();
                           preview.collections.forEach((c) => {
                             const has =
