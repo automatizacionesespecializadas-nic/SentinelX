@@ -940,6 +940,49 @@ export default function BackupsManager() {
     });
   };
 
+  // Iter 55.6 — Auto-preselección de colecciones relevantes al modo.
+  // Cuando el usuario cambia el modo de aplicación, ajustamos
+  // automáticamente las colecciones marcadas a las que tengan diffs
+  // relevantes al modo. Esto previene el error confuso "0 insertados"
+  // por seleccionar la colección incorrecta.
+  //
+  // Solo aplica cuando estamos en fase "diff" y hay preview cargado.
+  // No se dispara al abrir el modal por primera vez (eso lo hace el
+  // useEffect del análisis inicial).
+  const prevApplyModeRef = React.useRef<string>(applyMode);
+  useEffect(() => {
+    if (phase !== "diff" || !preview) return;
+    // Solo reaccionamos si el modo CAMBIÓ (no al montar)
+    if (prevApplyModeRef.current === applyMode) return;
+    prevApplyModeRef.current = applyMode;
+
+    // Para "full_restore", no importa la selección
+    if (applyMode === "full_restore") return;
+
+    // Determinar qué colecciones son relevantes al modo actual
+    const isRelevant = (c: CollectionDiff): boolean => {
+      switch (applyMode) {
+        case "recover_deleted":
+          return c.missing_in_prod > 0;
+        case "apply_modifications":
+          return c.modified > 0;
+        case "delete_extras":
+          return c.extra_in_prod > 0;
+        case "both":
+        case "all_safe":
+          return c.missing_in_prod > 0 || c.modified > 0;
+        default:
+          return false;
+      }
+    };
+
+    const relevant = new Set<string>();
+    preview.collections.forEach((c) => {
+      if (isRelevant(c)) relevant.add(c.name);
+    });
+    setSelectedCols(relevant);
+  }, [applyMode, phase, preview]);
+
   // ═══════════════════════════════════════════════════════════════
   // Render
   // ═══════════════════════════════════════════════════════════════
@@ -2137,6 +2180,38 @@ export default function BackupsManager() {
                 {restoreError && (
                   <View style={{ marginTop: 8, padding: 8, backgroundColor: "#dc262622", borderRadius: 6 }}>
                     <Text style={{ color: "#f87171", fontSize: 11 }}>{restoreError}</Text>
+                    {/* Iter 55.6 — Botón de auto-fix para el guardarraíl de "no hay docs" */}
+                    {restoreError.includes("no tienen documentos para") && preview && (
+                      <Pressable
+                        onPress={() => {
+                          // Determinar qué colecciones son relevantes al modo actual
+                          const relevant = new Set<string>();
+                          preview.collections.forEach((c) => {
+                            const has =
+                              (applyMode === "recover_deleted" && c.missing_in_prod > 0) ||
+                              (applyMode === "apply_modifications" && c.modified > 0) ||
+                              (applyMode === "delete_extras" && c.extra_in_prod > 0) ||
+                              ((applyMode === "both" || applyMode === "all_safe") &&
+                                (c.missing_in_prod > 0 || c.modified > 0));
+                            if (has) relevant.add(c.name);
+                          });
+                          setSelectedCols(relevant);
+                          setRestoreError(null);
+                        }}
+                        style={{
+                          marginTop: 8,
+                          paddingVertical: 6,
+                          paddingHorizontal: 10,
+                          backgroundColor: "#f59e0b",
+                          borderRadius: 6,
+                          alignSelf: "flex-start",
+                        }}
+                      >
+                        <Text style={{ color: "#0f172a", fontSize: 11, fontWeight: "700" }}>
+                          🎯 Marcar automáticamente las colecciones correctas
+                        </Text>
+                      </Pressable>
+                    )}
                   </View>
                 )}
 
