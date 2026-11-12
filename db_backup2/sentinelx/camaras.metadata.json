@@ -1,0 +1,1 @@
+{"indexes":[{"v":{"$numberInt":"2"},"key":{"_id":{"$numberInt":"1"}},"name":"_id_"}],"uuid":"69f1b2f7fe834b709f2d26249d4e55ca","collectionName":"camaras","type":"collection"}

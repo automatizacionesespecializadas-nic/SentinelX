@@ -1,0 +1,1 @@
+{"indexes":[{"v":{"$numberInt":"2"},"key":{"_id":{"$numberInt":"1"}},"name":"_id_"}],"uuid":"ce68fee6aad24be1a95d7f0bb6d3f179","collectionName":"incidencias","type":"collection"}

@@ -1,0 +1,1 @@
+{"indexes":[{"v":{"$numberInt":"2"},"key":{"_id":{"$numberInt":"1"}},"name":"_id_"},{"v":{"$numberInt":"2"},"key":{"expires_at":{"$numberInt":"1"}},"name":"ttl_expires","expireAfterSeconds":{"$numberInt":"0"}}],"uuid":"ced4f219435647cba2e04a5fac9db4d4","collectionName":"backup_scheduler_locks","type":"collection"}

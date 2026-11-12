@@ -1,0 +1,1 @@
+{"indexes":[{"v":{"$numberInt":"2"},"key":{"_id":{"$numberInt":"1"}},"name":"_id_"},{"v":{"$numberInt":"2"},"key":{"target_id":{"$numberInt":"1"},"started_at":{"$numberInt":"-1"}},"name":"ix_br_target_time"}],"uuid":"3a41c80ac0704c42ae8a0abd4412ccca","collectionName":"backup_runs","type":"collection"}

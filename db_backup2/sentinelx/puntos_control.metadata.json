@@ -1,0 +1,1 @@
+{"indexes":[{"v":{"$numberInt":"2"},"key":{"_id":{"$numberInt":"1"}},"name":"_id_"}],"uuid":"a5e3522d282d4ac7bda44fa5a65e0624","collectionName":"puntos_control","type":"collection"}

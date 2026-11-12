@@ -1,0 +1,1 @@
+{"indexes":[{"v":{"$numberInt":"2"},"key":{"_id":{"$numberInt":"1"}},"name":"_id_"}],"uuid":"fa9f1242e0114c489c3e1c9f477a3d5b","collectionName":"historial_gps","type":"collection"}

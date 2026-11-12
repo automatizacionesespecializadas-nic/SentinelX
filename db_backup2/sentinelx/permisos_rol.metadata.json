@@ -1,0 +1,1 @@
+{"indexes":[{"v":{"$numberInt":"2"},"key":{"_id":{"$numberInt":"1"}},"name":"_id_"}],"uuid":"ad8fb0c96c75452d9feda073a3d35f4c","collectionName":"permisos_rol","type":"collection"}
