@@ -98,7 +98,8 @@
         }
       ],
       "expo-background-task",
-      "./plugins/withSentinelXNativeFixes"
+      "./plugins/withSentinelXNativeFixes",
+      "expo-audio"
     ],
     "experiments": {
       "typedRoutes": true

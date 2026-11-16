@@ -50,8 +50,9 @@ import { useRouter } from "expo-router";
 import { useNativeGpsHealth } from "@/src/gps/useNativeGpsHealth";
 import * as ImagePicker from "expo-image-picker";
 import { resizeBase64 } from "@/src/utils/imageResize";
-// expo-av eliminado del import top-level (deprecado en SDK 54, crasheaba bajo New Arch).
-// Si en el futuro este archivo necesita grabar audio, usar getAudio() de expoAvLazy.
+// expo-av eliminado del proyecto (deprecado en SDK 54).
+// Grabación de voz migrada a `expo-audio` en `@/src/utils/voiceRecorder.ts`
+// (hook `useVoiceRecorder`), usado por BitacoraTab e IncidenciasTab.
 import { CameraView, useCameraPermissions } from "expo-camera";
 import * as Device from "expo-device";
 import * as Notifications from "expo-notifications";

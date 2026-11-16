@@ -451,11 +451,12 @@ class RondinPunto(BaseModel):
 
 class RondinFoto(BaseModel):
     """One documentation photo inside a Rondín session."""
-    # Iter 56 — `foto_base64` ahora opcional (fallback si falla upload al bucket);
-    # `foto_url` es el campo preferido con la URL S3; `id` permite referenciar
-    # la foto (útil para re-generar presigned URL o borrarla individualmente).
+    # Iter 56.1 — `foto_key` es la ruta en el bucket S3 (contrato nuevo).
+    # `foto_url` se hidra con presigned al leer del GET (no se persiste).
+    # `foto_base64` solo se usa como fallback si falla el upload al bucket.
     id: str = Field(default_factory=_uuid)
     foto_base64: Optional[str] = None
+    foto_key: Optional[str] = None
     foto_url: Optional[str] = None
     tomada_at: datetime = Field(default_factory=_now)
     lat: Optional[float] = None

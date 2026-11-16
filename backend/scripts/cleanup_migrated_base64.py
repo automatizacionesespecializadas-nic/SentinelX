@@ -29,31 +29,39 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("cleanup")
 
 
-# (collection, base64_field, url_field)
-# Para campos array: el url_field debe estar seteado y no vacío.
+# (collection, base64_field, url_field, key_field)
+# base64 se puede borrar si existe un url_field O key_field seteado.
 RULES = [
-    ("empresas",  "logo_base64",             "logo_url"),
-    ("empresas",  "logo",                    "logo_url"),
-    ("clientes",  "logo_base64",             "logo_url"),
-    ("clientes",  "logo",                    "logo_url"),
-    ("usuarios",  "foto_login_base64",       "foto_login_url"),
-    ("usuarios",  "daem_foto_base64",        "daem_foto_url"),
-    ("usuarios",  "acreditacion_foto_base64", "acreditacion_foto_url"),
-    ("bitacora",  "evidencia_base64",        "evidencia_url"),
-    ("bitacora",  "evidencias_base64",       "evidencias_url"),
-    ("incidencias", "evidencias_base64",     "evidencias_url"),
-    ("incidencias", "evidencias",            "evidencias_url"),
+    ("empresas",  "logo_base64",             "logo_url",             "logo_key"),
+    ("empresas",  "logo",                    "logo_url",             "logo_key"),
+    ("clientes",  "logo_base64",             "logo_url",             "logo_key"),
+    ("clientes",  "logo",                    "logo_url",             "logo_key"),
+    ("usuarios",  "foto_login_base64",       "foto_login_url",       "foto_login_key"),
+    ("usuarios",  "daem_foto_base64",        "daem_foto_url",        "daem_foto_key"),
+    ("usuarios",  "acreditacion_foto_base64", "acreditacion_foto_url", "acreditacion_foto_key"),
+    ("bitacora",  "evidencia_base64",        "evidencia_url",        "evidencia_key"),
+    ("bitacora",  "evidencias_base64",       "evidencias_url",       "evidencias_keys"),
+    ("incidencias", "evidencias_base64",     "evidencias_url",       "evidencias_keys"),
+    ("incidencias", "evidencias",            "evidencias_url",       "evidencias_keys"),
+    ("rondines",  "evidencia_base64",        "evidencia_url",        "evidencia_key"),
+    ("mortandad", "evidencia_base64",        "evidencia_url",        "evidencia_key"),
 ]
 
 
 async def process_simple_fields(db, args, stats):
     """Para campos no-nested (bitacora.evidencia_base64, etc.)."""
-    for coll, b64_field, url_field in RULES:
+    for coll, b64_field, url_field, key_field in RULES:
         if args.collection and coll not in args.collection:
             continue
+        # Borra base64 si existe _url O _key (al menos una de las dos)
         filt = {
-            b64_field: {"$exists": True, "$ne": None, "$nin": [""]},
-            url_field: {"$type": ["string", "array"], "$ne": "", "$ne": []},
+            b64_field: {"$type": "string", "$ne": ""},
+            "$or": [
+                {url_field: {"$type": "string", "$ne": ""}},
+                {key_field: {"$type": "string", "$ne": ""}},
+                {url_field: {"$type": "array", "$ne": []}},
+                {key_field: {"$type": "array", "$ne": []}},
+            ],
         }
         matched = await db[coll].count_documents(filt)
         if matched == 0:
@@ -68,30 +76,31 @@ async def process_simple_fields(db, args, stats):
 
 
 async def process_rondines_nested(db, args, stats):
-    """Rondines tienen fotos[] con foto_base64 y foto_url por elemento.
-    Si todos los elementos de fotos[] tienen foto_url, borrar foto_base64
-    de cada uno."""
-    if args.collection and "rondines" not in args.collection:
+    """Rondines sesiones tienen fotos[] con foto_base64 y foto_key/foto_url.
+    Si hay key o url, se puede borrar foto_base64."""
+    if args.collection and "rondines_sesiones" not in args.collection:
         return
-    q = db.rondines.find(
+    q = db.rondines_sesiones.find(
         {"fotos.foto_base64": {"$exists": True}},
         {"id": 1, "fotos": 1},
     )
     async for d in q:
         fotos = d.get("fotos", [])
-        # Solo limpiamos los elementos que YA tienen foto_url
+        # Limpiamos elementos con (foto_key O foto_url) Y foto_base64
         to_clean = [i for i, f in enumerate(fotos)
-                    if f.get("foto_url") and f.get("foto_base64")]
+                    if (f.get("foto_key") or f.get("foto_url")) and f.get("foto_base64")]
         if not to_clean:
             continue
         if args.dry_run:
-            log.info("[dry] rondines %s: %d fotos base64 se borrarían", d["id"][:8], len(to_clean))
+            log.info("[dry] rondines_sesiones %s: %d fotos base64 se borrarían",
+                     d["id"][:8], len(to_clean))
             stats["would_clean"] += len(to_clean)
         else:
             for i in to_clean:
                 fotos[i].pop("foto_base64", None)
-            await db.rondines.update_one({"id": d["id"]}, {"$set": {"fotos": fotos}})
-            log.info("[real] rondines %s: borradas %d fotos base64", d["id"][:8], len(to_clean))
+            await db.rondines_sesiones.update_one({"id": d["id"]}, {"$set": {"fotos": fotos}})
+            log.info("[real] rondines_sesiones %s: borradas %d fotos base64",
+                     d["id"][:8], len(to_clean))
             stats["cleaned"] += len(to_clean)
 
 

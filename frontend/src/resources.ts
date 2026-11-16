@@ -10,7 +10,14 @@ export type FieldDef = {
   label: string;
   type: FieldType;
   required?: boolean;
-  options?: { value: string; label: string }[];
+  options?: {
+    value: string;
+    label: string;
+    /** Iter 54 — Hide this option unless the logged-in user is a
+     * super_admin. Used so the Rol picker doesn't leak the super_admin
+     * value to tenant admins (CrudPanel filters at render time). */
+    superAdminOnly?: boolean;
+  }[];
   refResource?: string;
   refLabelKey?: string;
   placeholder?: string;
@@ -50,6 +57,11 @@ export type ResourceDef = {
    * records are created only by the field app (e.g. bitácora, incidencias)
    * and the admin only needs to edit or delete existing entries. */
   noCreate?: boolean;
+  /** Iter 54 — Field keys used to format the compact "primary / secondary"
+   * row-title on the list. Pre-existing on `camaras` and read by
+   * CrudPanel's row renderer; declaring them here closes the TS2353. */
+  primaryLabel?: string;
+  secondaryLabel?: string;
 };
 
 export const RESOURCES: Record<string, ResourceDef> = {

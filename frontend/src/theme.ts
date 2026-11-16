@@ -8,8 +8,12 @@ export type ThemeMode = "light" | "dark";
 export const DARK_COLORS = {
   mode: "dark" as ThemeMode,
   bg: { obsidian: "#050505", charcoal: "#0F0F13", slate: "#1A1A24" },
-  surface: { card: "#121215", border: "#272730" },
-  text: { primary: "#FFFFFF", secondary: "#A1A1AA", muted: "#71717A" },
+  // `elevated` is a slightly lifted surface used for sticky toolbars, chips
+  // and modal footers — one notch brighter than `card` in dark mode.
+  surface: { card: "#121215", border: "#272730", elevated: "#1C1C24" },
+  // `tertiary` sits between `secondary` and `muted` — used for faint icons
+  // and inert chips where `muted` is too dim and `secondary` too loud.
+  text: { primary: "#FFFFFF", secondary: "#A1A1AA", tertiary: "#8B8B93", muted: "#71717A" },
   tactical: { panic: "#FF3B30", warning: "#FF9F0A", safe: "#34C759", telemetry: "#00E5FF" },
   tenant: { fallback: "#007AFF" },
 };
@@ -22,12 +26,14 @@ export const LIGHT_COLORS = {
     slate:    "#E2E8F0",     // toolbars / subtle separators (slate-200)
   },
   surface: {
-    card:   "#FFFFFF",       // cards (white)
-    border: "#CBD5E1",       // (slate-300)
+    card:     "#FFFFFF",     // cards (white)
+    border:   "#CBD5E1",     // (slate-300)
+    elevated: "#F8FAFC",     // slate-50 — faint tint over white, matches dark
   },
   text: {
     primary:   "#0F172A",    // slate-900
     secondary: "#475569",    // slate-600
+    tertiary:  "#64748B",    // slate-500 — between secondary and muted
     muted:     "#94A3B8",    // slate-400
   },
   tactical: {
@@ -71,6 +77,10 @@ export const typography = {
   h3: { fontSize: 18, fontWeight: "700" as const },
   body: { fontSize: 15, fontWeight: "500" as const },
   small: { fontSize: 13, fontWeight: "500" as const },
+  // Short all-caps label used in form headings, metric chips and sticky
+  // toolbars. Semibold at 11 px keeps it glanceable without stealing
+  // attention from `body` copy underneath.
+  label: { fontSize: 11, fontWeight: "600" as const, letterSpacing: 0.5 },
   mono: { fontSize: 14, fontFamily: "Courier" as const },
 };
 

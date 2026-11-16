@@ -366,6 +366,22 @@ export type DiagnosticEventType =
   //   top_fail_reasons: string[] // hasta 3 razones de fallo dominantes
   // }
   // Emitido cuando: (a) buffer ≥5 eventos Y (b) ≥10min desde último emit.
+  //
+  // SIX SIGMA Iter 54 — TypeScript strictness cleanup. Eventos usados por
+  // `backgroundTask.ts` para telemetría del régimen adaptativo, native FGS
+  // y NetInfo. Todos ya se emiten en producción; agregarlos al union sólo
+  // elimina los `TS2345` cosméticos sin cambiar el comportamiento.
+  | "ADAPTIVE_ACCURACY_FLAG_CHANGED"
+  | "NATIVE_FGS_FLAG_CHANGED"
+  | "NATIVE_FGS_DRAIN"
+  | "PING_HEALTH"
+  | "URGENT_RETRY_FLUSH"
+  | "ACCURACY_TRANSITION"
+  | "ADAPTIVE_RESTART_TRIGGERED"
+  | "TASK_MANAGER_CRASH"
+  | "FLUSH_LOCK_TIMEOUT"
+  | "NET_INFO_INITIAL"
+  | "NET_INFO_CHANGE"
   | "AUTOREVIVE_HEALTH";
 
 export type DiagnosticEvent = {

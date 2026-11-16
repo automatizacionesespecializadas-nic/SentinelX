@@ -63,8 +63,9 @@ export async function resizeBase64(
       base64: true,
     });
     // Free the in-memory texture immediately — important on iOS where
-    // multiple uploads can pile up.
-    image.dispose();
+    // multiple uploads can pile up. `dispose` is optional and only exists
+    // on newer manipulator builds; cast and no-op silently otherwise.
+    (image as any).dispose?.();
     return `data:image/jpeg;base64,${result.base64}`;
   } catch (_) {
     // Surface the original on any failure so the upload still works,

@@ -96,3 +96,5 @@ credentials.json
 # Iter 50 — Backup secrets (persistent under /app so they survive pod resumes)
 backend/.secrets/
 backend/DB_BackUp/cache/
+backend/DB_BackUp/cache/preview/d133c07f-c181-428f-a02d-bcc2dde27766/backup.archive.gz
+backend/DB_BackUp/cache/preview/694e5bb5-780d-4aab-9652-0fb1dc8a3656/backup.archive.gz

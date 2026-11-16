@@ -133,7 +133,7 @@ function AdminLoginForm({
 
   return (
     <View style={[styles.flex1, isWeb && stylesWeb.webContainer]}>
-      {isWeb && <Image source={{ uri: media.webLoginBg }} style={stylesWeb.webBg} pointerEvents="none" />}
+      {isWeb && <Image source={{ uri: media.webLoginBg }} style={[stylesWeb.webBg, { pointerEvents: "none" } as any]} />}
       {isWeb && <View style={stylesWeb.webOverlay} pointerEvents="none" />}
       <ScrollView
         contentContainerStyle={[styles.scrollContent, isWeb && stylesWeb.webCard]}

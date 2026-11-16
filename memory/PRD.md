@@ -664,3 +664,77 @@ en 16ms via pre-scan, sin depender de parseo de stderr del restore.
 **Archivos modificados:**
 - `/app/backend/restore_preview_service.py::_run_mongorestore_to_temp`
 
+
+---
+
+## Iter 54 — Rotación JWT + migración expo-av→expo-audio + cleanup TypeScript (2026-11-16)
+
+**Objetivo del ciclo:** limpiar deuda técnica y cerrar el checklist que
+quedó pendiente del ciclo de migración a Railway.
+
+### 1 · Rotación `JWT_SECRET_KEY` (🔒)
+El `.env` traía el placeholder `sentinelx-dev-secret-change-in-production-2026`.
+Se rotó vía la tarjeta segura de secretos a un valor de 64 chars. Backend
+reiniciado. Consecuencias esperadas y deseadas:
+- Todos los tokens emitidos ANTES de la rotación quedan inválidos (401).
+- Admins y supervisores tienen que volver a iniciar sesión — lo pidió el
+  usuario explícitamente ("Cerrar todas las sesiones").
+
+### 2 · Migración `expo-av` → `expo-audio`
+- Desinstalado `expo-av@~16.0.8`, instalado `expo-audio@~1.1.1`.
+- Eliminado `src/utils/expoAvLazy.ts` (ya no se necesita el workaround
+  de carga lazy; `expo-audio` nace diseñado para New Architecture).
+- Nuevo hook `src/utils/voiceRecorder.ts::useVoiceRecorder` que encapsula
+  permisos + `useAudioRecorder` + `api.transcribe()` + cleanup del audio
+  mode. **Preset custom m4a/AAC 16 kHz mono 32 kbps** (NO el preset
+  `LOW_QUALITY`, que grabaría `.3gp AMR-NB` en Android — formato que
+  Whisper rechaza con 400).
+- Refactor en `BitacoraTab.tsx` e `IncidenciasTab.tsx`: ahora consumen
+  el hook en una línea, borrando ~45 líneas de estado manual de `Recording`.
+
+### 3 · Cleanup TypeScript (de 28 errores a 0)
+- `src/theme.ts`: `surface.elevated`, `text.tertiary`, `typography.label`
+  (DARK + LIGHT).
+- `src/gps/diagnosticsLogger.ts`: unión `DiagnosticEventType` ampliada con
+  11 tipos ya emitidos en producción
+  (ADAPTIVE_ACCURACY_FLAG_CHANGED, NATIVE_FGS_FLAG_CHANGED, NATIVE_FGS_DRAIN,
+  PING_HEALTH, URGENT_RETRY_FLUSH, ACCURACY_TRANSITION, ADAPTIVE_RESTART_TRIGGERED,
+  TASK_MANAGER_CRASH, FLUSH_LOCK_TIMEOUT, NET_INFO_INITIAL, NET_INFO_CHANGE).
+- `src/gps/backgroundTask.ts`: línea 756 enqueuePing agrega `ts: now`;
+  `token = secureGet<string>(...) ?? undefined` (null→undefined).
+- `src/resources.ts`: `FieldDef.options[].superAdminOnly?`,
+  `ResourceDef.primaryLabel?`, `ResourceDef.secondaryLabel?`.
+- `src/utils/imageResize.ts`: `(image as any).dispose?.()` (opcional).
+- `app/login.tsx`: `pointerEvents` movido a `style`.
+- `src/components/BackupsManager.tsx`: 3 dead branches de `"all_safe"`
+  removidas (nunca se setea ese valor).
+
+### 4 · Verificación
+- `yarn typecheck` pasa con **0 errores** (vs 28 previos).
+- `yarn lint` sin warnings en archivos tocados.
+- Backend login + /auth/me funcionan con tokens nuevos; tokens con el
+  secret anterior devuelven 401.
+- Metro arranca limpio; consola del browser sin referencias a `expo-av`,
+  `getAudio`, `expoAvLazy` ni "undefined is not a function".
+- Empresas → `logo_url` presigned; Bitácora → 75 ítems con `evidencia_url`
+  presigned (HEAD 200 desde Tigris).
+
+### 5 · Issues PRE-EXISTENTES surfacados por el testing (NO parte de este ciclo)
+El `testing_agent` encontró estos problemas que vienen de la migración
+previa a Railway. Están **pendientes** para el próximo ciclo:
+- 🔴 **Fechas 1970-01-01** en 41 campos (`created_at`, `fecha_hora`,
+  `timestamp`) de Railway. Corrupción durante la migración de datos
+  previa. Hay que restaurar desde backup por `id`.
+- 🟠 6 incidencias aún con `evidencia_base64` embebido; no fueron migradas.
+- 🟠 `_empresa_public` en `server.py` NO hidrata `logo_url` para
+  `/tenants/resolve`, `admin-login` y `/auth/me`.
+- 🟠 `resources.ts` bitácora/incidencias siguen usando `evidencia_base64`
+  en los campos del form de admin; cuando se edita, no se sube a S3.
+- 🟡 `backup_target "SentinelX Prod"` todavía apunta a Atlas
+  (`customer-apps.ehsbsr.mongodb.net`); el usuario debe reconfigurarlo
+  para apuntar a Railway.
+- 🟡 Credenciales en `test_credentials.md` para `hnavarro@sentinelx-app.com`
+  no funcionan (password diferente); sí funciona `admin@sentinelx-app.com`.
+- 🟡 Overlap de layout en el header del dashboard
+  (tenant name vs "Todas las empresas" vs user label).
+

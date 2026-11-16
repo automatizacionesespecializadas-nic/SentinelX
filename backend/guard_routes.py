@@ -190,6 +190,7 @@ async def create_bitacora(
     raw_url_list = [u for u in raw_url_list if u][:4]
 
     evidencias_url: List[str] = list(raw_url_list)
+    evidencias_keys: List[str] = []
     if raw_b64_list:
         try:
             import storage_service as _st
@@ -211,6 +212,7 @@ async def create_bitacora(
                     },
                 )
                 evidencias_url.append(r["url"])
+                evidencias_keys.append(r["key"])
         except Exception as e:
             # Si el bucket falla, caemos al modo legacy (guardar base64).
             # El backend no debe perder evidencias por un fallo de storage.
@@ -221,6 +223,7 @@ async def create_bitacora(
             )
             # Mantener raw_b64_list para el fallback
             evidencias_url = []
+            evidencias_keys = []
 
     doc = {
         "id": bitacora_id,
@@ -232,18 +235,27 @@ async def create_bitacora(
         "fecha_operativa": fecha_op,
         "descripcion": descripcion,
         "origen": payload.get("origen", "texto"),  # texto | voz
-        # Iter 56 — Nuevo contrato: URLs al bucket. Si el upload falló,
-        # fallback a base64 por compatibilidad.
-        "evidencia_url": evidencias_url[0] if evidencias_url else None,
-        "evidencias_url": evidencias_url,
+        # Iter 56.1 — Contrato nuevo: solo guardamos `_key` (ruta en bucket).
+        # El GET hidra `_url` con presigned URL dinámica (1h TTL).
+        "evidencia_key": evidencias_keys[0] if evidencias_keys else None,
+        "evidencias_keys": evidencias_keys,
         # Legacy: solo se guardan si no se pudo subir al bucket
-        "evidencia_base64": raw_b64_list[0] if (raw_b64_list and not evidencias_url) else None,
-        "evidencias_base64": raw_b64_list if (raw_b64_list and not evidencias_url) else [],
+        "evidencia_base64": raw_b64_list[0] if (raw_b64_list and not evidencias_keys) else None,
+        "evidencias_base64": raw_b64_list if (raw_b64_list and not evidencias_keys) else [],
         "created_at": created_at,
         "deleted_at": None,
     }
     await db.bitacora.insert_one(doc)
     doc.pop("_id", None)
+    # Hidrata _url para la respuesta inmediata
+    try:
+        import storage_service as _st
+        await _st.hydrate_doc_urls(doc, [
+            ("evidencia_key", "evidencia_url"),
+            ("evidencias_keys", "evidencias_url", True),
+        ])
+    except Exception:
+        pass
     return doc
 
 
@@ -282,7 +294,17 @@ async def list_bitacora(
     # cliente_id distinto, lo sobrescribimos con el vinculado al usuario.
     _apply_client_scope(user, q)
     cursor = db.bitacora.find(q, {"_id": 0}).sort("created_at", -1).limit(500)
-    return [doc async for doc in cursor]
+    docs = [doc async for doc in cursor]
+    # Iter 56.1 — Hidratar presigned URLs desde los campos *_key
+    try:
+        import storage_service as _st
+        await _st.hydrate_docs_urls(docs, [
+            ("evidencia_key", "evidencia_url"),
+            ("evidencias_keys", "evidencias_url", True),
+        ])
+    except Exception:
+        pass
+    return docs
 
 
 # ---------------- INCIDENCIAS ----------------
@@ -343,6 +365,7 @@ async def create_incidencia(
     raw_url_list = [u for u in raw_url_list if u][:4]
 
     evidencias_url: List[str] = list(raw_url_list)
+    evidencias_keys: List[str] = []
     if raw_b64_list:
         try:
             import storage_service as _st
@@ -364,6 +387,7 @@ async def create_incidencia(
                     },
                 )
                 evidencias_url.append(r["url"])
+                evidencias_keys.append(r["key"])
         except Exception as e:
             import logging
             logging.getLogger("sentinelx.guard").warning(
@@ -371,6 +395,7 @@ async def create_incidencia(
                 incidencia_id[:8], e,
             )
             evidencias_url = []
+            evidencias_keys = []
 
     doc = {
         "id": incidencia_id,
@@ -383,11 +408,11 @@ async def create_incidencia(
         "fecha_operativa": fecha_op,
         "descripcion": descripcion,
         "origen": payload.get("origen", "texto"),  # texto | voz
-        # Iter 56 — URLs al bucket (preferido); base64 solo si falló.
-        "evidencia_url": evidencias_url[0] if evidencias_url else None,
-        "evidencias_url": evidencias_url,
-        "evidencia_base64": raw_b64_list[0] if (raw_b64_list and not evidencias_url) else None,
-        "evidencias_base64": raw_b64_list if (raw_b64_list and not evidencias_url) else [],
+        # Iter 56.1 — Guardamos solo `_key`; `_url` se hidra con presigned.
+        "evidencia_key": evidencias_keys[0] if evidencias_keys else None,
+        "evidencias_keys": evidencias_keys,
+        "evidencia_base64": raw_b64_list[0] if (raw_b64_list and not evidencias_keys) else None,
+        "evidencias_base64": raw_b64_list if (raw_b64_list and not evidencias_keys) else [],
         "lat": payload.get("lat"),
         "lng": payload.get("lng"),
         # ---- Snapshot fields (for reporting & historical fidelity) ----
@@ -404,6 +429,15 @@ async def create_incidencia(
     }
     await db.incidencias.insert_one(doc)
     doc.pop("_id", None)
+    # Iter 56.1 — hidrata _url para la respuesta inmediata
+    try:
+        import storage_service as _st
+        await _st.hydrate_doc_urls(doc, [
+            ("evidencia_key", "evidencia_url"),
+            ("evidencias_keys", "evidencias_url", True),
+        ])
+    except Exception:
+        pass
     return doc
 
 
@@ -438,7 +472,16 @@ async def list_incidencias(
         q["cliente_id"] = cliente_id
     _apply_client_scope(user, q)
     cursor = db.incidencias.find(q, {"_id": 0}).sort("created_at", -1).limit(500)
-    return [doc async for doc in cursor]
+    docs = [doc async for doc in cursor]
+    try:
+        import storage_service as _st
+        await _st.hydrate_docs_urls(docs, [
+            ("evidencia_key", "evidencia_url"),
+            ("evidencias_keys", "evidencias_url", True),
+        ])
+    except Exception:
+        pass
+    return docs
 
 
 
@@ -681,6 +724,7 @@ async def create_rondin(
     asignacion_id = (asign or {}).get("id") or "general"
     evidencia_b64 = payload.get("evidencia_base64")
     evidencia_url = payload.get("evidencia_url")
+    evidencia_key: Optional[str] = None
     if evidencia_b64 and not evidencia_url:
         try:
             import storage_service as _st
@@ -693,7 +737,7 @@ async def create_rondin(
                 base64_data=evidencia_b64, key_override=key,
                 metadata={"uploaded_by": user.user_id, "rondin_id": rondin_id},
             )
-            evidencia_url = r["url"]
+            evidencia_key = r["key"]
             evidencia_b64 = None  # ya está en el bucket
         except Exception as e:
             import logging
@@ -711,7 +755,7 @@ async def create_rondin(
         "asignacion_id": asignacion_id if asign else None,
         "qr_contenido": qr,
         "fecha_operativa": fecha_op,
-        "evidencia_url": evidencia_url,
+        "evidencia_key": evidencia_key,
         "evidencia_base64": evidencia_b64,  # solo si upload falló
         "lat": payload.get("lat"),
         "lng": payload.get("lng"),
@@ -720,6 +764,12 @@ async def create_rondin(
     }
     await db.rondines.insert_one(doc)
     doc.pop("_id", None)
+    # Hidrata _url
+    try:
+        import storage_service as _st
+        await _st.hydrate_doc_urls(doc, [("evidencia_key", "evidencia_url")])
+    except Exception:
+        pass
     return doc
 
 
@@ -761,7 +811,13 @@ async def list_rondines(
     # sobrescriba cualquier objetivo_id/cliente_id enviado por query.
     await _apply_client_scope_via_objetivos(db, user, q)
     cursor = db.rondines.find(q, {"_id": 0}).sort("created_at", -1).limit(500)
-    return [doc async for doc in cursor]
+    docs = [doc async for doc in cursor]
+    try:
+        import storage_service as _st
+        await _st.hydrate_docs_urls(docs, [("evidencia_key", "evidencia_url")])
+    except Exception:
+        pass
+    return docs
 
 
 # ---------------- PRODUCCION ----------------
@@ -872,8 +928,8 @@ async def create_mortandad(
     cliente_id = (asign or {}).get("cliente_id") or payload.get("cliente_id") or "general"
     asignacion_id = (asign or {}).get("id") or "general"
     evidencia_b64 = payload.get("evidencia_base64")
-    evidencia_url = payload.get("evidencia_url")
-    if evidencia_b64 and not evidencia_url:
+    evidencia_key: Optional[str] = None
+    if evidencia_b64:
         try:
             import storage_service as _st
             # No hay key helper específico para mortandad; usamos bitacora
@@ -889,7 +945,7 @@ async def create_mortandad(
                 base64_data=evidencia_b64, key_override=key,
                 metadata={"uploaded_by": user.user_id, "mortandad_id": mortandad_id},
             )
-            evidencia_url = r["url"]
+            evidencia_key = r["key"]
             evidencia_b64 = None
         except Exception as e:
             import logging
@@ -909,13 +965,18 @@ async def create_mortandad(
         "galera": str(galera),
         "cantidad_aves_muertas": cantidad,
         "observaciones": (payload.get("observaciones") or "").strip(),
-        "evidencia_url": evidencia_url,
+        "evidencia_key": evidencia_key,
         "evidencia_base64": evidencia_b64,  # solo si upload falló
         "created_at": _now(),
         "deleted_at": None,
     }
     await db.mortandad.insert_one(doc)
     doc.pop("_id", None)
+    try:
+        import storage_service as _st
+        await _st.hydrate_doc_urls(doc, [("evidencia_key", "evidencia_url")])
+    except Exception:
+        pass
     return doc
 
 
@@ -937,7 +998,13 @@ async def list_mortandad(
     # cliente_id, mismo criterio que producción).
     await _apply_client_scope_via_objetivos(db, user, q)
     cursor = db.mortandad.find(q, {"_id": 0}).sort("created_at", -1).limit(200)
-    return [doc async for doc in cursor]
+    docs = [doc async for doc in cursor]
+    try:
+        import storage_service as _st
+        await _st.hydrate_docs_urls(docs, [("evidencia_key", "evidencia_url")])
+    except Exception:
+        pass
+    return docs
 
 
 # ---------------- TURNO ACTUAL (oficial) ----------------

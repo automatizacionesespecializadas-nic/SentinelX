@@ -150,22 +150,30 @@ async def _upload_and_patch(
 
 
 async def process_empresas(db, args, stats: Stats) -> None:
+    # Iter 56.1 — También procesamos `logo_url` cuando contiene un data URI
+    # (base64 embebido como URL — formato legacy del frontend).
     q = db.empresas.find(
         {"$or": [
-            {"logo_base64": {"$exists": True, "$ne": None, "$ne": ""}},
-            {"logo": {"$exists": True, "$ne": None, "$ne": ""}},
+            {"logo_base64": {"$type": "string", "$ne": ""}},
+            {"logo": {"$type": "string", "$ne": ""}},
+            {"logo_url": {"$type": "string", "$regex": "^data:"}},
         ]},
-        {"id": 1, "logo_base64": 1, "logo": 1, "logo_url": 1, "nombre": 1},
+        {"id": 1, "logo_base64": 1, "logo": 1, "logo_url": 1, "logo_key": 1, "nombre": 1},
     )
     if args.limit > 0:
         q = q.limit(args.limit)
     async for d in q:
         stats.scanned += 1
+        # Prefer logo_base64, then logo, then data-URI dentro de logo_url
         b64 = d.get("logo_base64") or d.get("logo")
+        if not b64:
+            lu = d.get("logo_url") or ""
+            if lu.startswith("data:"):
+                b64 = lu
         if not b64 or _is_http_url(b64):
             stats.skipped_empty += 1
             continue
-        if d.get("logo_url"):
+        if d.get("logo_key"):
             stats.skipped_already += 1
             continue
         est = _base64_size_bytes(b64)
@@ -183,15 +191,16 @@ async def process_empresas(db, args, stats: Stats) -> None:
             unset: Dict[str, Any] = {} if args.keep_base64 else {
                 "logo_base64": "",
                 "logo": "",
+                "logo_url": "",  # el data URI dejó de ser útil
             }
-            upd: Dict[str, Any] = {"$set": {"logo_url": r["url"]}}
+            upd: Dict[str, Any] = {"$set": {"logo_key": r["key"]}}
             if unset:
                 upd["$unset"] = unset
             if not args.dry_run:
                 await db.empresas.update_one({"id": d["id"]}, upd)
             stats.uploaded += 1
             stats.bytes_total += r["size"]
-            log.info("empresa %s: logo → %s", d.get("nombre", "?")[:30], r["url"][-60:])
+            log.info("empresa %s: logo → %s", d.get("nombre", "?")[:30], r["key"][-60:])
         except Exception as e:
             stats.failed += 1
             stats.errors.append(f"empresas/{d.get('id')}: {e}")
@@ -200,20 +209,25 @@ async def process_empresas(db, args, stats: Stats) -> None:
 async def process_clientes(db, args, stats: Stats) -> None:
     q = db.clientes.find(
         {"$or": [
-            {"logo_base64": {"$exists": True, "$ne": None, "$ne": ""}},
-            {"logo": {"$exists": True, "$ne": None, "$ne": ""}},
+            {"logo_base64": {"$type": "string", "$ne": ""}},
+            {"logo": {"$type": "string", "$ne": ""}},
+            {"logo_url": {"$type": "string", "$regex": "^data:"}},
         ]},
-        {"id": 1, "empresa_id": 1, "logo_base64": 1, "logo": 1, "logo_url": 1, "nombre": 1},
+        {"id": 1, "empresa_id": 1, "logo_base64": 1, "logo": 1, "logo_url": 1, "logo_key": 1, "nombre": 1},
     )
     if args.limit > 0:
         q = q.limit(args.limit)
     async for d in q:
         stats.scanned += 1
         b64 = d.get("logo_base64") or d.get("logo")
+        if not b64:
+            lu = d.get("logo_url") or ""
+            if lu.startswith("data:"):
+                b64 = lu
         if not b64 or _is_http_url(b64):
             stats.skipped_empty += 1
             continue
-        if d.get("logo_url"):
+        if d.get("logo_key"):
             stats.skipped_already += 1
             continue
         est = _base64_size_bytes(b64)
@@ -229,16 +243,16 @@ async def process_clientes(db, args, stats: Stats) -> None:
                 dry_run=args.dry_run,
             )
             unset: Dict[str, Any] = {} if args.keep_base64 else {
-                "logo_base64": "", "logo": "",
+                "logo_base64": "", "logo": "", "logo_url": "",
             }
-            upd: Dict[str, Any] = {"$set": {"logo_url": r["url"]}}
+            upd: Dict[str, Any] = {"$set": {"logo_key": r["key"]}}
             if unset:
                 upd["$unset"] = unset
             if not args.dry_run:
                 await db.clientes.update_one({"id": d["id"]}, upd)
             stats.uploaded += 1
             stats.bytes_total += r["size"]
-            log.info("cliente %s: logo → %s", d.get("nombre", "?")[:30], r["url"][-60:])
+            log.info("cliente %s: logo → %s", d.get("nombre", "?")[:30], r["key"][-60:])
         except Exception as e:
             stats.failed += 1
             stats.errors.append(f"clientes/{d.get('id')}: {e}")

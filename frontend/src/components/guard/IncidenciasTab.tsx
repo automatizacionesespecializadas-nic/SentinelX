@@ -13,8 +13,8 @@ import {
   Mic, MicOff, Camera as CameraIcon, X, AlertTriangle, MapPin,
   Building2, Phone, Clock, User as UserIcon, Pencil,
 } from "lucide-react-native";
-// ⚠️ expo-av se carga LAZY para evitar un crash en [runtime not ready] bajo New Architecture (SDK 54).
-import { getAudio } from "@/src/utils/expoAvLazy";
+// Grabación de voz vía expo-audio (migrado desde expo-av en SDK 54).
+import { useVoiceRecorder } from "@/src/utils/voiceRecorder";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 import { formatDateTime } from "@/src/utils/datetime";
@@ -127,14 +127,21 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
   const removePhoto = (idx: number) => setPhotos((arr) => arr.filter((_, i) => i !== idx));
   const [origen, setOrigen] = useState<"texto" | "voz">("texto");
   const [submitting, setSubmitting] = useState(false);
-  const [recording, setRecording] = useState<any | null>(null); // Audio.Recording (lazy)
-  const [transcribing, setTranscribing] = useState(false);
   const [now, setNow] = useState(() => new Date());
   const [tipos, setTipos] = useState<Array<{ id: string; nombre: string }>>([]);
   const [tipoId, setTipoId] = useState<string | null>(null);
   const [tipoMenuOpen, setTipoMenuOpen] = useState(false);
   const allowModificarHora = !!turno?.puesto?.modificar_hora;
   const [manualTime, setManualTime] = useState<string>(() => new Date().toISOString());
+
+  // Hook de voz (expo-audio). Reemplaza el flujo anterior basado en
+  // expo-av + lazy loader; el hook maneja permisos, lifecycle y
+  // transcripción en una sola llamada.
+  const { recording, transcribing, startRec, stopRec } = useVoiceRecorder({
+    onTranscribed: (txt) => setText((prev) => (prev ? prev + "\n" : "") + txt),
+    onStart: () => setOrigen("voz"),
+    language: "es",
+  });
 
   useEffect(() => {
     let mounted = true;
@@ -152,40 +159,6 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
 
   const objetivo = turno?.objetivo;
   const cliente = turno?.cliente;
-
-  const startRec = async () => {
-    try {
-      const Audio: any = getAudio();
-      const perm = await Audio.requestPermissionsAsync();
-      if (!perm.granted) { Alert.alert("Permiso requerido", "Habilite acceso al micrófono en Ajustes."); return; }
-      await Audio.setAudioModeAsync({ allowsRecordingIOS: true, playsInSilentModeIOS: true });
-      const rec = new Audio.Recording();
-      const speechOptimized: any = {
-        android: { extension: ".m4a", outputFormat: Audio.AndroidOutputFormat.MPEG_4, audioEncoder: Audio.AndroidAudioEncoder.AAC, sampleRate: 16000, numberOfChannels: 1, bitRate: 32000 },
-        ios: { extension: ".m4a", outputFormat: Audio.IOSOutputFormat.MPEG4AAC, audioQuality: Audio.IOSAudioQuality.LOW, sampleRate: 16000, numberOfChannels: 1, bitRate: 32000, linearPCMBitDepth: 16, linearPCMIsBigEndian: false, linearPCMIsFloat: false },
-        web: { mimeType: "audio/webm", bitsPerSecond: 32000 },
-      };
-      await rec.prepareToRecordAsync(speechOptimized);
-      await rec.startAsync();
-      setRecording(rec);
-      setOrigen("voz");
-    } catch (e: any) { Alert.alert("Error", e?.message || "No se pudo iniciar la grabación"); }
-  };
-
-  const stopRec = async () => {
-    if (!recording) return;
-    setTranscribing(true);
-    try {
-      await recording.stopAndUnloadAsync();
-      const uri = recording.getURI();
-      setRecording(null);
-      if (!uri) throw new Error("Sin URI");
-      const res = await api.transcribe(uri, "es");
-      if (res.ok) setText((t) => (t ? t + "\n" : "") + (res.data.text || ""));
-      else Alert.alert("Transcripción", `No disponible: ${res.error}`);
-    } catch (e: any) { Alert.alert("Error", e?.message || "Fallo al transcribir"); }
-    finally { setTranscribing(false); }
-  };
 
   const submit = async () => {
     if (!text.trim()) { Alert.alert("Validación", "La descripción del incidente es obligatoria"); return; }

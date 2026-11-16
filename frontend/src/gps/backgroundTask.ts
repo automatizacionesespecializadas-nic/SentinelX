@@ -753,7 +753,7 @@ TaskManager.defineTask(GPS_BG_TASK, async ({ data, error }: any) => {
         try { const errBody = await res.clone().json(); errCode = errBody?.detail?.code ?? null; bodyParsed = true; } catch {}
         if (errCode === "GPS_LIMIT_REACHED" || !bodyParsed) {
           logEvent("GPS_LIMIT_REACHED_TEMP", { source: "bg_task_ping", regime, body_parsed: bodyParsed, code: errCode }).catch(() => {});
-          await enqueuePing(pingBody);
+          await enqueuePing({ ...pingBody, ts: now });
           return;
         }
         await Location.stopLocationUpdatesAsync(GPS_BG_TASK).catch(() => {});
@@ -987,7 +987,10 @@ export async function startBackgroundGps(opts?: { baseUrl?: string; token?: stri
     if (!token) {
       try {
         const { storage } = await import("@/src/utils/storage");
-        token = await storage.secureGet<string>(TOKEN_KEY, "");
+        // secureGet returns `string | null`; coalesce to undefined so the
+        // "no token" branch below triggers cleanly instead of a TS narrowing
+        // error downstream.
+        token = (await storage.secureGet<string>(TOKEN_KEY, "")) ?? undefined;
       } catch {}
     }
     let baseUrl = opts?.baseUrl;

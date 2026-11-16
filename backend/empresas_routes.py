@@ -95,6 +95,12 @@ async def list_empresas(
             it["admin_id"] = admin.get("id")
             it["admin_nombre"] = admin.get("nombre", "")
             it["admin_email"] = admin.get("email", "")
+    # Iter 56.1 — hidratar logo_url desde logo_key (presigned)
+    try:
+        import storage_service as _st
+        await _st.hydrate_docs_urls(items, [("logo_key", "logo_url")])
+    except Exception:
+        pass
     return items
 
 
@@ -127,6 +133,12 @@ async def get_empresa(
         doc["admin_nombre"] = admin.get("nombre", "")
         doc["admin_email"] = admin.get("email", "")
         doc["admin_id"] = admin.get("id")
+    # Iter 56.1 — hidratar logo_url
+    try:
+        import storage_service as _st
+        await _st.hydrate_doc_urls(doc, [("logo_key", "logo_url")])
+    except Exception:
+        pass
     return doc
 
 

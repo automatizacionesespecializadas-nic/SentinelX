@@ -400,8 +400,9 @@ async def registrar_foto(
     if not foto_b64 and not foto_url:
         raise HTTPException(status_code=400, detail="foto_base64 o foto_url requerido")
 
-    # Iter 56 — Subir al bucket S3 si vino base64.
+    # Iter 56.1 — Subir al bucket y guardar solo la key.
     foto_id = _uuid()
+    foto_key: Optional[str] = None
     if foto_b64 and not foto_url:
         try:
             import storage_service as _st
@@ -421,7 +422,7 @@ async def registrar_foto(
                     "foto_id": foto_id,
                 },
             )
-            foto_url = r["url"]
+            foto_key = r["key"]
             foto_b64 = None  # ya está en el bucket
         except Exception as e:
             import logging
@@ -433,12 +434,18 @@ async def registrar_foto(
     foto = RondinFoto(
         id=foto_id,
         foto_base64=foto_b64,  # solo si upload falló
-        foto_url=foto_url,
+        foto_key=foto_key,
         tomada_at=_now(),
         lat=payload.get("lat"),
         lng=payload.get("lng"),
         nota=payload.get("nota"),
     ).model_dump()
+    # Hidrata url para la respuesta
+    try:
+        import storage_service as _st
+        await _st.hydrate_doc_urls(foto, [("foto_key", "foto_url")])
+    except Exception:
+        pass
     await db.rondines_sesiones.update_one(
         {"id": sesion_id},
         {"$push": {"fotos": foto}, "$set": {"updated_at": _now()}},
@@ -536,7 +543,7 @@ async def get_sesion(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
-    """Get full session detail (with photos base64)."""
+    """Get full session detail (with photos)."""
     db = request.app.state.db
     q = _scope(user, {"id": sesion_id})
     if user.role == "agente_seguridad":
@@ -544,6 +551,14 @@ async def get_sesion(
     doc = await db.rondines_sesiones.find_one(q, {"_id": 0})
     if not doc:
         raise HTTPException(status_code=404, detail="No encontrada")
+    # Iter 56.1 — hidratar presigned URLs en cada foto del array
+    try:
+        import storage_service as _st
+        await _st.hydrate_nested_array_urls(
+            doc, "fotos", [("foto_key", "foto_url")],
+        )
+    except Exception:
+        pass
     return doc
 
 

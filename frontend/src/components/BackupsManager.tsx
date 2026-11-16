@@ -817,7 +817,7 @@ export default function BackupsManager() {
         // Iter 55.6 — Validación pre-apply: si el usuario eligió colecciones
         // sin diffs relevantes para el modo actual, prevenir el apply para
         // evitar el confuso "0 insertados" y guiar al usuario.
-        if (applyMode !== "both" && applyMode !== "all_safe") {
+        if (applyMode !== "both") {
           const cols = Array.from(selectedCols);
           const targetCollections = cols.length > 0
             ? cols
@@ -1006,7 +1006,6 @@ export default function BackupsManager() {
         case "delete_extras":
           return c.extra_in_prod > 0;
         case "both":
-        case "all_safe":
           return c.missing_in_prod > 0 || c.modified > 0;
         default:
           return false;
@@ -2255,7 +2254,7 @@ export default function BackupsManager() {
                               (applyMode === "recover_deleted" && c.missing_in_prod > 0) ||
                               (applyMode === "apply_modifications" && c.modified > 0) ||
                               (applyMode === "delete_extras" && c.extra_in_prod > 0) ||
-                              ((applyMode === "both" || applyMode === "all_safe") &&
+                              (applyMode === "both" &&
                                 (c.missing_in_prod > 0 || c.modified > 0));
                             if (has) relevant.add(c.name);
                           });

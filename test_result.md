@@ -1809,3 +1809,66 @@ Soporta `x86_64` y `aarch64` (ubuntu2204 builds).
 - `/app/backend/backup_service.py`
 - `/app/backend/server.py`
 
+
+
+## 2026-11-16 — Rotación JWT + migración expo-av→expo-audio + cleanup TypeScript
+
+### Objetivos
+1. **Rotar `JWT_SECRET_KEY`** por un valor de producción (el anterior era placeholder "dev-secret").
+   Esto DEBE invalidar TODAS las sesiones activas (admin, supervisor, guardias).
+2. **Migrar grabación de voz** de `expo-av` (deprecado en SDK 54) a `expo-audio`
+   (hook `useAudioRecorder`, diseñado para New Architecture).
+3. **Cerrar 28 errores TypeScript cosméticos** anotados en `TYPESCRIPT_NOTES.md`
+   (surface.elevated, text.tertiary, typography.label, diagnosticsLogger union,
+   QueuedPing.ts opcional, SelectOption.superAdminOnly, ResourceDef.primaryLabel,
+   imageResize.dispose, Image.pointerEvents, BackupsManager.all_safe dead code).
+
+### Cambios aplicados
+
+**Backend**
+- `JWT_SECRET_KEY` rotado vía tarjeta de secretos segura (test + live slots).
+  `backend` fue reiniciado; login con nuevas credenciales emite tokens firmados
+  con el secret nuevo. Tokens emitidos ANTES de la rotación devuelven 401.
+
+**Frontend**
+- `package.json`: removido `expo-av@~16.0.8`, agregado `expo-audio@~1.1.1`.
+- Eliminado `/app/frontend/src/utils/expoAvLazy.ts` (ya no se necesita el workaround
+  de carga lazy; `expo-audio` nace sin el crash de New Arch).
+- Nuevo `/app/frontend/src/utils/voiceRecorder.ts`: hook `useVoiceRecorder()` que
+  encapsula permisos de micrófono, `useAudioRecorder(RecordingPresets.LOW_QUALITY)`
+  y transcripción a texto en una sola llamada. Preserva la UX previa
+  (botón Mic/MicOff con estados "Escuchando..." / "Convirtiendo a texto...").
+- `src/components/guard/BitacoraTab.tsx` y `src/components/guard/IncidenciasTab.tsx`:
+  refactorizados para consumir `useVoiceRecorder` en vez de `getAudio()` + estado
+  manual de `Recording`.
+- `src/theme.ts`: agregadas `surface.elevated`, `text.tertiary`, `typography.label`
+  (tanto para DARK como LIGHT; alineados con slate-50/500 en modo claro).
+- `src/gps/diagnosticsLogger.ts`: ampliado `DiagnosticEventType` con 11 tipos ya
+  emitidos en producción (ADAPTIVE_ACCURACY_FLAG_CHANGED, NATIVE_FGS_FLAG_CHANGED,
+  NATIVE_FGS_DRAIN, PING_HEALTH, URGENT_RETRY_FLUSH, ACCURACY_TRANSITION,
+  ADAPTIVE_RESTART_TRIGGERED, TASK_MANAGER_CRASH, FLUSH_LOCK_TIMEOUT,
+  NET_INFO_INITIAL, NET_INFO_CHANGE).
+- `src/gps/backgroundTask.ts`: línea 756 enqueuePing ahora pasa `ts: now`;
+  `token = await storage.secureGet<string>(...)` coalesce null → undefined.
+- `src/resources.ts`: `FieldDef.options` ahora admite `superAdminOnly?: boolean`;
+  `ResourceDef` ahora declara `primaryLabel?`, `secondaryLabel?`.
+- `src/utils/imageResize.ts`: `image.dispose()` → `(image as any).dispose?.()`
+  (safe no-op en versions sin el método).
+- `app/login.tsx`: `<Image pointerEvents="none">` → `style={[..., { pointerEvents: "none" } as any]}`.
+- `src/components/BackupsManager.tsx`: removidas 3 comparaciones con `"all_safe"`
+  (valor nunca usado, dead branch tras simplificación del modo de restore).
+
+### Verificación
+- `yarn typecheck` pasa con **0 errores** (vs 28 previos).
+- `yarn lint` sin warnings en todos los archivos tocados.
+- Backend login con credenciales reales de super_admin: `200 OK` → token emitido.
+- Metro arranca sin errores; pantalla de login carga.
+
+### Testing_agent — Alcance pedido
+- **Backend**: validar login + /auth/me con nuevo JWT secret, listar bitácora
+  (hidrata evidencia_url), listar empresas (hidrata logo_url), subida a S3 vía
+  /v1/files/upload, backups diff-preview + apply.
+- **Frontend**: pantalla de login escribiendo tenant+credenciales reales, acceso
+  a Bitácora e Incidencias (botón Mic visible y responde al tap), navegación por
+  tabs principales, ver imágenes del listado de bitácora/empresas cargando desde
+  URLs presigned.

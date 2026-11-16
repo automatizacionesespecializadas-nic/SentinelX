@@ -29,7 +29,7 @@ import os
 import re
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 import boto3
@@ -390,3 +390,145 @@ def _head_sync(key: str) -> Optional[Dict[str, Any]]:
 async def head(key: str) -> Optional[Dict[str, Any]]:
     """Metadata del objeto, None si no existe."""
     return await asyncio.to_thread(_head_sync, key)
+
+
+# ═════════════ Iter 56.1 — Hidratación de URLs firmadas ═════════════
+# Arquitectura preferida (contasaas-style):
+#   • MongoDB guarda solo el `key` del objeto (ruta relativa en el bucket)
+#   • Backend genera presigned URL con TTL al leer el doc
+#   • Frontend consume la URL como si fuera cualquier URL (zero cambios)
+#   • Bucket PRIVADO = mejor seguridad + egress gratis en Tigris
+
+_PRESIGN_TTL = 3600  # 1 hora — balance entre carga y UX
+
+
+def extract_key_from_url(url: str) -> Optional[str]:
+    """Extrae la key del bucket desde una URL pública directa.
+
+    Ej.:
+      "https://t3.storageapi.dev/neat-holster.../SentinelX/empresa/.../x.jpg"
+      → "SentinelX/empresa/.../x.jpg"
+    """
+    if not url or not isinstance(url, str):
+        return None
+    try:
+        endpoint = get_endpoint().rstrip("/")
+        bucket = get_bucket()
+        prefix1 = f"{endpoint}/{bucket}/"
+        if url.startswith(prefix1):
+            from urllib.parse import unquote
+            return unquote(url[len(prefix1):].split("?", 1)[0])
+    except Exception:
+        pass
+    return None
+
+
+async def _generate_presigned_url_safe(key: Optional[str]) -> Optional[str]:
+    """Wrap de presigned_get_url que retorna None si key es vacío/invalido."""
+    if not key or not isinstance(key, str):
+        return None
+    try:
+        return await presigned_get_url(key, expires=_PRESIGN_TTL)
+    except Exception as e:
+        log.warning("[storage] presign falló para %s: %s", key, e)
+        return None
+
+
+async def hydrate_doc_urls(doc: Dict[str, Any], fields: List[tuple]) -> Dict[str, Any]:
+    """Enriquece un doc con presigned URLs basadas en campos `_key`.
+
+    `fields` es una lista de tuplas (key_field, url_field) o
+    (key_field, url_field, is_array). Ej:
+      [("evidencia_key", "evidencia_url"),
+       ("evidencias_keys", "evidencias_url", True)]
+
+    Si el doc ya tiene `url_field` seteado (migración antigua),
+    se mantiene a menos que `key_field` también exista (gana el key).
+    """
+    if not doc:
+        return doc
+    for spec in fields:
+        if len(spec) == 2:
+            key_field, url_field = spec
+            is_array = False
+        else:
+            key_field, url_field, is_array = spec
+        key_val = doc.get(key_field)
+        if not key_val:
+            continue
+        if is_array:
+            if isinstance(key_val, list):
+                urls = []
+                for k in key_val:
+                    u = await _generate_presigned_url_safe(k)
+                    if u:
+                        urls.append(u)
+                doc[url_field] = urls
+        else:
+            u = await _generate_presigned_url_safe(key_val)
+            if u:
+                doc[url_field] = u
+    return doc
+
+
+async def hydrate_docs_urls(docs: List[Dict[str, Any]], fields: List[tuple]) -> List[Dict[str, Any]]:
+    """hydrate_doc_urls para una lista de docs. Reutiliza resultados si hay
+    keys repetidas en la lista (mismo logo de empresa en varios docs)."""
+    if not docs:
+        return docs
+    # Cache de key → url para no re-firmar la misma key N veces
+    cache: Dict[str, str] = {}
+
+    async def _presign_cached(k: Optional[str]) -> Optional[str]:
+        if not k or not isinstance(k, str):
+            return None
+        if k in cache:
+            return cache[k]
+        u = await _generate_presigned_url_safe(k)
+        if u:
+            cache[k] = u
+        return u
+
+    for doc in docs:
+        for spec in fields:
+            if len(spec) == 2:
+                key_field, url_field = spec
+                is_array = False
+            else:
+                key_field, url_field, is_array = spec
+            key_val = doc.get(key_field)
+            if not key_val:
+                continue
+            if is_array:
+                if isinstance(key_val, list):
+                    urls = []
+                    for k in key_val:
+                        u = await _presign_cached(k)
+                        if u:
+                            urls.append(u)
+                    doc[url_field] = urls
+            else:
+                u = await _presign_cached(key_val)
+                if u:
+                    doc[url_field] = u
+    return docs
+
+
+async def hydrate_nested_array_urls(
+    doc: Dict[str, Any],
+    array_field: str,
+    item_fields: List[tuple],
+) -> Dict[str, Any]:
+    """Hidra URLs dentro de un array de sub-objetos.
+
+    Ej. rondines_sesiones.fotos[*] donde cada item tiene foto_key → foto_url.
+    """
+    if not doc:
+        return doc
+    arr = doc.get(array_field)
+    if not isinstance(arr, list):
+        return doc
+    for item in arr:
+        if isinstance(item, dict):
+            await hydrate_doc_urls(item, item_fields)
+    return doc
