@@ -12,6 +12,8 @@ import {
 import { ClipboardList, Mic, MicOff, Camera as CameraIcon, X, Pencil } from "lucide-react-native";
 // Grabación de voz vía expo-audio (migrado desde expo-av en SDK 54).
 import { useVoiceRecorder } from "@/src/utils/voiceRecorder";
+import { uploadPhotoToKey } from "@/src/utils/upload";
+import type { PickedPhoto } from "./shared";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 import { formatDateTime } from "@/src/utils/datetime";
@@ -70,6 +72,20 @@ export default function BitacoraTab({ turno }: { turno: Turno | null }) {
                 </View>
                 <Text style={styles.entryText}>{it.descripcion}</Text>
                 {(() => {
+                  // Iter 56.2 — Preferir URLs presigned (S3). Fallback a
+                  // base64 legacy solo si el bucket falló en la creación.
+                  const urls: string[] = Array.isArray(it.evidencias_url) && it.evidencias_url.length
+                    ? it.evidencias_url
+                    : (it.evidencia_url ? [it.evidencia_url] : []);
+                  if (urls.length) {
+                    return (
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+                        {urls.map((u: string, idx: number) => (
+                          <Image key={idx} source={{ uri: u }} style={styles.entryPhoto} />
+                        ))}
+                      </View>
+                    );
+                  }
                   const ev: string[] = Array.isArray(it.evidencias_base64) && it.evidencias_base64.length
                     ? it.evidencias_base64
                     : (it.evidencia_base64 ? [it.evidencia_base64] : []);
@@ -101,7 +117,10 @@ export default function BitacoraTab({ turno }: { turno: Turno | null }) {
 
 function BitacoraForm({ turno, onClose }: { turno: Turno | null; onClose: () => void }) {
   const [text, setText] = useState("");
-  const [photos, setPhotos] = useState<string[]>([]);
+  // Iter 56.2 — Guardamos PickedPhoto (uri local) en vez de base64 crudo.
+  // El binario sube directo a S3 en el submit, sin pasar por base64 en el
+  // payload JSON. Reduce uso de memoria ~33% por foto.
+  const [photos, setPhotos] = useState<PickedPhoto[]>([]);
   const [origen, setOrigen] = useState<"texto" | "voz">("texto");
   const [submitting, setSubmitting] = useState(false);
   const allowModificarHora = !!turno?.puesto?.modificar_hora;
@@ -117,20 +136,54 @@ function BitacoraForm({ turno, onClose }: { turno: Turno | null; onClose: () => 
 
   const pickPhoto = async () => {
     if (photos.length >= 4) { Alert.alert("Límite", "Máximo 4 fotos por entrada de bitácora."); return; }
-    const b64 = await pickFromCameraOrGallery();
-    if (b64) setPhotos((arr) => [...arr, b64].slice(0, 4));
+    // includeBase64 opcional: solo si estamos offline. Si estamos online
+    // vamos a subir binary vía uploadForm, sin necesidad de base64.
+    const p = await pickFromCameraOrGallery({ includeBase64: !offlineQueue.isOnline() });
+    if (p) setPhotos((arr) => [...arr, p].slice(0, 4));
   };
   const removePhoto = (idx: number) => setPhotos((arr) => arr.filter((_, i) => i !== idx));
 
   const submit = async () => {
     if (!text.trim()) { Alert.alert("Validación", "La descripción es obligatoria"); return; }
     setSubmitting(true);
-    const body: Record<string, any> = {
-      descripcion: text.trim(), origen,
-      evidencia_base64: photos[0] || null,
-      evidencias_base64: photos,
-    };
+    const body: Record<string, any> = { descripcion: text.trim(), origen };
     if (allowModificarHora && manualTime) body.fecha_hora = manualTime;
+
+    // Iter 56.2 — Pre-upload fotos a S3 (mientras hay conexión) y mandamos
+    // solo las `evidencia_key`. Si estamos offline o el bucket falla,
+    // caemos al modo legacy (base64 en payload) solo si tenemos base64.
+    const keys: string[] = [];
+    const base64s: string[] = [];
+    if (photos.length) {
+      if (offlineQueue.isOnline()) {
+        for (let i = 0; i < photos.length; i++) {
+          const ph = photos[i];
+          try {
+            const r = await uploadPhotoToKey(ph.uri, "bitacora_foto", {
+              cliente_id: turno?.cliente?.id || null,
+              objetivo_id: turno?.objetivo?.id || null,
+              asignacion_id: turno?.asignacion?.id || null,
+              foto_id: `evidencia-${i}-${Date.now()}`,
+            });
+            keys.push(r.key);
+          } catch {
+            // Falla upload de esta foto: fallback a base64 si lo tenemos.
+            if (ph.base64) base64s.push(ph.base64);
+          }
+        }
+      } else {
+        // Offline: solo base64 en cola.
+        for (const ph of photos) if (ph.base64) base64s.push(ph.base64);
+      }
+    }
+    if (keys.length) {
+      body.evidencia_key = keys[0];
+      body.evidencias_keys = keys;
+    } else if (base64s.length) {
+      body.evidencia_base64 = base64s[0];
+      body.evidencias_base64 = base64s;
+    }
+
     if (offlineQueue.isOnline()) {
       const res = await api.create("bitacora", body);
       if (!res.ok) await offlineQueue.enqueue("/bitacora", body);
@@ -196,7 +249,7 @@ function BitacoraForm({ turno, onClose }: { turno: Turno | null; onClose: () => 
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.sm }}>
               {photos.map((p, idx) => (
                 <View key={idx} style={{ position: "relative" }}>
-                  <Image source={{ uri: `data:image/jpeg;base64,${p}` }} style={styles.previewPhoto} />
+                  <Image source={{ uri: p.uri }} style={styles.previewPhoto} />
                   <TouchableOpacity
                     onPress={() => removePhoto(idx)}
                     style={{

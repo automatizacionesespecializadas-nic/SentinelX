@@ -1507,19 +1507,39 @@ function NumericForm({
   path: string;
   allowPhoto?: boolean;
 }) {
+  // Iter 56.2 — Guardamos PickedPhoto (uri local) para subir binario a S3.
+  // Fallback a base64 solo si hay offline o el bucket falla.
   const [data, setData] = useState<Record<string, any>>({});
-  const [photoB64, setPhotoB64] = useState<string | null>(null);
+  const [photo, setPhoto] = useState<null | import("./guard/shared").PickedPhoto>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const pickPhoto = async () => {
-    const b64 = await pickFromCameraOrGallery();
-    if (b64) setPhotoB64(b64);
+    const p = await pickFromCameraOrGallery({ includeBase64: !offlineQueue.isOnline() });
+    if (p) setPhoto(p);
   };
 
   const submit = async () => {
     setSubmitting(true);
     const body: any = { ...data };
-    if (allowPhoto && photoB64) body.evidencia_base64 = photoB64;
+    if (allowPhoto && photo) {
+      if (offlineQueue.isOnline()) {
+        try {
+          const { uploadPhotoToKey } = await import("@/src/utils/upload");
+          // QuickForm no tiene asignación directa en scope; el backend la
+          // deriva del turno activo del guardia, así que mandamos context
+          // mínimo. El `foto_id` desambigua por timestamp.
+          const r = await uploadPhotoToKey(photo.uri, "generic", {
+            foto_id: `evidencia-${Date.now()}`,
+          }).catch(() => null);
+          if (r?.key) body.evidencia_key = r.key;
+          else if (photo.base64) body.evidencia_base64 = photo.base64;
+        } catch {
+          if (photo.base64) body.evidencia_base64 = photo.base64;
+        }
+      } else if (photo.base64) {
+        body.evidencia_base64 = photo.base64;
+      }
+    }
     if (offlineQueue.isOnline()) {
       const res = await api.create(path.replace(/^\//, ""), body);
       if (!res.ok) await offlineQueue.enqueue(path, body);
@@ -1563,10 +1583,10 @@ function NumericForm({
           {allowPhoto && (
             <TouchableOpacity style={styles.actionPill} onPress={pickPhoto}>
               <CameraIcon size={18} color={colors.tactical.telemetry} />
-              <Text style={styles.actionPillText}>{photoB64 ? "Foto adjunta" : "Adjuntar foto"}</Text>
+              <Text style={styles.actionPillText}>{photo ? "Foto adjunta" : "Adjuntar foto"}</Text>
             </TouchableOpacity>
           )}
-          {allowPhoto && photoB64 ? <Image source={{ uri: `data:image/jpeg;base64,${photoB64}` }} style={styles.previewPhoto} /> : null}
+          {allowPhoto && photo ? <Image source={{ uri: photo.uri }} style={styles.previewPhoto} /> : null}
           <TouchableOpacity style={[styles.submitBtn, submitting && { opacity: 0.5 }]} onPress={submit} disabled={submitting} testID="numeric-submit">
             {submitting ? <ActivityIndicator color={colors.bg.obsidian} /> : <Text style={styles.submitText}>Guardar</Text>}
           </TouchableOpacity>

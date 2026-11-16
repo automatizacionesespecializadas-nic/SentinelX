@@ -17,6 +17,15 @@ export type Turno = {
   relevo?: { nombre: string; codigo_empleado?: string | null; telefono?: string | null } | null;
 };
 
+/** Resultado del picker: `uri` local para upload binario a S3, `base64` opcional
+ * como fallback (sólo se incluye si el caller lo pide explícitamente). */
+export type PickedPhoto = {
+  uri: string;           // `file://...` en nativo; `blob:` o `data:` en web
+  base64: string | null; // base64 raw sin prefijo; null si no se solicitó
+  width?: number;
+  height?: number;
+};
+
 /** Resize base64 raw devolviendo raw (sin prefijo data:). */
 export async function resizeRawBase64(raw: string): Promise<string> {
   const dataUri = await resizeBase64(raw, "activity");
@@ -24,9 +33,18 @@ export async function resizeRawBase64(raw: string): Promise<string> {
   return i >= 0 ? dataUri.slice(i + 1) : raw;
 }
 
-/** Diálogo de elección entre cámara y galería para tomar foto. */
-export async function pickFromCameraOrGallery(): Promise<string | null> {
-  return new Promise<string | null>((resolve) => {
+/** Diálogo de elección entre cámara y galería para tomar foto.
+ *
+ *  Iter 56.2 — Devuelve un `PickedPhoto` con `uri` listo para `uploadForm`.
+ *  El `base64` se omite por defecto para evitar duplicar la imagen en
+ *  memoria; si el caller necesita fallback a base64 (p.ej. porque el
+ *  bucket S3 no está disponible), puede pasar `{ includeBase64: true }`.
+ */
+export async function pickFromCameraOrGallery(
+  options?: { includeBase64?: boolean },
+): Promise<PickedPhoto | null> {
+  const includeBase64 = !!options?.includeBase64;
+  return new Promise<PickedPhoto | null>((resolve) => {
     const takePhoto = async () => {
       try {
         const perm = await ImagePicker.requestCameraPermissionsAsync();
@@ -34,9 +52,15 @@ export async function pickFromCameraOrGallery(): Promise<string | null> {
           Alert.alert("Permiso requerido", "Habilite el acceso a la cámara en Ajustes.");
           return resolve(null);
         }
-        const r = await ImagePicker.launchCameraAsync({ base64: true, quality: 0.6, allowsEditing: false });
-        if (!r.canceled && r.assets?.[0]?.base64) return resolve(await resizeRawBase64(r.assets[0].base64));
-        resolve(null);
+        const r = await ImagePicker.launchCameraAsync({
+          base64: includeBase64,
+          quality: 0.6,
+          allowsEditing: false,
+        });
+        if (r.canceled || !r.assets?.[0]) return resolve(null);
+        const asset = r.assets[0];
+        const base64 = includeBase64 && asset.base64 ? await resizeRawBase64(asset.base64) : null;
+        resolve({ uri: asset.uri, base64, width: asset.width, height: asset.height });
       } catch (e: any) {
         Alert.alert("Error", e?.message || "No se pudo abrir la cámara");
         resolve(null);
@@ -50,10 +74,14 @@ export async function pickFromCameraOrGallery(): Promise<string | null> {
           return resolve(null);
         }
         const r = await ImagePicker.launchImageLibraryAsync({
-          base64: true, quality: 0.6, mediaTypes: ImagePicker.MediaTypeOptions.Images,
+          base64: includeBase64,
+          quality: 0.6,
+          mediaTypes: ImagePicker.MediaTypeOptions.Images,
         });
-        if (!r.canceled && r.assets?.[0]?.base64) return resolve(await resizeRawBase64(r.assets[0].base64));
-        resolve(null);
+        if (r.canceled || !r.assets?.[0]) return resolve(null);
+        const asset = r.assets[0];
+        const base64 = includeBase64 && asset.base64 ? await resizeRawBase64(asset.base64) : null;
+        resolve({ uri: asset.uri, base64, width: asset.width, height: asset.height });
       } catch (e: any) {
         Alert.alert("Error", e?.message || "No se pudo abrir la galería");
         resolve(null);

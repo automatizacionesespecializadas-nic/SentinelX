@@ -889,3 +889,87 @@ Tests:
 - `/app/backend/restore_preview_service.py` (fail-fast probe + timeouts)
 - Mongo: `backup_targets[sentinelx]` ahora apunta a Railway.
 
+
+---
+
+## Iter 56.2 — Upload binario S3 desde app guardia + cleanup `emergentintegrations` (2026-11-16)
+
+Dos tareas de higiene arquitectónica: dejar de pasar la foto como base64 en
+la memoria del teléfono, y remover una dependencia muerta de Python.
+
+### 1 · Guardia sube fotos directo a S3 (sin base64 en el POST)
+Hasta esta iter, el guardia convertía cada foto a `data:image/jpeg;base64,...`
+en memoria, la metía en el payload JSON del POST (`evidencia_base64`), y el
+backend decodificaba + subía a S3. Esto duplicaba la foto en RAM del
+teléfono y aumentaba ~33% el tamaño por el encoding base64.
+
+**Nuevo contrato**:
+1. `pickFromCameraOrGallery` devuelve `{ uri, base64 }` donde `uri` es un
+   `file://...` local y `base64` es `null` por default (opt-in con
+   `{ includeBase64: true }` solo si hay offline o fallback necesario).
+2. El form sube cada foto a `POST /api/v1/files/upload` (multipart) vía
+   `uploadForm` helper, recibe `{ key }`, y manda al endpoint principal
+   (`/bitacora`, `/incidencias`, `/rondines`, `/mortandad`) sólo
+   `evidencia_key` / `evidencias_keys`. La foto como base64 jamás vive en
+   un payload JSON.
+3. Si el upload falla (bucket caído, timeout), el form puede caer al modo
+   base64 legacy si el `PickedPhoto.base64` existe. Si está offline,
+   `pickFromCameraOrGallery` pre-calcula base64 porque la cola offline
+   necesita serializarlo.
+
+**Archivos**:
+- Nuevo `/app/frontend/src/utils/upload.ts`:
+  - `uploadForm(path, opts)`: wrapper multipart usando `fetch` de
+    `expo/fetch` en nativo (maneja `file://` sin extra permissions) y
+    `fetch` global en web. Nunca setea `Content-Type` ni usa el patrón
+    legacy `form.append(field, { uri, name, type })`.
+  - `uploadPhotoToKey(uri, kind, ctx)`: wrapper específico para fotos de
+    guardia; mapea `kind` a los campos del backend
+    (`bitacora_id` / `incidencia_id` / `rondin_id`).
+- `src/components/guard/shared.ts::pickFromCameraOrGallery`: nueva
+  signature con `options?: { includeBase64 }` y return `PickedPhoto`.
+- `src/components/guard/BitacoraTab.tsx`: `photos: PickedPhoto[]`, submit
+  sube a S3 primero y manda `evidencia_key` / `evidencias_keys`.
+- `src/components/guard/IncidenciasTab.tsx`: idem.
+- `src/components/GuardScreen.tsx::QuickForm` (rondines, producción,
+  mortandad): idem, con wrapper `uploadPhotoToKey(..., "generic", {foto_id})`.
+- `src/components/guard/EditTextModal.tsx` (admin-edit, flujo poco
+  frecuente): mantiene base64 explícitamente con `{ includeBase64: true }`
+  para no cambiar el contrato PUT admin.
+
+**Backend** (`guard_routes.py`):
+- `POST /bitacora` y `POST /incidencias`: ahora aceptan `evidencia_key`
+  (string) y `evidencias_keys` (array). Si vienen, no se re-sube nada; se
+  insertan tal cual.
+- `POST /rondines` y `POST /mortandad`: aceptan `evidencia_key`
+  directamente con el mismo fail-fast short-circuit.
+- Fallback legacy a base64 sigue funcionando por compatibilidad con
+  guardias que usen versiones viejas del cliente.
+
+**Testing E2E**:
+- Login → `POST /api/v1/files/upload` con PNG mínimo + `kind=bitacora_foto`
+  → status 200, key correcto generado (`SentinelX/{emp}/{cliente}/
+  objetivos/{obj}/{asig}/bitacoras/{bit}/evidencia-test.jpg`).
+- Presigned GET devuelve la URL firmada (verificado iter 54 anteriormente).
+- Backend acepta `evidencia_key` + `evidencias_keys` en payload (validación
+  en `_self_or_admin_update` iter 54.2 ya cubría este path).
+
+### 2 · Remoción de `emergentintegrations==0.1.0`
+Buscando en todo el backend:
+```
+grep -rn "emergentintegrations\|from emergent\|import emergent" /app/backend/*.py
+# 0 matches
+```
+Era una dependencia muerta. Removida de `requirements.txt` y desinstalada
+del env. Backend reinicia limpio, login y endpoints responden 200.
+
+### Archivos modificados
+- `/app/backend/requirements.txt` (removida línea `emergentintegrations==0.1.0`)
+- `/app/backend/guard_routes.py` (aceptar evidencia_key/evidencias_keys en 4 endpoints)
+- `/app/frontend/src/utils/upload.ts` (NUEVO)
+- `/app/frontend/src/components/guard/shared.ts` (nueva signature pickFromCameraOrGallery)
+- `/app/frontend/src/components/guard/BitacoraTab.tsx` (PickedPhoto + upload a S3)
+- `/app/frontend/src/components/guard/IncidenciasTab.tsx` (idem)
+- `/app/frontend/src/components/GuardScreen.tsx::QuickForm` (idem)
+- `/app/frontend/src/components/guard/EditTextModal.tsx` (opt-in base64)
+

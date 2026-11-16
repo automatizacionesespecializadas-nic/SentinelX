@@ -54,8 +54,10 @@ export default function EditTextModal({ visible, resource, item, onClose }: Prop
       Alert.alert("Límite", `Máximo ${MAX_PHOTOS} fotos por entrada.`);
       return;
     }
-    const b64 = await pickFromCameraOrGallery();
-    if (b64) setPhotos((arr) => [...arr, b64].slice(0, MAX_PHOTOS));
+    // EditTextModal es admin-edit (poco frecuente). Pedimos base64
+    // explícitamente porque el backend PUT admin aún acepta data URI.
+    const p = await pickFromCameraOrGallery({ includeBase64: true });
+    if (p?.base64) setPhotos((arr) => [...arr, p.base64 as string].slice(0, MAX_PHOTOS));
   };
   const removePhoto = (idx: number) => setPhotos((arr) => arr.filter((_, i) => i !== idx));
 

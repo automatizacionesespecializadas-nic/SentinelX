@@ -15,6 +15,8 @@ import {
 } from "lucide-react-native";
 // Grabación de voz vía expo-audio (migrado desde expo-av en SDK 54).
 import { useVoiceRecorder } from "@/src/utils/voiceRecorder";
+import { uploadPhotoToKey } from "@/src/utils/upload";
+import type { PickedPhoto } from "./shared";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 import { formatDateTime } from "@/src/utils/datetime";
@@ -81,6 +83,24 @@ export default function IncidenciasTab({ turno }: { turno: Turno | null }) {
               ) : null}
               <Text style={styles.entryText}>{it.descripcion}</Text>
               {(() => {
+                // Iter 56.2 — Preferir URLs presigned (S3) sobre base64 legacy.
+                const urls: string[] = Array.isArray(it.evidencias_url) && it.evidencias_url.length
+                  ? it.evidencias_url
+                  : (it.evidencia_url ? [it.evidencia_url] : []);
+                if (urls.length) {
+                  return (
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+                      {urls.map((u: string, idx: number) => (
+                        <Image
+                          key={idx}
+                          source={{ uri: u }}
+                          style={styles.entryPhotoSmall}
+                          resizeMode="contain"
+                        />
+                      ))}
+                    </View>
+                  );
+                }
                 const ev: string[] = Array.isArray(it.evidencias_base64) && it.evidencias_base64.length
                   ? it.evidencias_base64
                   : (it.evidencia_base64 ? [it.evidencia_base64] : []);
@@ -118,11 +138,12 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
   const { empresa } = useAuth();
   const tz = empresa?.timezone || null;
   const [text, setText] = useState("");
-  const [photos, setPhotos] = useState<string[]>([]);
+  // Iter 56.2 — PickedPhoto con uri para subir binario a S3.
+  const [photos, setPhotos] = useState<PickedPhoto[]>([]);
   const pickPhoto = async () => {
     if (photos.length >= 4) { Alert.alert("Límite", "Máximo 4 fotos por incidencia."); return; }
-    const b64 = await pickFromCameraOrGallery();
-    if (b64) setPhotos((arr) => [...arr, b64].slice(0, 4));
+    const p = await pickFromCameraOrGallery({ includeBase64: !offlineQueue.isOnline() });
+    if (p) setPhotos((arr) => [...arr, p].slice(0, 4));
   };
   const removePhoto = (idx: number) => setPhotos((arr) => arr.filter((_, i) => i !== idx));
   const [origen, setOrigen] = useState<"texto" | "voz">("texto");
@@ -164,12 +185,42 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
     if (!text.trim()) { Alert.alert("Validación", "La descripción del incidente es obligatoria"); return; }
     if (!tipoId && tipos.length > 0) { Alert.alert("Validación", "Seleccione el tipo de incidencia"); return; }
     setSubmitting(true);
-    const body: any = {
-      descripcion: text.trim(), origen,
-      evidencia_base64: photos[0] || null, evidencias_base64: photos,
-    };
+    const body: any = { descripcion: text.trim(), origen };
     if (tipoId) body.tipo_incidencia_id = tipoId;
     if (allowModificarHora && manualTime) body.fecha_hora = manualTime;
+
+    // Iter 56.2 — Subir fotos a S3 primero; fallback a base64 si hay offline
+    // o el bucket falla.
+    const keys: string[] = [];
+    const base64s: string[] = [];
+    if (photos.length) {
+      if (offlineQueue.isOnline()) {
+        for (let i = 0; i < photos.length; i++) {
+          const ph = photos[i];
+          try {
+            const r = await uploadPhotoToKey(ph.uri, "incidencia_foto", {
+              cliente_id: turno?.cliente?.id || null,
+              objetivo_id: turno?.objetivo?.id || null,
+              asignacion_id: turno?.asignacion?.id || null,
+              foto_id: `evidencia-${i}-${Date.now()}`,
+            });
+            keys.push(r.key);
+          } catch {
+            if (ph.base64) base64s.push(ph.base64);
+          }
+        }
+      } else {
+        for (const ph of photos) if (ph.base64) base64s.push(ph.base64);
+      }
+    }
+    if (keys.length) {
+      body.evidencia_key = keys[0];
+      body.evidencias_keys = keys;
+    } else if (base64s.length) {
+      body.evidencia_base64 = base64s[0];
+      body.evidencias_base64 = base64s;
+    }
+
     if (offlineQueue.isOnline()) {
       const res = await api.create("incidencias", body);
       if (!res.ok) await offlineQueue.enqueue("/incidencias", body);
@@ -308,7 +359,7 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.sm }}>
               {photos.map((p, idx) => (
                 <View key={idx} style={{ position: "relative" }}>
-                  <Image source={{ uri: `data:image/jpeg;base64,${p}` }} style={styles.previewPhoto} />
+                  <Image source={{ uri: p.uri }} style={styles.previewPhoto} />
                   <TouchableOpacity
                     onPress={() => removePhoto(idx)}
                     style={{

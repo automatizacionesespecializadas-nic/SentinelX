@@ -178,7 +178,7 @@ async def create_bitacora(
     cliente_id = asign["cliente_id"] if asign else payload.get("cliente_id")
     asignacion_id = asign["id"] if asign else "general"
 
-    # Normalizar imágenes de entrada (base64 o URL):
+    # Normalizar imágenes de entrada (base64, URL, o key pre-subida):
     raw_b64_list = payload.get("evidencias_base64")
     if not isinstance(raw_b64_list, list):
         raw_b64_list = [payload.get("evidencia_base64")] if payload.get("evidencia_base64") else []
@@ -189,9 +189,19 @@ async def create_bitacora(
     )
     raw_url_list = [u for u in raw_url_list if u][:4]
 
+    # Iter 56.2 — Nuevo contrato: el cliente puede subir la foto a S3 ANTES
+    # del POST (vía /api/v1/files/upload) y enviar solo el `evidencia_key`.
+    # Esto evita pasar la foto como base64 en el payload JSON y reduce uso
+    # de memoria en el teléfono. Si hay keys pre-subidas, las respetamos y
+    # NO re-subimos nada.
+    preuploaded_keys = payload.get("evidencias_keys")
+    if not isinstance(preuploaded_keys, list):
+        preuploaded_keys = [payload.get("evidencia_key")] if payload.get("evidencia_key") else []
+    preuploaded_keys = [k for k in preuploaded_keys if isinstance(k, str) and k][:4]
+
     evidencias_url: List[str] = list(raw_url_list)
-    evidencias_keys: List[str] = []
-    if raw_b64_list:
+    evidencias_keys: List[str] = list(preuploaded_keys)
+    if raw_b64_list and not preuploaded_keys:
         try:
             import storage_service as _st
             for i, b64 in enumerate(raw_b64_list):
@@ -364,9 +374,17 @@ async def create_incidencia(
     )
     raw_url_list = [u for u in raw_url_list if u][:4]
 
+    # Iter 56.2 — Keys pre-subidas vía /api/v1/files/upload antes del POST.
+    # Si el cliente ya subió la foto a S3, respetamos las keys sin re-subir
+    # y evitamos pasar la foto como base64 en el payload JSON.
+    preuploaded_keys = payload.get("evidencias_keys")
+    if not isinstance(preuploaded_keys, list):
+        preuploaded_keys = [payload.get("evidencia_key")] if payload.get("evidencia_key") else []
+    preuploaded_keys = [k for k in preuploaded_keys if isinstance(k, str) and k][:4]
+
     evidencias_url: List[str] = list(raw_url_list)
-    evidencias_keys: List[str] = []
-    if raw_b64_list:
+    evidencias_keys: List[str] = list(preuploaded_keys)
+    if raw_b64_list and not preuploaded_keys:
         try:
             import storage_service as _st
             for i, b64 in enumerate(raw_b64_list):
@@ -718,14 +736,19 @@ async def create_rondin(
         raise HTTPException(status_code=400, detail="Contenido QR vacío")
 
     # Iter 56 — Subir evidencia_base64 al bucket si está presente.
+    # Iter 56.2 — También aceptamos `evidencia_key` pre-subida vía
+    # /api/v1/files/upload para evitar pasar la foto como base64.
     rondin_id = _uuid()
     cliente_id = (asign or {}).get("cliente_id") or payload.get("cliente_id") or "general"
     objetivo_id = (asign or {}).get("objetivo_id") or payload.get("objetivo_id") or "general"
     asignacion_id = (asign or {}).get("id") or "general"
     evidencia_b64 = payload.get("evidencia_base64")
     evidencia_url = payload.get("evidencia_url")
-    evidencia_key: Optional[str] = None
-    if evidencia_b64 and not evidencia_url:
+    evidencia_key: Optional[str] = payload.get("evidencia_key") if isinstance(payload.get("evidencia_key"), str) else None
+    if evidencia_key:
+        # Cliente ya subió a S3; no re-subimos.
+        evidencia_b64 = None
+    elif evidencia_b64 and not evidencia_url:
         try:
             import storage_service as _st
             key = _st.key_for_rondin_foto(
@@ -924,12 +947,15 @@ async def create_mortandad(
         raise HTTPException(status_code=400, detail="Galera requerida")
 
     # Iter 56 — Upload opcional de evidencia foto al bucket.
+    # Iter 56.2 — Aceptar `evidencia_key` pre-subida.
     mortandad_id = _uuid()
     cliente_id = (asign or {}).get("cliente_id") or payload.get("cliente_id") or "general"
     asignacion_id = (asign or {}).get("id") or "general"
     evidencia_b64 = payload.get("evidencia_base64")
-    evidencia_key: Optional[str] = None
-    if evidencia_b64:
+    evidencia_key: Optional[str] = payload.get("evidencia_key") if isinstance(payload.get("evidencia_key"), str) else None
+    if evidencia_key:
+        evidencia_b64 = None
+    elif evidencia_b64:
         try:
             import storage_service as _st
             # No hay key helper específico para mortandad; usamos bitacora
