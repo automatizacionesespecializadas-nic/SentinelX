@@ -41,19 +41,34 @@ from audit import audit, audit_anonymous  # noqa: E402
 from permisos_routes import get_user_permissions  # noqa: E402
 
 
+from mongo_config import (  # noqa: E402
+    get_db_name, get_primary_mongo_url, resolve_mongo_client,
+)
+
+
 # ---------------- App setup ----------------
 app = FastAPI(title="Sentinel X API", version="1.0.0")
 
-MONGO_URL = os.environ["MONGO_URL"]
-DB_NAME = os.environ["DB_NAME"]
+# Iter 56 — Migración a Railway: lee MONGO_PUBLIC_URL si está presente
+# (override Railway), sino MONGO_URL (Emergent/local). DB_NAME puede ser
+# overridden con RAILWAY_DB_NAME.
+MONGO_URL = get_primary_mongo_url()
+DB_NAME = get_db_name()
 
 api = APIRouter(prefix="/api/v1")
 
 
 @app.on_event("startup")
 async def startup_event():
-    app.state.mongo = AsyncIOMotorClient(MONGO_URL)
+    # Iter 56 — resolve_mongo_client intenta primary, luego fallback.
+    # En Railway: primary=internal, fallback=public.
+    # En Emergent: primary=public (vía MONGO_PUBLIC_URL), sin fallback.
+    client, uri_used = await resolve_mongo_client()
+    app.state.mongo = client
     app.state.db = app.state.mongo[DB_NAME]
+    # Expose cual uri real se usó para diagnóstico
+    app.state.mongo_uri_used = uri_used
+    print(f"[startup] MongoDB conectado → db={DB_NAME!r}")
     await ensure_seed(app.state.db)
     await _ensure_indexes(app.state.db)
 
