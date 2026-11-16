@@ -1028,3 +1028,47 @@ que parsee la string y reescriba como dict.
 - `/app/backend/scripts/fix_permisos_rol_strings.py` (NUEVO, idempotente)
 - `permisos_rol` en MongoDB: 4 docs normalizados a dict nativo.
 
+
+---
+
+## Iter 56.4 — Fix GeoJSON `historial_gps` + rebuild índice 2dsphere (2026-11-16)
+
+### Causa raíz
+Los **681,862** documentos de `historial_gps` en Railway quedaron con el
+campo `ubicacion` serializado como string JSON
+(`'{"type":"Point","coordinates":[-86.27,12.14]}'`) en lugar de GeoJSON
+dict nativo. Regresión del restore BSON. Consecuencias:
+- El índice `ix_ubicacion_2dsphere` fallaba al construirse en cada
+  startup: `Can't extract geo keys ... geo element must be an array or object`.
+- Cualquier consulta espacial (`$geoWithin $centerSphere`, `$nearSphere`,
+  `$geoIntersects`) degradaba a **COLLSCAN** (~748ms para scan completo).
+
+### Fix aplicado
+**Script `/app/backend/scripts/fix_historial_gps_geojson.py`** (idempotente):
+1. Recorre docs con `ubicacion` tipo string en batches de 1000.
+2. Parsea cada valor con `json.loads` y valida que sea GeoJSON Point con
+   `coordinates: [lon, lat]` floats en rangos válidos.
+3. `bulk_write(UpdateOne)` con chunks de 1000 → ~11,100 docs/s sostenido.
+4. Al final:
+   - Drop del índice `ix_ubicacion_2dsphere` corrupto si existe.
+   - `create_index([("ubicacion", GEOSPHERE)])` desde cero.
+
+### Performance de la migración
+- **681,862 docs convertidos en 61 segundos** (~11.1k/s).
+- Descartados por formato inválido: **0**.
+- Índice 2dsphere reconstruido en **1.8s**.
+
+### Verificación
+- `historial_gps.ubicacion`: **0 strings / 681,862 objects** ✓
+- `list_indexes`: `_id_`, `ix_user_fecha`, `ix_ubicacion_2dsphere` ✓
+- Query `$geoWithin $centerSphere 500m`: **33.7 ms** (963 docs). Antes:
+  `$geoWithin $box` scan completo era 748 ms → ~22× más rápido para
+  queries geoespaciales reales.
+- Backend arranca sin warning `ensure_indexes: Index build failed`.
+- API `GET /historial-gps/{usuario_id}?fecha=...`: **95 ms consistente**
+  (usa `ix_user_fecha` compound, distinto índice pero sin regresión).
+
+### Archivos modificados
+- `/app/backend/scripts/fix_historial_gps_geojson.py` (NUEVO)
+- Colección `historial_gps` en Railway: 681,862 docs + índice 2dsphere.
+
