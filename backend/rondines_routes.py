@@ -396,11 +396,44 @@ async def registrar_foto(
         raise HTTPException(status_code=404, detail="Sesión no encontrada o ya finalizada")
 
     foto_b64 = payload.get("foto_base64")
-    if not foto_b64:
-        raise HTTPException(status_code=400, detail="foto_base64 requerido")
+    foto_url = payload.get("foto_url")
+    if not foto_b64 and not foto_url:
+        raise HTTPException(status_code=400, detail="foto_base64 o foto_url requerido")
+
+    # Iter 56 — Subir al bucket S3 si vino base64.
+    foto_id = _uuid()
+    if foto_b64 and not foto_url:
+        try:
+            import storage_service as _st
+            key = _st.key_for_rondin_foto(
+                user.empresa_id,
+                sesion.get("cliente_id") or "general",
+                sesion.get("objetivo_id") or "general",
+                sesion.get("asignacion_id") or "general",
+                sesion_id, foto_id,
+            )
+            r = await _st.put_base64(
+                key_prefix_fn=lambda **_k: key,
+                base64_data=foto_b64, key_override=key,
+                metadata={
+                    "uploaded_by": user.user_id,
+                    "sesion_id": sesion_id,
+                    "foto_id": foto_id,
+                },
+            )
+            foto_url = r["url"]
+            foto_b64 = None  # ya está en el bucket
+        except Exception as e:
+            import logging
+            logging.getLogger("sentinelx.rondines").warning(
+                "rondin %s: subida al bucket falló (%s), fallback base64",
+                sesion_id[:8], e,
+            )
 
     foto = RondinFoto(
-        foto_base64=foto_b64,
+        id=foto_id,
+        foto_base64=foto_b64,  # solo si upload falló
+        foto_url=foto_url,
         tomada_at=_now(),
         lat=payload.get("lat"),
         lng=payload.get("lng"),
@@ -410,7 +443,7 @@ async def registrar_foto(
         {"id": sesion_id},
         {"$push": {"fotos": foto}, "$set": {"updated_at": _now()}},
     )
-    return {"ok": True, "total_fotos": len(sesion.get("fotos", [])) + 1}
+    return {"ok": True, "total_fotos": len(sesion.get("fotos", [])) + 1, "foto": foto}
 
 
 @rondines_router.post("/rondines/sesion/{sesion_id}/finalizar")

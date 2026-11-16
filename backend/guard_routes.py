@@ -168,27 +168,77 @@ async def create_bitacora(
 
     created_at = await _resolve_created_at(db, asign, payload, user)
 
+    # Iter 56 — Las imágenes base64 que vengan en el payload se suben al
+    # bucket S3 directamente; en Mongo se guarda `evidencias_url` (y el
+    # legacy `evidencia_url` como first-photo) en lugar del base64.
+    #
+    # Si el frontend ya envía URLs (`evidencias_url`), se respetan.
+    bitacora_id = _uuid()
+    objetivo_id = asign["objetivo_id"] if asign else payload.get("objetivo_id")
+    cliente_id = asign["cliente_id"] if asign else payload.get("cliente_id")
+    asignacion_id = asign["id"] if asign else "general"
+
+    # Normalizar imágenes de entrada (base64 o URL):
+    raw_b64_list = payload.get("evidencias_base64")
+    if not isinstance(raw_b64_list, list):
+        raw_b64_list = [payload.get("evidencia_base64")] if payload.get("evidencia_base64") else []
+    raw_b64_list = [b for b in raw_b64_list if b][:4]
+
+    raw_url_list = payload.get("evidencias_url") or (
+        [payload.get("evidencia_url")] if payload.get("evidencia_url") else []
+    )
+    raw_url_list = [u for u in raw_url_list if u][:4]
+
+    evidencias_url: List[str] = list(raw_url_list)
+    if raw_b64_list:
+        try:
+            import storage_service as _st
+            for i, b64 in enumerate(raw_b64_list):
+                if evidencias_url and i < len(evidencias_url):
+                    continue  # ya tenemos URL para este slot
+                key = _st.key_for_bitacora_foto(
+                    user.empresa_id, cliente_id or "general",
+                    objetivo_id or "general", asignacion_id,
+                    bitacora_id, f"evidencia-{i}",
+                )
+                r = await _st.put_base64(
+                    key_prefix_fn=lambda **_k: key,
+                    base64_data=b64, key_override=key,
+                    metadata={
+                        "uploaded_by": user.user_id,
+                        "bitacora_id": bitacora_id,
+                        "index": str(i),
+                    },
+                )
+                evidencias_url.append(r["url"])
+        except Exception as e:
+            # Si el bucket falla, caemos al modo legacy (guardar base64).
+            # El backend no debe perder evidencias por un fallo de storage.
+            import logging
+            logging.getLogger("sentinelx.guard").warning(
+                "bitacora %s: subida al bucket falló (%s), guardando base64 como fallback",
+                bitacora_id[:8], e,
+            )
+            # Mantener raw_b64_list para el fallback
+            evidencias_url = []
+
     doc = {
-        "id": _uuid(),
+        "id": bitacora_id,
         "empresa_id": user.empresa_id,
         "oficial_id": user.user_id,
-        "objetivo_id": asign["objetivo_id"] if asign else payload.get("objetivo_id"),
-        "cliente_id": asign["cliente_id"] if asign else payload.get("cliente_id"),
+        "objetivo_id": objetivo_id,
+        "cliente_id": cliente_id,
+        "asignacion_id": asignacion_id if asign else None,
         "fecha_operativa": fecha_op,
         "descripcion": descripcion,
         "origen": payload.get("origen", "texto"),  # texto | voz
-        # Backwards-compatible photo storage:
-        #   - `evidencia_base64`  (str | None)   → first photo, for old clients/readers
-        #   - `evidencias_base64` (List[str])    → up to 4 photos (cap enforced here so a malicious
-        #     client cannot bypass the mobile-side limit and inflate Mongo storage)
-        "evidencia_base64": (
-            (payload.get("evidencias_base64") or [None])[0]
-            if isinstance(payload.get("evidencias_base64"), list)
-            else payload.get("evidencia_base64")
-        ),
-        "evidencias_base64": (payload.get("evidencias_base64") or (
-            [payload["evidencia_base64"]] if payload.get("evidencia_base64") else []
-        ))[:4],
+        # Iter 56 — Nuevo contrato: URLs al bucket. Si el upload falló,
+        # fallback a base64 por compatibilidad.
+        "evidencia_url": evidencias_url[0] if evidencias_url else None,
+        "evidencias_url": evidencias_url,
+        # Legacy: solo se guardan si no se pudo subir al bucket
+        "evidencia_base64": raw_b64_list[0] if (raw_b64_list and not evidencias_url) else None,
+        "evidencias_base64": raw_b64_list if (raw_b64_list and not evidencias_url) else [],
         "created_at": created_at,
         "deleted_at": None,
     }
@@ -278,26 +328,66 @@ async def create_incidencia(
 
     created_at = await _resolve_created_at(db, asign, payload, user)
 
+    # Iter 56 — Igual que bitacora: subir imágenes al bucket S3.
+    incidencia_id = _uuid()
+    asignacion_id = asign["id"] if asign else "general"
+
+    raw_b64_list = payload.get("evidencias_base64")
+    if not isinstance(raw_b64_list, list):
+        raw_b64_list = [payload.get("evidencia_base64")] if payload.get("evidencia_base64") else []
+    raw_b64_list = [b for b in raw_b64_list if b][:4]
+
+    raw_url_list = payload.get("evidencias_url") or (
+        [payload.get("evidencia_url")] if payload.get("evidencia_url") else []
+    )
+    raw_url_list = [u for u in raw_url_list if u][:4]
+
+    evidencias_url: List[str] = list(raw_url_list)
+    if raw_b64_list:
+        try:
+            import storage_service as _st
+            for i, b64 in enumerate(raw_b64_list):
+                if evidencias_url and i < len(evidencias_url):
+                    continue
+                key = _st.key_for_incidencia_foto(
+                    user.empresa_id, cliente_id or "general",
+                    objetivo_id or "general", asignacion_id,
+                    incidencia_id, f"evidencia-{i}",
+                )
+                r = await _st.put_base64(
+                    key_prefix_fn=lambda **_k: key,
+                    base64_data=b64, key_override=key,
+                    metadata={
+                        "uploaded_by": user.user_id,
+                        "incidencia_id": incidencia_id,
+                        "index": str(i),
+                    },
+                )
+                evidencias_url.append(r["url"])
+        except Exception as e:
+            import logging
+            logging.getLogger("sentinelx.guard").warning(
+                "incidencia %s: subida al bucket falló (%s), fallback base64",
+                incidencia_id[:8], e,
+            )
+            evidencias_url = []
+
     doc = {
-        "id": _uuid(),
+        "id": incidencia_id,
         "empresa_id": user.empresa_id,
         "oficial_id": user.user_id,
         "objetivo_id": objetivo_id,
         "cliente_id": cliente_id,
+        "asignacion_id": asignacion_id if asign else None,
         "tipo_incidencia_id": tipo_id,
         "fecha_operativa": fecha_op,
         "descripcion": descripcion,
         "origen": payload.get("origen", "texto"),  # texto | voz
-        # Backwards-compatible photo storage (same shape as bitácora — see
-        # `create_bitacora` for rationale). Caps at 4 photos server-side.
-        "evidencia_base64": (
-            (payload.get("evidencias_base64") or [None])[0]
-            if isinstance(payload.get("evidencias_base64"), list)
-            else payload.get("evidencia_base64")
-        ),
-        "evidencias_base64": (payload.get("evidencias_base64") or (
-            [payload["evidencia_base64"]] if payload.get("evidencia_base64") else []
-        ))[:4],
+        # Iter 56 — URLs al bucket (preferido); base64 solo si falló.
+        "evidencia_url": evidencias_url[0] if evidencias_url else None,
+        "evidencias_url": evidencias_url,
+        "evidencia_base64": raw_b64_list[0] if (raw_b64_list and not evidencias_url) else None,
+        "evidencias_base64": raw_b64_list if (raw_b64_list and not evidencias_url) else [],
         "lat": payload.get("lat"),
         "lng": payload.get("lng"),
         # ---- Snapshot fields (for reporting & historical fidelity) ----
@@ -583,14 +673,46 @@ async def create_rondin(
     qr = (payload.get("qr_contenido") or "").strip()
     if not qr:
         raise HTTPException(status_code=400, detail="Contenido QR vacío")
+
+    # Iter 56 — Subir evidencia_base64 al bucket si está presente.
+    rondin_id = _uuid()
+    cliente_id = (asign or {}).get("cliente_id") or payload.get("cliente_id") or "general"
+    objetivo_id = (asign or {}).get("objetivo_id") or payload.get("objetivo_id") or "general"
+    asignacion_id = (asign or {}).get("id") or "general"
+    evidencia_b64 = payload.get("evidencia_base64")
+    evidencia_url = payload.get("evidencia_url")
+    if evidencia_b64 and not evidencia_url:
+        try:
+            import storage_service as _st
+            key = _st.key_for_rondin_foto(
+                user.empresa_id, cliente_id, objetivo_id,
+                asignacion_id, rondin_id, "qr-check",
+            )
+            r = await _st.put_base64(
+                key_prefix_fn=lambda **_k: key,
+                base64_data=evidencia_b64, key_override=key,
+                metadata={"uploaded_by": user.user_id, "rondin_id": rondin_id},
+            )
+            evidencia_url = r["url"]
+            evidencia_b64 = None  # ya está en el bucket
+        except Exception as e:
+            import logging
+            logging.getLogger("sentinelx.guard").warning(
+                "rondin %s: subida al bucket falló (%s), fallback base64",
+                rondin_id[:8], e,
+            )
+
     doc = {
-        "id": _uuid(),
+        "id": rondin_id,
         "empresa_id": user.empresa_id,
         "oficial_id": user.user_id,
-        "objetivo_id": asign["objetivo_id"] if asign else payload.get("objetivo_id"),
+        "objetivo_id": objetivo_id,
+        "cliente_id": cliente_id,
+        "asignacion_id": asignacion_id if asign else None,
         "qr_contenido": qr,
         "fecha_operativa": fecha_op,
-        "evidencia_base64": payload.get("evidencia_base64"),
+        "evidencia_url": evidencia_url,
+        "evidencia_base64": evidencia_b64,  # solo si upload falló
         "lat": payload.get("lat"),
         "lng": payload.get("lng"),
         "created_at": _now(),
@@ -745,16 +867,50 @@ async def create_mortandad(
     if not galera:
         raise HTTPException(status_code=400, detail="Galera requerida")
 
+    # Iter 56 — Upload opcional de evidencia foto al bucket.
+    mortandad_id = _uuid()
+    cliente_id = (asign or {}).get("cliente_id") or payload.get("cliente_id") or "general"
+    asignacion_id = (asign or {}).get("id") or "general"
+    evidencia_b64 = payload.get("evidencia_base64")
+    evidencia_url = payload.get("evidencia_url")
+    if evidencia_b64 and not evidencia_url:
+        try:
+            import storage_service as _st
+            # No hay key helper específico para mortandad; usamos bitacora
+            # folder con subcarpeta "mortandad".
+            key = (
+                f"SentinelX/{_st._safe(user.empresa_id)}/"
+                f"{_st._safe(cliente_id)}/objetivos/"
+                f"{_st._safe(objetivo_id)}/{_st._safe(asignacion_id)}/"
+                f"mortandad/{_st._safe(mortandad_id)}/evidencia.jpg"
+            )
+            r = await _st.put_base64(
+                key_prefix_fn=lambda **_k: key,
+                base64_data=evidencia_b64, key_override=key,
+                metadata={"uploaded_by": user.user_id, "mortandad_id": mortandad_id},
+            )
+            evidencia_url = r["url"]
+            evidencia_b64 = None
+        except Exception as e:
+            import logging
+            logging.getLogger("sentinelx.guard").warning(
+                "mortandad %s: subida al bucket falló (%s), fallback base64",
+                mortandad_id[:8], e,
+            )
+
     doc = {
-        "id": _uuid(),
+        "id": mortandad_id,
         "empresa_id": user.empresa_id,
         "oficial_id": user.user_id,
         "objetivo_id": objetivo_id,
+        "cliente_id": cliente_id,
+        "asignacion_id": asignacion_id if asign else None,
         "fecha_operativa": fecha_op,
         "galera": str(galera),
         "cantidad_aves_muertas": cantidad,
         "observaciones": (payload.get("observaciones") or "").strip(),
-        "evidencia_base64": payload.get("evidencia_base64"),
+        "evidencia_url": evidencia_url,
+        "evidencia_base64": evidencia_b64,  # solo si upload falló
         "created_at": _now(),
         "deleted_at": None,
     }
