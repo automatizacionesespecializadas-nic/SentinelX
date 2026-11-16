@@ -191,11 +191,27 @@ async def health_probe():
 
 # ---------------- Helpers ----------------
 def _empresa_public(emp: dict) -> EmpresaPublic:
+    # Iter 54 — Hidratar logo_url desde logo_key (S3 presigned).
+    # Las empresas migradas a Tigris guardan la clave en `logo_key`;
+    # `logo_url` ya no vive en Mongo. Si existe ambos, preferimos
+    # el presigned fresco. Si no, caemos a `logo_url` (legacy).
+    logo_url = emp.get("logo_url")
+    key = emp.get("logo_key")
+    if key:
+        try:
+            import storage_service as _st
+            fresh = _st._presigned_get_sync(key, 3600)
+            if fresh:
+                logo_url = fresh
+        except Exception:
+            # Si falla la firma, al menos devolvemos lo que haya.
+            pass
+
     return EmpresaPublic(
         id=emp["id"],
         nombre=emp["nombre"],
         dominio_empresa=emp["dominio_empresa"],
-        logo_url=emp.get("logo_url"),
+        logo_url=logo_url,
         color_primario=emp.get("color_primario"),
         qr_payload=f"sentinelx://tenant/{emp['dominio_empresa']}",
         timezone=emp.get("timezone"),

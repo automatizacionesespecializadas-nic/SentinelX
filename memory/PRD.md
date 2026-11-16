@@ -738,3 +738,48 @@ previa a Railway. Están **pendientes** para el próximo ciclo:
 - 🟡 Overlap de layout en el header del dashboard
   (tenant name vs "Todas las empresas" vs user label).
 
+
+
+---
+
+## Iter 54.1 — Restauración de datos + hidratación de logos + migración residual de incidencias (2026-11-16)
+
+Tareas de limpieza que surgieron del ciclo 54 para dejar la base 100% consistente:
+
+### 1 · Restauración de fechas 1970
+Script `/app/backend/scripts/restore_dates_from_backup.py`. Estrategia:
+- 1ª fuente: backup BSON `/app/db_backup2/sentinelx/` matcheando por `id`
+  (precisión ms).
+- 2ª fuente (fallback): ObjectId embebido en el `_id` string de Mongo
+  (precisión 1s). Todos los `_id` son strings hex parseables como ObjectId,
+  por lo que SIEMPRE tenemos una fecha razonable.
+- Total restaurado: **1,366,152 documentos** en 8 colecciones
+  (bitacora 193, empresas 5, usuarios 75, incidencias 12, rondines_sesiones 13,
+  audit_log 1,889, historial_gps 681,862, gps_pings 682,073).
+- Idempotente; corrido una segunda vez termina con 0 cambios.
+- Verificación post-run: `0` documentos con fecha `< 1970-01-02` en toda la DB.
+
+### 2 · Hidratación de `logo_url` en endpoints públicos
+`backend/server.py::_empresa_public` ahora firma una URL de Tigris desde
+`logo_key` cuando existe (usa `storage_service._presigned_get_sync` para
+mantenerse en contexto sync). Esto cubre:
+- `GET /api/v1/tenants/resolve/{dominio}` (login pre-auth)
+- `POST /api/v1/auth/admin-login` (respuesta de login)
+- `GET /api/v1/auth/me` (sesión activa)
+
+Verificado: los 4 tenants devuelven logo con dominio `t3.storageapi.dev`.
+El logo de SentinelX (Global) ya se ve de nuevo en la pantalla de login.
+
+### 3 · Migración residual de 6 incidencias con `evidencia_base64`
+Script `/app/backend/scripts/migrate_incidencias_base64_to_s3.py`:
+- 6 incidencias con payload base64 real → subidas a Tigris con key
+  `SentinelX/{empresa}/{cliente}/objetivos/{objetivo}/legacy/incidencias/{id}/evidencia.jpg`
+  (tamaños 234–732 KB).
+- 6 incidencias con campo residual vacío/None → `$unset` de legacy fields.
+- Post: `0` incidencias con `evidencia_base64`; `6` con `evidencia_key`
+  nuevo; `GET /incidencias` hidrata `evidencia_url` presigned.
+
+### Archivos creados / modificados
+- Nuevo `/app/backend/scripts/restore_dates_from_backup.py`
+- Nuevo `/app/backend/scripts/migrate_incidencias_base64_to_s3.py`
+- `/app/backend/server.py::_empresa_public` (hidrata logo_url)
