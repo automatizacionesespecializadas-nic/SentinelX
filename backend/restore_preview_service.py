@@ -1363,11 +1363,15 @@ async def _run_preview_locked(
                 "El archive no contiene colecciones. Puede estar vacío."
             )
 
-        # 4) Diff — leemos de local (backup) y comparamos con prod (Atlas)
+        # 4) Diff — leemos de local (backup) y comparamos con prod
+        # Iter 54.2 — serverSelectionTimeoutMS=8000 (down de 10s) para
+        # fallar rápido si la DB fuente (Railway proxy) no responde.
+        # Antes se quedaba colgado 60s por socketTimeoutMS en cada query.
         prod_client = AsyncIOMotorClient(
             base_uri,
-            serverSelectionTimeoutMS=10000,
-            socketTimeoutMS=60000,
+            serverSelectionTimeoutMS=8000,
+            socketTimeoutMS=30000,
+            connectTimeoutMS=8000,
         )
         try:
             # ═══════════════════════════════════════════════════════════
@@ -1387,6 +1391,20 @@ async def _run_preview_locked(
                     preview_id[:8], src_db_name, effective_db_name,
                 )
             prod_db = prod_client[effective_db_name]
+
+            # Iter 54.2 — FAIL-FAST connectivity probe.
+            # Si la DB fuente no responde en 8s, abortamos el preview con
+            # un mensaje claro en vez de dejar cada query colgando 30s.
+            try:
+                await asyncio.wait_for(prod_client.server_info(), timeout=10.0)
+            except (asyncio.TimeoutError, Exception) as _conn_err:
+                _msg = (
+                    f"No se pudo conectar al target de producción en {_base_host}. "
+                    f"Verifica que la URI del backup_target apunte a una DB accesible. "
+                    f"Detalle: {type(_conn_err).__name__}: {str(_conn_err)[:150]}"
+                )
+                log.error("preview[%s] prod DB unreachable: %s", preview_id[:8], _msg)
+                raise RuntimeError(_msg)
 
             # Iter 55.4 — DIAGNOSTIC: exponer explícitamente contra qué
             # host se está conectando el prod_client, y qué DB usa.

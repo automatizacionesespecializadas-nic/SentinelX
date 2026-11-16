@@ -532,3 +532,103 @@ async def hydrate_nested_array_urls(
         if isinstance(item, dict):
             await hydrate_doc_urls(item, item_fields)
     return doc
+
+
+
+# ═════════════ Iter 54.2 — Upload helpers para payloads admin ═════════════
+#
+# Estos helpers reemplazan en-place campos base64 dentro de un `payload`
+# por `*_key` de S3. Diseñados para interceptar en los endpoints PUT/POST
+# admin donde el frontend sigue mandando data URIs (ImagePickerField en
+# CrudPanel) para no tener que re-arquitecturar el cliente.
+#
+# Si el string NO parece base64 (p. ej. una URL firmada que el front
+# devuelve del GET), se devuelve `None` y el helper ignora el campo.
+
+
+def _looks_like_base64_image(value: Any) -> bool:
+    """`True` si el valor es un string base64 de imagen (data URI o raw ≥ 100 chars)."""
+    if not isinstance(value, str):
+        return False
+    if value.startswith("data:image/"):
+        return True
+    # Base64 raw — heurística: solo chars base64, longitud >= 100.
+    if len(value) >= 100 and value.replace("+", "").replace("/", "").replace("=", "").isalnum():
+        return True
+    return False
+
+
+async def promote_base64_to_key(
+    payload: Dict[str, Any],
+    base64_field: str,
+    key_field: str,
+    key_builder,
+    metadata: Optional[Dict[str, str]] = None,
+) -> Optional[str]:
+    """Si `payload[base64_field]` es base64, lo sube a S3 y:
+      - set `payload[key_field]` con el key del objeto subido.
+      - borra `payload[base64_field]` (queda $unset implícito).
+    Devuelve el key si subió, None si no había payload base64 válido.
+
+    `key_builder` es un callable sin args que retorna el key final:
+      lambda: storage.key_for_bitacora_foto(..., foto_id="evidencia")
+    Esto permite al caller construir el key con contexto completo.
+    """
+    val = payload.get(base64_field)
+    if not _looks_like_base64_image(val):
+        return None
+    try:
+        key = key_builder()
+        res = await put_base64(
+            key_prefix_fn=lambda **_k: key,
+            base64_data=val,
+            key_override=key,
+            metadata=metadata or {},
+        )
+        payload[key_field] = res["key"]
+        payload[base64_field] = None  # el _update hace $set que colapsa a None;
+                                       # para colecciones con fallback, usar unset
+        return res["key"]
+    except Exception as e:
+        log.warning("[storage] promote_base64_to_key(%s→%s) falló: %s",
+                    base64_field, key_field, e)
+        return None
+
+
+async def promote_base64_list_to_keys(
+    payload: Dict[str, Any],
+    base64_list_field: str,
+    keys_list_field: str,
+    key_builder_for_index,
+    metadata: Optional[Dict[str, str]] = None,
+) -> List[str]:
+    """Versión para arrays. `payload[base64_list_field]` es List[str base64].
+    Sube cada item y setea `payload[keys_list_field] = [keys...]`.
+    `key_builder_for_index(i)` → key para el ítem i.
+
+    Si la lista no tiene base64 (todos son None/vacíos), no toca nada y
+    retorna [].
+    """
+    arr = payload.get(base64_list_field) or []
+    if not isinstance(arr, list):
+        return []
+    uploaded: List[str] = []
+    for i, item in enumerate(arr):
+        if not _looks_like_base64_image(item):
+            continue
+        try:
+            key = key_builder_for_index(i)
+            res = await put_base64(
+                key_prefix_fn=lambda **_k: key,
+                base64_data=item,
+                key_override=key,
+                metadata=metadata or {},
+            )
+            uploaded.append(res["key"])
+        except Exception as e:
+            log.warning("[storage] promote list item %d (%s): %s",
+                        i, base64_list_field, e)
+    if uploaded:
+        payload[keys_list_field] = uploaded
+        payload[base64_list_field] = []
+    return uploaded

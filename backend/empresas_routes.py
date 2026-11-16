@@ -202,6 +202,23 @@ async def create_empresa(
         obj = Empresa(**payload).model_dump()
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Datos inválidos: {e}")
+
+    # Iter 54.2 — Si vino logo como data URI, súbelo a Tigris ANTES del insert
+    # para que la DB nunca almacene base64. `logo_key` queda en obj; `logo_url`
+    # se hidrata por `_strip`/GET endpoints.
+    try:
+        import storage_service as _st
+        if _st._looks_like_base64_image(obj.get("logo_url")):
+            await _st.promote_base64_to_key(
+                obj,
+                base64_field="logo_url",
+                key_field="logo_key",
+                key_builder=lambda: _st.key_for_empresa_logo(obj["id"]),
+                metadata={"uploaded_by": user.user_id, "empresa_id": obj["id"]},
+            )
+    except Exception:
+        pass
+
     await db.empresas.insert_one(obj)
     await audit(db, user, action="create", resource="empresas", resource_id=obj["id"],
                 after={"nombre": obj.get("nombre"), "dominio_empresa": obj.get("dominio_empresa")})
@@ -272,6 +289,30 @@ async def update_empresa(
     before = await db.empresas.find_one({"id": empresa_id, "deleted_at": None}, {"_id": 0})
     if not before:
         raise HTTPException(status_code=404, detail="Empresa no encontrada")
+
+    # Iter 54.2 — Si el admin envía un logo nuevo como data URI (el
+    # ImagePickerField del CrudPanel aún emite base64), lo subimos a Tigris y
+    # lo reemplazamos por `logo_key`. Esto mantiene la base limpia de base64.
+    # Si viene una URL http (p. ej. el mismo presigned que el GET devolvió y
+    # el frontend reenvía sin tocar), la descartamos para no sobrescribir el
+    # campo con una firma que expira en 1h.
+    try:
+        import storage_service as _st
+        if isinstance(payload.get("logo_url"), str) and payload["logo_url"].startswith(("http://", "https://")):
+            payload.pop("logo_url", None)
+        if _st._looks_like_base64_image(payload.get("logo_url")):
+            await _st.promote_base64_to_key(
+                payload,
+                base64_field="logo_url",
+                key_field="logo_key",
+                key_builder=lambda: _st.key_for_empresa_logo(empresa_id),
+                metadata={"uploaded_by": user.user_id, "empresa_id": empresa_id},
+            )
+            # El payload ahora tiene logo_key y logo_url=None. Dejamos logo_url=None
+            # porque hidratamos la URL firmada en el GET.
+    except Exception:
+        pass
+
     result = await db.empresas.update_one({"id": empresa_id, "deleted_at": None}, {"$set": payload})
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Empresa no encontrada")

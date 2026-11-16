@@ -783,3 +783,109 @@ Script `/app/backend/scripts/migrate_incidencias_base64_to_s3.py`:
 - Nuevo `/app/backend/scripts/restore_dates_from_backup.py`
 - Nuevo `/app/backend/scripts/migrate_incidencias_base64_to_s3.py`
 - `/app/backend/server.py::_empresa_public` (hidrata logo_url)
+
+---
+
+## Iter 54.2 — Credenciales + Header UX + Upload S3 admin + Backup target Railway (2026-11-16)
+
+Cuatro tareas de higiene que surgieron del reporte del testing_agent:
+
+### 1 · Limpieza de `test_credentials.md`
+- `hnavarro@sentinelx-app.com`: existen DOS usuarios con ese email. El
+  primero vive en empresa AGS Protect (dominio `agsprotect`) que está
+  `deleted_at`-marcada → el login lo rechaza. El segundo vive en SentinelX
+  Global pero su password no es `Admin123` ni ninguno común → no se puede
+  re-usar sin reset.
+- `supervisor@ultraseguridad.com`: ya tiene `must_change_password=false`,
+  el password inicial `ultraseguridad` ya no funciona.
+- Ambos removidos del archivo; agregadas notas explicativas para el
+  testing_agent para que no intente usarlos.
+- Credenciales confiables que quedan: `admin@sentinelx-app.com` (super
+  admin) y `admin@ultraseguridad.com` (tenant admin), ambos `Admin123`.
+
+### 2 · Header dashboard sin overlap en móvil
+- `app/dashboard.tsx`: agregado `flexWrap: "wrap"` + `rowGap: spacing.sm`
+  al `styles.header` para que en narrow viewports (< ~480 px) la fila
+  del header se divida en dos: arriba el badge + nombre tenant, abajo
+  los quota pills + notif + theme + logout.
+- `headerLeft`: cambiado de `flex: 1` → `flexBasis: 200, minWidth: 180,
+  flexGrow: 1, flexShrink: 1`. Así el left container mantiene ancho
+  legible y el wrap se dispara ANTES de que el texto colapse a "U...".
+- Nuevo style `headerLeftTextWrap` para dar `flex: 1, minWidth: 0` al
+  `<View>` interno que contiene nombre + rol; permite truncar con
+  `numberOfLines={1}` sin empujar.
+- Right container: `flexShrink: 0, flexWrap: "wrap", justifyContent:
+  "flex-end"` para que los iconos no se aplasten.
+- Verificado en 390, 768 y 1280 px; en todos los tamaños el header se ve
+  limpio. En mobile se envuelve a 2 filas.
+
+### 3 · Upload admin de evidencia / logo → S3 (no más base64 en DB)
+Hasta esta iter, cuando el admin editaba una bitácora, incidencia o
+empresa desde el CrudPanel, el `ImagePickerField` producía un data URI
+que el backend hacía `$set` crudo en MongoDB → la base volvía a
+contaminarse con base64 justo después de la purga.
+
+**Cambios backend** (`storage_service.py`, `crud_routes.py`, `empresas_routes.py`):
+- Nuevos helpers en `storage_service`:
+  - `promote_base64_to_key(payload, base64_field, key_field, key_builder, metadata)`:
+    si el campo contiene base64 (data URI o raw ≥ 100 chars), lo sube a S3,
+    setea `payload[key_field] = <uploaded key>` y nulifica el base64.
+  - `promote_base64_list_to_keys(…)`: versión para arrays.
+  - `_looks_like_base64_image(value)` detecta data URI o raw base64.
+- `crud_routes._self_or_admin_update` (bitácora / incidencias):
+  - Whitelist extendido con `evidencia_url` + `evidencias_url` (aparte de
+    los legacy `evidencia_base64` / `evidencias_base64`).
+  - Antes del `$set`, normaliza: si el campo `*_url` llega con `http(s)://`
+    (presigned URL que el GET devolvió y el frontend reenvió sin cambios),
+    se elimina del payload. Si es data URI o base64 raw, se mueve al slot
+    `*_base64` para que el promote helper lo procese.
+  - Keys S3 construidos con `key_for_bitacora_foto` / `key_for_incidencia_foto`
+    bajo `.../legacy/.../<id>/evidencia.jpg` (asignacion_id=`legacy` cuando
+    el record no la tiene).
+  - Respuesta del PUT hidratada con `evidencia_url` + `evidencias_urls`
+    presigned para que el admin vea el thumbnail inmediatamente.
+- `empresas_routes` (POST + PUT `/empresas`):
+  - Misma lógica para `logo_url` → `logo_key`.
+  - Guard: si `logo_url` llega con http(s), se descarta para no sobrescribir
+    el campo con una firma que expira en 1h.
+
+**Cambio frontend** (`src/resources.ts`):
+- Campos renombrados: `evidencia_base64` → `evidencia_url` en bitácora e
+  incidencias. El GET entrega `evidencia_url` presigned y el ImagePickerField
+  ahora lo usa como preview inicial. Al guardar, el frontend envía el data
+  URI en el mismo slot y el backend lo convierte a `evidencia_key`.
+- Backend mantiene retrocompatibilidad con `evidencia_base64`.
+
+Tests:
+- PUT bitácora con `evidencia_url: <data_uri>` → status 200, response tiene
+  `evidencia_key` seteado y `evidencia_url` presigned.
+- PUT idempotente (reenviar la URL presigned sin tocar foto) → status 200,
+  `evidencia_key` preservado, DB no sobrescrita.
+- PUT empresa con `logo_url: <http presigned>` → status 200, `logo_key`
+  preservado, DB queda intacta.
+
+### 4 · Backup target repuntado a Railway + fail-fast
+- `backup_target "sentinelx"` (id `811e1287`) ahora apunta a
+  `mongodb://mongo:…@nozomi.proxy.rlwy.net:47873/?serverSelectionTimeoutMS=8000&socketTimeoutMS=60000`.
+  Display name actualizado a `"SentinelX Prod (Railway)"`.
+- `restore_preview_service.run_preview`: antes de iterar colecciones,
+  hace un `server_info()` con `asyncio.wait_for(timeout=10s)`. Si falla,
+  marca el preview como `failed` con un mensaje claro en vez de dejar
+  cada query colgando 30s por `socketTimeoutMS`.
+- `server.startup_event`: nuevo cleanup de previews zombie. Al arrancar,
+  marca como `failed` cualquier `backup_restore_previews` con
+  `status: running` cuyo `updated_at` esté > 5 min atrás (o ausente).
+  Mensaje de error: `"Preview interrumpido por reinicio del servidor"`.
+- Target `tdc` (otra aplicación) queda intacto.
+
+### Archivos modificados
+- `/app/memory/test_credentials.md` (limpieza)
+- `/app/frontend/app/dashboard.tsx` (header wrap + styles)
+- `/app/frontend/src/resources.ts` (evidencia_url en forms admin)
+- `/app/backend/storage_service.py` (promote helpers)
+- `/app/backend/crud_routes.py` (promoción + hidratación en PUT bitácora/incidencias)
+- `/app/backend/empresas_routes.py` (promoción en POST + PUT empresas)
+- `/app/backend/server.py` (cleanup previews zombie en startup)
+- `/app/backend/restore_preview_service.py` (fail-fast probe + timeouts)
+- Mongo: `backup_targets[sentinelx]` ahora apunta a Railway.
+

@@ -418,11 +418,18 @@ async def list_empleados(
 
 # Whitelisted editable fields per resource — every other field is preserved.
 # `created_at` is allowed for admins ONLY (handled below); guards never edit it.
-_BITACORA_EDITABLE = {"descripcion", "evidencia_base64", "evidencias_base64", "created_at"}
+# Iter 54.2 — Aceptamos tanto los nombres legacy (`*_base64`) como los nuevos
+# (`*_url`) que el CrudPanel envía al promover la foto a S3. El backend
+# normaliza antes del $set.
+_BITACORA_EDITABLE = {
+    "descripcion", "evidencia_base64", "evidencias_base64",
+    "evidencia_url", "evidencias_url", "created_at",
+}
 _INCIDENCIA_EDITABLE = {
-    "descripcion", "evidencia_base64", "evidencias_base64", "tipo_incidencia_id",
-    "lat", "lng", "contacto_nombre", "contacto_telefono",
-    "created_at",
+    "descripcion", "evidencia_base64", "evidencias_base64",
+    "evidencia_url", "evidencias_url",
+    "tipo_incidencia_id", "lat", "lng",
+    "contacto_nombre", "contacto_telefono", "created_at",
 }
 
 
@@ -521,7 +528,108 @@ async def _self_or_admin_update(
 
     # ---- Apply any remaining sanitized fields via standard _update ----
     if sanitized:
-        return await _update(db, col, item_id, sanitized, user)
+        # Iter 54.2 — Si el admin cambió la evidencia desde el form (el
+        # ImagePickerField emite data URI base64), promocionamos a S3 ANTES
+        # del $set. Así la DB queda limpia de base64 y el GET devolverá un
+        # `evidencia_url` presigned.
+        #
+        # El frontend puede mandar la foto en cualquiera de estos dos
+        # campos (dos iteraciones distintas del CrudPanel):
+        #   - `evidencia_base64`: nombre legacy
+        #   - `evidencia_url`: nuevo nombre, pero el valor sigue siendo
+        #                       un data URI mientras el ImagePickerField
+        #                       no migre a upload directo.
+        # Normalizamos AMBOS a `evidencia_key`.
+        try:
+            import storage_service as _st
+            # Necesitamos cliente_id/objetivo_id/asignacion_id para construir
+            # el key. El record ya los tiene; los que no, usan "legacy".
+            cliente_id = record.get("cliente_id") or "unknown"
+            objetivo_id = record.get("objetivo_id") or "unknown"
+            asignacion_id = record.get("asignacion_id") or "legacy"
+            empresa_id = record.get("empresa_id") or user.empresa_id
+
+            def _key_single():
+                if col == "bitacora":
+                    return _st.key_for_bitacora_foto(
+                        empresa_id, cliente_id, objetivo_id, asignacion_id,
+                        item_id, "evidencia",
+                    )
+                return _st.key_for_incidencia_foto(
+                    empresa_id, cliente_id, objetivo_id, asignacion_id,
+                    item_id, "evidencia",
+                )
+
+            def _key_list(i: int):
+                if col == "bitacora":
+                    return _st.key_for_bitacora_foto(
+                        empresa_id, cliente_id, objetivo_id, asignacion_id,
+                        item_id, f"evidencia-{i}",
+                    )
+                return _st.key_for_incidencia_foto(
+                    empresa_id, cliente_id, objetivo_id, asignacion_id,
+                    item_id, f"evidencia-{i}",
+                )
+
+            # Normalizar: si el frontend mandó evidencia_url pero no
+            # evidencia_base64, movemos el valor al slot base64 para que
+            # el helper lo detecte. Si es una presigned URL http(s), la
+            # removemos del payload (no quieres sobrescribir el campo con
+            # una URL que expira en 1h).
+            for b64_field, url_field in [
+                ("evidencia_base64", "evidencia_url"),
+                ("evidencias_base64", "evidencias_url"),
+            ]:
+                url_val = sanitized.get(url_field)
+                if url_val is None:
+                    continue
+                if isinstance(url_val, str) and url_val.startswith(("http://", "https://")):
+                    # URL presigned que el frontend hereda del GET; no la
+                    # persistimos como texto en DB.
+                    sanitized.pop(url_field, None)
+                elif isinstance(url_val, list):
+                    base64_items = [
+                        v for v in url_val
+                        if isinstance(v, str) and not v.startswith(("http://", "https://"))
+                    ]
+                    if base64_items and not sanitized.get(b64_field):
+                        sanitized[b64_field] = base64_items
+                    sanitized.pop(url_field, None)
+                elif isinstance(url_val, str):
+                    # data URI u otro base64: movemos al slot base64.
+                    if not sanitized.get(b64_field):
+                        sanitized[b64_field] = url_val
+                    sanitized.pop(url_field, None)
+
+            await _st.promote_base64_to_key(
+                sanitized,
+                base64_field="evidencia_base64",
+                key_field="evidencia_key",
+                key_builder=_key_single,
+                metadata={"uploaded_by": user.user_id, f"{col}_id": item_id},
+            )
+            await _st.promote_base64_list_to_keys(
+                sanitized,
+                base64_list_field="evidencias_base64",
+                keys_list_field="evidencias_keys",
+                key_builder_for_index=_key_list,
+                metadata={"uploaded_by": user.user_id, f"{col}_id": item_id},
+            )
+        except Exception:
+            pass
+        updated = await _update(db, col, item_id, sanitized, user)
+        # Hidrata URL firmada en la respuesta (el _update devuelve el doc crudo
+        # sin `_url`, pero el frontend espera `evidencia_url` para mostrar el
+        # thumbnail inmediatamente después del guardado).
+        try:
+            import storage_service as _st
+            await _st.hydrate_doc_urls(updated, [
+                ("evidencia_key", "evidencia_url"),
+                ("evidencias_keys", "evidencias_urls", True),
+            ])
+        except Exception:
+            pass
+        return updated
     return await _get(db, col, item_id, user)
 
 

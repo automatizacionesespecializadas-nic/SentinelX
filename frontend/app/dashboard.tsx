@@ -739,16 +739,16 @@ function Header({ empresa, user, onLogout }: any) {
         <View style={[styles.tenantBadge, { backgroundColor: tenantColor + "20", borderColor: tenantColor }]}>
           <Image source={{ uri: logoUri }} style={{ width: 32, height: 32, borderRadius: 6 }} resizeMode="contain" />
         </View>
-        <View>
+        <View style={styles.headerLeftTextWrap}>
           <Text style={styles.headerTenant} numberOfLines={1}>
             {empresa.nombre}
           </Text>
-          <Text style={styles.headerRole}>
+          <Text style={styles.headerRole} numberOfLines={1}>
             {roleLabel(user.role)} · {user.nombre}
           </Text>
         </View>
       </View>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
         {/* Iter 48 — Filtro global de tenant activo (SOLO super_admin).
             Aplica a Roles, Clientes, Empleados, Objetivos, Cargos, Turnos y
             demás catálogos. El componente se auto-oculta para otros roles. */}
@@ -1103,8 +1103,28 @@ const makeStyles = (c: typeof colors) => StyleSheet.create({
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.md,
     borderBottomWidth: 1,
+    // Iter 54.2 — Permitir envolver el header en narrow (< ~500px web).
+    // Sin esto, los quota pills del tenant admin se montaban sobre el
+    // nombre de la empresa en móvil.
+    flexWrap: "wrap",
+    rowGap: spacing.sm,
   },
-  headerLeft: { flexDirection: "row", alignItems: "center", gap: spacing.sm, flex: 1 },
+  headerLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    // Ancho mínimo generoso evita que el nombre del tenant quede en "U..."
+    // y permite que el header envuelva a 2 filas en narrow (<480px) en
+    // vez de superponer los quota pills sobre el texto.
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: 200,
+    minWidth: 180,
+  },
+  headerLeftTextWrap: {
+    flex: 1,
+    minWidth: 0,
+  },
   tenantBadge: {
     width: 44,
     height: 44,

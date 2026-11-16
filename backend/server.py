@@ -107,6 +107,35 @@ async def startup_event():
                 print(f"[backup_bootstrap] Reset {reset_count} zombie 'running' targets → 'aborted'")
         except Exception as _e:
             print(f"[backup_bootstrap] cleanup_stuck_running: {_e}")
+
+        # Iter 54.2 — Cleanup de previews zombie. Si uvicorn se recargó a
+        # mitad de un `run_preview` (archivo nuevo en /app/backend hace
+        # reload automático), el doc queda en status=running sin nadie
+        # avanzándolo. Marcamos como `failed` cualquier preview con
+        # status running que lleve > 5 min sin updated_at.
+        try:
+            from datetime import datetime, timezone, timedelta
+            threshold = datetime.now(timezone.utc) - timedelta(minutes=5)
+            r = await app.state.db.backup_restore_previews.update_many(
+                {
+                    "status": "running",
+                    "$or": [
+                        {"updated_at": {"$lt": threshold}},
+                        {"updated_at": None},
+                        {"updated_at": {"$exists": False}},
+                    ],
+                },
+                {"$set": {
+                    "status": "failed",
+                    "error": "Preview interrumpido por reinicio del servidor",
+                    "updated_at": datetime.now(timezone.utc),
+                }},
+            )
+            if r.modified_count:
+                print(f"[backup_bootstrap] Reset {r.modified_count} zombie 'running' previews → 'failed'")
+        except Exception as _e:
+            print(f"[backup_bootstrap] cleanup_stuck_previews: {_e}")
+
         from backup_scheduler import start_scheduler as _start_backup_sched
         _start_backup_sched(app)
     except Exception as e:
