@@ -171,7 +171,7 @@ def _default_matrix() -> Dict[str, Dict[str, Dict[str, bool]]]:
     return matrix
 
 
-def _normalize(payload: Dict[str, Any]) -> Dict[str, Dict[str, Dict[str, bool]]]:
+def _normalize(payload: Any) -> Dict[str, Dict[str, Dict[str, bool]]]:
     """Defensively normalize payload so unknown keys are dropped and missing
     cells are filled with `no_access`.
 
@@ -179,7 +179,24 @@ def _normalize(payload: Dict[str, Any]) -> Dict[str, Dict[str, Dict[str, bool]]]
     the payload is preserved), pero SIEMPRE bloquea keys de sistema
     (super_admin/admin_empresa) que nunca deben aparecer en la matriz
     porque ya tienen bypass en `enforce_perm`.
+
+    Iter 56.3 — Tolera `payload` como JSON string (regresión del restore
+    BSON donde `permisos_rol.permisos` quedó serializado) o como cualquier
+    tipo inesperado — en esos casos lo parseamos o caemos a {} (lo que
+    genera una matriz default fresca para esa empresa).
     """
+    # Normalizar ANTES de usar .keys(): si viene string JSON, parsear;
+    # cualquier otro tipo que no sea dict se descarta y queda default.
+    if isinstance(payload, str):
+        import json as _json
+        try:
+            parsed = _json.loads(payload)
+            payload = parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            payload = {}
+    elif not isinstance(payload, dict):
+        payload = {}
+
     static_keys = {r["key"] for r in EDITABLE_ROLES}
     hidden_keys = {"super_admin", "admin_empresa"}
     # Aceptar: (a) los roles editables canónicos, (b) cualquier rol dinámico
@@ -190,9 +207,13 @@ def _normalize(payload: Dict[str, Any]) -> Dict[str, Dict[str, Dict[str, bool]]]
     out: Dict[str, Dict[str, Dict[str, bool]]] = {}
     for role in valid_roles:
         role_block = payload.get(role) or {}
+        if not isinstance(role_block, dict):
+            role_block = {}
         out[role] = {}
         for res_key in valid_res:
             cell = role_block.get(res_key) or {}
+            if not isinstance(cell, dict):
+                cell = {}
             out[role][res_key] = {a: bool(cell.get(a)) for a in ACTIONS}
             # If anything else (create/edit/delete) is true, view should also
             # be true — write implies read. Keeps the UI sane.

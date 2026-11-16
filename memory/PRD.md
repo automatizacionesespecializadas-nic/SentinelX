@@ -973,3 +973,58 @@ del env. Backend reinicia limpio, login y endpoints responden 200.
 - `/app/frontend/src/components/GuardScreen.tsx::QuickForm` (idem)
 - `/app/frontend/src/components/guard/EditTextModal.tsx` (opt-in base64)
 
+
+---
+
+## Iter 56.3 — Fix `GET /permisos` 500 (string→dict normalization) (2026-11-16)
+
+### Causa raíz
+Los 4 documentos de `permisos_rol` (uno por empresa) quedaron con el campo
+`permisos` serializado como **JSON string** en vez de dict nativo, regresión
+del restore BSON de iter 54.1. El endpoint estallaba en 500 porque
+`_normalize` llama `.keys()` sobre el string:
+
+```
+AttributeError: 'str' object has no attribute 'keys'
+  File "permisos_routes.py", line 187, in _normalize
+    incoming_keys = set(payload.keys())
+```
+
+### Cambios
+1. **Migración de datos** (`scripts/fix_permisos_rol_strings.py`): parsea cada
+   `permisos` string con `json.loads` y reescribe el doc con dict nativo.
+   Idempotente. Resultado: `4 convertidos / 0 ya correctos / 0 rotos`.
+   Cada empresa queda con 7–8 roles en la matriz, estructurados correctamente.
+
+2. **Hot-fix defensivo en `_normalize`**: ahora tolera:
+   - `str` → intenta `json.loads`; si falla cae a `{}` (matriz default).
+   - cualquier otro tipo inesperado → cae a `{}`.
+   - También protege los `role_block` y `cell` internos para que un roto
+     parcial no tire el endpoint completo.
+
+   Esto previene recurrencia si otro restore vuelve a serializar accidental-
+   mente.
+
+### Verificación
+- `GET /api/v1/permisos` → **200 OK** con super_admin y admin_empresa (antes
+  500). Devuelve 7 roles × 29 recursos.
+- `PUT /api/v1/permisos` → **200 OK** con round-trip correcto; DB persiste
+  `permisos` como dict nativo.
+- `GET /auth/me` → **200 OK** con `permisos` resuelto para el usuario.
+
+### Issue adicional detectado (NO fixeado en este ciclo)
+Al revisar logs de startup aparece la MISMA regresión en `historial_gps`:
+```
+Can't extract geo keys ... ubicacion: "{"type":"Point","coordinates":[-86.27,12.14]}"
+```
+Hay **681,862 documentos** con `ubicacion` como string JSON en vez de
+GeoJSON object → el índice 2dsphere no puede construirse. Impacto:
+`/gps-map` y consultas espaciales degradadas (tiempo de query lineal en
+vez de O(log n)). Recomendación: añadir al próximo ciclo un script análogo
+que parsee la string y reescriba como dict.
+
+### Archivos modificados
+- `/app/backend/permisos_routes.py` (hot-fix `_normalize`)
+- `/app/backend/scripts/fix_permisos_rol_strings.py` (NUEVO, idempotente)
+- `permisos_rol` en MongoDB: 4 docs normalizados a dict nativo.
+
