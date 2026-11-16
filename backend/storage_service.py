@@ -1,0 +1,392 @@
+"""
+storage_service.py — Cliente S3-compatible para Tigris/Railway Storage.
+
+Diseño:
+  • Cliente boto3 síncrono envuelto en asyncio.to_thread (motor-friendly)
+  • Estructura de carpetas basada en jerarquía del tenant:
+      SentinelX/{empresa_id}/logos/empresa.jpg
+      SentinelX/{empresa_id}/{cliente_id}/logos/cliente.jpg
+      SentinelX/{empresa_id}/{cliente_id}/empleados/{empleado_id}/{kind}.jpg
+      SentinelX/{empresa_id}/{cliente_id}/objetivos/{objetivo_id}/{asignacion_id}/rondines/{rondin_id}/{foto_id}.jpg
+      SentinelX/{empresa_id}/{cliente_id}/objetivos/{objetivo_id}/{asignacion_id}/bitacoras/{bitacora_id}/{foto_id}.jpg
+      SentinelX/{empresa_id}/{cliente_id}/objetivos/{objetivo_id}/{asignacion_id}/incidencias/{incidencia_id}/{foto_id}.jpg
+
+  • API unificada para subir bytes o base64
+  • Devuelve URL pública (sin presign) + metadata para audit
+  • Delete idempotente (no error si ya no existe)
+
+Las keys cumplen la regla: sin caracteres inseguros, sin espacios, sin
+tildes. IDs son UUIDs/slugs que ya son seguros.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import io
+import logging
+import os
+import re
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional, Tuple
+from urllib.parse import quote
+
+import boto3
+from botocore.client import BaseClient
+from botocore.config import Config
+from botocore.exceptions import ClientError
+
+log = logging.getLogger("sentinelx.storage")
+
+# ────────────────────────── Configuración ──────────────────────────
+
+_PREFIX = "SentinelX"  # prefijo raíz dentro del bucket
+
+_s3_client: Optional[BaseClient] = None
+_bucket: Optional[str] = None
+_endpoint: Optional[str] = None
+_region: Optional[str] = None
+
+
+def _get_client() -> BaseClient:
+    """Lazy singleton del cliente boto3."""
+    global _s3_client, _bucket, _endpoint, _region
+    if _s3_client is not None:
+        return _s3_client
+
+    _bucket = os.environ.get("AWS_BUCKET_NAME")
+    _endpoint = os.environ.get("AWS_ENDPOINT_URL")
+    _region = os.environ.get("AWS_DEFAULT_REGION") or "auto"
+
+    if not _bucket:
+        raise RuntimeError("AWS_BUCKET_NAME no definida")
+    if not _endpoint:
+        raise RuntimeError("AWS_ENDPOINT_URL no definida")
+    if not os.environ.get("AWS_ACCESS_KEY_ID"):
+        raise RuntimeError("AWS_ACCESS_KEY_ID no definida")
+    if not os.environ.get("AWS_SECRET_ACCESS_KEY"):
+        raise RuntimeError("AWS_SECRET_ACCESS_KEY no definida")
+
+    _s3_client = boto3.client(
+        "s3",
+        endpoint_url=_endpoint,
+        region_name=_region,
+        config=Config(
+            signature_version="s3v4",
+            retries={"max_attempts": 3, "mode": "standard"},
+            connect_timeout=10,
+            read_timeout=60,
+        ),
+    )
+    log.info(
+        "[storage] cliente boto3 inicializado: endpoint=%s region=%s bucket=%s",
+        _endpoint, _region, _bucket,
+    )
+    return _s3_client
+
+
+def get_bucket() -> str:
+    _get_client()
+    assert _bucket is not None
+    return _bucket
+
+
+def get_endpoint() -> str:
+    _get_client()
+    assert _endpoint is not None
+    return _endpoint
+
+
+# ────────────────────────── Key helpers ──────────────────────────
+
+_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_\-\.]+")
+
+
+def _safe(part: str) -> str:
+    """Limpia una parte de key: sin espacios, acentos, caracteres raros."""
+    if part is None:
+        return "null"
+    s = str(part).strip()
+    s = _SANITIZE_RE.sub("-", s)
+    s = s.strip("-")
+    return s or "x"
+
+
+def key_for_empresa_logo(empresa_id: str, filename: str = "logo.jpg") -> str:
+    return f"{_PREFIX}/{_safe(empresa_id)}/logos/{_safe(filename)}"
+
+
+def key_for_cliente_logo(empresa_id: str, cliente_id: str, filename: str = "logo.jpg") -> str:
+    return f"{_PREFIX}/{_safe(empresa_id)}/{_safe(cliente_id)}/logos/{_safe(filename)}"
+
+
+def key_for_empleado_foto(
+    empresa_id: str, cliente_id: str, empleado_id: str,
+    kind: str = "profile", filename: Optional[str] = None,
+) -> str:
+    """kind: 'profile', 'daem', 'acreditacion', etc."""
+    fn = filename or f"{_safe(kind)}.jpg"
+    return (
+        f"{_PREFIX}/{_safe(empresa_id)}/{_safe(cliente_id)}/empleados/"
+        f"{_safe(empleado_id)}/{_safe(fn)}"
+    )
+
+
+def key_for_rondin_foto(
+    empresa_id: str, cliente_id: str, objetivo_id: str,
+    asignacion_id: str, rondin_id: str, foto_id: str,
+    ext: str = "jpg",
+) -> str:
+    return (
+        f"{_PREFIX}/{_safe(empresa_id)}/{_safe(cliente_id)}/objetivos/"
+        f"{_safe(objetivo_id)}/{_safe(asignacion_id)}/rondines/"
+        f"{_safe(rondin_id)}/{_safe(foto_id)}.{_safe(ext)}"
+    )
+
+
+def key_for_bitacora_foto(
+    empresa_id: str, cliente_id: str, objetivo_id: str,
+    asignacion_id: str, bitacora_id: str, foto_id: str,
+    ext: str = "jpg",
+) -> str:
+    return (
+        f"{_PREFIX}/{_safe(empresa_id)}/{_safe(cliente_id)}/objetivos/"
+        f"{_safe(objetivo_id)}/{_safe(asignacion_id)}/bitacoras/"
+        f"{_safe(bitacora_id)}/{_safe(foto_id)}.{_safe(ext)}"
+    )
+
+
+def key_for_incidencia_foto(
+    empresa_id: str, cliente_id: str, objetivo_id: str,
+    asignacion_id: str, incidencia_id: str, foto_id: str,
+    ext: str = "jpg",
+) -> str:
+    return (
+        f"{_PREFIX}/{_safe(empresa_id)}/{_safe(cliente_id)}/objetivos/"
+        f"{_safe(objetivo_id)}/{_safe(asignacion_id)}/incidencias/"
+        f"{_safe(incidencia_id)}/{_safe(foto_id)}.{_safe(ext)}"
+    )
+
+
+def key_for_attendance_selfie(
+    empresa_id: str, cliente_id: str, empleado_id: str, session_id: str,
+    ext: str = "jpg",
+) -> str:
+    """Selfies de attendance (login/logout de turno)."""
+    return (
+        f"{_PREFIX}/{_safe(empresa_id)}/{_safe(cliente_id)}/empleados/"
+        f"{_safe(empleado_id)}/attendance/{_safe(session_id)}.{_safe(ext)}"
+    )
+
+
+# ─────────────────── Decode / detect image format ───────────────────
+
+def _decode_base64(data: str) -> Tuple[bytes, str]:
+    """Decodifica base64 (acepta data URI o puro). Retorna (bytes, mime).
+
+    Ejemplos aceptados:
+      • "data:image/jpeg;base64,/9j/4AA..."
+      • "/9j/4AA..." (puro, asume jpeg)
+    """
+    mime = "image/jpeg"
+    if not data:
+        raise ValueError("base64 vacío")
+    if data.startswith("data:"):
+        try:
+            header, payload = data.split(",", 1)
+            # header: "data:image/jpeg;base64"
+            mime = header[5:header.index(";")] if ";" in header else "image/jpeg"
+        except Exception:
+            payload = data
+    else:
+        payload = data
+    # Tolerar whitespace y line breaks
+    payload = "".join(payload.split())
+    try:
+        raw = base64.b64decode(payload, validate=False)
+    except Exception as e:
+        raise ValueError(f"base64 inválido: {e}") from e
+
+    # Detectar formato por magic bytes para corregir el mime si vino errado
+    detected = _detect_mime(raw)
+    if detected:
+        mime = detected
+    return raw, mime
+
+
+def _detect_mime(raw: bytes) -> Optional[str]:
+    if len(raw) < 12:
+        return None
+    if raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw[:4] == b"\x00\x00\x00 " and raw[4:8] == b"ftyp":
+        return "image/heic"
+    return None
+
+
+def _ext_for_mime(mime: str) -> str:
+    return {
+        "image/jpeg": "jpg",
+        "image/png": "png",
+        "image/gif": "gif",
+        "image/webp": "webp",
+        "image/heic": "heic",
+    }.get(mime, "jpg")
+
+
+# ────────────────────────── Core ops ──────────────────────────
+
+def _public_url_for(key: str) -> str:
+    """URL pública sin firma. Tigris sirve objetos via virtual-hosted-style
+    path. Si el bucket es privado, usar generate_presigned_url en su lugar.
+
+    Formato: {endpoint}/{bucket}/{key}
+    """
+    bucket = get_bucket()
+    endpoint = get_endpoint().rstrip("/")
+    return f"{endpoint}/{bucket}/{quote(key, safe='/')}"
+
+
+def _put_sync(key: str, body: bytes, content_type: str, metadata: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Operación síncrona de upload. Usar vía asyncio.to_thread."""
+    client = _get_client()
+    bucket = get_bucket()
+    kwargs: Dict[str, Any] = {
+        "Bucket": bucket,
+        "Key": key,
+        "Body": body,
+        "ContentType": content_type,
+    }
+    if metadata:
+        kwargs["Metadata"] = {k: str(v)[:1024] for k, v in metadata.items()}
+    client.put_object(**kwargs)
+    return {
+        "bucket": bucket,
+        "key": key,
+        "url": _public_url_for(key),
+        "size": len(body),
+        "content_type": content_type,
+        "etag": hashlib.md5(body).hexdigest(),
+        "uploaded_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+async def put_bytes(
+    key: str,
+    body: bytes,
+    content_type: str = "application/octet-stream",
+    metadata: Optional[Dict[str, str]] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Sube bytes al bucket. Retorna {bucket, key, url, size, content_type, etag, uploaded_at}.
+
+    Iter 56 — `dry_run=True` NO toca S3: retorna el mismo dict con el URL
+    predicho para usar en reportes previos a una migración real.
+    """
+    if dry_run:
+        return {
+            "bucket": get_bucket(),
+            "key": key,
+            "url": _public_url_for(key),
+            "size": len(body),
+            "content_type": content_type,
+            "etag": hashlib.md5(body).hexdigest(),
+            "uploaded_at": datetime.now(timezone.utc).isoformat(),
+            "dry_run": True,
+        }
+    return await asyncio.to_thread(_put_sync, key, body, content_type, metadata)
+
+
+async def put_base64(
+    key_prefix_fn,
+    base64_data: str,
+    metadata: Optional[Dict[str, str]] = None,
+    key_override: Optional[str] = None,
+    key_prefix_kwargs: Optional[Dict[str, Any]] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Decodifica base64 y sube al bucket.
+
+    `key_prefix_fn` es una función tipo `key_for_empleado_foto` que
+    recibe kwargs y genera el key final; se le pasan `key_prefix_kwargs`.
+    Si se pasa `key_override`, se usa ese key directamente y se ignora
+    la función generadora.
+
+    `dry_run=True` calcula el key y URL pero NO toca S3.
+    """
+    raw, mime = _decode_base64(base64_data)
+    ext = _ext_for_mime(mime)
+    if key_override:
+        key = key_override
+    else:
+        kwargs = dict(key_prefix_kwargs or {})
+        # Reemplazar extensión si la función la acepta
+        if "ext" in key_prefix_fn.__code__.co_varnames:
+            kwargs.setdefault("ext", ext)
+        key = key_prefix_fn(**kwargs)
+    return await put_bytes(key, raw, content_type=mime, metadata=metadata, dry_run=dry_run)
+
+
+def _delete_sync(key: str) -> bool:
+    client = _get_client()
+    bucket = get_bucket()
+    try:
+        client.delete_object(Bucket=bucket, Key=key)
+        return True
+    except ClientError as e:
+        code = (e.response or {}).get("Error", {}).get("Code", "")
+        if code in ("NoSuchKey", "404"):
+            return True
+        log.warning("[storage] delete %s falló: %s", key, e)
+        return False
+
+
+async def delete(key: str) -> bool:
+    """Borra un objeto. Idempotente."""
+    return await asyncio.to_thread(_delete_sync, key)
+
+
+def _presigned_get_sync(key: str, expires: int) -> str:
+    client = _get_client()
+    bucket = get_bucket()
+    return client.generate_presigned_url(
+        "get_object",
+        Params={"Bucket": bucket, "Key": key},
+        ExpiresIn=expires,
+    )
+
+
+async def presigned_get_url(key: str, expires: int = 3600) -> str:
+    """URL firmada con TTL en segundos (default 1h)."""
+    return await asyncio.to_thread(_presigned_get_sync, key, expires)
+
+
+def _head_sync(key: str) -> Optional[Dict[str, Any]]:
+    client = _get_client()
+    bucket = get_bucket()
+    try:
+        r = client.head_object(Bucket=bucket, Key=key)
+        return {
+            "key": key,
+            "size": r.get("ContentLength"),
+            "content_type": r.get("ContentType"),
+            "last_modified": r.get("LastModified").isoformat() if r.get("LastModified") else None,
+            "etag": (r.get("ETag") or "").strip('"'),
+        }
+    except ClientError as e:
+        code = (e.response or {}).get("Error", {}).get("Code", "")
+        if code in ("404", "NoSuchKey", "NotFound"):
+            return None
+        raise
+
+
+async def head(key: str) -> Optional[Dict[str, Any]]:
+    """Metadata del objeto, None si no existe."""
+    return await asyncio.to_thread(_head_sync, key)

@@ -552,6 +552,10 @@ app.include_router(diagnostics_router)
 from roles_routes import router as roles_router, seed_system_roles  # noqa: E402
 app.include_router(roles_router, prefix="/api/v1")
 
+# Iter 56 — Storage S3-compatible (Tigris / Railway)
+from storage_routes import storage_router  # noqa: E402
+app.include_router(storage_router)
+
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
