@@ -1217,8 +1217,8 @@ const changePwdStyles: any = createThemedStyles(() => StyleSheet.create({
 
 const stylesWeb: any = createThemedStyles(() => StyleSheet.create({
   webContainer: { flex: 1, justifyContent: "center", alignItems: "center" },
-  webBg: { ...StyleSheet.absoluteFillObject, opacity: 0.35 },
-  webOverlay: { ...StyleSheet.absoluteFillObject, backgroundColor: "rgba(5,5,5,0.7)" },
+  webBg: { ...(StyleSheet as any).absoluteFillObject, opacity: 0.35 },
+  webOverlay: { ...(StyleSheet as any).absoluteFillObject, backgroundColor: "rgba(5,5,5,0.7)" },
   webCard: {
     backgroundColor: colors.surface.card,
     borderWidth: 1,

@@ -1334,7 +1334,7 @@ function HomeTab({
         <Text style={styles.panicSubtext}>Toque para activar alerta</Text>
       </TouchableOpacity>
 
-      <Modal visible={confirmPanic} transparent animationType="fade" onRequestClose={() => !sendingPanic && setConfirmPanic(false)}>
+      <Modal visible={confirmPanic} transparent animationType="fade" onRequestClose={() => { if (!sendingPanic) setConfirmPanic(false); }}>
         <View style={styles.confirmOverlay}>
           <View style={styles.confirmCard}>
             <View style={styles.confirmIconBox}>

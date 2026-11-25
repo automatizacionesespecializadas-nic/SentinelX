@@ -7,7 +7,6 @@
     "icon": "./assets/images/icon.png",
     "scheme": "sentinelx",
     "userInterfaceStyle": "automatic",
-    "newArchEnabled": true,
     "platforms": [
       "ios",
       "android",
@@ -35,7 +34,6 @@
         "foregroundImage": "./assets/images/adaptive-icon.png",
         "backgroundColor": "#050505"
       },
-      "edgeToEdgeEnabled": true,
       "permissions": [
         "ACCESS_BACKGROUND_LOCATION",
         "ACCESS_COARSE_LOCATION",
@@ -99,7 +97,12 @@
       ],
       "expo-background-task",
       "./plugins/withSentinelXNativeFixes",
-      "expo-audio"
+      "expo-audio",
+      "expo-image",
+      "expo-secure-store",
+      "expo-web-browser",
+      "expo-status-bar",
+      "expo-asset"
     ],
     "experiments": {
       "typedRoutes": true

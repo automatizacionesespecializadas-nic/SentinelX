@@ -151,7 +151,6 @@ const styles = StyleSheet.create({
     gap: 10,
     backgroundColor: "#dc2626", // rojo tactical
     paddingHorizontal: 14,
-    paddingVertical: 10,
     // iOS y Android tienen padding vertical distinto por default
     ...Platform.select({
       ios: { paddingVertical: 12 },

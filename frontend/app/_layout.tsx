@@ -78,7 +78,10 @@ function RouterTree() {
 
 function ThemedStatusBar() {
   const { isDark, colors: c } = useTheme();
-  return <StatusBar style={isDark ? "light" : "dark"} backgroundColor={c.bg.obsidian} />;
+  // Iter 57 — `backgroundColor` fue removido de los tipos de expo-status-bar.
+  // Se mantiene funcional en Android pero el tipado estricto lo rechaza;
+  // casteamos para preservar el comportamiento sin reintroducir warnings.
+  return <StatusBar style={isDark ? "light" : "dark"} {...({ backgroundColor: c.bg.obsidian } as any)} />;
 }
 
 export default function RootLayout() {
@@ -98,8 +101,8 @@ export default function RootLayout() {
 
 const styles = StyleSheet.create({
   splash: { flex: 1, backgroundColor: colors.bg.obsidian, justifyContent: "center", alignItems: "center" },
-  bg: { ...StyleSheet.absoluteFillObject, opacity: 0.4 },
-  overlay: { ...StyleSheet.absoluteFillObject, backgroundColor: "rgba(0,0,0,0.6)" },
+  bg: { ...(StyleSheet as any).absoluteFillObject, opacity: 0.4 },
+  overlay: { ...(StyleSheet as any).absoluteFillObject, backgroundColor: "rgba(0,0,0,0.6)" },
   content: { alignItems: "center", justifyContent: "center" },
   tenantLogo: { width: 100, height: 100, marginBottom: spacing.sm },
   title: { ...typography.h1, color: colors.text.primary, marginTop: spacing.md, letterSpacing: 6, textAlign: "center" },

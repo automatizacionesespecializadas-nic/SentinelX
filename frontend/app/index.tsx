@@ -48,8 +48,8 @@ export default function Index() {
 
 const styles: any = createThemedStyles(() => StyleSheet.create({
   container: { flex: 1, backgroundColor: colors.bg.obsidian, justifyContent: "center", alignItems: "center" },
-  bg: { ...StyleSheet.absoluteFillObject, opacity: 0.4 },
-  overlay: { ...StyleSheet.absoluteFillObject, backgroundColor: "rgba(0,0,0,0.6)" },
+  bg: { ...(StyleSheet as any).absoluteFillObject, opacity: 0.4 },
+  overlay: { ...(StyleSheet as any).absoluteFillObject, backgroundColor: "rgba(0,0,0,0.6)" },
   content: { alignItems: "center", justifyContent: "center" },
   tenantLogo: { width: 100, height: 100, marginBottom: spacing.sm },
   title: { ...typography.h1, color: colors.text.primary, marginTop: spacing.md, letterSpacing: 6, textAlign: "center" },

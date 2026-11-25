@@ -842,7 +842,7 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
         visible={confirm !== null}
         transparent
         animationType="fade"
-        onRequestClose={() => !confirmBusy && setConfirm(null)}
+        onRequestClose={() => { if (!confirmBusy) setConfirm(null); }}
       >
         <View style={styles.modalOverlay}>
           {confirm && (

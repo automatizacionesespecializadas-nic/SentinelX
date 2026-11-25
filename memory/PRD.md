@@ -1072,3 +1072,71 @@ dict nativo. Regresión del restore BSON. Consecuencias:
 - `/app/backend/scripts/fix_historial_gps_geojson.py` (NUEVO)
 - Colección `historial_gps` en Railway: 681,862 docs + índice 2dsphere.
 
+
+---
+
+## Iter 57 — Upgrade Expo SDK 54 → 58 (2026-11-16)
+
+Migración escalonada 4 versiones mayores. Node 24.19 ya cumplía requisito
+de SDK 58 (24.3+).
+
+### Salto 54 → 55
+- `app.json`: eliminado `newArchEnabled: true` (ahora on por default) y
+  `android.edgeToEdgeEnabled: true` (idem).
+- `yarn expo install expo@~55 --fix` → actualizó todas las deps. React 19.2,
+  RN 0.83.10, expo-router 55.0.18.
+
+### Salto 55 → 56
+- `yarn expo install expo@~56 --fix` → TS 6.0.3.
+- Removido `@expo/vector-icons@^15.0.3` (0 imports en todo el código; se
+  había migrado hace tiempo a lucide-react-native).
+- TypeScript 6 estricto detectó `StyleSheet.absoluteFillObject` deprecado
+  (la propiedad existe en runtime pero el tipado solo expone
+  `absoluteFill`). Reemplazado en 5 archivos: casting a `(StyleSheet as any)`
+  donde se spreadea el objeto, y uso directo de `.absoluteFill` donde se
+  pasa como style prop.
+- `<StatusBar backgroundColor="...">` fue removido del tipado de
+  expo-status-bar; funcional en Android pero el tipo estricto lo rechaza.
+  Fix: pasarlo vía `{...({ backgroundColor } as any)}`.
+
+### Salto 56 → 57
+- `yarn expo install expo@~57 --fix` → RN 0.86.3.
+- Sin breaking changes. 0 archivos tocados.
+
+### Salto 57 → 58
+- `yarn expo install expo@~58 --fix` → React 19.3, RN 0.88.1,
+  expo-router 58.0.32, reanimated 4.7.1.
+- RN 0.88 **strict TS API default**:
+  - `onRequestClose={() => cond && fn()}` retornaba `false | void` ahora
+    rechazado (el tipo exige `void | Promise<void>`). Fix en 6 modales
+    (BackupsManager x3, CrudPanel, DbAdminPanel, GuardScreen): wrap en
+    bloque `() => { if (cond) fn(); }` que retorna `void` explícito.
+  - `AuthExpiredBanner.tsx`: `paddingVertical: 10` definido antes del
+    `Platform.select` que lo sobrescribía. TS lo marcó como duplicate
+    (TS2783). Removido el literal superior.
+- Instalado `expo-asset` (peer dependency nueva de `expo-audio`).
+
+### Verificación
+- `yarn typecheck` pasa con **0 errores**.
+- `npx expo-doctor` pasa con **20/20 checks** y **0 issues**.
+- Metro arranca sin errors de runtime.
+- Login E2E: `/auth/admin-login` 200 OK; `/empresas` 200 OK con 4 docs;
+  `/permisos` 200 OK.
+- Pantalla de login renderiza con logo SentinelX, QR scan, input de dominio,
+  botón Continuar — visualmente idéntica a SDK 54 pero con React 19.3
+  nuevo bajo el capó.
+
+### Archivos modificados
+- `/app/frontend/package.json` (expo ~58, 10+ deps actualizadas)
+- `/app/frontend/app.json` (removed `newArchEnabled`, `edgeToEdgeEnabled`)
+- `/app/frontend/app/_layout.tsx` (StatusBar backgroundColor cast)
+- `/app/frontend/app/index.tsx` (StyleSheet.absoluteFillObject cast)
+- `/app/frontend/app/login.tsx` (idem)
+- `/app/frontend/app/tenant-access.tsx` (idem + absoluteFill directo)
+- `/app/frontend/src/components/RondinSession.tsx` (absoluteFillObject cast)
+- `/app/frontend/src/components/AuthExpiredBanner.tsx` (removed duplicate paddingVertical)
+- `/app/frontend/src/components/BackupsManager.tsx` (3 onRequestClose wraps)
+- `/app/frontend/src/components/CrudPanel.tsx` (1 onRequestClose wrap)
+- `/app/frontend/src/components/DbAdminPanel.tsx` (1 onRequestClose wrap)
+- `/app/frontend/src/components/GuardScreen.tsx` (1 onRequestClose wrap)
+

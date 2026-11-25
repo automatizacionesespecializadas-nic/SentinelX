@@ -1370,7 +1370,7 @@ export default function BackupsManager() {
         visible={formOpen}
         transparent
         animationType="fade"
-        onRequestClose={() => !formSaving && setFormOpen(false)}
+        onRequestClose={() => { if (!formSaving) setFormOpen(false); }}
       >
         <View style={s.modalOverlay} pointerEvents="box-none">
           {/* Backdrop: SOLO este captura clicks para cerrar. */}
@@ -1541,7 +1541,7 @@ export default function BackupsManager() {
         visible={deleteTarget2 !== null}
         transparent
         animationType="fade"
-        onRequestClose={() => !deleteBusy && setDeleteTarget2(null)}
+        onRequestClose={() => { if (!deleteBusy) setDeleteTarget2(null); }}
       >
         <View style={s.modalOverlay} pointerEvents="box-none">
           <Pressable
@@ -1597,9 +1597,9 @@ export default function BackupsManager() {
         visible={restoreOpen !== null}
         transparent
         animationType="fade"
-        onRequestClose={() =>
-          phase !== "analyzing" && phase !== "applying" && closeRestore()
-        }
+        onRequestClose={() => {
+          if (phase !== "analyzing" && phase !== "applying") closeRestore();
+        }}
       >
         <View style={s.modalOverlay} pointerEvents="box-none">
           <Pressable

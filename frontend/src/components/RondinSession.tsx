@@ -524,7 +524,7 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
   },
   cameraCancelText: { color: "#FFFFFF", fontSize: 13, fontWeight: "800", letterSpacing: 1 },
   submittingOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...((StyleSheet as any).absoluteFillObject as any),
     backgroundColor: "rgba(0,0,0,0.3)",
     alignItems: "center",
     justifyContent: "center",

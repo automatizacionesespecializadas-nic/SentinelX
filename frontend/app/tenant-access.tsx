@@ -225,7 +225,7 @@ export default function TenantAccess() {
         <View style={styles.scannerContainer}>
           {Platform.OS !== "web" ? (
             <CameraView
-              style={StyleSheet.absoluteFillObject}
+              style={StyleSheet.absoluteFill}
               facing="back"
               barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
               onBarcodeScanned={onScanned}
@@ -300,7 +300,7 @@ const styles: any = createThemedStyles(() => StyleSheet.create({
   footer: { color: colors.text.muted, fontSize: 11, textAlign: "center", paddingBottom: spacing.md, letterSpacing: 1 },
   // ---- QR Scanner ----
   scannerContainer: { flex: 1, backgroundColor: "#000" },
-  scannerOverlay: { ...StyleSheet.absoluteFillObject, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(0,0,0,0.35)" },
+  scannerOverlay: { ...((StyleSheet as any).absoluteFillObject as any), alignItems: "center", justifyContent: "center", backgroundColor: "rgba(0,0,0,0.35)" },
   scannerFrame: { width: 260, height: 260, position: "relative" },
   scannerCorner: { position: "absolute", width: 38, height: 38, borderColor: colors.tactical.telemetry },
   scannerHint: { color: colors.text.primary, fontSize: 14, fontWeight: "600", marginTop: spacing.xl, paddingHorizontal: spacing.lg, textAlign: "center" },

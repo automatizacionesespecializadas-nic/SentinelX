@@ -1400,7 +1400,7 @@ function DbAdminQueryPanel() {
         visible={restoreDocsAudit !== null}
         transparent
         animationType="fade"
-        onRequestClose={() => !restoreDocsBusy && closeRestoreDocs()}
+        onRequestClose={() => { if (!restoreDocsBusy) closeRestoreDocs(); }}
       >
         <View style={s.modalOverlay}>
           <Pressable
