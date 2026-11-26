@@ -1,0 +1,9 @@
+frontend/
+node_modules/
+package.json
+package-lock.json
+db_backup*/
+*.zip
+test_reports/
+tests/
+.ruff_cache/
