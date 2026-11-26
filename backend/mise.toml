@@ -1,0 +1,9 @@
+# Copia espejo del mise.toml raíz, por si Railway tiene configurado
+# `Root Directory = backend` en el servicio: mise busca config relativa
+# al directorio donde se ejecuta. Mantener ambos archivos en sync.
+
+[settings]
+paranoid = false
+
+[settings.npm]
+provenance = false

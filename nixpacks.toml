@@ -1,0 +1,24 @@
+# Railway / nixpacks config — forzar Python explícitamente.
+#
+# El repo tiene tanto backend Python (FastAPI) como frontend Node (Expo).
+# Nixpacks auto-detectaba Node primero por los package.json y corría
+# `yarn install --frozen-lockfile`, lo cual empezó a fallar cuando
+# mise 2026.11.x activó provenance verification por defecto.
+#
+# El frontend Expo se publica desde Emergent — NO desde Railway — así que
+# Railway solo necesita el backend Python.
+
+providers = ["python"]
+
+[phases.setup]
+nixPkgs = ["python312", "gcc"]
+
+[phases.install]
+cmds = [
+    "cd backend && pip install --upgrade pip",
+    "cd backend && pip install -r requirements.txt",
+]
+
+# No seteamos [start] aquí — respetamos el comando que ya configuraste
+# en Railway dashboard (según RAILWAY_DEPLOY.md:
+#   `uvicorn server:app --host 0.0.0.0 --port $PORT --app-dir backend`)

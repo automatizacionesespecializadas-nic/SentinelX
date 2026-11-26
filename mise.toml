@@ -1,0 +1,14 @@
+# Railway / mise 2026.11.x hardened npm provenance verification por defecto,
+# lo cual rompe `yarn@1.22.22+sha512...` declarado en frontend/package.json
+# porque no existe un `aube.lock` para esa versión de yarn.
+# Ver: https://github.com/jdx/mise/releases/tag/v2026.11.1
+#
+# Desactivamos la verificación paranoid y la provenance check para este repo,
+# recuperando el comportamiento clásico (sha512 sigue verificándose, solo se
+# omite la verificación de firmas Sigstore que Railway bloquea en red egress).
+
+[settings]
+paranoid = false
+
+[settings.npm]
+provenance = false

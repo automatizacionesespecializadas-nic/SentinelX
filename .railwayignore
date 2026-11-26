@@ -1,0 +1,12 @@
+# Railway: evita que Nixpacks escanee el frontend Expo o el package.json
+# orphan del root (que no se necesita para buildear el backend Python).
+
+frontend/
+node_modules/
+package.json
+package-lock.json
+db_backup*/
+*.zip
+test_reports/
+tests/
+.ruff_cache/
