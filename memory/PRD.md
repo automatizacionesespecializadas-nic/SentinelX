@@ -1251,3 +1251,34 @@ de SDK 58 (24.3+).
   "email channel enabled but not yet integrated".
 - Cuando se quiera activar, integrar Emergent Managed Resend y usar
   el loop que ya existe para enviar por email a cada recipient.
+
+## Iter 58.1 — Fix crash boot Android (2026-11-26, post-upgrade)
+
+### Síntoma
+APK crasheaba al abrir con `java.lang.NoSuchMethodException: WorkDatabase_Impl.<init> []`
+en `WorkManagerInitializer.create` disparado por `androidx.startup.InitializationProvider`.
+
+### Causa raíz
+Conflicto de versiones de WorkManager. El plugin custom inyectaba
+`androidx.work:work-runtime:2.9.1` (legado de SDK 54), pero
+`expo-background-task` del SDK 58 trae `androidx.work:work-runtime-ktx:2.10.5`
+por default. Las clases `WorkDatabase_Impl` generadas por Room en ambas
+versiones tienen firmas incompatibles. R8 mezcla classes de ambas durante
+minificación y el initializer de 2.10.5 intenta instanciar un Impl generado
+para 2.9.1 → `NoSuchMethodException`.
+
+### Fix
+1. **Removida la inyección manual de `work-runtime:2.9.1`** en
+   `plugins/withSentinelXNativeFixes.js` → `withWorkManagerDependency` ahora es no-op.
+2. **Agregadas reglas ProGuard** vía nuevo `withRoomWorkProguardRules` que
+   preserva:
+   - Constructor vacío `<init>()` de todas las clases que extienden `RoomDatabase`
+   - Infraestructura completa de `androidx.work.impl.*` y sus `*_Impl`
+   - `WorkManagerInitializer`, `InitializationProvider`, implementaciones de `androidx.startup.Initializer`
+   - Atributos `Signature`, `InnerClasses`, `EnclosingMethod`, `*Annotation*` para reflection
+3. Plugin syntax-verificado con `node -c`.
+
+### Pendiente del user
+- Save to GitHub (push de los cambios del plugin)
+- Redeploy en Emergent + generar nuevo build Android
+- Verificar que la app abre sin crash

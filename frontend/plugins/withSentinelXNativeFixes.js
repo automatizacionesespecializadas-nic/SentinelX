@@ -887,20 +887,63 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
   }]);
 }
 
+// Iter 58.1 — WorkManager YA NO se inyecta manualmente. Desde SDK 58,
+// expo-background-task trae `androidx.work:work-runtime-ktx:2.10.5` por
+// default. Inyectar 2.9.1 en paralelo causaba conflicto binario:
+//   java.lang.NoSuchMethodException: WorkDatabase_Impl.<init> []
+// (el initializer de 2.10.5 intentaba instanciar un Impl generado para
+// 2.9.1 con firma incompatible). Dejamos esta función como no-op
+// idempotente por si algún día volvemos a necesitarla.
 function withWorkManagerDependency(config) {
+  return config;  // no-op desde Iter 58.1
+}
+
+// Iter 58.1 — ProGuard rules para preservar constructors de Room *_Impl.
+// Sin esto, R8 strippea el constructor público vacío de WorkDatabase_Impl
+// (que WorkManager instancia por reflection), causando:
+//   java.lang.NoSuchMethodException: androidx.work.impl.WorkDatabase_Impl.<init> []
+// con crash inmediato en primer boot del APK minificado.
+const PROGUARD_MARKER = "# SentinelX-proguard-room-work v1";
+const PROGUARD_RULES = `
+${PROGUARD_MARKER}
+# --- Room: preservar constructor vacío de todas las clases *_Impl generadas.
+-keep class * extends androidx.room.RoomDatabase {
+    <init>();
+}
+-keep class androidx.room.RoomDatabase { *; }
+-keepclassmembers class * extends androidx.room.RoomDatabase {
+    public <init>();
+}
+# --- WorkManager: preservar toda la infraestructura interna
+# (clases *_Impl generadas por Room, initializers, workers por reflection).
+-keep class androidx.work.impl.** { *; }
+-keep class androidx.work.impl.WorkDatabase_Impl { <init>(); *; }
+-keep class androidx.work.WorkManager { *; }
+-keep class androidx.work.WorkManagerInitializer { *; }
+-keep class androidx.work.impl.model.** { *; }
+-keep class androidx.work.impl.utils.** { *; }
+-keep class * extends androidx.work.Worker { <init>(...); }
+-keep class * extends androidx.work.CoroutineWorker { <init>(...); }
+-keep class * extends androidx.work.ListenableWorker { <init>(...); }
+# --- AndroidX Startup: WorkManagerInitializer corre vía Startup.
+-keep class androidx.startup.** { *; }
+-keep class * implements androidx.startup.Initializer { *; }
+# --- Mantener atributos usados por reflection (Signature, InnerClasses,
+# EnclosingMethod) para que Room/Work puedan resolver parametric types.
+-keepattributes Signature, InnerClasses, EnclosingMethod, *Annotation*
+`;
+
+function withRoomWorkProguardRules(config) {
   return withDangerousMod(config, ["android", async (cfg) => {
-    const buildGradlePath = path.join(cfg.modRequest.platformProjectRoot, "app", "build.gradle");
-    if (!fs.existsSync(buildGradlePath)) return cfg;
-
-    let contents = fs.readFileSync(buildGradlePath, "utf8");
-    if (contents.includes(WORKMANAGER_MARKER)) return cfg;
-
-    const marker = "dependencies {";
-    const lastIdx = contents.lastIndexOf(marker);
-    if (lastIdx !== -1) {
-      contents = contents.slice(0, lastIdx + marker.length) + `\n    ${WORKMANAGER_MARKER}\n    ${WORKMANAGER_DEP}` + contents.slice(lastIdx + marker.length);
-      fs.writeFileSync(buildGradlePath, contents, "utf8");
+    const proguardPath = path.join(
+      cfg.modRequest.platformProjectRoot, "app", "proguard-rules.pro"
+    );
+    let existing = "";
+    if (fs.existsSync(proguardPath)) {
+      existing = fs.readFileSync(proguardPath, "utf8");
+      if (existing.includes(PROGUARD_MARKER)) return cfg;  // idempotente
     }
+    fs.writeFileSync(proguardPath, existing + "\n" + PROGUARD_RULES, "utf8");
     return cfg;
   }]);
 }
@@ -911,5 +954,7 @@ module.exports = function withSentinelXNativeFixes(config) {
   config = withMainApplicationHooks(config);
   config = withNativeKotlinSources(config);
   config = withWorkManagerDependency(config);
+  // Iter 58.1 — Fix crash boot: NoSuchMethodException WorkDatabase_Impl.<init>
+  config = withRoomWorkProguardRules(config);
   return config;
 };
