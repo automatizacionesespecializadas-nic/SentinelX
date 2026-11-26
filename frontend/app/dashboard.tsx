@@ -70,6 +70,8 @@ import { api } from "@/src/api/client";
 import { Image } from "react-native";
 import CrudPanel from "@/src/components/CrudPanel";
 import TenantScopeSelector from "@/src/components/TenantScopeSelector";
+import { NotificationBell } from "@/src/components/NotificationBell";
+import { NotificationSettingsPanel } from "@/src/components/NotificationSettings";
 import { RESOURCES } from "@/src/resources";
 import GuardScreen from "@/src/components/GuardScreen";
 import { GpsMapPanel, PanicAlertsPanel } from "@/src/components/RealtimePanels";
@@ -439,6 +441,8 @@ const ADMIN_TABS: TabDef[] = [
   { key: "logs-gps", label: "Logs GPS", icon: Activity, group: "reportes", roles: ["super_admin"] },
   // Permisos — matriz de accesos (solo super_admin y admin_empresa)
   { key: "permisos", label: "Permisos", icon: Lock, group: "permisos", roles: ["super_admin", "admin_empresa"] },
+  // Iter 58 — Configuración de notificaciones (admin del tenant)
+  { key: "notif-config", label: "Notificaciones", icon: Bell, group: "permisos", roles: ["super_admin", "admin_empresa"] },
   // SIX SIGMA Iter 40 — DB Admin dashboard (super_admin only)
   { key: "db-admin", label: "DB Admin", icon: HardDrive, group: "permisos", roles: ["super_admin"] },
 ];
@@ -674,6 +678,8 @@ function AdminTabsView({ role }: { role: string }) {
           <PermisosPanel />
         ) : tab === "db-admin" ? (
           <DbAdminPanel />
+        ) : tab === "notif-config" ? (
+          <NotificationSettingsPanel />
         ) : RESOURCES[tab] ? (
           <CrudPanel resource={RESOURCES[tab]} presetFilter={presetFilter} />
         ) : (
@@ -753,6 +759,8 @@ function Header({ empresa, user, onLogout }: any) {
             Aplica a Roles, Clientes, Empleados, Objetivos, Cargos, Turnos y
             demás catálogos. El componente se auto-oculta para otros roles. */}
         <TenantScopeSelector />
+        {/* Iter 58 — Campana de notificaciones (feed in-app) */}
+        <NotificationBell />
         {/* Contadores de cuota del tenant (X/Y usuarios + X/Y GPS activos) */}
         {user?.role !== "super_admin" && Platform.OS === "web" && (
           <View style={styles.quotaWrap} testID="header-quota">

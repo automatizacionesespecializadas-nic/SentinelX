@@ -1140,3 +1140,114 @@ de SDK 58 (24.3+).
 - `/app/frontend/src/components/DbAdminPanel.tsx` (1 onRequestClose wrap)
 - `/app/frontend/src/components/GuardScreen.tsx` (1 onRequestClose wrap)
 
+
+---
+
+## Iter 58 — Sistema de Notificaciones (feed + push + scheduler) (2026-11-26)
+
+### Alcance implementado
+
+**Backend** (nuevos archivos):
+- `backend/notifications_service.py` — core: create, mark_read, feed, cron
+  evaluators (vencimientos, GPS sin ping, rondines vencidos), dedup,
+  resolve_recipients por cargos + admin del tenant.
+- `backend/notifications_routes.py` — endpoints `/api/v1/notifications/*`:
+  feed, unread-count, mark-read, mark-all-read, settings (GET/PUT),
+  cargos, cron endpoints (protegidos por X-Cron-Secret o super_admin),
+  test endpoint para debug.
+- `backend/push_service.py` — Emergent Managed Push (SuprSend passthrough).
+  `POST /api/register-push` + `send_push()` helper con chunking (100 max),
+  retry de `idempotency_key_in_progress`, manejo de billing codes.
+- `backend/notifications_scheduler.py` — APScheduler:
+  - vencimientos diario 08:00 America/Guatemala
+  - GPS sin ping cada 5 min
+  - Rondines vencidos cada 15 min
+
+**Backend** (modificaciones):
+- `backend/models.py` — campo `cargos_notif: List[str]` en Usuario
+  (etiquetas de función: operaciones, monitoreo, rrhh, gerencia, dueno).
+  Independiente del `cargo_id` del catálogo laboral.
+- `backend/server.py` — registra routers + arranca scheduler + ensure_indexes.
+- `backend/realtime_routes.py` — hook en pánico (notif tipo "panico").
+- `backend/guard_routes.py` — hook en incidencia (severidad detectada del
+  payload; crítica si "alta"/"critica").
+- `backend/.env` — añadido `EMERGENT_PUSH_KEY=placeholder` (deployer substituye).
+
+**Cargos de notificación** (independientes del rol de sistema):
+- `operaciones` — encargado de operaciones
+- `monitoreo` — centro de monitoreo / CCTV
+- `rrhh` — recursos humanos
+- `gerencia` — gerente general
+- `dueno` — dueño / propietario
+
+**Tipos de notificación** y targets por defecto (configurables):
+- `venc_arma`, `venc_portacion`, `venc_daem` → operaciones + dueno + admin
+- `venc_capacitacion` → rrhh + gerencia + dueno
+- `venc_acreditacion` → rrhh + operaciones + dueno + admin
+- `turno_inicio`/`turno_fin`/`turno_entrega` → monitoreo + operaciones
+- `panico` → monitoreo + operaciones + dueno + admin
+- `rondin_vencido` → monitoreo + operaciones
+- `incidencia_critica` → operaciones + dueno + admin
+- `gps_sin_ping` → monitoreo + operaciones
+
+**Cadencia de vencimientos** (configurable por tenant):
+- Anticipación: 30 días antes del vencimiento
+- Cadencia: cada 5 días durante los primeros 20 días
+- Alerta diaria: últimos 10 días
+- Dedup: 24h ventana para no duplicar mismo evento/user
+
+**Frontend** (nuevos archivos):
+- `frontend/src/api/notifications.ts` — cliente typed con labels.
+- `frontend/src/utils/pushRegistration.ts` — register token nativo
+  (expo-notifications `getDevicePushTokenAsync`), guarded para web.
+- `frontend/src/components/NotificationBell.tsx` — campana topbar con
+  badge y poll de 30s + refresh on AppState active.
+- `frontend/src/components/NotificationSettings.tsx` — panel admin con
+  toggles, cadencia, targets por tipo (chips togglables).
+- `frontend/app/notifications.tsx` — pantalla feed con filter chips,
+  pull-to-refresh, tap-to-read + navigate to action_url.
+
+**Frontend** (modificaciones):
+- `frontend/app/_layout.tsx` — módulo-scope push handlers (handler,
+  channel default-MAX), warm tap listener + cold-start response check.
+  Guarded para web / Expo Go sin expo-notifications.
+- `frontend/app.json` — plugin `expo-notifications` con icono+color
+  + `android.googleServicesFile = "./google-services.json"`.
+- `frontend/src/context/AuthContext.tsx` — post-login llama a
+  `registerForPush(user.id)` best-effort (no bloquea).
+- `frontend/src/resources.ts` — campo `cargos_notif` multiselect en
+  usuarios; FieldType extendido con "multiselect".
+- `frontend/src/components/CrudPanel.tsx` — render de multiselect (chips).
+- `frontend/app/dashboard.tsx` — bell en topbar + nav "Notificaciones"
+  en grupo Permisos + routing al NotificationSettingsPanel.
+
+### Dependencias nuevas
+- Frontend: `expo-notifications`, `expo-device` (ambos auto-instalados
+  con `yarn expo install` para SDK 58).
+- Backend: ya tenía `apscheduler==3.11.3` y `httpx==0.28.1`.
+
+### Verificación E2E (preview)
+- Backend endpoints 200 OK: login, settings, unread-count, feed,
+  cargos, test POST (crea notif), dedup correcto.
+- Frontend login OK, bell con badge "1" tras POST test, feed muestra
+  la notificación con severity-colored card, panel settings renderiza
+  toggles + cadencia + chips de cargos por tipo.
+- Scheduler arranca en startup: 3 jobs activos (vencimientos,
+  gps-5min, rondines-15min).
+
+### Pendiente para que PUSH funcione en producción
+1. **`google-services.json`**: el user debe pegar el archivo descargado
+   de Firebase Console directamente en `/app/frontend/google-services.json`
+   usando el file editor de Emergent (archivo entero, no por chat).
+   Package registrado en Firebase: `app.iasoft.sentinelx` (el app.json
+   actual tiene `com.sentinelx.app` → decidir si cambiar o re-registrar).
+2. **Deploy**: Al hacer "Publish" en Emergent, el deployer substituye
+   `EMERGENT_PUSH_KEY=placeholder` por el valor real. Push funcionará
+   recién al generar el build nativo iOS/Android.
+3. **Expo Go NO soporta push** — solo dev-client o build nativo.
+
+### Email (preparado, no activado)
+- Hook en `create_notification()` ya evalúa `channels.email` y loguea
+  "email channel enabled but not yet integrated".
+- Cuando se quiera activar, integrar Emergent Managed Resend y usar
+  el loop que ya existe para enviar por email a cada recipient.

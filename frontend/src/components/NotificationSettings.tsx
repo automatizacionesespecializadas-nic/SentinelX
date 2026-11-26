@@ -1,0 +1,298 @@
+/**
+ * NotificationSettings.tsx — Iter 58
+ * Panel de configuración de notificaciones del tenant (admin-only).
+ *   - Toggle global
+ *   - Canales (in-app, push, email)
+ *   - Cadencia de vencimientos (anticipación / cadencia / final)
+ *   - Umbral GPS sin ping (min)
+ *   - Targets por tipo (checklist de cargos)
+ */
+import React, { useEffect, useState, useCallback } from "react";
+import {
+  View, Text, StyleSheet, ScrollView, Switch, TouchableOpacity,
+  TextInput, ActivityIndicator, Alert,
+} from "react-native";
+import { useTheme } from "@/src/context/ThemeContext";
+import {
+  notificationsApi, NotificationSettings as NSettings,
+  CARGOS_LABELS, TIPO_LABELS,
+} from "@/src/api/notifications";
+
+export function NotificationSettingsPanel() {
+  const { colors } = useTheme();
+  const [settings, setSettings] = useState<NSettings | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [dirty, setDirty] = useState(false);
+
+  const load = useCallback(async () => {
+    const r = await notificationsApi.getSettings();
+    if (r.ok) setSettings(r.data);
+    setLoading(false);
+  }, []);
+
+  useEffect(() => { load(); }, [load]);
+
+  const patch = useCallback((p: Partial<NSettings>) => {
+    setSettings((prev) => (prev ? { ...prev, ...p } : prev));
+    setDirty(true);
+  }, []);
+
+  const toggleCargo = useCallback((tipo: string, cargo: string) => {
+    setSettings((prev) => {
+      if (!prev) return prev;
+      const current = prev.targets[tipo] || [];
+      const next = current.includes(cargo)
+        ? current.filter((c) => c !== cargo)
+        : [...current, cargo];
+      return { ...prev, targets: { ...prev.targets, [tipo]: next } };
+    });
+    setDirty(true);
+  }, []);
+
+  const save = useCallback(async () => {
+    if (!settings) return;
+    setSaving(true);
+    const r = await notificationsApi.updateSettings({
+      enabled: settings.enabled,
+      channels: settings.channels,
+      vencimiento_anticipacion_dias: settings.vencimiento_anticipacion_dias,
+      vencimiento_cadencia_dias: settings.vencimiento_cadencia_dias,
+      vencimiento_final_dias: settings.vencimiento_final_dias,
+      gps_sin_ping_minutos: settings.gps_sin_ping_minutos,
+      targets: settings.targets,
+    });
+    setSaving(false);
+    if (r.ok) {
+      setDirty(false);
+      Alert.alert("Guardado", "Configuración de notificaciones actualizada.");
+    } else {
+      Alert.alert("Error", r.error || "No se pudo guardar.");
+    }
+  }, [settings]);
+
+  if (loading || !settings) {
+    return <ActivityIndicator style={{ padding: 40 }} color={colors.tactical.telemetry} />;
+  }
+
+  const groups: Record<string, string[]> = {};
+  Object.entries(TIPO_LABELS).forEach(([tipo, info]) => {
+    if (!groups[info.group]) groups[info.group] = [];
+    groups[info.group].push(tipo);
+  });
+
+  return (
+    <ScrollView style={{ flex: 1 }}>
+      <View style={styles.wrapper}>
+        {/* GENERAL */}
+        <Section title="General" colors={colors}>
+          <Row
+            label="Notificaciones activas"
+            hint="Desactivar pausa todos los envíos"
+            colors={colors}
+            right={
+              <Switch
+                value={settings.enabled}
+                onValueChange={(v) => patch({ enabled: v })}
+                trackColor={{ true: colors.tactical.telemetry }}
+              />
+            }
+          />
+        </Section>
+
+        {/* CANALES */}
+        <Section title="Canales de entrega" colors={colors}>
+          <Row label="App (campana + feed)" colors={colors} right={
+            <Switch value={settings.channels.in_app}
+              onValueChange={(v) => patch({ channels: { ...settings.channels, in_app: v } })}
+              trackColor={{ true: colors.tactical.telemetry }} />
+          }/>
+          <Row label="Push notifications" hint="Requiere build nativo" colors={colors} right={
+            <Switch value={settings.channels.push}
+              onValueChange={(v) => patch({ channels: { ...settings.channels, push: v } })}
+              trackColor={{ true: colors.tactical.telemetry }} />
+          }/>
+          <Row label="Email" hint="Pendiente de integración Resend" colors={colors} right={
+            <Switch value={settings.channels.email} disabled
+              onValueChange={(v) => patch({ channels: { ...settings.channels, email: v } })}
+              trackColor={{ true: colors.tactical.telemetry }} />
+          }/>
+        </Section>
+
+        {/* CADENCIA */}
+        <Section title="Cadencia de vencimientos" colors={colors}>
+          <NumberRow
+            label="Anticipación (días)"
+            hint="Empiezo a avisar X días antes"
+            value={settings.vencimiento_anticipacion_dias}
+            onChange={(n) => patch({ vencimiento_anticipacion_dias: n })}
+            colors={colors}
+          />
+          <NumberRow
+            label="Cada N días (cadencia)"
+            hint="Durante la ventana larga"
+            value={settings.vencimiento_cadencia_dias}
+            onChange={(n) => patch({ vencimiento_cadencia_dias: n })}
+            colors={colors}
+          />
+          <NumberRow
+            label="Alerta diaria los últimos (días)"
+            hint="Últimos X días, aviso diario"
+            value={settings.vencimiento_final_dias}
+            onChange={(n) => patch({ vencimiento_final_dias: n })}
+            colors={colors}
+          />
+          <NumberRow
+            label="GPS sin ping (minutos)"
+            hint="Umbral para alertar guardia inactivo"
+            value={settings.gps_sin_ping_minutos}
+            onChange={(n) => patch({ gps_sin_ping_minutos: n })}
+            colors={colors}
+          />
+        </Section>
+
+        {/* TARGETS por tipo */}
+        {Object.entries(groups).map(([groupName, tipos]) => (
+          <Section key={groupName} title={groupName} colors={colors}>
+            {tipos.map((tipo) => (
+              <View key={tipo} style={styles.tipoBlock}>
+                <Text style={[styles.tipoTitle, { color: colors.text.primary }]}>
+                  {TIPO_LABELS[tipo].label}
+                </Text>
+                <View style={styles.cargoRow}>
+                  {Object.entries(CARGOS_LABELS).map(([cargo, label]) => {
+                    const active = (settings.targets[tipo] || []).includes(cargo);
+                    return (
+                      <TouchableOpacity
+                        key={cargo}
+                        onPress={() => toggleCargo(tipo, cargo)}
+                        style={[
+                          styles.cargoChip,
+                          {
+                            backgroundColor: active ? colors.tactical.telemetry + "22" : "transparent",
+                            borderColor: active ? colors.tactical.telemetry : colors.surface.border,
+                          },
+                        ]}
+                      >
+                        <Text style={{
+                          fontSize: 12,
+                          color: active ? colors.tactical.telemetry : colors.text.secondary,
+                          fontWeight: active ? "600" : "500",
+                        }}>
+                          {label}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              </View>
+            ))}
+          </Section>
+        ))}
+
+        {/* SAVE */}
+        <TouchableOpacity
+          disabled={!dirty || saving}
+          onPress={save}
+          style={[styles.saveBtn, {
+            backgroundColor: dirty && !saving ? colors.tactical.telemetry : colors.surface.border,
+          }]}
+        >
+          {saving ? (
+            <ActivityIndicator color="#fff" />
+          ) : (
+            <Text style={styles.saveText}>
+              {dirty ? "Guardar cambios" : "Sin cambios pendientes"}
+            </Text>
+          )}
+        </TouchableOpacity>
+      </View>
+    </ScrollView>
+  );
+}
+
+function Section({ title, children, colors }: { title: string; children: React.ReactNode; colors: any }) {
+  return (
+    <View style={styles.section}>
+      <Text style={[styles.sectionTitle, { color: colors.text.secondary }]}>
+        {title.toUpperCase()}
+      </Text>
+      <View style={[styles.sectionBody, { backgroundColor: colors.surface.elevated, borderColor: colors.surface.border }]}>
+        {children}
+      </View>
+    </View>
+  );
+}
+
+function Row({ label, hint, right, colors }: { label: string; hint?: string; right: React.ReactNode; colors: any }) {
+  return (
+    <View style={styles.row}>
+      <View style={{ flex: 1 }}>
+        <Text style={[styles.rowLabel, { color: colors.text.primary }]}>{label}</Text>
+        {hint ? <Text style={[styles.rowHint, { color: colors.text.tertiary }]}>{hint}</Text> : null}
+      </View>
+      {right}
+    </View>
+  );
+}
+
+function NumberRow({ label, hint, value, onChange, colors }: {
+  label: string; hint?: string; value: number; onChange: (n: number) => void; colors: any;
+}) {
+  const [txt, setTxt] = useState(String(value));
+  useEffect(() => { setTxt(String(value)); }, [value]);
+  return (
+    <Row
+      label={label}
+      hint={hint}
+      colors={colors}
+      right={
+        <TextInput
+          keyboardType="number-pad"
+          value={txt}
+          onChangeText={(v) => {
+            setTxt(v);
+            const n = parseInt(v, 10);
+            if (!Number.isNaN(n) && n >= 0 && n < 1000) onChange(n);
+          }}
+          style={[styles.numInput, {
+            color: colors.text.primary,
+            borderColor: colors.surface.border,
+            backgroundColor: colors.bg.charcoal,
+          }]}
+        />
+      }
+    />
+  );
+}
+
+const styles = StyleSheet.create({
+  wrapper: { padding: 16, gap: 16 },
+  section: { gap: 8 },
+  sectionTitle: { fontSize: 11, fontWeight: "700", letterSpacing: 0.6 },
+  sectionBody: { borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, overflow: "hidden" },
+  row: {
+    flexDirection: "row", alignItems: "center",
+    padding: 14, gap: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: "rgba(127,127,127,0.1)",
+  },
+  rowLabel: { fontSize: 14, fontWeight: "500" },
+  rowHint: { fontSize: 11, marginTop: 2 },
+  numInput: {
+    minWidth: 64, paddingHorizontal: 10, paddingVertical: 6,
+    borderRadius: 8, borderWidth: StyleSheet.hairlineWidth,
+    fontSize: 14, textAlign: "center",
+  },
+  tipoBlock: { padding: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: "rgba(127,127,127,0.1)" },
+  tipoTitle: { fontSize: 13, fontWeight: "600", marginBottom: 8 },
+  cargoRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
+  cargoChip: {
+    paddingHorizontal: 10, paddingVertical: 5,
+    borderRadius: 999, borderWidth: 1,
+  },
+  saveBtn: {
+    marginTop: 8, borderRadius: 10, padding: 14, alignItems: "center",
+  },
+  saveText: { color: "#fff", fontWeight: "700", fontSize: 14 },
+});

@@ -1167,6 +1167,32 @@ function FormField({
             </TouchableOpacity>
           ))}
         </View>
+      ) : field.type === "multiselect" && field.options ? (
+        // Iter 58 — Multiselect con chips togglables. value = string[]
+        <View style={styles.selectRow}>
+          {field.options.map((opt: any) => {
+            const arr: string[] = Array.isArray(value) ? value : [];
+            const active = arr.includes(opt.value);
+            return (
+              <TouchableOpacity
+                key={opt.value}
+                onPress={() => {
+                  const next = active ? arr.filter((v) => v !== opt.value) : [...arr, opt.value];
+                  onChange(next);
+                }}
+                style={[
+                  styles.selectOpt,
+                  active && { backgroundColor: colors.tactical.telemetry, borderColor: colors.tactical.telemetry },
+                ]}
+                testID={`form-${field.key}-${opt.value}`}
+              >
+                <Text style={[styles.selectText, active && { color: colors.bg.obsidian, fontWeight: "700" }]}>
+                  {opt.label}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
       ) : field.type === "ref" && field.refResource ? (
         <SearchableRefSelect
           value={value}

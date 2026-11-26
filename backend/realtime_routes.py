@@ -641,6 +641,21 @@ async def trigger_panic(
         body=f"{nombre} ha activado el botón de pánico",
         data={"type": "panic", "alert_id": doc["id"], "lat": doc["lat"], "lng": doc["lng"]},
     )
+    # Iter 58 — Feed in-app + push via Emergent Managed (sistema unificado).
+    try:
+        import notifications_service as _ns
+        await _ns.create_notification(
+            db, user.empresa_id, "panico",
+            title="🚨 ALERTA DE PÁNICO",
+            message=f"{nombre} activó el botón de pánico",
+            severity="critical",
+            metadata={"alert_id": doc["id"], "oficial_id": user.user_id,
+                      "lat": doc.get("lat"), "lng": doc.get("lng")},
+            action_url=f"/panico/{doc['id']}",
+            dedup_key=f"panico:{doc['id']}",
+        )
+    except Exception as _e:
+        logging.getLogger("panic").warning(f"notif hook failed (non-blocking): {_e}")
     if isinstance(doc.get("created_at"), datetime):
         doc["created_at"] = doc["created_at"].isoformat()
     return doc

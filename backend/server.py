@@ -95,9 +95,6 @@ async def startup_event():
         # Bootstrap primero: asegura mongodump + migra secretos legacy + crea carpetas persistentes
         from backup_bootstrap import bootstrap_backup_system
         bootstrap_backup_system()
-        # Iter 50.8 — Cleanup de "running" zombies (pod restart mientras corría un backup)
-        # Iter 50.9 — Grace period de 90 s. Al arrancar el pod, damos margen
-        # para que un backup que arrancó justo antes del reload de uvicorn
         # tenga tiempo de terminar (mongodump sobrevive gracias a
         # start_new_session=True) sin marcarlo prematuramente como aborted.
         from backup_service import cleanup_stuck_running
@@ -140,6 +137,19 @@ async def startup_event():
         _start_backup_sched(app)
     except Exception as e:
         print(f"[backup_scheduler] failed to start: {e}")
+
+    # Iter 58 — Notificaciones: índices + scheduler
+    try:
+        import notifications_service as _ns
+        await _ns.ensure_indexes(app.state.db)
+        print("[notif] indexes ensured")
+    except Exception as e:
+        print(f"[notif] ensure_indexes failed: {e}")
+    try:
+        import notifications_scheduler as _nsched
+        _nsched.start(app)
+    except Exception as e:
+        print(f"[notif-cron] start failed: {e}")
 
     # Iter 54.1 — PRE-WARM del cliente Drive OAuth.
     # ROOT CAUSE: la primera call a Google Drive puede tardar 3-8 segundos
@@ -600,6 +610,12 @@ app.include_router(roles_router, prefix="/api/v1")
 # Iter 56 — Storage S3-compatible (Tigris / Railway)
 from storage_routes import storage_router  # noqa: E402
 app.include_router(storage_router)
+
+# Iter 58 — Notificaciones (feed + settings + cron) + Push (Emergent Managed)
+from notifications_routes import notif_router  # noqa: E402
+from push_service import push_router  # noqa: E402
+app.include_router(notif_router)
+app.include_router(push_router)
 
 app.add_middleware(
     CORSMiddleware,

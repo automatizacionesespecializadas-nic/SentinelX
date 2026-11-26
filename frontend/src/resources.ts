@@ -3,7 +3,7 @@
  * Each resource maps a key to the backend `/api/v1/{resource}` endpoint and
  * a list of fields rendered by <CrudPanel>.
  */
-export type FieldType = "text" | "password" | "number" | "boolean" | "select" | "ref" | "image" | "datetime" | "date" | "time" | "timezone";
+export type FieldType = "text" | "password" | "number" | "boolean" | "select" | "multiselect" | "ref" | "image" | "datetime" | "date" | "time" | "timezone";
 
 export type FieldDef = {
   key: string;
@@ -158,6 +158,22 @@ export const RESOURCES: Record<string, ResourceDef> = {
       { key: "acreditacion_codigo", label: "Código Acreditación", type: "text", showWhen: { key: "acreditacion", equals: true } },
       { key: "acreditacion_fecha_emision", label: "Emisión Acreditación", type: "date", showWhen: { key: "acreditacion", equals: true } },
       { key: "acreditacion_fecha_vencimiento", label: "Vencimiento Acreditación", type: "date", showWhen: { key: "acreditacion", equals: true } },
+      // Iter 58 — Cargos de notificación (etiquetas de función para enrutar
+      // alertas; independiente del cargo laboral `cargo_id` y del rol).
+      {
+        key: "cargos_notif",
+        label: "Funciones de notificación",
+        type: "multiselect",
+        formOnly: true,
+        help: "A qué grupos pertenece para recibir alertas (vencimientos, pánico, turnos, rondines, GPS).",
+        options: [
+          { value: "operaciones", label: "Operaciones" },
+          { value: "monitoreo", label: "Monitoreo (CCTV)" },
+          { value: "rrhh", label: "Recursos Humanos" },
+          { value: "gerencia", label: "Gerencia General" },
+          { value: "dueno", label: "Dueño / Propietario" },
+        ],
+      },
       { key: "created_at", label: "Fecha creación", type: "datetime", listOnly: true },
       { key: "updated_at", label: "Fecha modificación", type: "datetime", listOnly: true },
     ],

@@ -29,6 +29,7 @@
     },
     "android": {
       "package": "com.sentinelx.app",
+      "googleServicesFile": "./google-services.json",
       "softwareKeyboardLayoutMode": "pan",
       "adaptiveIcon": {
         "foregroundImage": "./assets/images/adaptive-icon.png",
@@ -102,7 +103,14 @@
       "expo-secure-store",
       "expo-web-browser",
       "expo-status-bar",
-      "expo-asset"
+      "expo-asset",
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/images/icon.png",
+          "color": "#050505"
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true

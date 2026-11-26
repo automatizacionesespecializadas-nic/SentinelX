@@ -232,6 +232,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(u);
     setEmpresa(e);
     setPermisos(p || {});
+
+    // Iter 58 — Registro de push token (best-effort, no bloquea login).
+    // Solo corre en nativo; en web / Expo Go-older es no-op silencioso.
+    try {
+      const { registerForPush } = await import("@/src/utils/pushRegistration");
+      registerForPush(u.id).catch(() => { /* silent */ });
+    } catch { /* module not available */ }
   };
 
   const setTenant = async (e: EmpresaPublic) => {

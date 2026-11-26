@@ -93,6 +93,14 @@ class Usuario(BaseModel):
     acreditacion_fecha_emision: Optional[str] = None       # YYYY-MM-DD
     acreditacion_fecha_vencimiento: Optional[str] = None   # YYYY-MM-DD
     acreditacion_codigo: Optional[str] = None              # Código de acreditación
+
+    # Iter 58 — Cargos de notificación (etiquetas de función para enrutar
+    # avisos). Independientes del rol de sistema y del `cargo_id` del
+    # catálogo de puestos laborales. Valores válidos:
+    # 'operaciones', 'monitoreo', 'rrhh', 'gerencia', 'dueno'.
+    # Un usuario puede tener múltiples cargos de notificación.
+    cargos_notif: List[str] = Field(default_factory=list)
+
     created_at: datetime = Field(default_factory=_now)
     deleted_at: Optional[datetime] = None
 

@@ -3,6 +3,7 @@ Bitacora, Rondines QR, Produccion, Mortandad, Evidencias (base64).
 Whisper transcription via Emergent LLM Key (litellm gateway).
 """
 import base64
+import logging
 import os
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -15,6 +16,7 @@ from models import _now, _uuid
 from permisos_routes import enforce_perm
 from tz_utils import tenant_tz, compute_fecha_operativa as _compute_fecha_op_tz
 
+logger = logging.getLogger("guard")
 
 guard_router = APIRouter(prefix="/api/v1")
 GUARD_ROLES = ("agente_seguridad", "supervisor", "admin_empresa", "super_admin")
@@ -456,6 +458,34 @@ async def create_incidencia(
         ])
     except Exception:
         pass
+    # Iter 58 — Hook de notificación.
+    try:
+        import notifications_service as _ns
+        sev_raw = (payload.get("severidad") or payload.get("criticidad") or "").lower()
+        is_critical = sev_raw in ("alta", "critica", "crítica", "high", "critical")
+        oficial_nombre = (oficial or {}).get("nombre", "Guardia")
+        objetivo_nombre = (objetivo or {}).get("nombre") if objetivo else ""
+        tipo_nombre = (tipo or {}).get("nombre") if tipo else "Incidencia"
+        msg_body = f"{oficial_nombre} reportó: {tipo_nombre}"
+        if objetivo_nombre:
+            msg_body += f" en {objetivo_nombre}"
+        await _ns.create_notification(
+            db, user.empresa_id, "incidencia_critica",
+            title=("🔴 Incidencia crítica" if is_critical else "Nueva incidencia"),
+            message=msg_body[:200],
+            severity=("critical" if is_critical else "warning"),
+            metadata={
+                "incidencia_id": doc["id"],
+                "oficial_id": user.user_id,
+                "cliente_id": cliente_id,
+                "objetivo_id": objetivo_id,
+                "severidad": sev_raw or "normal",
+            },
+            action_url=f"/incidencias/{doc['id']}",
+            dedup_key=f"incidencia:{doc['id']}",
+        )
+    except Exception as _e:
+        logger.warning(f"notif hook (incidencia) failed: {_e}")
     return doc
 
 
