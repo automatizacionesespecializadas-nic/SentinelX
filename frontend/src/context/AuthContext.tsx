@@ -234,9 +234,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setPermisos(p || {});
 
     // Iter 58 — Registro de push token (best-effort, no bloquea login).
-    // Solo corre en nativo; en web / Expo Go-older es no-op silencioso.
+    // Import ESTÁTICO (no `await import`) para evitar lazy-chunks que
+    // Metro a veces no resuelve en preview tras instalar expo-notifications.
+    // El módulo pushRegistration ya es seguro en web (no-op).
     try {
-      const { registerForPush } = await import("@/src/utils/pushRegistration");
+      const { registerForPush } = require("@/src/utils/pushRegistration");
       registerForPush(u.id).catch(() => { /* silent */ });
     } catch { /* module not available */ }
   };

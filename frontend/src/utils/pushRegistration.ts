@@ -21,11 +21,17 @@ let _lastRegisteredToken: string | null = null;
 export async function registerForPush(user_id: string): Promise<RegisterResult> {
   if (Platform.OS === "web") return { registered: false, reason: "web platform" };
 
-  let Notifications: typeof import("expo-notifications");
+  // Iter 58.2 — require() estático en lugar de dynamic import para evitar
+  // lazy-chunks de Metro que a veces fallan en preview con "unknown module".
+  let Notifications: any;
   try {
-    Notifications = await import("expo-notifications");
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    Notifications = require("expo-notifications");
   } catch {
     return { registered: false, reason: "expo-notifications not installed" };
+  }
+  if (!Notifications?.getPermissionsAsync) {
+    return { registered: false, reason: "expo-notifications missing api" };
   }
 
   // 1. Permissions FIRST

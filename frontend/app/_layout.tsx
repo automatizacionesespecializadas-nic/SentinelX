@@ -15,31 +15,37 @@ import React, { useEffect } from "react";
 import { View, ActivityIndicator, Text, StyleSheet, Image, Platform } from "react-native";
 import { Stack, useRouter } from "expo-router";
 import * as Linking from "expo-linking";
-// Iter 58 — Emergent Managed Push setup. Guarded for web (Notifications APIs
-// crashean en web). Los handlers deben vivir a MODULE SCOPE, antes del
+// Iter 58 — Emergent Managed Push setup. En web y en pushRegistration,
+// `expo-notifications` se carga con require() a module scope guarded
+// por Platform. Los handlers deben vivir a MODULE SCOPE, antes del
 // componente, para que existan cuando llegue cualquier push.
-let _Notifications: typeof import("expo-notifications") | null = null;
+// (Iter 58.2) Cargar con require en lugar de `await import` evita que
+// Metro genere un lazy-chunk que a veces falla en preview.
+let _Notifications: any = null;
 if (Platform.OS !== "web") {
   try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
     _Notifications = require("expo-notifications");
-    _Notifications!.setNotificationHandler({
-      handleNotification: async () => ({
-        shouldShowAlert: true,
-        shouldPlaySound: true,
-        shouldSetBadge: true,
-        shouldShowBanner: true,
-        shouldShowList: true,
-      } as any),
-    });
-    if (Platform.OS === "android") {
-      _Notifications!.setNotificationChannelAsync("default", {
+    if (_Notifications?.setNotificationHandler) {
+      _Notifications.setNotificationHandler({
+        handleNotification: async () => ({
+          shouldShowAlert: true,
+          shouldPlaySound: true,
+          shouldSetBadge: true,
+          shouldShowBanner: true,
+          shouldShowList: true,
+        } as any),
+      });
+    }
+    if (Platform.OS === "android" && _Notifications?.setNotificationChannelAsync && _Notifications?.AndroidImportance) {
+      _Notifications.setNotificationChannelAsync("default", {
         name: "Default",
-        importance: _Notifications!.AndroidImportance.MAX,
+        importance: _Notifications.AndroidImportance.MAX,
         sound: "default",
       });
     }
   } catch {
-    // expo-notifications no disponible aún en este bundle (Expo Go SDK older)
+    _Notifications = null;
   }
 }
 
@@ -121,7 +127,7 @@ export default function RootLayout() {
     if (Platform.OS === "web" || !_Notifications) return;
     const N = _Notifications;
     // Warm tap
-    const tapSub = N.addNotificationResponseReceivedListener((response) => {
+    const tapSub = N.addNotificationResponseReceivedListener((response: any) => {
       const data: any = response.notification.request.content.data || {};
       const url = data.deeplink || data.action_url;
       if (!url) return;
@@ -131,7 +137,7 @@ export default function RootLayout() {
       } catch { /* invalid route, ignore */ }
     });
     // Cold-start tap
-    N.getLastNotificationResponseAsync().then((response) => {
+    N.getLastNotificationResponseAsync().then((response: any) => {
       if (!response) return;
       const data: any = response.notification.request.content.data || {};
       const url = data.deeplink || data.action_url;
