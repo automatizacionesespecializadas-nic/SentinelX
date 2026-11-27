@@ -226,6 +226,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.Location
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
@@ -265,6 +266,13 @@ class SentinelxLocationService : Service() {
     // pueda mostrarlo aunque el proceso muera y reviva.
     @Volatile private var firstPingAt: Long = 0L
 
+    // Iter 59 (Fix) — Heartbeat periódico independiente del GPS.
+    // Antes la UI mostraba "No detectado" si el servicio estaba corriendo
+    // pero no había recibido primer fix (indoors / GPS off / permiso parcial).
+    // Ahora un Handler escribe el heartbeat cada 20s sin importar el GPS.
+    private var heartbeatHandler: Handler? = null
+    private var heartbeatRunnable: Runnable? = null
+
     // Credenciales volátiles en memoria
     private var cachedToken: String? = null
     private var cachedBaseUrl: String? = null
@@ -286,6 +294,13 @@ class SentinelxLocationService : Service() {
             started = true
             startedAt = System.currentTimeMillis()
             writeStatusAtomic(alive = true, endedAt = null)
+            // Iter 59 (Fix) — Heartbeat INMEDIATO al arrancar el servicio, sin
+            // esperar el primer fix de GPS. Antes la UI mostraba "No detectado"
+            // porque solo se escribía sentinelx_native_alive_at tras persistPing().
+            // Si el usuario estaba indoors o GPS tardaba, el servicio corría pero
+            // la UI lo reportaba muerto. Ahora: pintamos heartbeat desde onCreate.
+            writeAsyncStorageKey("sentinelx_native_alive_at", startedAt.toString())
+            startHeartbeatTicker()
 
             if (OemDetector.isHuaweiHonor(this)) {
                 Log.w(TAG, "⚠️ Dispositivo Huawei/Honor detectado. Se requiere configuración manual de batería.")
@@ -305,6 +320,12 @@ class SentinelxLocationService : Service() {
                 }
                 started = true; startedAt = System.currentTimeMillis()
                 writeStatusAtomic(alive = true, endedAt = null)
+                writeAsyncStorageKey("sentinelx_native_alive_at", startedAt.toString())
+                startHeartbeatTicker()
+            } else {
+                // Iter 59 — Al recibir re-start del AlarmManager/boot, refrescamos
+                // el heartbeat también para que la UI no muestre "stale" falso.
+                writeAsyncStorageKey("sentinelx_native_alive_at", System.currentTimeMillis().toString())
             }
         } catch (e: Throwable) {}
         return START_STICKY
@@ -312,6 +333,7 @@ class SentinelxLocationService : Service() {
 
     override fun onDestroy() {
         try {
+            stopHeartbeatTicker()
             locationCallback?.let { fusedClient?.removeLocationUpdates(it) }
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Throwable) {}
@@ -693,6 +715,38 @@ class SentinelxLocationService : Service() {
                 try { target.writeText(tmp.readText()); tmp.delete() } catch (e: Throwable) {}
             }
         } catch (e: Throwable) {}
+    }
+
+    // Iter 59 (Fix) — Heartbeat periódico cada 20s, independiente del GPS.
+    // Se arranca desde onCreate y se detiene en onDestroy. Mantiene
+    // sentinelx_native_alive_at fresco incluso si GPS no da fix (indoors,
+    // permisos parciales, etc.) para que la UI diagnóstica muestre "alive"
+    // correctamente mientras el servicio esté vivo.
+    private fun startHeartbeatTicker() {
+        if (heartbeatHandler != null) return
+        val h = Handler(Looper.getMainLooper())
+        val r = object : Runnable {
+            override fun run() {
+                try {
+                    writeAsyncStorageKey("sentinelx_native_alive_at", System.currentTimeMillis().toString())
+                    writeStatusAtomic(alive = true, endedAt = null)
+                } catch (_: Throwable) {}
+                h.postDelayed(this, 20_000L)
+            }
+        }
+        heartbeatHandler = h
+        heartbeatRunnable = r
+        h.postDelayed(r, 20_000L)
+    }
+
+    private fun stopHeartbeatTicker() {
+        try {
+            val h = heartbeatHandler
+            val r = heartbeatRunnable
+            if (h != null && r != null) h.removeCallbacks(r)
+        } catch (_: Throwable) {}
+        heartbeatHandler = null
+        heartbeatRunnable = null
     }
 
     // ══════════════════════════════════════════════════════════════════
