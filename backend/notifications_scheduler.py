@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from datetime import datetime
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -18,6 +19,25 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 logger = logging.getLogger("notif-scheduler")
+
+# ── Logger de APScheduler → stdout (no stderr) ────────────────────────────
+# Railway/K8s marcan como `severity: error` todo lo que sale por stderr, y
+# APScheduler usa el root logger que por default escribe a stderr. Los
+# mensajes "Running job … executed successfully" aparecían en rojo aunque
+# son INFO legítimos. Redirigimos los loggers `apscheduler.*` a stdout con
+# un handler propio para que el agregador los clasifique correctamente.
+def _configure_apscheduler_logging() -> None:
+    _stdout_handler = logging.StreamHandler(stream=sys.stdout)
+    _stdout_handler.setFormatter(
+        logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+    )
+    for name in ("apscheduler", "apscheduler.scheduler", "apscheduler.executors.default"):
+        lg = logging.getLogger(name)
+        lg.handlers = [_stdout_handler]   # reemplaza cualquier handler stderr previo
+        lg.setLevel(logging.INFO)
+        lg.propagate = False              # no reenvia al root (que es stderr)
+
+_configure_apscheduler_logging()
 
 _scheduler: AsyncIOScheduler | None = None
 
