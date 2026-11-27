@@ -48,6 +48,9 @@ DEFAULT_TARGETS = {
     "rondin_vencido":     ["monitoreo", "operaciones"],
     "incidencia_critica": ["operaciones", "dueno"],
     "gps_sin_ping":       ["monitoreo", "operaciones"],
+    # Iter 60 — Guardia sin desplazamiento durante X horas (posible
+    # incidente de salud, dormido, teléfono abandonado, etc.)
+    "inactividad_prolongada": ["monitoreo", "operaciones", "dueno"],
 }
 
 # --- Config default per-tenant ---
@@ -62,6 +65,9 @@ DEFAULT_SETTINGS = {
     "vencimiento_final_dias": 10,
     # Min ping GPS (para alertar guardia inactivo)
     "gps_sin_ping_minutos": 15,
+    # Iter 60 — Inactividad prolongada
+    "inactividad_minutos": 120,         # ventana de análisis (default 2h)
+    "inactividad_radio_metros": 50,     # radio máximo considerado "sin movimiento"
     # Targets por tipo (cargos que reciben)
     "targets": DEFAULT_TARGETS,
 }
@@ -100,7 +106,7 @@ async def update_settings(db, empresa_id: str, patch: Dict[str, Any]) -> Dict[st
     allowed = {
         "enabled", "channels", "vencimiento_anticipacion_dias",
         "vencimiento_cadencia_dias", "vencimiento_final_dias",
-        "gps_sin_ping_minutos", "targets",
+        "gps_sin_ping_minutos", "inactividad_minutos", "inactividad_radio_metros", "targets",
     }
     clean = {k: v for k, v in patch.items() if k in allowed}
     clean["updated_at"] = _now()
@@ -526,6 +532,107 @@ async def evaluar_gps_sin_ping(db) -> int:
                     action_url=f"/monitoreo",
                     # dedup por ventana de 30 min para evitar spam
                     dedup_key=f"gps_sin_ping:{uid}:{int(cutoff.timestamp() // 1800)}",
+                )
+                cnt += 1
+    return cnt
+
+
+# ==========================================================================
+# CRON: Detectar inactividad prolongada (guardia sin desplazamiento)
+# Iter 60 — Si el guardia tiene asignación activa + pings llegando pero
+# NO se ha movido más de `inactividad_radio_metros` en los últimos
+# `inactividad_minutos`, alertamos al supervisor. Posibles causas:
+# teléfono abandonado, guardia dormido, incidente de salud, etc.
+# ==========================================================================
+
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Distancia en metros entre 2 pares lat/lng."""
+    import math
+    R = 6371000.0
+    phi1 = math.radians(lat1); phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlam = math.radians(lon2 - lon1)
+    a = math.sin(dphi/2)**2 + math.cos(phi1)*math.cos(phi2)*math.sin(dlam/2)**2
+    return 2 * R * math.asin(math.sqrt(a))
+
+
+async def evaluar_inactividad_prolongada(db) -> int:
+    """Detecta guardias con asignación activa cuyos pings de las últimas
+    `inactividad_minutos` caen dentro de un radio de `inactividad_radio_metros`.
+    Genera notif tipo 'inactividad_prolongada'. Dedup por ventana de 4h
+    para evitar alertar cada 15min por el mismo guardia dormido."""
+    cnt = 0
+    async for emp in db.empresas.find({"deleted_at": None}, {"id": 1, "_id": 0}):
+        eid = emp["id"]
+        settings = await get_settings(db, eid)
+        if not settings.get("enabled", True):
+            continue
+        ventana_min = int(settings.get("inactividad_minutos", 120))
+        radio_m = float(settings.get("inactividad_radio_metros", 50))
+        cutoff = _now() - timedelta(minutes=ventana_min)
+
+        async for a in db.asignaciones.find(
+            {"empresa_id": eid, "deleted_at": None, "estado": {"$in": ["activa", "en_curso"]}},
+            {"usuario_id": 1, "_id": 0}
+        ):
+            uid = a.get("usuario_id")
+            if not uid:
+                continue
+            # Traer pings del guardia dentro de la ventana, ordenados por tiempo.
+            # Limitamos a 300 (equivale a ~2.5h a 30s por ping) — suficiente
+            # para calcular bounding box sin matar la DB.
+            pings_cursor = db.gps_pings.find(
+                {"usuario_id": uid, "created_at": {"$gte": cutoff}},
+                {"lat": 1, "lng": 1, "created_at": 1, "_id": 0}
+            ).sort("created_at", 1).limit(300)
+
+            lats, lngs = [], []
+            async for p in pings_cursor:
+                lat, lng = p.get("lat"), p.get("lng")
+                if lat is None or lng is None:
+                    continue
+                # Filtrar pings "offline" (lat=lng=0) que mete el stop del cliente.
+                if lat == 0 and lng == 0:
+                    continue
+                lats.append(float(lat)); lngs.append(float(lng))
+
+            # Necesitamos al menos 10 pings para considerar "inactividad"
+            # (filtra guardias que apenas acaban de llegar a un puesto estático).
+            if len(lats) < 10:
+                continue
+
+            # Max desplazamiento = distancia entre bounding box corners.
+            # Es una aproximación conservadora (sobreestima vs promedio real),
+            # lo cual nos hace MENOS propensos a falsos positivos.
+            min_lat, max_lat = min(lats), max(lats)
+            min_lng, max_lng = min(lngs), max(lngs)
+            diag_m = _haversine_m(min_lat, min_lng, max_lat, max_lng)
+
+            if diag_m <= radio_m:
+                user = await db.usuarios.find_one({"id": uid}, {"nombre": 1, "_id": 0})
+                nombre = (user or {}).get("nombre", uid[:8])
+                horas = ventana_min / 60.0
+                hrs_label = f"{horas:.1f}h" if horas != int(horas) else f"{int(horas)}h"
+                await create_notification(
+                    db, eid, "inactividad_prolongada",
+                    title=f"⚠️ Posible inactividad: {nombre}",
+                    message=(
+                        f"{nombre} lleva {hrs_label} sin moverse más de {int(radio_m)} m "
+                        f"(desplazamiento medido: {int(diag_m)} m). "
+                        "Revisá por posible incidente o teléfono abandonado."
+                    ),
+                    severity="warning",
+                    metadata={
+                        "user_id": uid,
+                        "ventana_minutos": ventana_min,
+                        "radio_metros": int(radio_m),
+                        "desplazamiento_metros": int(diag_m),
+                        "pings_analizados": len(lats),
+                    },
+                    action_url=f"/monitoreo",
+                    # Dedup por ventana de 4h — una misma inactividad genera
+                    # UNA alerta cada 4 horas, no cada tick del cron.
+                    dedup_key=f"inactividad:{uid}:{int(_now().timestamp() // (4*3600))}",
                 )
                 cnt += 1
     return cnt

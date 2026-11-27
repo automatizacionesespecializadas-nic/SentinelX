@@ -336,6 +336,28 @@ export default function GuardScreen() {
     }
   }, []);
 
+  // Iter 60 (Auto-stop al cerrar turno) — Detecta transición de turno
+  // activo → inactivo (asignación cerrada o retirada desde backend) y
+  // dispara executeStopGps() SIN modal de confirmación. Esto es acción
+  // del sistema, no del guardia. Ejemplos de cierre:
+  //   • Supervisor cierra el turno manualmente en el backoffice
+  //   • El turno expira por horario (si hay cron cierre automático)
+  //   • El guardia es re-asignado a otro objetivo
+  const prevTurnoRef = useRef<Turno | null>(null);
+  useEffect(() => {
+    const prev = prevTurnoRef.current;
+    prevTurnoRef.current = turno;
+    if (!prev) return; // primer load, no comparar
+    const prevActive = !!prev.asignacion;
+    const nowActive = !!turno?.asignacion;
+    if (prevActive && !nowActive && gpsActiveRef.current) {
+      console.log("[GPS] Turno cerrado detectado → auto-stop GPS (sin confirmación)");
+      executeStopGps().catch((e) => {
+        console.warn("[GPS] auto-stop on turno-close falló:", e?.message);
+      });
+    }
+  }, [turno]);
+
   useEffect(() => {
     loadTurno();
 

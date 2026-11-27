@@ -59,6 +59,17 @@ async def _run_rondines(app):
         logger.exception(f"[notif-cron] rondines-vencidos failed: {e}")
 
 
+async def _run_inactividad(app):
+    """Iter 60 — Detecta guardias sin desplazamiento prolongado."""
+    try:
+        import notifications_service as ns
+        cnt = await ns.evaluar_inactividad_prolongada(app.state.db)
+        if cnt:
+            logger.info(f"[notif-cron] inactividad-prolongada: {cnt} alerta(s)")
+    except Exception as e:
+        logger.exception(f"[notif-cron] inactividad-prolongada failed: {e}")
+
+
 def start(app) -> None:
     """Idempotent: solo arranca una vez por proceso."""
     global _scheduler
@@ -86,6 +97,12 @@ def start(app) -> None:
     _scheduler.add_job(
         _run_rondines, trigger=IntervalTrigger(minutes=15),
         kwargs={"app": app}, id="rondines-15min", replace_existing=True,
+        max_instances=1, coalesce=True,
+    )
+    # Iter 60 — Cada 15 min — Inactividad prolongada (sin desplazamiento >2h)
+    _scheduler.add_job(
+        _run_inactividad, trigger=IntervalTrigger(minutes=15),
+        kwargs={"app": app}, id="inactividad-15min", replace_existing=True,
         max_instances=1, coalesce=True,
     )
 

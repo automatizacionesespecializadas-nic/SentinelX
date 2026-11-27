@@ -50,6 +50,7 @@ export const TIPO_LABELS: Record<string, { label: string; group: string }> = {
   rondin_vencido: { label: "Rondín vencido", group: "Operaciones críticas" },
   incidencia_critica: { label: "Incidencia crítica", group: "Operaciones críticas" },
   gps_sin_ping: { label: "Guardia sin GPS", group: "Operaciones críticas" },
+  inactividad_prolongada: { label: "Inactividad prolongada", group: "Operaciones críticas" },
 };
 
 export const notificationsApi = {
