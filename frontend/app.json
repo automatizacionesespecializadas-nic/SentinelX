@@ -112,6 +112,9 @@
         }
       ]
     ],
+    "extra": {
+      "backendUrl": "https://sentinelx-backend-prod.up.railway.app"
+    },
     "experiments": {
       "typedRoutes": true
     }
