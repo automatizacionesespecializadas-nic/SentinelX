@@ -91,29 +91,6 @@ function withGpsServiceHardening(config) {
       });
     }
 
-    // Iter 59 (Lifeline) — Boot receiver con intent filters para revivir
-    // el lifeline tras reinicio del teléfono. Gated por el flag
-    // sentinelx_gps_should_run para no violar privacy/battery del usuario.
-    const bootReceiverName = `${packageName}.SentinelXBootReceiver`;
-    if (!app.receiver.find((r) => r.$?.["android:name"] === bootReceiverName)) {
-      app.receiver.push({
-        $: {
-          "android:name": bootReceiverName,
-          "android:enabled": "true",
-          "android:exported": "true",
-          "android:directBootAware": "true"
-        },
-        "intent-filter": [{
-          action: [
-            { $: { "android:name": "android.intent.action.BOOT_COMPLETED" } },
-            { $: { "android:name": "android.intent.action.LOCKED_BOOT_COMPLETED" } },
-            { $: { "android:name": "android.intent.action.QUICKBOOT_POWERON" } },
-            { $: { "android:name": "com.htc.intent.action.QUICKBOOT_POWERON" } }
-          ]
-        }]
-      });
-    }
-
     return cfg;
   });
 }
@@ -147,13 +124,6 @@ function withMainApplicationHooks(config) {
       const injection = `
 ${KICKOFF_MARKER}
 try {
-    // Iter 60 (Lifeline v2) — Arranque incondicional del servicio al abrir
-    // la app. El servicio nace en modo "standby" (sin pedir GPS, sin pings)
-    // y transiciona a "activo" solo cuando el flag sentinelx_gps_should_run
-    // pasa a "true" (el guardia toca "Compartir ubicación"). El gating por
-    // privacidad vive dentro del servicio (registerLocationUpdates verifica
-    // el flag), NO en el kickoff. Así el servicio reacciona al toque del
-    // guardia sin esperar al próximo arranque de app.
     val intent = Intent(applicationContext, ${packageName}.SentinelxLocationService::class.java)
     androidx.core.content.ContextCompat.startForegroundService(applicationContext, intent)
 } catch (_: Throwable) { }
@@ -256,7 +226,6 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.Location
 import android.os.Build
-import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
@@ -283,71 +252,6 @@ class SentinelxLocationService : Service() {
         const val STATUS_TMP_FILE = "native_fgs_alive.tmp"
         const val PREFS_NAME = "sentinelx_alarm_prefs"
         const val KEY_NEEDS_REFRESH = "sentinelx_token_needs_refresh"
-
-        // Iter 59 (Lifeline) — Gating por intento explícito del guardia.
-        // El servicio, su alarma de 2min y el receiver de BOOT_COMPLETED
-        // solo actúan si el flag sentinelx_gps_should_run == "true".
-        // Ese flag lo escribe signalRunToNative() cuando el guardia toca
-        // "Compartir ubicación" en la UI, y lo borra commandNativeShutdown()
-        // al logout / cierre de turno.
-        @JvmStatic
-        fun shouldNativeBeRunning(context: Context): Boolean {
-            return try {
-                val dbFile = context.getDatabasePath("RKStorage")
-                if (!dbFile.exists()) return false
-                val db = android.database.sqlite.SQLiteDatabase.openDatabase(
-                    dbFile.absolutePath, null,
-                    android.database.sqlite.SQLiteDatabase.OPEN_READONLY
-                )
-                try {
-                    val cursor = db.rawQuery(
-                        "SELECT value FROM catalystLocalStorage WHERE key = 'sentinelx_gps_should_run'",
-                        null
-                    )
-                    val v = if (cursor.moveToFirst()) cursor.getString(0) else null
-                    cursor.close()
-                    v == "true" || v == "\\"true\\""
-                } finally { db.close() }
-            } catch (_: Throwable) { false }
-        }
-
-        @JvmStatic
-        fun scheduleNextAlarm(context: Context) {
-            try {
-                val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager ?: return
-                val alarmIntent = Intent(context, SentinelXAlarmReceiver::class.java)
-                    .apply { action = SentinelXAlarmReceiver.ACTION }
-                val flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
-                val pi = android.app.PendingIntent.getBroadcast(context, SentinelXAlarmReceiver.REQ_CODE, alarmIntent, flags)
-                val triggerAt = System.currentTimeMillis() + 2L * 60L * 1000L
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && alarmMgr.canScheduleExactAlarms()) {
-                    alarmMgr.setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
-                } else {
-                    alarmMgr.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
-                }
-                Log.d(TAG, "Alarma programada +2min (lifeline).")
-            } catch (e: Throwable) {
-                Log.w(TAG, "scheduleNextAlarm fallo: \${e.message}")
-            }
-        }
-
-        @JvmStatic
-        fun cancelAlarm(context: Context) {
-            try {
-                val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager ?: return
-                val alarmIntent = Intent(context, SentinelXAlarmReceiver::class.java)
-                    .apply { action = SentinelXAlarmReceiver.ACTION }
-                val pi = android.app.PendingIntent.getBroadcast(
-                    context, SentinelXAlarmReceiver.REQ_CODE, alarmIntent,
-                    android.app.PendingIntent.FLAG_NO_CREATE or android.app.PendingIntent.FLAG_IMMUTABLE
-                )
-                if (pi != null) {
-                    alarmMgr.cancel(pi)
-                    pi.cancel()
-                    Log.d(TAG, "Alarma cancelada (lifeline off).")
-                }
-            } catch (_: Throwable) {}
-        }
     }
 
     private var fusedClient: FusedLocationProviderClient? = null
@@ -360,22 +264,6 @@ class SentinelxLocationService : Service() {
     // Se persiste en AsyncStorage vía writeAsyncStorageKey para que la UI
     // pueda mostrarlo aunque el proceso muera y reviva.
     @Volatile private var firstPingAt: Long = 0L
-
-    // Iter 59 (Fix) — Heartbeat periódico independiente del GPS.
-    // Antes la UI mostraba "No detectado" si el servicio estaba corriendo
-    // pero no había recibido primer fix (indoors / GPS off / permiso parcial).
-    // Ahora un Handler escribe el heartbeat cada 20s sin importar el GPS.
-    private var heartbeatHandler: Handler? = null
-    private var heartbeatRunnable: Runnable? = null
-
-    // Iter 60 (Lifeline v2) — Flag-poll ticker cada 10s. Verifica el flag
-    // sentinelx_gps_should_run y transiciona el servicio entre "standby"
-    // (sin GPS) y "tracking" (con GPS + alarma de respaldo). Esto reemplaza
-    // al gating viejo que vivía en MainApplication.onCreate (que no reaccionaba
-    // al toggle del guardia dentro de la misma sesión).
-    private var flagPollHandler: Handler? = null
-    private var flagPollRunnable: Runnable? = null
-    @Volatile private var isTracking: Boolean = false
 
     // Credenciales volátiles en memoria
     private var cachedToken: String? = null
@@ -394,22 +282,10 @@ class SentinelxLocationService : Service() {
             ensureChannel()
             promoteToForeground()
             fusedClient = LocationServices.getFusedLocationProviderClient(this)
-            // Iter 60 (Lifeline v2) — NO llamamos registerLocationUpdates()
-            // directo. El flag-poll ticker lo hará si el guardia tiene
-            // "Compartir ubicación" activo. Esto respeta la privacidad:
-            // servicio en foreground (notificación visible) pero sin GPS
-            // hasta que el guardia active sharing.
-            startFlagPollTicker()
+            registerLocationUpdates()
             started = true
             startedAt = System.currentTimeMillis()
             writeStatusAtomic(alive = true, endedAt = null)
-            // Iter 59 (Fix) — Heartbeat INMEDIATO al arrancar el servicio, sin
-            // esperar el primer fix de GPS. Antes la UI mostraba "No detectado"
-            // porque solo se escribía sentinelx_native_alive_at tras persistPing().
-            // Si el usuario estaba indoors o GPS tardaba, el servicio corría pero
-            // la UI lo reportaba muerto. Ahora: pintamos heartbeat desde onCreate.
-            writeAsyncStorageKey("sentinelx_native_alive_at", startedAt.toString())
-            startHeartbeatTicker()
 
             if (OemDetector.isHuaweiHonor(this)) {
                 Log.w(TAG, "⚠️ Dispositivo Huawei/Honor detectado. Se requiere configuración manual de batería.")
@@ -425,16 +301,10 @@ class SentinelxLocationService : Service() {
                 ensureChannel(); promoteToForeground()
                 if (fusedClient == null) {
                     fusedClient = LocationServices.getFusedLocationProviderClient(this)
+                    registerLocationUpdates()
                 }
-                startFlagPollTicker()
                 started = true; startedAt = System.currentTimeMillis()
                 writeStatusAtomic(alive = true, endedAt = null)
-                writeAsyncStorageKey("sentinelx_native_alive_at", startedAt.toString())
-                startHeartbeatTicker()
-            } else {
-                // Iter 59 — Al recibir re-start del AlarmManager/boot, refrescamos
-                // el heartbeat también para que la UI no muestre "stale" falso.
-                writeAsyncStorageKey("sentinelx_native_alive_at", System.currentTimeMillis().toString())
             }
         } catch (e: Throwable) {}
         return START_STICKY
@@ -442,21 +312,11 @@ class SentinelxLocationService : Service() {
 
     override fun onDestroy() {
         try {
-            stopHeartbeatTicker()
-            stopFlagPollTicker()
             locationCallback?.let { fusedClient?.removeLocationUpdates(it) }
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Throwable) {}
-        fusedClient = null; locationCallback = null; started = false; isTracking = false
+        fusedClient = null; locationCallback = null; started = false
         writeStatusAtomic(alive = false, endedAt = System.currentTimeMillis())
-        // Iter 59 (Lifeline) — Si el destroy fue por intent explícito
-        // del guardia (logout / stop sharing → should_run=false), cancelamos
-        // la alarma para que el loop muera limpio. Si fue muerte por OS
-        // (Doze/OEM), should_run sigue en "true" y la alarma re-arrancará
-        // el servicio en <2min.
-        if (!shouldNativeBeRunning(applicationContext)) {
-            cancelAlarm(applicationContext)
-        }
         super.onDestroy()
     }
 
@@ -531,22 +391,8 @@ class SentinelxLocationService : Service() {
 
     private fun registerLocationUpdates() {
         try {
-            // Iter 60 (Lifeline v2) — Gating real por privacidad: si el
-            // guardia NO activó "Compartir ubicación" (flag should_run !=
-            // "true"), no pedimos GPS. Standby silencioso. El flag-poll
-            // ticker (cada 10s) llama a este método de nuevo cuando el
-            // guardia active el toggle.
-            if (!shouldNativeBeRunning(this)) {
-                Log.d(TAG, "should_run=false → standby (sin GPS, sin pings)")
-                return
-            }
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-                Log.w(TAG, "ACCESS_FINE_LOCATION no concedido. No arranco GPS.")
-                return
-            }
-            if (locationCallback != null) {
-                // Ya registrado, evitar doble registro (evita ping duplicado).
-                return
+                stopSelf(); return
             }
             val client = fusedClient ?: return
             val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, LOCATION_INTERVAL_MS)
@@ -558,22 +404,9 @@ class SentinelxLocationService : Service() {
             }
             locationCallback = cb
             client.requestLocationUpdates(req, cb, Looper.getMainLooper())
-            // Programar alarma de respaldo SOLO cuando realmente trackeamos GPS.
-            // Si el servicio corre en standby, no hay para qué re-arrancarlo.
-            scheduleNextAlarm(applicationContext)
-            Log.i(TAG, "GPS tracking ACTIVO (should_run=true).")
         } catch (e: Throwable) {
-            Log.e(TAG, "registerLocationUpdates fallo: \${e.message}")
+            try { stopSelf() } catch (_: Throwable) {}
         }
-    }
-
-    private fun unregisterLocationUpdates() {
-        try {
-            locationCallback?.let { fusedClient?.removeLocationUpdates(it) }
-            locationCallback = null
-            cancelAlarm(applicationContext)
-            Log.i(TAG, "GPS tracking DETENIDO (standby).")
-        } catch (_: Throwable) {}
     }
 
     @Synchronized
@@ -862,91 +695,6 @@ class SentinelxLocationService : Service() {
         } catch (e: Throwable) {}
     }
 
-    // Iter 59 (Fix) — Heartbeat periódico cada 20s, independiente del GPS.
-    // Se arranca desde onCreate y se detiene en onDestroy. Mantiene
-    // sentinelx_native_alive_at fresco incluso si GPS no da fix (indoors,
-    // permisos parciales, etc.) para que la UI diagnóstica muestre "alive"
-    // correctamente mientras el servicio esté vivo.
-    private fun startHeartbeatTicker() {
-        if (heartbeatHandler != null) return
-        val h = Handler(Looper.getMainLooper())
-        val r = object : Runnable {
-            override fun run() {
-                try {
-                    writeAsyncStorageKey("sentinelx_native_alive_at", System.currentTimeMillis().toString())
-                    writeStatusAtomic(alive = true, endedAt = null)
-                } catch (_: Throwable) {}
-                h.postDelayed(this, 20_000L)
-            }
-        }
-        heartbeatHandler = h
-        heartbeatRunnable = r
-        h.postDelayed(r, 20_000L)
-    }
-
-    private fun stopHeartbeatTicker() {
-        try {
-            val h = heartbeatHandler
-            val r = heartbeatRunnable
-            if (h != null && r != null) h.removeCallbacks(r)
-        } catch (_: Throwable) {}
-        heartbeatHandler = null
-        heartbeatRunnable = null
-    }
-
-    // Iter 60 (Lifeline v2) — Flag-poll ticker. Cada 10s revisa el flag
-    // sentinelx_gps_should_run y transiciona el servicio entre standby
-    // (sin GPS) y tracking (con GPS + alarma). Permite que el servicio
-    // reaccione al toggle del guardia DENTRO de la misma sesión.
-    private fun startFlagPollTicker() {
-        if (flagPollHandler != null) return
-        val h = Handler(Looper.getMainLooper())
-        val r = object : Runnable {
-            override fun run() {
-                try {
-                    // Check stop command — logout explícito termina el servicio.
-                    val stopCmd = readAsyncStorageKey("sentinelx_native_stop_command")
-                    if (stopCmd != null) {
-                        try {
-                            val ts = stopCmd.trim().replace("\\"", "").toLong()
-                            val ageMs = System.currentTimeMillis() - ts
-                            if (ageMs in 0..60_000L) {
-                                Log.i(TAG, "Flag poll: stop_command fresco (age=\${ageMs}ms) → stopSelf")
-                                try { stopSelf() } catch (_: Throwable) {}
-                                return
-                            }
-                        } catch (_: Throwable) {}
-                    }
-                    val should = shouldNativeBeRunning(this@SentinelxLocationService)
-                    if (should && !isTracking) {
-                        Log.i(TAG, "Flag poll: should_run true → activando GPS")
-                        isTracking = true
-                        registerLocationUpdates()
-                    } else if (!should && isTracking) {
-                        Log.i(TAG, "Flag poll: should_run false → standby GPS")
-                        isTracking = false
-                        unregisterLocationUpdates()
-                    }
-                } catch (_: Throwable) {}
-                h.postDelayed(this, 10_000L)
-            }
-        }
-        flagPollHandler = h
-        flagPollRunnable = r
-        // Primer run inmediato (no esperar 10s para arrancar tracking si flag ya true).
-        h.post(r)
-    }
-
-    private fun stopFlagPollTicker() {
-        try {
-            val h = flagPollHandler
-            val r = flagPollRunnable
-            if (h != null && r != null) h.removeCallbacks(r)
-        } catch (_: Throwable) {}
-        flagPollHandler = null
-        flagPollRunnable = null
-    }
-
     // ══════════════════════════════════════════════════════════════════
     // Iter 47 — Helpers: AsyncStorage bridge + stats + batch flush
     // ══════════════════════════════════════════════════════════════════
@@ -1093,26 +841,6 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
 
         if (breakerUntil > nowMs) return
 
-        // Iter 59 (Lifeline) — Primer check: ¿el guardia tiene "Compartir
-        // ubicación" activo? Si no, el loop muere acá — ni re-programa,
-        // ni revive el FGS. Garantiza que un logout corta todo.
-        if (!SentinelxLocationService.shouldNativeBeRunning(context)) {
-            try {
-                val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
-                val pi = PendingIntent.getBroadcast(
-                    context, REQ_CODE,
-                    Intent(context, SentinelXAlarmReceiver::class.java).apply { action = ACTION },
-                    PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
-                )
-                if (alarmMgr != null && pi != null) {
-                    alarmMgr.cancel(pi)
-                    pi.cancel()
-                }
-            } catch (_: Throwable) {}
-            Log.d("SentinelXAlarm", "should_run=false → chain stopped")
-            return
-        }
-
         try {
             val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
             val alarmIntent = Intent(context, SentinelXAlarmReceiver::class.java).apply { action = ACTION }
@@ -1154,51 +882,6 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
     }
 }`;
     fs.writeFileSync(path.join(targetDir, "SentinelXAlarmReceiver.kt"), alarmReceiverKt, "utf8");
-
-    // 5. SentinelXBootReceiver.kt (Iter 59 — Lifeline)
-    // Reanima el loop tras reinicio del dispositivo SI el guardia tenía
-    // compartir ubicación activo antes de apagar/reiniciar el teléfono.
-    // Sin esto, el usuario tenía que reabrir la app post-reboot para
-    // volver a arrancar el tracking en segundo plano.
-    const bootReceiverKt = `package ${packageName}
-
-import android.content.BroadcastReceiver
-import android.content.Context
-import android.content.Intent
-import android.util.Log
-import androidx.core.content.ContextCompat
-
-class SentinelXBootReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) {
-        val action = intent.action ?: return
-        // Aceptamos: BOOT_COMPLETED (reinicio normal), QUICKBOOT (HTC/Xiaomi fastboot),
-        // LOCKED_BOOT_COMPLETED (Direct Boot, Android N+ antes de PIN).
-        if (action != Intent.ACTION_BOOT_COMPLETED
-            && action != "android.intent.action.QUICKBOOT_POWERON"
-            && action != "com.htc.intent.action.QUICKBOOT_POWERON"
-            && action != "android.intent.action.LOCKED_BOOT_COMPLETED") {
-            return
-        }
-        try {
-            // Gating por intento explícito: solo revivir si el guardia
-            // tenía compartir ubicación activo antes del reboot.
-            if (!SentinelxLocationService.shouldNativeBeRunning(context)) {
-                Log.d("SentinelXBoot", "should_run=false → no revive post-boot")
-                return
-            }
-            Log.i("SentinelXBoot", "Boot completo + should_run=true → reviviendo lifeline")
-            // 1) Re-programar la alarma de respaldo (2min).
-            SentinelxLocationService.scheduleNextAlarm(context)
-            // 2) Intentar arrancar el FGS inmediatamente (si falla por restricción
-            //    de background start post-boot, la alarma lo cubrirá en <2min).
-            try {
-                val svcIntent = Intent(context, SentinelxLocationService::class.java)
-                ContextCompat.startForegroundService(context, svcIntent)
-            } catch (_: Throwable) {}
-        } catch (_: Throwable) {}
-    }
-}`;
-    fs.writeFileSync(path.join(targetDir, "SentinelXBootReceiver.kt"), bootReceiverKt, "utf8");
 
     return cfg;
   }]);
