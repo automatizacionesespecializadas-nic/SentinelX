@@ -20,6 +20,7 @@ import {
   ActivityIndicator,
   Modal,
   TextInput,
+  useWindowDimensions,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter, Redirect } from "expo-router";
@@ -698,6 +699,11 @@ function Header({ empresa, user, onLogout }: any) {
   const { mode, setMode, isDark } = useTheme();
   const [themeOpen, setThemeOpen] = useState(false);
   const { permisos } = useAuth();
+  // Iter 58.3 — Viewport breakpoint para colocar logout en headerLeft en
+  // narrow (<560px) y evitar que el wrap del contenedor de acciones lo
+  // empuje fuera del viewport visible en móvil.
+  const { width: winWidth } = useWindowDimensions();
+  const isNarrow = winWidth < 560;
   const canNotifPanic =
     user?.role === "super_admin" || user?.role === "admin_empresa" ||
     permisos?.notif_panico?.view === true;
@@ -753,8 +759,22 @@ function Header({ empresa, user, onLogout }: any) {
             {roleLabel(user.role)} · {user.nombre}
           </Text>
         </View>
+        {/* Iter 58.3 — Logout SOLO en narrow (<560px): anclado al headerLeft
+            para garantizar visibilidad en móvil (admin_empresa con quota pills
+            lo empujaba fuera del viewport). En desktop sigue a la derecha. */}
+        {isNarrow && (
+          <TouchableOpacity
+            onPress={onLogout}
+            style={[styles.iconBtn, { marginLeft: "auto" }]}
+            testID="header-logout-mobile"
+            accessibilityLabel="Cerrar sesión"
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          >
+            <LogOut size={20} color={colors.text.secondary} />
+          </TouchableOpacity>
+        )}
       </View>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 4, rowGap: 6, flexShrink: 1, flexWrap: "wrap", justifyContent: "flex-end" }}>
         {/* Iter 48 — Filtro global de tenant activo (SOLO super_admin).
             Aplica a Roles, Clientes, Empleados, Objetivos, Cargos, Turnos y
             demás catálogos. El componente se auto-oculta para otros roles. */}
@@ -817,9 +837,13 @@ function Header({ empresa, user, onLogout }: any) {
             <Activity size={20} color={colors.text.secondary} />
           </TouchableOpacity>
         )}
-        <TouchableOpacity onPress={onLogout} style={styles.iconBtn} testID="header-logout">
-          <LogOut size={20} color={colors.text.secondary} />
-        </TouchableOpacity>
+        {/* Iter 58.3 — Logout en desktop queda a la derecha extremo.
+            En narrow se renderiza desde headerLeft (ver arriba). */}
+        {!isNarrow && (
+          <TouchableOpacity onPress={onLogout} style={styles.iconBtn} testID="header-logout" accessibilityLabel="Cerrar sesión">
+            <LogOut size={20} color={colors.text.secondary} />
+          </TouchableOpacity>
+        )}
       </View>
 
       {/* Theme picker modal */}
