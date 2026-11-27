@@ -1,0 +1,48 @@
+{
+  "project_info": {
+    "project_number": "770999441502",
+    "project_id": "iasoft-app",
+    "storage_bucket": "iasoft-app.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:770999441502:android:cb8296f96b0c519a8e7ccf",
+        "android_client_info": {
+          "package_name": "app.iasoft.mipos"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "REPLACE_WITH_FIREBASE_API_KEY_FOR_MIPOS"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:770999441502:android:763fac80af8d13608e7ccf",
+        "android_client_info": {
+          "package_name": "app.iasoft.sentinelx"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "REPLACE_WITH_FIREBASE_API_KEY_FOR_SENTINELX"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

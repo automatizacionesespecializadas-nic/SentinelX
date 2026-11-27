@@ -14,7 +14,7 @@
     ],
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.sentinelx.app",
+      "bundleIdentifier": "app.iasoft.sentinelx",
       "infoPlist": {
         "NSCameraUsageDescription": "Escanear códigos QR de rondines y capturar evidencias",
         "NSMicrophoneUsageDescription": "Grabar notas de voz para la bitácora digital",
@@ -28,7 +28,7 @@
       }
     },
     "android": {
-      "package": "com.sentinelx.app",
+      "package": "app.iasoft.sentinelx",
       "googleServicesFile": "./google-services.json",
       "softwareKeyboardLayoutMode": "pan",
       "adaptiveIcon": {
