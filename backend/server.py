@@ -617,13 +617,21 @@ from push_service import push_router  # noqa: E402
 app.include_router(notif_router)
 app.include_router(push_router)
 
+# Iter 58.6 — CORS configurable via env var `ALLOW_ORIGINS` (comma-separated).
+# Si no está definida, cae en `["*"]` como antes (dev / preview).
+# Ejemplo: ALLOW_ORIGINS="https://app.sentinelx.com,https://admin.sentinelx.com"
+_cors_env = os.environ.get("ALLOW_ORIGINS", "").strip()
+_cors_origins = [o.strip() for o in _cors_env.split(",") if o.strip()] if _cors_env else ["*"]
+_cors_credentials = _cors_origins != ["*"]  # browsers rechazan credentials con wildcard
+
 app.add_middleware(
     CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=["*"],
+    allow_credentials=_cors_credentials,
+    allow_origins=_cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+logging.getLogger("cors").info(f"CORS origins: {_cors_origins}")
 
 logging.basicConfig(
     level=logging.INFO,

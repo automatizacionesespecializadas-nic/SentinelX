@@ -8,21 +8,21 @@ import Constants from "expo-constants";
 import { storage } from "@/src/utils/storage";
 import { getTenantScopeParams } from "@/src/utils/superAdminTenantScope";
 
-// Iter 58.5 — Resolución del backend URL con fallbacks ordenados:
-//   1. `process.env.EXPO_PUBLIC_BACKEND_URL` (inyectado en build time por
-//      el `.env` del preview Y por `EXPO_PUBLIC_*` env vars del eas.json)
-//   2. `Constants.expoConfig.extra.backendUrl` (declarado en app.json →
-//      funciona SIEMPRE en el APK, sin depender del `.env`)
-//   3. undefined (último recurso — mejor fallar con mensaje claro)
+// Iter 58.6 — Resolución del backend URL con PRIORIDAD INVERTIDA:
+//   1. `Constants.expoConfig.extra.backendUrl` (USER-controlled en app.json)
+//      → tiene PRIORIDAD sobre la env var del sistema. Lo que pongas acá
+//      es lo que el APK usa, incluso si Emergent inyectó otra EXPO_PUBLIC_BACKEND_URL.
+//   2. `process.env.EXPO_PUBLIC_BACKEND_URL` (system, inyectada por Emergent
+//      en el preview). Es el fallback si no declaraste `extra.backendUrl`.
+//   3. undefined con warn claro.
 //
-// Antes, si el .env no estaba committed y eas.json no declaraba la env,
-// el APK recibía `undefined` literal y lanzaba:
-//   "no protocol: undefined/api/v1/..."
-const _envUrl = process.env.EXPO_PUBLIC_BACKEND_URL;
+// Esto permite al user sobrescribir el valor system (preview URL) con
+// su URL de producción (ej: Railway) sin tocar los secrets de Emergent.
 const _extraUrl = (Constants.expoConfig?.extra as any)?.backendUrl as string | undefined;
+const _envUrl = process.env.EXPO_PUBLIC_BACKEND_URL;
 const BASE_URL: string | undefined =
-  (_envUrl && _envUrl !== "undefined" && _envUrl.startsWith("http")) ? _envUrl :
   (_extraUrl && _extraUrl.startsWith("http")) ? _extraUrl :
+  (_envUrl && _envUrl !== "undefined" && _envUrl.startsWith("http")) ? _envUrl :
   undefined;
 
 if (!BASE_URL) {
