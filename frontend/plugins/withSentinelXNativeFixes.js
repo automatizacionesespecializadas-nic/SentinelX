@@ -147,15 +147,15 @@ function withMainApplicationHooks(config) {
       const injection = `
 ${KICKOFF_MARKER}
 try {
-    // Iter 59 (Lifeline) — Solo arrancar el FGS si el guardia había
-    // activado "Compartir ubicación" previamente. El flag lo escribe
-    // signalRunToNative() desde JS cuando toca el toggle, y lo borra
-    // commandNativeShutdown() en logout. Esto garantiza que un simple
-    // open de app NO arranca tracking por fondo si el user no lo pidió.
-    if (${packageName}.SentinelxLocationService.shouldNativeBeRunning(applicationContext)) {
-        val intent = Intent(applicationContext, ${packageName}.SentinelxLocationService::class.java)
-        androidx.core.content.ContextCompat.startForegroundService(applicationContext, intent)
-    }
+    // Iter 60 (Lifeline v2) — Arranque incondicional del servicio al abrir
+    // la app. El servicio nace en modo "standby" (sin pedir GPS, sin pings)
+    // y transiciona a "activo" solo cuando el flag sentinelx_gps_should_run
+    // pasa a "true" (el guardia toca "Compartir ubicación"). El gating por
+    // privacidad vive dentro del servicio (registerLocationUpdates verifica
+    // el flag), NO en el kickoff. Así el servicio reacciona al toque del
+    // guardia sin esperar al próximo arranque de app.
+    val intent = Intent(applicationContext, ${packageName}.SentinelxLocationService::class.java)
+    androidx.core.content.ContextCompat.startForegroundService(applicationContext, intent)
 } catch (_: Throwable) { }
 try {
     ${packageName}.OemDetector.detectAndSave(applicationContext)
@@ -368,6 +368,15 @@ class SentinelxLocationService : Service() {
     private var heartbeatHandler: Handler? = null
     private var heartbeatRunnable: Runnable? = null
 
+    // Iter 60 (Lifeline v2) — Flag-poll ticker cada 10s. Verifica el flag
+    // sentinelx_gps_should_run y transiciona el servicio entre "standby"
+    // (sin GPS) y "tracking" (con GPS + alarma de respaldo). Esto reemplaza
+    // al gating viejo que vivía en MainApplication.onCreate (que no reaccionaba
+    // al toggle del guardia dentro de la misma sesión).
+    private var flagPollHandler: Handler? = null
+    private var flagPollRunnable: Runnable? = null
+    @Volatile private var isTracking: Boolean = false
+
     // Credenciales volátiles en memoria
     private var cachedToken: String? = null
     private var cachedBaseUrl: String? = null
@@ -385,7 +394,12 @@ class SentinelxLocationService : Service() {
             ensureChannel()
             promoteToForeground()
             fusedClient = LocationServices.getFusedLocationProviderClient(this)
-            registerLocationUpdates()
+            // Iter 60 (Lifeline v2) — NO llamamos registerLocationUpdates()
+            // directo. El flag-poll ticker lo hará si el guardia tiene
+            // "Compartir ubicación" activo. Esto respeta la privacidad:
+            // servicio en foreground (notificación visible) pero sin GPS
+            // hasta que el guardia active sharing.
+            startFlagPollTicker()
             started = true
             startedAt = System.currentTimeMillis()
             writeStatusAtomic(alive = true, endedAt = null)
@@ -396,16 +410,6 @@ class SentinelxLocationService : Service() {
             // la UI lo reportaba muerto. Ahora: pintamos heartbeat desde onCreate.
             writeAsyncStorageKey("sentinelx_native_alive_at", startedAt.toString())
             startHeartbeatTicker()
-
-            // Iter 59 (Lifeline) — Bootstrap del loop de 2min. Antes el
-            // SentinelXAlarmReceiver se re-programaba a sí mismo, pero
-            // nadie disparaba la PRIMERA alarma — así que si Android
-            // mataba el FGS (Doze/OEM), nada lo resucitaba.
-            // Ahora: la primera vez que el servicio corre, programa su
-            // propia alarma de respaldo. Si el servicio es terminado,
-            // la alarma lo vuelve a arrancar, y el receiver verifica el
-            // flag sentinelx_gps_should_run antes de re-encender.
-            scheduleNextAlarm(applicationContext)
 
             if (OemDetector.isHuaweiHonor(this)) {
                 Log.w(TAG, "⚠️ Dispositivo Huawei/Honor detectado. Se requiere configuración manual de batería.")
@@ -421,8 +425,8 @@ class SentinelxLocationService : Service() {
                 ensureChannel(); promoteToForeground()
                 if (fusedClient == null) {
                     fusedClient = LocationServices.getFusedLocationProviderClient(this)
-                    registerLocationUpdates()
                 }
+                startFlagPollTicker()
                 started = true; startedAt = System.currentTimeMillis()
                 writeStatusAtomic(alive = true, endedAt = null)
                 writeAsyncStorageKey("sentinelx_native_alive_at", startedAt.toString())
@@ -439,10 +443,11 @@ class SentinelxLocationService : Service() {
     override fun onDestroy() {
         try {
             stopHeartbeatTicker()
+            stopFlagPollTicker()
             locationCallback?.let { fusedClient?.removeLocationUpdates(it) }
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Throwable) {}
-        fusedClient = null; locationCallback = null; started = false
+        fusedClient = null; locationCallback = null; started = false; isTracking = false
         writeStatusAtomic(alive = false, endedAt = System.currentTimeMillis())
         // Iter 59 (Lifeline) — Si el destroy fue por intent explícito
         // del guardia (logout / stop sharing → should_run=false), cancelamos
@@ -526,8 +531,22 @@ class SentinelxLocationService : Service() {
 
     private fun registerLocationUpdates() {
         try {
+            // Iter 60 (Lifeline v2) — Gating real por privacidad: si el
+            // guardia NO activó "Compartir ubicación" (flag should_run !=
+            // "true"), no pedimos GPS. Standby silencioso. El flag-poll
+            // ticker (cada 10s) llama a este método de nuevo cuando el
+            // guardia active el toggle.
+            if (!shouldNativeBeRunning(this)) {
+                Log.d(TAG, "should_run=false → standby (sin GPS, sin pings)")
+                return
+            }
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-                stopSelf(); return
+                Log.w(TAG, "ACCESS_FINE_LOCATION no concedido. No arranco GPS.")
+                return
+            }
+            if (locationCallback != null) {
+                // Ya registrado, evitar doble registro (evita ping duplicado).
+                return
             }
             val client = fusedClient ?: return
             val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, LOCATION_INTERVAL_MS)
@@ -539,9 +558,22 @@ class SentinelxLocationService : Service() {
             }
             locationCallback = cb
             client.requestLocationUpdates(req, cb, Looper.getMainLooper())
+            // Programar alarma de respaldo SOLO cuando realmente trackeamos GPS.
+            // Si el servicio corre en standby, no hay para qué re-arrancarlo.
+            scheduleNextAlarm(applicationContext)
+            Log.i(TAG, "GPS tracking ACTIVO (should_run=true).")
         } catch (e: Throwable) {
-            try { stopSelf() } catch (_: Throwable) {}
+            Log.e(TAG, "registerLocationUpdates fallo: \${e.message}")
         }
+    }
+
+    private fun unregisterLocationUpdates() {
+        try {
+            locationCallback?.let { fusedClient?.removeLocationUpdates(it) }
+            locationCallback = null
+            cancelAlarm(applicationContext)
+            Log.i(TAG, "GPS tracking DETENIDO (standby).")
+        } catch (_: Throwable) {}
     }
 
     @Synchronized
@@ -860,6 +892,59 @@ class SentinelxLocationService : Service() {
         } catch (_: Throwable) {}
         heartbeatHandler = null
         heartbeatRunnable = null
+    }
+
+    // Iter 60 (Lifeline v2) — Flag-poll ticker. Cada 10s revisa el flag
+    // sentinelx_gps_should_run y transiciona el servicio entre standby
+    // (sin GPS) y tracking (con GPS + alarma). Permite que el servicio
+    // reaccione al toggle del guardia DENTRO de la misma sesión.
+    private fun startFlagPollTicker() {
+        if (flagPollHandler != null) return
+        val h = Handler(Looper.getMainLooper())
+        val r = object : Runnable {
+            override fun run() {
+                try {
+                    // Check stop command — logout explícito termina el servicio.
+                    val stopCmd = readAsyncStorageKey("sentinelx_native_stop_command")
+                    if (stopCmd != null) {
+                        try {
+                            val ts = stopCmd.trim().replace("\\"", "").toLong()
+                            val ageMs = System.currentTimeMillis() - ts
+                            if (ageMs in 0..60_000L) {
+                                Log.i(TAG, "Flag poll: stop_command fresco (age=\${ageMs}ms) → stopSelf")
+                                try { stopSelf() } catch (_: Throwable) {}
+                                return
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                    val should = shouldNativeBeRunning(this@SentinelxLocationService)
+                    if (should && !isTracking) {
+                        Log.i(TAG, "Flag poll: should_run true → activando GPS")
+                        isTracking = true
+                        registerLocationUpdates()
+                    } else if (!should && isTracking) {
+                        Log.i(TAG, "Flag poll: should_run false → standby GPS")
+                        isTracking = false
+                        unregisterLocationUpdates()
+                    }
+                } catch (_: Throwable) {}
+                h.postDelayed(this, 10_000L)
+            }
+        }
+        flagPollHandler = h
+        flagPollRunnable = r
+        // Primer run inmediato (no esperar 10s para arrancar tracking si flag ya true).
+        h.post(r)
+    }
+
+    private fun stopFlagPollTicker() {
+        try {
+            val h = flagPollHandler
+            val r = flagPollRunnable
+            if (h != null && r != null) h.removeCallbacks(r)
+        } catch (_: Throwable) {}
+        flagPollHandler = null
+        flagPollRunnable = null
     }
 
     // ══════════════════════════════════════════════════════════════════
