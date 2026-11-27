@@ -608,6 +608,11 @@ html,body{margin:0;padding:0;height:100%;background:#050505;font-family:system-u
 .leaflet-control-layers{background:#0f1418 !important;color:#e6edf3 !important;border:1px solid #1f2933 !important;}
 .leaflet-control-layers-expanded{padding:8px 12px !important;}
 .leaflet-control-layers label{color:#e6edf3 !important;font-size:12px;}
+/* Iter 59 — OSM tiles invertidos → look dark sin requerir API key (reemplazo de Carto). */
+.sx-dark-tile{filter:invert(1) hue-rotate(180deg) brightness(0.95) contrast(0.9) saturate(0.8);}
+.leaflet-container{background:#0a0f14;}
+.leaflet-control-attribution{background:rgba(5,5,5,0.7) !important;color:#9aa6b2 !important;}
+.leaflet-control-attribution a{color:#00E5FF !important;}
 .legend{position:absolute;top:10px;left:10px;z-index:1000;background:#0f1418;border:1px solid #1f2933;
   padding:8px 12px;border-radius:6px;font:12px system-ui,-apple-system,sans-serif;}
 .legend .dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;vertical-align:middle;}
@@ -683,7 +688,7 @@ ${isSuperAdmin ? `<div id="controlBar">
 // available". Con maxNativeZoom=19 + maxZoom=22, Leaflet PIDE tiles a
 // nivel 19 y los ESCALA client-side (upscaling suave) hasta z=22.
 // Coherente con el comportamiento del panel Mapa GPS (RealtimePanels).
-const TILE_OPTS_STREET = {attribution:'© OSM · CARTO', maxNativeZoom:19, maxZoom:22};
+const TILE_OPTS_STREET = {attribution:'© OpenStreetMap', maxNativeZoom:19, maxZoom:22, className:'sx-dark-tile'};
 const TILE_OPTS_SAT = {attribution:'Tiles © Esri', maxNativeZoom:19, maxZoom:22};
 const TILE_OPTS_LABELS = {attribution:'Labels © Esri', maxNativeZoom:19, maxZoom:22, opacity:0.85};
 
@@ -709,7 +714,10 @@ const initialCenter = restoredView ? [restoredView.lat, restoredView.lng] : [${f
 const initialZoom = restoredView ? restoredView.zoom : 14;
 
 const m = L.map('map').setView(initialCenter, initialZoom);
-const street = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', TILE_OPTS_STREET);
+// Iter 59 — OpenStreetMap estándar (gratis, sin API key). El look dark se logra
+// via className 'sx-dark-tile' + filter CSS, aplicado solo a esta capa.
+// Carto exigió API key → ya no es viable sin registrarse. OSM es libre.
+const street = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', TILE_OPTS_STREET);
 const sat = L.layerGroup([
   L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', TILE_OPTS_SAT),
   L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}', TILE_OPTS_LABELS),

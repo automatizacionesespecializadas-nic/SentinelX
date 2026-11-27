@@ -465,13 +465,21 @@ html,body,#map{margin:0;padding:0;height:100%;background:#050505;}
 .leaflet-control-layers{background:#0f1418 !important;color:#e6edf3 !important;border:1px solid #1f2933 !important;}
 .leaflet-control-layers-expanded{padding:8px 12px !important;}
 .leaflet-control-layers label{color:#e6edf3 !important;font-family:system-ui,-apple-system,sans-serif;font-size:12px;}
+/* SentinelX: OpenStreetMap tiles invertidos → aspecto dark sin requerir API key (reemplazo de Carto). */
+.sx-dark-tile{filter:invert(1) hue-rotate(180deg) brightness(0.95) contrast(0.9) saturate(0.8);}
+.leaflet-container{background:#0a0f14;}
+.leaflet-control-attribution{background:rgba(5,5,5,0.7) !important;color:#9aa6b2 !important;}
+.leaflet-control-attribution a{color:#00E5FF !important;}
 </style>
 </head><body><div id="map"></div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 const mapObj = L.map('map').setView([${center.lat}, ${center.lng}], ${zoom});
-const streetLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',{
-  attribution:'© OSM · CARTO', maxZoom:19,
+// Iter 59 — Proveedor free sin API key. Carto exige key ahora; OSM estándar es libre
+// y aplicamos filtro CSS (invert+hue-rotate) solo a esta capa para lograr el look dark
+// original. La capa satélite (Esri) queda intacta porque no lleva la clase sx-dark-tile.
+const streetLayer = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{
+  attribution:'© OpenStreetMap', maxZoom:19, className:'sx-dark-tile',
 });
 const satelliteLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{
   attribution:'Tiles © Esri', maxZoom:19,
