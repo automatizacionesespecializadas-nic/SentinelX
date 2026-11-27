@@ -24,7 +24,7 @@
  *
  * Todas las funciones fallan silenciosamente (log + fallback) — nunca tiran.
  */
-import { Platform } from "react-native";
+import { Platform, Linking } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as FileSystem from "expo-file-system";
 
@@ -178,12 +178,27 @@ export async function signalStopToNative(): Promise<void> {
  * Autoriza al nativo a correr. Iter 48: además de la flag legacy, LIMPIA
  * cualquier stop-command residual para que un reinicio no herede un stop
  * viejo. Esta es la clave de recuperación tras el bug del iter 47.
+ *
+ * Iter 60 (Lifeline) — Además de setear el flag, dispara el FGS al toque
+ * via URL scheme sentinelxnative://start. Esto lanza la StartServiceActivity
+ * translúcida que graba el flag en SQLite (por si AsyncStorage no se flushó),
+ * arranca el FGS y agenda la alarma de respaldo. Sin este trigger explícito,
+ * el FGS solo arrancaría al próximo relaunch de la app.
  */
 export async function signalRunToNative(): Promise<void> {
   if (Platform.OS !== "android") return;
   try {
     await AsyncStorage.setItem(KEY_SHOULD_RUN, "true");
     await AsyncStorage.removeItem(KEY_STOP_COMMAND); // Iter 48 — clave.
+    // Iter 60 — Trigger explícito del FGS via StartServiceActivity.
+    // openURL falla silencioso si el scheme no está registrado (ej: APK
+    // viejo sin el intent-filter) → el flag queda escrito igual y el FGS
+    // arrancará al próximo relaunch como fallback.
+    try {
+      await Linking.openURL("sentinelxnative://start");
+    } catch (e) {
+      console.warn("[nativeGpsBridge] openURL(sentinelxnative) fallo — flag escrito, FGS arrancará al relaunch", e);
+    }
   } catch (e) {
     console.warn("[nativeGpsBridge] signalRunToNative fallo", e);
   }

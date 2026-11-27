@@ -72,9 +72,24 @@ function withGpsServiceHardening(config) {
       app.activity.push({
         $: {
           "android:name": startActivityName,
-          "android:exported": "false",
-          "android:theme": "@android:style/Theme.Translucent.NoTitleBar"
-        }
+          // Iter 60 — Exported=true + intent-filter con URL scheme para que
+          // JS pueda invocarlo via Linking.openURL("sentinelxnative://start")
+          // en el momento que el guardia toca "Compartir ubicación".
+          // noHistory + excludeFromRecents + translucent = no deja rastro UI.
+          "android:exported": "true",
+          "android:theme": "@android:style/Theme.Translucent.NoTitleBar",
+          "android:noHistory": "true",
+          "android:excludeFromRecents": "true",
+          "android:taskAffinity": ""
+        },
+        "intent-filter": [{
+          action: [{ $: { "android:name": "android.intent.action.VIEW" } }],
+          category: [
+            { $: { "android:name": "android.intent.category.DEFAULT" } },
+            { $: { "android:name": "android.intent.category.BROWSABLE" } }
+          ],
+          data: [{ $: { "android:scheme": "sentinelxnative", "android:host": "start" } }]
+        }]
       });
     }
 
@@ -88,6 +103,28 @@ function withGpsServiceHardening(config) {
           "android:enabled": "true",
           "android:exported": "false"
         }
+      });
+    }
+
+    // Iter 60 (Lifeline) — BootReceiver con intent filters para revivir el
+    // FGS tras reinicio del teléfono. Gated por el flag should_run.
+    const bootReceiverName = `${packageName}.SentinelXBootReceiver`;
+    if (!app.receiver.find((r) => r.$?.["android:name"] === bootReceiverName)) {
+      app.receiver.push({
+        $: {
+          "android:name": bootReceiverName,
+          "android:enabled": "true",
+          "android:exported": "true",
+          "android:directBootAware": "true"
+        },
+        "intent-filter": [{
+          action: [
+            { $: { "android:name": "android.intent.action.BOOT_COMPLETED" } },
+            { $: { "android:name": "android.intent.action.LOCKED_BOOT_COMPLETED" } },
+            { $: { "android:name": "android.intent.action.QUICKBOOT_POWERON" } },
+            { $: { "android:name": "com.htc.intent.action.QUICKBOOT_POWERON" } }
+          ]
+        }]
       });
     }
 
@@ -124,8 +161,16 @@ function withMainApplicationHooks(config) {
       const injection = `
 ${KICKOFF_MARKER}
 try {
-    val intent = Intent(applicationContext, ${packageName}.SentinelxLocationService::class.java)
-    androidx.core.content.ContextCompat.startForegroundService(applicationContext, intent)
+    // Iter 60 (Lifeline) — Arranque del FGS SOLO si el guardia tenía
+    // "Compartir ubicación" activo previamente (flag persistente en
+    // RKStorage). En primera sesión el flag está false, y el FGS se
+    // activa cuando el guardia toca el toggle (via StartServiceActivity
+    // + URL scheme "sentinelxnative://start"). Esto garantiza que un
+    // simple open-de-app NO arranca tracking.
+    if (${packageName}.SentinelxLocationService.shouldNativeBeRunning(applicationContext)) {
+        val intent = Intent(applicationContext, ${packageName}.SentinelxLocationService::class.java)
+        androidx.core.content.ContextCompat.startForegroundService(applicationContext, intent)
+    }
 } catch (_: Throwable) { }
 try {
     ${packageName}.OemDetector.detectAndSave(applicationContext)
@@ -184,6 +229,11 @@ object OemDetector {
     fs.writeFileSync(path.join(targetDir, "OemDetector.kt"), oemDetectorKt, "utf8");
 
     // 2. StartServiceActivity.kt
+    // Iter 60 (Lifeline) — Entry point JS→Native. Cuando el guardia toca
+    // "Compartir ubicación", JS llama Linking.openURL("sentinelxnative://start").
+    // Esta Activity translúcida se abre, graba el flag should_run=true
+    // directo en SQLite (por si el write de JS aún no se flushó), arranca
+    // el FGS + agenda alarma, y se cierra sin dejar rastro UI.
     const startActivityKt = `package ${packageName}
 
 import android.app.Activity
@@ -196,18 +246,45 @@ import androidx.core.content.ContextCompat
 class StartServiceActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        Log.d("SentinelXStart", "Iniciando servicio nativo inmediatamente desde StartServiceActivity")
+        Log.d("SentinelXStart", "Iniciando servicio nativo (via URL scheme o kickoff)")
         try {
+            // Grabar el flag should_run=true a SQLite directamente — como
+            // seguro extra contra race condition con AsyncStorage async write.
+            writeShouldRunFlag(this, true)
+
             val intent = Intent(this, SentinelxLocationService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 ContextCompat.startForegroundService(this, intent)
             } else {
                 startService(intent)
             }
+            // Agendar alarma de respaldo inmediatamente (lifeline 2min)
+            SentinelxLocationService.scheduleNextAlarm(applicationContext)
         } catch (e: Exception) {
             Log.e("SentinelXStart", "Fallo al iniciar servicio", e)
         }
         finish()
+    }
+
+    private fun writeShouldRunFlag(ctx: android.content.Context, value: Boolean) {
+        try {
+            val dbFile = ctx.getDatabasePath("RKStorage")
+            val parent = dbFile.parentFile
+            if (parent != null && !parent.exists()) parent.mkdirs()
+            val db = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+            try {
+                db.execSQL("CREATE TABLE IF NOT EXISTS catalystLocalStorage (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                val cv = android.content.ContentValues().apply {
+                    put("key", "sentinelx_gps_should_run")
+                    put("value", if (value) "true" else "false")
+                }
+                db.insertWithOnConflict("catalystLocalStorage", null, cv, android.database.sqlite.SQLiteDatabase.CONFLICT_REPLACE)
+                // También borramos el stop_command por si quedó residual.
+                db.delete("catalystLocalStorage", "key = ?", arrayOf("sentinelx_native_stop_command"))
+            } finally { db.close() }
+        } catch (e: Throwable) {
+            Log.w("SentinelXStart", "writeShouldRunFlag fallo: \${e.message}")
+        }
     }
 }`;
     fs.writeFileSync(path.join(targetDir, "StartServiceActivity.kt"), startActivityKt, "utf8");
@@ -252,6 +329,71 @@ class SentinelxLocationService : Service() {
         const val STATUS_TMP_FILE = "native_fgs_alive.tmp"
         const val PREFS_NAME = "sentinelx_alarm_prefs"
         const val KEY_NEEDS_REFRESH = "sentinelx_token_needs_refresh"
+
+        // Iter 60 (Lifeline) — Gating por intento explícito del guardia.
+        // El servicio, la alarma de 2min y el BootReceiver verifican este flag.
+        // Lo escribe signalRunToNative() en JS cuando el guardia toca
+        // "Compartir ubicación", y lo borra commandNativeShutdown() al logout.
+        // Se lee directamente de RKStorage (SQLite de AsyncStorage) para
+        // evitar depender de que JS esté activo.
+        @JvmStatic
+        fun shouldNativeBeRunning(context: Context): Boolean {
+            return try {
+                val dbFile = context.getDatabasePath("RKStorage")
+                if (!dbFile.exists()) return false
+                val db = android.database.sqlite.SQLiteDatabase.openDatabase(
+                    dbFile.absolutePath, null,
+                    android.database.sqlite.SQLiteDatabase.OPEN_READONLY
+                )
+                try {
+                    val cursor = db.rawQuery(
+                        "SELECT value FROM catalystLocalStorage WHERE key = 'sentinelx_gps_should_run'",
+                        null
+                    )
+                    val v = if (cursor.moveToFirst()) cursor.getString(0) else null
+                    cursor.close()
+                    v == "true" || v == "\\"true\\""
+                } finally { db.close() }
+            } catch (_: Throwable) { false }
+        }
+
+        @JvmStatic
+        fun scheduleNextAlarm(context: Context) {
+            try {
+                val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager ?: return
+                val alarmIntent = Intent(context, SentinelXAlarmReceiver::class.java)
+                    .apply { action = SentinelXAlarmReceiver.ACTION }
+                val flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+                val pi = android.app.PendingIntent.getBroadcast(context, SentinelXAlarmReceiver.REQ_CODE, alarmIntent, flags)
+                val triggerAt = System.currentTimeMillis() + 2L * 60L * 1000L
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && alarmMgr.canScheduleExactAlarms()) {
+                    alarmMgr.setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                } else {
+                    alarmMgr.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                }
+                Log.d(TAG, "Alarma programada +2min (lifeline).")
+            } catch (e: Throwable) {
+                Log.w(TAG, "scheduleNextAlarm fallo: \${e.message}")
+            }
+        }
+
+        @JvmStatic
+        fun cancelAlarm(context: Context) {
+            try {
+                val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager ?: return
+                val alarmIntent = Intent(context, SentinelXAlarmReceiver::class.java)
+                    .apply { action = SentinelXAlarmReceiver.ACTION }
+                val pi = android.app.PendingIntent.getBroadcast(
+                    context, SentinelXAlarmReceiver.REQ_CODE, alarmIntent,
+                    android.app.PendingIntent.FLAG_NO_CREATE or android.app.PendingIntent.FLAG_IMMUTABLE
+                )
+                if (pi != null) {
+                    alarmMgr.cancel(pi)
+                    pi.cancel()
+                    Log.d(TAG, "Alarma cancelada (lifeline off).")
+                }
+            } catch (_: Throwable) {}
+        }
     }
 
     private var fusedClient: FusedLocationProviderClient? = null
@@ -841,6 +983,25 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
 
         if (breakerUntil > nowMs) return
 
+        // Iter 60 (Lifeline) — Gate: si el guardia no tiene compartir activo
+        // (should_run != "true"), cancelamos la propia alarma y no revivimos
+        // el FGS. Esto es lo que garantiza que post-logout la chain muere sola.
+        if (!SentinelxLocationService.shouldNativeBeRunning(context)) {
+            try {
+                val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                val pi = PendingIntent.getBroadcast(
+                    context, REQ_CODE,
+                    Intent(context, SentinelXAlarmReceiver::class.java).apply { action = ACTION },
+                    PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+                )
+                if (alarmMgr != null && pi != null) {
+                    alarmMgr.cancel(pi); pi.cancel()
+                }
+            } catch (_: Throwable) {}
+            Log.d("SentinelXAlarm", "should_run=false → chain stopped")
+            return
+        }
+
         try {
             val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
             val alarmIntent = Intent(context, SentinelXAlarmReceiver::class.java).apply { action = ACTION }
@@ -882,6 +1043,46 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
     }
 }`;
     fs.writeFileSync(path.join(targetDir, "SentinelXAlarmReceiver.kt"), alarmReceiverKt, "utf8");
+
+    // 5. SentinelXBootReceiver.kt (Iter 60 — Lifeline)
+    // Reanima el FGS tras reinicio del teléfono SI y solo si el guardia
+    // tenía "Compartir ubicación" activo antes de apagar. Sin esto, tras
+    // reboot el guardia tendría que abrir la app para que el tracking vuelva.
+    const bootReceiverKt = `package ${packageName}
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.util.Log
+import androidx.core.content.ContextCompat
+
+class SentinelXBootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val action = intent.action ?: return
+        if (action != Intent.ACTION_BOOT_COMPLETED
+            && action != "android.intent.action.QUICKBOOT_POWERON"
+            && action != "com.htc.intent.action.QUICKBOOT_POWERON"
+            && action != "android.intent.action.LOCKED_BOOT_COMPLETED") {
+            return
+        }
+        try {
+            if (!SentinelxLocationService.shouldNativeBeRunning(context)) {
+                Log.d("SentinelXBoot", "should_run=false → no revive post-boot")
+                return
+            }
+            Log.i("SentinelXBoot", "Boot completo + should_run=true → reviviendo lifeline")
+            // 1) Re-programar la alarma de 2min por si el FGS falla al arrancar.
+            SentinelxLocationService.scheduleNextAlarm(context)
+            // 2) Intentar arrancar el FGS ahora (si falla por restricción de
+            //    background start post-boot, la alarma lo cubre en <2min).
+            try {
+                val svcIntent = Intent(context, SentinelxLocationService::class.java)
+                ContextCompat.startForegroundService(context, svcIntent)
+            } catch (_: Throwable) {}
+        } catch (_: Throwable) {}
+    }
+}`;
+    fs.writeFileSync(path.join(targetDir, "SentinelXBootReceiver.kt"), bootReceiverKt, "utf8");
 
     return cfg;
   }]);
