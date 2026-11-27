@@ -554,6 +554,13 @@ class SentinelxLocationService : Service() {
     @Synchronized
     private fun persistPing(loc: Location) {
         try {
+            // Iter 60 (Notif sticky) — Re-postear la notificación de FGS
+            // en cada ping. Si en Android 14+ el usuario logró swipear
+            // (OS override), reaparece dentro de ~15s. Combinado con
+            // setOngoing(true) + IMPORTANCE_LOW + CATEGORY_SERVICE, esto
+            // hace casi imposible dismissearla durante el turno.
+            try { promoteToForeground() } catch (_: Throwable) {}
+
             // Iter 48 — MODELO CON TTL (Fix B): en vez de una flag pasiva
             // sentinelx_gps_should_run (que quedaba en "false" residual y
             // deadlockeaba el servicio en cada reinicio), ahora usamos

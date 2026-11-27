@@ -534,11 +534,32 @@ function MobilePinForm({
       try {
         const selfieKey = `sentinelx_selfie_done_${empresa.dominio_empresa}_${codigo.trim()}`;
         const lastDate = await AsyncStorage.getItem(selfieKey);
-        const today = new Date();
-        const todayISO = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-        if (lastDate === todayISO) {
-          setStep("pin");
-          return;
+        // Iter 60 — Cambiado de "mismo día calendario" a "ventana de 18h".
+        // Así un turno que cruza medianoche NO re-pide selfie al guardia.
+        // 18h cubre turnos de 12h con margen holgado. Para un turno nuevo
+        // (típicamente >18h después del anterior), SÍ se pide selfie.
+        // Formato guardado: epoch_ms (nuevo) o YYYY-MM-DD (legacy, compatible).
+        if (lastDate) {
+          const now = Date.now();
+          let shouldSkip = false;
+          // Nuevo formato: epoch ms numérico
+          if (/^\d{10,}$/.test(lastDate)) {
+            const lastMs = parseInt(lastDate, 10);
+            if (!isNaN(lastMs) && (now - lastMs) < 18 * 60 * 60 * 1000) {
+              shouldSkip = true;
+            }
+          } else {
+            // Formato legacy YYYY-MM-DD: solo saltar si es HOY (preserva
+            // comportamiento viejo para selfies ya guardadas; la próxima
+            // captura usará el nuevo formato epoch).
+            const today = new Date();
+            const todayISO = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+            if (lastDate === todayISO) shouldSkip = true;
+          }
+          if (shouldSkip) {
+            setStep("pin");
+            return;
+          }
         }
       } catch {
         // Fail-open: si AsyncStorage falla, seguimos con el flow selfie normal.
@@ -552,16 +573,13 @@ function MobilePinForm({
   // Called by SelfieCapture when the guard confirms the photo.
   const onSelfieConfirmed = (base64: string) => {
     setSelfieBase64(base64);
-    // SIX SIGMA Iter 29+ — Persistir la FECHA (YYYY-MM-DD local) de la
-    // captura exitosa. Logins posteriores en el mismo día calendario
-    // saltarán directo al PIN. Al cruzar medianoche, el flag no matchea
-    // → se re-pide la selfie en el primer login del nuevo día.
+    // Iter 60 — Persistir epoch_ms en vez de YYYY-MM-DD. La ventana de
+    // 18h desde este timestamp permite reaperturas de app / reinicios
+    // de celular durante el turno sin re-pedir selfie.
     (async () => {
       try {
         const selfieKey = `sentinelx_selfie_done_${empresa.dominio_empresa}_${codigo.trim()}`;
-        const today = new Date();
-        const todayISO = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-        await AsyncStorage.setItem(selfieKey, todayISO);
+        await AsyncStorage.setItem(selfieKey, String(Date.now()));
       } catch { /* silent — no bloquea el login */ }
     })();
     setStep("pin");

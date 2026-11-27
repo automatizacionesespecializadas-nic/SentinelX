@@ -355,33 +355,48 @@ export default function GuardScreen() {
     // baja. Cero side-effects: no arranca ni detiene servicios, solo
     // espeja el estado real.
     if (Platform.OS !== "web") {
+      // Iter 60 (Fix hidratación lenta) — Reintentar la verificación hasta
+      // 10 veces (cada 3s, max 30s). Antes corría solo al montar y si
+      // TaskManager/heartbeat aún no estaba listo, el botón se quedaba
+      // gris aunque el FGS estuviera vivo. Al primer true, aplicamos y
+      // paramos. Si nunca da true, el flujo normal del toggle manual sigue.
       (async () => {
-        try {
-          const bg = await import("@/src/gps/backgroundTask");
-          const running = await bg.isBackgroundGpsRunning().catch(() => false);
-          if (!running) return;
-          const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
-          const flag = await AsyncStorage.getItem("sentinelx_gps_active");
-          const active = flag === JSON.stringify(true) || flag === "true";
-          if (active) {
-            console.log("[GPS] Hydrating UI: service alive → restoring green state.");
-            setGpsActive(true);
-            gpsActiveRef.current = true;
-          } else {
-            // SIX SIGMA — Servicio huérfano: FGS vivo pero flag=false (sesión
-            // previa no limpió). Detener limpiamente para NO mostrar la
-            // notificación "Compartiendo ubicación" sin consentimiento
-            // explícito del guardia en esta sesión.
-            console.log("[GPS] Mount: FGS orphan (flag=false) → stopping.");
-            try {
-              await bg.stopBackgroundGps();
-            } catch (e: any) {
-              console.warn("[GPS] Mount orphan stop failed:", e?.message);
+        let attempt = 0;
+        const MAX_ATTEMPTS = 10;
+        const DELAY_MS = 3000;
+        const tick = async () => {
+          try {
+            const bg = await import("@/src/gps/backgroundTask");
+            const running = await bg.isBackgroundGpsRunning().catch(() => false);
+            if (running) {
+              const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
+              const flag = await AsyncStorage.getItem("sentinelx_gps_active");
+              const active = flag === JSON.stringify(true) || flag === "true";
+              if (active) {
+                console.log(`[GPS] Hydrating UI attempt ${attempt + 1}: service alive → restoring green state.`);
+                setGpsActive(true);
+                gpsActiveRef.current = true;
+                return; // éxito — no más reintentos
+              } else {
+                // Orphan: FGS vivo pero flag false → limpieza (solo primer attempt).
+                if (attempt === 0) {
+                  console.log("[GPS] Mount: FGS orphan (flag=false) → stopping.");
+                  try { await bg.stopBackgroundGps(); } catch (e: any) {
+                    console.warn("[GPS] Mount orphan stop failed:", e?.message);
+                  }
+                }
+                return; // orphan manejado, no reintentar
+              }
             }
+          } catch (e: any) {
+            console.warn("[GPS] Hydration attempt skipped:", e?.message);
           }
-        } catch (e: any) {
-          console.warn("[GPS] Hydration skipped:", e?.message);
-        }
+          attempt++;
+          if (attempt < MAX_ATTEMPTS) {
+            setTimeout(tick, DELAY_MS);
+          }
+        };
+        tick();
       })();
     }
 
@@ -689,83 +704,114 @@ export default function GuardScreen() {
   // Inicio (home) tab AND the panic confirmation modal is not open.
   useMobileAutoRefresh(loadTurno, 10_000, tab === "home" && !confirmPanic);
 
+  // Iter 60 — Factor out del stop GPS. Se llama desde el Alert de
+  // confirmación de toggleGps. Además de la lógica original de parada,
+  // graba inmediatamente sentinelx_gps_active=false ANTES de los
+  // request de red, para que el próximo refresh de /gps/active en el
+  // mapa ya no muestre al guardia como compartiendo (defense in depth
+  // contra timeouts de red).
+  const executeStopGps = async () => {
+    // Clear any pending timeout (orphan cleanup ahora que sí vamos a parar)
+    if (gpsIntervalRef.current) {
+      clearTimeout(gpsIntervalRef.current);
+      gpsIntervalRef.current = null;
+    }
+    setGpsActive(false);
+    gpsActiveRef.current = false; // sync inmediata (evita race con AppState listener)
+    lastSentRef.current = null;
+    firstStaticAtRef.current = null;
+    currentRegimeRef.current = "vehicle";
+    if (Platform.OS !== "web") {
+      try {
+        // Iter 60 — Flag inmediato antes de cualquier llamada de red.
+        // Esto garantiza que si otra parte del app chequea este flag
+        // (ej. hidratación al reabrir), ya ve el estado "apagado" aunque
+        // el backend aún no haya recibido el /gps/off.
+        await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(false));
+        // También señalizamos al nativo que debe parar (TTL 60s). Esto
+        // garantiza que el FGS Kotlin se detenga en su próximo tick y no
+        // siga enviando pings después de que el guardia lo apagó.
+        try {
+          const { commandNativeShutdown } = await import("@/src/gps/nativeGpsBridge");
+          await commandNativeShutdown();
+        } catch { /* nativo no disponible, OK */ }
+
+        const bg = await import("@/src/gps/backgroundTask");
+        const token = await AsyncStorage.getItem("sentinelx_token");
+        const baseUrl = await AsyncStorage.getItem("sentinelx_base_url");
+        if (token && baseUrl) {
+          // 1) Vaciar cola pendiente con timeout 5s.
+          await withTimeout(bg.flushQueue(baseUrl, token), 5000, "off-flush").catch(() => {});
+
+          // 2) DOBLE AVISO en paralelo — /gps/off + ping con regime:"offline".
+          const headers = {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          };
+          const results = await Promise.allSettled([
+            withTimeout(
+              fetch(`${baseUrl}/api/v1/gps/off`, { method: "POST", headers }),
+              8000,
+              "off-marker"
+            ),
+            withTimeout(
+              fetch(`${baseUrl}/api/v1/gps/ping`, {
+                method: "POST",
+                headers,
+                body: JSON.stringify({ regime: "offline", lat: 0, lng: 0, precision: 0, velocidad: 0 }),
+              }),
+              8000,
+              "off-ping"
+            ),
+          ]);
+
+          const anyOk = results.some(
+            (r) => r.status === "fulfilled" && (r.value as Response).ok
+          );
+          if (!anyOk) {
+            await AsyncStorage.setItem("sentinelx_pending_off", "1").catch(() => {});
+          } else {
+            await AsyncStorage.removeItem("sentinelx_pending_off").catch(() => {});
+          }
+        }
+        // 3) Apagar motores nativos con timeout 3s.
+        await withTimeout(bg.stopBackgroundGps(), 3000, "off-stop").catch(() => {});
+        await withTimeout(bg.stopGpsWatchdog(), 3000, "off-stop-wd").catch(() => {});
+      } catch {}
+    }
+  };
+
   // GPS tracking toggle — ADAPTIVE rate based on movement regime:
   //   • Vehicle (≥6 km/h): ping every 7 s          (range 5–10 s)
   //   • On foot (moved ≥10 m, <6 km/h): every 22 s (range 15–30 s)
   //   • Static (<10 m since last upload): pause uploads; heartbeat every 5 min
   // We sample location every ~5 s (cheap, foreground) and decide per tick.
   const toggleGps = async () => {
-    // ALWAYS clear any pending timeout first, regardless of state.
-    // This protects against orphan handles that can accumulate
-    // if the toggle fires twice in quick succession or after a hot reload —
-    // exactly the bug that kept pings flowing after the user had tapped OFF.
+    if (gpsActive) {
+      // Iter 60 — Confirmación antes de detener. Evita stops accidentales
+      // por mal toque. La notificación de "Tracking activo" + el borde
+      // verde solo deben apagarse al cierre de turno o decisión explícita
+      // del guardia. Si fue por error, Cancelar restaura todo sin efecto.
+      Alert.alert(
+        "Dejar de compartir ubicación",
+        "¿Querés detener el tracking? Hacelo solo al cerrar tu turno o si activaste por error.",
+        [
+          { text: "Cancelar", style: "cancel" },
+          {
+            text: "Sí, detener",
+            style: "destructive",
+            onPress: () => { executeStopGps(); },
+          },
+        ]
+      );
+      return;
+    }
+
+    // Iter 60 — Orphan timeout cleanup solo en path de start (no afecta
+    // el tracking activo si el usuario cancela el modal de stop).
     if (gpsIntervalRef.current) {
       clearTimeout(gpsIntervalRef.current);
       gpsIntervalRef.current = null;
-    }
-
-    if (gpsActive) {
-      setGpsActive(false);
-      gpsActiveRef.current = false; // SIX SIGMA v6 — sync inmediata (evita race con AppState listener)
-      lastSentRef.current = null;
-      firstStaticAtRef.current = null;
-      currentRegimeRef.current = "vehicle";
-      if (Platform.OS !== "web") {
-        try {
-          const bg = await import("@/src/gps/backgroundTask");
-          const token = await AsyncStorage.getItem("sentinelx_token");
-          const baseUrl = await AsyncStorage.getItem("sentinelx_base_url");
-          if (token && baseUrl) {
-            // 1) Vaciar cola pendiente con timeout 5s. Si la red parpadea
-            //    al colgar (S24 reinicia módem 2-3s), abortamos sin colgar Hermes.
-            await withTimeout(bg.flushQueue(baseUrl, token), 5000, "off-flush").catch(() => {});
-            
-            // 2) DOBLE AVISO en paralelo — defensa profunda para tablets
-            //    chinas (Mediatek/Spreadtrum). Disparamos SIMULTÁNEAMENTE el
-            //    endpoint dedicado /gps/off y el ping con regime:"offline".
-            //    Si CUALQUIERA de los dos llega al backend, /gps/active filtra
-            //    al guarda y el marker desaparece instantáneamente del mapa.
-            const headers = {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${token}`,
-            };
-            const results = await Promise.allSettled([
-              withTimeout(
-                fetch(`${baseUrl}/api/v1/gps/off`, { method: "POST", headers }),
-                8000,
-                "off-marker"
-              ),
-              withTimeout(
-                fetch(`${baseUrl}/api/v1/gps/ping`, {
-                  method: "POST",
-                  headers,
-                  body: JSON.stringify({ regime: "offline", lat: 0, lng: 0, precision: 0, velocidad: 0 }),
-                }),
-                8000,
-                "off-ping"
-              ),
-            ]);
-            
-            // Capa B — persistencia: si AMBOS fallaron (sin red / timeout),
-            //   marcamos un flag para reintentar al próximo AppState=active.
-            const anyOk = results.some(
-              (r) => r.status === "fulfilled" && (r.value as Response).ok
-            );
-            if (!anyOk) {
-              await AsyncStorage.setItem("sentinelx_pending_off", "1").catch(() => {});
-            } else {
-              await AsyncStorage.removeItem("sentinelx_pending_off").catch(() => {});
-            }
-          }
-          // 3) Apagar motores nativos con timeout 3s. Si el SDK queda en
-          //    deadlock por One UI, abortamos y dejamos el cierre al SO.
-          await withTimeout(bg.stopBackgroundGps(), 3000, "off-stop").catch(() => {});
-          await withTimeout(bg.stopGpsWatchdog(), 3000, "off-stop-wd").catch(() => {});
-        } catch {}
-      }
-      // CORTAFUEGOS VISUAL: Retornamos de inmediato. Sin api.gpsOff() ni llamadas síncronas bloqueantes.
-      // Si la red parpadea post-llamada, la pantalla no se congela con círculos azules.
-      return;
     }
 
     const perm = await Location.requestForegroundPermissionsAsync();
