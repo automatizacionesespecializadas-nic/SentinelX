@@ -23,7 +23,9 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { getGpsOwner } from "@/src/gps/gpsOwnerFlag";
 import { getNativeFgsStatus } from "@/src/gps/nativeGpsBridge";
 
-const CHECK_INTERVAL_MS = 30_000;   // cada 30s revisa el heartbeat
+const CHECK_INTERVAL_MS = 10_000;   // Iter 59 — bajado de 30s a 10s para reaccionar
+                                     // más rápido cuando el nativo revive (menos flicker
+                                     // del marcador en el mapa por doble tracking).
 const NATIVE_STALE_TRIGGER_MS = 120_000; // >2 min sin heartbeat → activa failover
 const NATIVE_HEALTHY_MS = 60_000;   // <60s de heartbeat → desactiva failover
 
@@ -146,4 +148,15 @@ export async function stopFailoverMonitor(): Promise<void> {
 
 export async function isFailoverActive(): Promise<boolean> {
   return jsFailoverActive();
+}
+
+/**
+ * Iter 59 — Dispara un check-now manual. Útil para que la UI (hook
+ * useNativeGpsHealth) pueda forzar el apagado del tracker JS en cuanto
+ * detecta que el nativo revivió, sin esperar los 10s del interval.
+ * Minimiza el flicker del marcador en el mapa durante la ventana de
+ * transición native<->JS.
+ */
+export async function triggerFailoverCheck(): Promise<void> {
+  await checkOnce();
 }

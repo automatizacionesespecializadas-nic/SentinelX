@@ -53,9 +53,14 @@ function labelFor(owner: GpsOwner): string {
 function computeState(owner: GpsOwner, ageMs: number, failoverOn: boolean): NativeHealthState {
   if (Platform.OS !== "android") return "disabled";
   if (owner === "js") return "disabled";
+  // Iter 59 (Fix) — Si el nativo revivió (heartbeat <60s) PERO la flag
+  // sentinelx_failover_js_active quedó residual de una sesión anterior,
+  // priorizamos "alive" y dejamos que el failoverMonitor apague JS en el
+  // próximo tick (30s). Antes: la UI mostraba "respaldo JS activo"
+  // inmediatamente aunque el nativo estuviera corriendo bien.
+  if (Number.isFinite(ageMs) && ageMs < 60_000) return "alive";
   if (failoverOn) return "failover";
   if (!Number.isFinite(ageMs)) return "down";
-  if (ageMs < 60_000) return "alive";
   if (ageMs < 120_000) return "warning";
   if (ageMs < 300_000) return "stale";
   return "down";
