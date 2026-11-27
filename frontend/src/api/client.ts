@@ -4,10 +4,36 @@
  * Sentinel X — API client wrapper around fetch.
  * Auto-attaches JWT token from secure storage.
  */
+import Constants from "expo-constants";
 import { storage } from "@/src/utils/storage";
 import { getTenantScopeParams } from "@/src/utils/superAdminTenantScope";
 
-const BASE_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
+// Iter 58.5 — Resolución del backend URL con fallbacks ordenados:
+//   1. `process.env.EXPO_PUBLIC_BACKEND_URL` (inyectado en build time por
+//      el `.env` del preview Y por `EXPO_PUBLIC_*` env vars del eas.json)
+//   2. `Constants.expoConfig.extra.backendUrl` (declarado en app.json →
+//      funciona SIEMPRE en el APK, sin depender del `.env`)
+//   3. undefined (último recurso — mejor fallar con mensaje claro)
+//
+// Antes, si el .env no estaba committed y eas.json no declaraba la env,
+// el APK recibía `undefined` literal y lanzaba:
+//   "no protocol: undefined/api/v1/..."
+const _envUrl = process.env.EXPO_PUBLIC_BACKEND_URL;
+const _extraUrl = (Constants.expoConfig?.extra as any)?.backendUrl as string | undefined;
+const BASE_URL: string | undefined =
+  (_envUrl && _envUrl !== "undefined" && _envUrl.startsWith("http")) ? _envUrl :
+  (_extraUrl && _extraUrl.startsWith("http")) ? _extraUrl :
+  undefined;
+
+if (!BASE_URL) {
+  // Log claro y temprano para debug de EAS builds
+  // eslint-disable-next-line no-console
+  console.warn(
+    "[api/client] BASE_URL is undefined. " +
+    "Set EXPO_PUBLIC_BACKEND_URL in .env (committed) or eas.json env, " +
+    "or declare `expo.extra.backendUrl` in app.json."
+  );
+}
 // Exposed for modules that run outside the standard fetch flow (e.g.
 // the background TaskManager handler, which captures the URL at the
 // time `startBackgroundGps()` is invoked and stores it in AsyncStorage
