@@ -67,14 +67,15 @@ function persistCrashRecord(key: string, record: Record<string, any>): void {
   } catch {}
 }
 
-function logCrashToConsole(tag: string, record: Record<string, any>): void {
+function logCrashToConsole(tag: string, record: Record<string, any>, level: "error" | "warn" = "error"): void {
   try {
-    // Usar console.error para que aparezca en logcat como E (Error) tag.
-    console.error(
+    // PriorCrash se logea como warn (es historial, no un crash activo).
+    // CrashGuard "en vivo" se queda como error.
+    const line =
       `[SentinelX ${tag}] ${record.name || "Error"}: ${record.message || "unknown"}\n` +
       `  ts=${record.ts}\n` +
-      `  stack=${(record.stack || "").toString().slice(0, 2000)}`
-    );
+      `  stack=${(record.stack || "").toString().slice(0, 2000)}`;
+    if (level === "warn") console.warn(line); else console.error(line);
   } catch {}
 }
 
@@ -127,11 +128,32 @@ async function emitPriorCrashOnBoot(): Promise<void> {
     if (!raw) return;
     let parsed: any = null;
     try { parsed = JSON.parse(raw); } catch {}
-    if (parsed) {
-      logCrashToConsole("PriorCrash", parsed);
+    if (!parsed) {
+      await AsyncStorage.removeItem(LAST_CRASH_KEY).catch(() => {});
+      return;
     }
-    // No borramos el registro — nos sirve para mostrar en UI de diagnóstico.
-    // Un flush explícito puede hacerse desde UI de settings.
+
+    // Iter 58.4 — Filtrar crashes históricos que ya no aplican:
+    //   - Más antiguos de 1 hora → stale, irrelevante
+    //   - "Requiring unknown module …" → típico tras `yarn install` sin
+    //     reset-cache de Metro; ya resuelto al próximo boot limpio.
+    const ageMs = parsed.ts ? Date.now() - new Date(parsed.ts).getTime() : 0;
+    const msg = String(parsed.message || "");
+    const isMetroStale =
+      /Requiring unknown module/i.test(msg) ||
+      /module.*not found/i.test(msg) ||
+      /ChunkLoadError/i.test(msg);
+    if (ageMs > 60 * 60 * 1000 || isMetroStale) {
+      await AsyncStorage.removeItem(LAST_CRASH_KEY).catch(() => {});
+      return;
+    }
+
+    logCrashToConsole("PriorCrash", parsed, "warn");
+
+    // Una vez mostrado, borrar para no spamear en cada reload.
+    // El record completo se queda disponible en UI de diagnóstico via
+    // getLastCrashRecord() (si existe) hasta que el user lo limpie.
+    await AsyncStorage.removeItem(LAST_CRASH_KEY).catch(() => {});
   } catch {}
 }
 
