@@ -406,11 +406,15 @@ async def gps_active(
         # enrich with officer name + last known device (for super_admin UI)
         u = await db.usuarios.find_one(
             {"id": last["user_id"]},
-            {"_id": 0, "nombre": 1, "codigo_empleado": 1, "last_device": 1},
+            {"_id": 0, "nombre": 1, "codigo_empleado": 1, "last_device": 1, "role": 1},
         )
         if u:
             last["nombre"] = u.get("nombre")
             last["codigo_empleado"] = u.get("codigo_empleado")
+            # Rol del usuario → el frontend pinta un marker distinto para
+            # supervisor / vendedor / monitoreo vs agente_seguridad. Operaciones
+            # distingue a primera vista quién es guardia vs resto.
+            last["role"] = u.get("role") or ""
             # last_device only surfaces to super_admin (frontend RBAC).
             # Sent to all admins to avoid extra branching; frontend gates the display.
             if u.get("last_device"):

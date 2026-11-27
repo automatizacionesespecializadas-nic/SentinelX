@@ -47,6 +47,20 @@ import { createThemedStyles } from "@/src/utils/themedStyles";
 
 const isWeb = Platform.OS === "web";
 
+// SX — Paleta de roles (debe coincidir con la que inyecta el iframe Leaflet).
+// Operaciones distingue a primera vista: guardia vs supervisor vs vendedor vs otros.
+const ROLE_PALETTE: Record<string, { color: string; label: string }> = {
+  agente_seguridad: { color: "#00E5FF", label: "Guardia" },
+  supervisor:        { color: "#FFC107", label: "Supervisor" },
+  vendedor:          { color: "#AB47BC", label: "Vendedor" },
+  monitoreo:         { color: "#4DB6AC", label: "Monitoreo" },
+  admin_empresa:     { color: "#FF7043", label: "Admin" },
+};
+function paletteFor(role?: string | null) {
+  const key = (role || "").toLowerCase();
+  return ROLE_PALETTE[key] || { color: "#9E9E9E", label: key || "Otro" };
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // SS4-3: Breakpoints responsive dinámicos — MAX 5 columnas × 3 filas por página
 // ═══════════════════════════════════════════════════════════════════════════
@@ -327,13 +341,31 @@ export function GpsMapPanel() {
                     style={[styles.guardCard, { width: cardWidth }]}
                     testID={`guard-card-${it.codigo_empleado || it.id}`}
                   >
-                    {/* Fila TOP: dot de vida + nombre · #código */}
+                    {/* Fila TOP: dot de vida + nombre · #código + rol (si ≠ guardia) */}
                     <View style={styles.cardRowTop}>
                       <View style={[styles.dot, { backgroundColor: accent }]} />
                       <Text style={styles.cardName} numberOfLines={1}>
                         {it.nombre}
                         {it.codigo_empleado ? ` · #${it.codigo_empleado}` : ""}
                       </Text>
+                      {it.role && it.role !== "agente_seguridad" && (() => {
+                        const pal = paletteFor(it.role);
+                        return (
+                          <View
+                            style={[
+                              styles.rolePill,
+                              {
+                                backgroundColor: pal.color + "22",
+                                borderColor: pal.color + "66",
+                              },
+                            ]}
+                          >
+                            <Text style={[styles.rolePillText, { color: pal.color }]}>
+                              {pal.label}
+                            </Text>
+                          </View>
+                        );
+                      })()}
                     </View>
 
                     {/* Fila MIDDLE: geo · hora · ±precisión */}
@@ -452,6 +484,7 @@ function LeafletMap({
     lng: m.lng,
     name: (m.nombre || "Oficial").replace(/'/g, "\\'"),
     code: m.codigo_empleado || "",
+    role: (m.role || "").replace(/'/g, "\\'"),
     ts: m.timestamp ? Date.parse(m.timestamp) : null,
     acc: typeof m.precision === "number" ? Math.round(m.precision) : null,
   }));
@@ -499,20 +532,42 @@ mapObj.on('baselayerchange', function(e){
 const STALE_MS = 5 * 60 * 1000;
 const data = ${JSON.stringify(points)};
 const markerLayers = {};
-function buildIcon(stale) {
-  const color = stale ? '#9aa6b2' : '#00E5FF';
-  const glow = stale ? 'rgba(154,166,178,0.45)' : 'rgba(0, 229, 255, 0.85)';
-  const html = '<div style="width:14px;height:14px;border-radius:50%;background:' + color + ';border:2px solid #050505;box-shadow:0 0 8px ' + glow + '"></div>';
-  return L.divIcon({ className:'', html: html });
+// Paleta por rol — operaciones distingue de un vistazo guardia vs supervisor vs
+// vendedor vs otros. Guardia conserva el cyan histórico; roles no-guardia usan
+// colores distintos y una forma diamante para diferenciarse incluso en blanco/negro.
+const ROLE_STYLE = {
+  agente_seguridad: { color: '#00E5FF', glow: 'rgba(0, 229, 255, 0.85)', shape: 'circle', label: 'Guardia' },
+  supervisor:        { color: '#FFC107', glow: 'rgba(255, 193, 7, 0.85)', shape: 'diamond', label: 'Supervisor' },
+  vendedor:          { color: '#AB47BC', glow: 'rgba(171, 71, 188, 0.85)', shape: 'diamond', label: 'Vendedor' },
+  monitoreo:         { color: '#4DB6AC', glow: 'rgba(77, 182, 172, 0.85)', shape: 'diamond', label: 'Monitoreo' },
+  admin_empresa:     { color: '#FF7043', glow: 'rgba(255, 112, 67, 0.85)',  shape: 'diamond', label: 'Admin' },
+};
+function styleFor(role) {
+  return ROLE_STYLE[role] || { color: '#9E9E9E', glow: 'rgba(158,158,158,0.75)', shape: 'diamond', label: role || 'Otro' };
+}
+function buildIcon(stale, role) {
+  const s = styleFor(role);
+  const color = stale ? '#9aa6b2' : s.color;
+  const glow  = stale ? 'rgba(154,166,178,0.45)' : s.glow;
+  let html;
+  if (s.shape === 'diamond') {
+    // Diamante 14x14 → diferenciación de forma además de color.
+    html = '<div style="width:14px;height:14px;background:' + color + ';border:2px solid #050505;box-shadow:0 0 8px ' + glow + ';transform:rotate(45deg)"></div>';
+  } else {
+    html = '<div style="width:14px;height:14px;border-radius:50%;background:' + color + ';border:2px solid #050505;box-shadow:0 0 8px ' + glow + '"></div>';
+  }
+  return L.divIcon({ className:'', html: html, iconSize:[18,18], iconAnchor:[9,9] });
 }
 function buildPopup(p, stale, nowMs) {
+  const s = styleFor(p.role);
+  const roleBadge = '<span style="display:inline-block;background:' + s.color + '22;color:' + s.color + ';border:1px solid ' + s.color + '66;border-radius:8px;padding:1px 6px;font-size:10px;margin-left:6px;vertical-align:middle">' + s.label + '</span>';
   const accTxt = (p.acc != null) ? '<br>±' + p.acc + 'm' : '';
   const ageMs = (p.ts != null) ? (nowMs - p.ts) : Infinity;
   const ageMin = isFinite(ageMs) ? Math.round(ageMs / 60000) : null;
   const stateTxt = stale
     ? '<br><span style="color:#9aa6b2;font-weight:700"> Reposo · ' + (ageMin != null ? ageMin + ' min sin ping' : 'sin datos') + '</span>'
-    : '<br><span style="color:#00E5FF;font-weight:700">● Activo</span>';
-  return '<b>' + p.name + '</b><br>#' + p.code + accTxt + stateTxt;
+    : '<br><span style="color:' + s.color + ';font-weight:700">● Activo</span>';
+  return '<b>' + p.name + '</b>' + roleBadge + '<br>#' + p.code + accTxt + stateTxt;
 }
 function paintAll(nowMs) {
   const currentCodes = {};
@@ -521,10 +576,10 @@ function paintAll(nowMs) {
     const stale = (p.ts != null) ? (nowMs - p.ts) >= STALE_MS : true;
     if (markerLayers[p.code]) {
       markerLayers[p.code].setLatLng([p.lat, p.lng]);
-      markerLayers[p.code].setIcon(buildIcon(stale));
+      markerLayers[p.code].setIcon(buildIcon(stale, p.role));
       markerLayers[p.code].setPopupContent(buildPopup(p, stale, nowMs));
     } else {
-      const mk = L.marker([p.lat, p.lng], { icon: buildIcon(stale) })
+      const mk = L.marker([p.lat, p.lng], { icon: buildIcon(stale, p.role) })
         .bindPopup(buildPopup(p, stale, nowMs))
         .addTo(mapObj);
       markerLayers[p.code] = mk;
@@ -538,6 +593,33 @@ function paintAll(nowMs) {
   });
 }
 paintAll(Date.now());
+// Leyenda compacta — solo se renderiza si hay al menos un rol distinto a guardia
+// en el set actual de marcadores. Mantiene el mapa limpio para tenants que no
+// usaron la configuración de roles GPS permitidos.
+(function legend() {
+  const rolesPresent = {};
+  data.forEach(function(p){ rolesPresent[p.role || 'otro'] = true; });
+  const keys = Object.keys(rolesPresent).filter(function(r){ return r && r !== 'agente_seguridad'; });
+  if (keys.length === 0) return;
+  // Siempre incluimos guardia si está presente, para que la leyenda sea honesta.
+  if (rolesPresent['agente_seguridad']) keys.unshift('agente_seguridad');
+  const legendCtl = L.control({ position: 'bottomright' });
+  legendCtl.onAdd = function() {
+    const div = L.DomUtil.create('div');
+    div.style.cssText = 'background:rgba(15,20,24,0.88);border:1px solid #1f2933;border-radius:8px;padding:8px 10px;color:#e6edf3;font:12px system-ui,-apple-system,sans-serif;line-height:1.5;';
+    let html = '<div style="font-weight:700;margin-bottom:4px;color:#9aa6b2;font-size:10px;letter-spacing:0.5px;">ROLES</div>';
+    keys.forEach(function(k){
+      const s = styleFor(k);
+      const dot = s.shape === 'diamond'
+        ? '<span style="display:inline-block;width:10px;height:10px;background:' + s.color + ';transform:rotate(45deg);margin-right:8px;vertical-align:middle"></span>'
+        : '<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:' + s.color + ';margin-right:8px;vertical-align:middle"></span>';
+      html += '<div>' + dot + s.label + '</div>';
+    });
+    div.innerHTML = html;
+    return div;
+  };
+  legendCtl.addTo(mapObj);
+})();
 if (data.length > 1) {
   mapObj.fitBounds(data.map(function(p){ return [p.lat, p.lng]; }), { padding:[40,40] });
 }
@@ -870,6 +952,13 @@ const styles: any = createThemedStyles(() =>
     },
     cardRowTop: { flexDirection: "row", alignItems: "center", gap: spacing.sm },
     cardName: { color: colors.text.primary, fontSize: 14, fontWeight: "700", flex: 1 },
+    rolePill: {
+      paddingHorizontal: 6,
+      paddingVertical: 1,
+      borderRadius: 8,
+      borderWidth: 1,
+    },
+    rolePillText: { fontSize: 10, fontWeight: "700", letterSpacing: 0.3 },
     dot: { width: 10, height: 10, borderRadius: 5 },
     cardRowMid: { marginTop: spacing.xs },
     cardMeta: { color: colors.text.secondary, fontSize: 12, fontVariant: ["tabular-nums"] },
