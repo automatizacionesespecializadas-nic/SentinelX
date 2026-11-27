@@ -87,6 +87,7 @@ import PermisosPanel from "@/src/components/PermisosPanel";
 import RolesManager from "@/src/components/RolesManager";
 import DbAdminPanel from "@/src/components/DbAdminPanel";
 import DashboardNotifications from "@/src/components/DashboardNotifications";
+import { GpsSharingCard } from "@/src/components/GpsSharingCard";
 import PanicNotifier, { isPanicNotifMuted, setPanicNotifMuted } from "@/src/components/PanicNotifier";
 
 const isWeb = Platform.OS === "web";
@@ -634,6 +635,11 @@ function AdminTabsView({ role }: { role: string }) {
               </TouchableOpacity>
             </View>
             {role !== "cliente" && <DashboardNotifications onNavigate={navigateToTab} />}
+            {/* Iter 60 — GpsSharingCard se auto-renderiza solo si el usuario
+                tiene permiso (check interno a /gps/can-share). Para guardias
+                ya está en GuardScreen. Esto agrega el toggle para supervisor
+                / vendedor / etc. cuando admin los habilita en settings. */}
+            {role !== "cliente" && role !== "agente_seguridad" && <GpsSharingCard />}
             {/* DashboardNotifications muestra alertas admin (capacitaciones,
                 DAEM, portaciones, pánico). Los clientes solo ven KPIs
                 operacionales de sus servicios — sin banners admin. */}

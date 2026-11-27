@@ -68,6 +68,11 @@ DEFAULT_SETTINGS = {
     # Iter 60 — Inactividad prolongada
     "inactividad_minutos": 120,         # ventana de análisis (default 2h)
     "inactividad_radio_metros": 50,     # radio máximo considerado "sin movimiento"
+    # Iter 60 — Roles autorizados a usar "Compartir ubicación" (además del guardia).
+    # Admin del tenant edita esta lista desde Settings de Notificaciones.
+    # Los roles listados reciben el toggle en su dashboard y entran al barrido
+    # de los crons de gps_sin_ping + inactividad_prolongada.
+    "gps_roles_permitidos": ["agente_seguridad"],
     # Targets por tipo (cargos que reciben)
     "targets": DEFAULT_TARGETS,
 }
@@ -106,7 +111,8 @@ async def update_settings(db, empresa_id: str, patch: Dict[str, Any]) -> Dict[st
     allowed = {
         "enabled", "channels", "vencimiento_anticipacion_dias",
         "vencimiento_cadencia_dias", "vencimiento_final_dias",
-        "gps_sin_ping_minutos", "inactividad_minutos", "inactividad_radio_metros", "targets",
+        "gps_sin_ping_minutos", "inactividad_minutos", "inactividad_radio_metros",
+        "gps_roles_permitidos", "targets",
     }
     clean = {k: v for k, v in patch.items() if k in allowed}
     clean["updated_at"] = _now()
@@ -483,7 +489,8 @@ async def evaluar_vencimientos(db, empresa_id: Optional[str] = None) -> Dict[str
 # ==========================================================================
 
 async def evaluar_gps_sin_ping(db) -> int:
-    """Detecta guardias con turno activo pero sin ping GPS reciente.
+    """Detecta usuarios habilitados a compartir ubicación (guardias con
+    asignación + otros roles permitidos por tenant) sin ping GPS reciente.
     Genera notif tipo 'gps_sin_ping'."""
     cnt = 0
     async for emp in db.empresas.find({"deleted_at": None}, {"id": 1, "_id": 0}):
@@ -494,15 +501,29 @@ async def evaluar_gps_sin_ping(db) -> int:
         umbral_min = int(settings.get("gps_sin_ping_minutos", 15))
         cutoff = _now() - timedelta(minutes=umbral_min)
 
-        # Asignaciones efectivas activas hoy (modelo simplificado: usamos gps_pings
-        # para saber último ping por usuario).
+        # Iter 60 — Recolectamos uids elegibles por 2 vías:
+        #   A) Asignaciones activas (guardias con turno)
+        #   B) Usuarios en roles permitidos del tenant (supervisores, etc.)
+        #      que NO necesitan turno. Vemos su último ping y alertamos si
+        #      hace mucho que no envían. Se evita falso positivo con la
+        #      heurística: si NUNCA hubo ping, no alertamos (no activaron).
+        uids_elegibles: set = set()
         async for a in db.asignaciones.find(
             {"empresa_id": eid, "deleted_at": None, "estado": {"$in": ["activa", "en_curso"]}},
             {"usuario_id": 1, "_id": 0}
         ):
-            uid = a.get("usuario_id")
-            if not uid:
-                continue
+            if a.get("usuario_id"):
+                uids_elegibles.add(a["usuario_id"])
+
+        roles_extra = [r for r in settings.get("gps_roles_permitidos", ["agente_seguridad"]) if r != "agente_seguridad"]
+        if roles_extra:
+            async for u in db.usuarios.find(
+                {"empresa_id": eid, "deleted_at": None, "role": {"$in": roles_extra}},
+                {"id": 1, "_id": 0}
+            ):
+                uids_elegibles.add(u["id"])
+
+        for uid in uids_elegibles:
             last = await db.gps_pings.find_one(
                 {"usuario_id": uid}, {"created_at": 1, "_id": 0}, sort=[("created_at", -1)]
             )
@@ -519,18 +540,16 @@ async def evaluar_gps_sin_ping(db) -> int:
             if last_ts.tzinfo is None:
                 last_ts = last_ts.replace(tzinfo=timezone.utc)
             if last_ts < cutoff:
-                # Snapshot de nombre
                 user = await db.usuarios.find_one({"id": uid}, {"nombre": 1, "_id": 0})
                 nombre = (user or {}).get("nombre", uid[:8])
                 mins = int((_now() - last_ts).total_seconds() / 60)
                 await create_notification(
                     db, eid, "gps_sin_ping",
-                    title=f"Guardia sin ping GPS: {nombre}",
+                    title=f"Usuario sin ping GPS: {nombre}",
                     message=f"{nombre} no reporta ubicación hace {mins} min (umbral {umbral_min} min).",
                     severity="warning",
                     metadata={"user_id": uid, "minutos": mins},
                     action_url=f"/monitoreo",
-                    # dedup por ventana de 30 min para evitar spam
                     dedup_key=f"gps_sin_ping:{uid}:{int(cutoff.timestamp() // 1800)}",
                 )
                 cnt += 1
@@ -571,13 +590,25 @@ async def evaluar_inactividad_prolongada(db) -> int:
         radio_m = float(settings.get("inactividad_radio_metros", 50))
         cutoff = _now() - timedelta(minutes=ventana_min)
 
+        # Iter 60 — Misma lógica dual de uids_elegibles que gps_sin_ping:
+        # asignaciones activas + usuarios en roles permitidos sin turno.
+        uids_elegibles: set = set()
         async for a in db.asignaciones.find(
             {"empresa_id": eid, "deleted_at": None, "estado": {"$in": ["activa", "en_curso"]}},
             {"usuario_id": 1, "_id": 0}
         ):
-            uid = a.get("usuario_id")
-            if not uid:
-                continue
+            if a.get("usuario_id"):
+                uids_elegibles.add(a["usuario_id"])
+
+        roles_extra = [r for r in settings.get("gps_roles_permitidos", ["agente_seguridad"]) if r != "agente_seguridad"]
+        if roles_extra:
+            async for u in db.usuarios.find(
+                {"empresa_id": eid, "deleted_at": None, "role": {"$in": roles_extra}},
+                {"id": 1, "_id": 0}
+            ):
+                uids_elegibles.add(u["id"])
+
+        for uid in uids_elegibles:
             # Traer pings del guardia dentro de la ventana, ordenados por tiempo.
             # Limitamos a 300 (equivale a ~2.5h a 30s por ping) — suficiente
             # para calcular bounding box sin matar la DB.

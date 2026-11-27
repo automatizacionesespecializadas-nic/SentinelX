@@ -313,6 +313,8 @@ export const api = {
   gpsPing: (lat: number, lng: number, extra: Record<string, any> = {}) =>
     request<{ ok: boolean; id: string; timestamp: string }>("POST", "/gps/ping", { lat, lng, ...extra }, true),
   gpsOff: () => request<{ ok: boolean }>("POST", "/gps/off", {}, true),
+  // Iter 60 — ¿Este usuario puede compartir ubicación? (supervisor/vendedor/etc.)
+  gpsCanShare: () => request<{ allowed: boolean; role: string }>("GET", "/gps/can-share", undefined, true),
   // Guard taps Cerrar sesión → writes the "Finaliza turno" attendance line.
   fieldLogout: () => request<{ ok: boolean }>("POST", "/auth/field-logout", {}, true),
   gpsActive: (minutes = 10) =>

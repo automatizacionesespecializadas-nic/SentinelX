@@ -338,6 +338,34 @@ async def gps_off(
     return {"ok": True}
 
 
+# ───── Iter 60 — ¿Este usuario puede usar "Compartir ubicación"? ──────
+@rt_router.get("/gps/can-share")
+async def gps_can_share(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Devuelve si el usuario actual tiene permiso para compartir ubicación.
+    Regla:
+      • Guardias (agente_seguridad) SIEMPRE pueden.
+      • Otros roles: solo si están listados en settings.gps_roles_permitidos.
+    El frontend lee este flag para mostrar/ocultar el toggle en su dashboard.
+    """
+    role = user.role or ""
+    if role == "agente_seguridad":
+        return {"allowed": True, "role": role}
+    try:
+        import notifications_service as ns
+        db = request.app.state.db
+        settings = await ns.get_settings(db, user.empresa_id)
+        permitidos = settings.get("gps_roles_permitidos", ["agente_seguridad"])
+        return {"allowed": role in permitidos, "role": role}
+    except Exception:
+        # Fail-closed: si falla la lectura de settings, NO permitir
+        # (menos invasivo que permitir por error).
+        return {"allowed": False, "role": role}
+
+
+
 @rt_router.get("/gps/active")
 async def gps_active(
     request: Request,
