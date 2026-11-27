@@ -200,7 +200,7 @@ export default function RondinSession({ enabled, puestoName }: Props) {
     if (scanLocked.current || !sesion) return;
     // Prevención LOCAL de duplicados — evita ida-vuelta al backend cuando
     // el guarda escanea por error 2 veces el mismo punto en la misma sesión.
-    const yaLeido = (sesion.puntos_leidos || []).some((p: any) =>
+    const yaLeido = (Array.isArray(sesion.puntos_leidos) ? sesion.puntos_leidos : []).some((p: any) =>
       p?.qr_codigo === data || p?.codigo === data,
     );
     if (yaLeido) {
@@ -225,7 +225,7 @@ export default function RondinSession({ enabled, puestoName }: Props) {
         s
           ? {
               ...s,
-              puntos_leidos: [...(s.puntos_leidos || []), res.data!.punto],
+              puntos_leidos: [...(Array.isArray(s.puntos_leidos) ? s.puntos_leidos : []), res.data!.punto],
             }
           : s,
       );

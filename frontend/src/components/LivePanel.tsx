@@ -233,7 +233,16 @@ export function LivePanel({ initialTab }: { initialTab?: "bitacora" | "incidenci
     if (objetivoId) params.set("objetivo_id", objetivoId);
     const endpoint = format === "pdf" ? `${tab}.pdf` : `${tab}.xlsx`;
 
-    const base = process.env.EXPO_PUBLIC_BACKEND_URL || "";
+    // Iter 60 (Fix PDF export) — Antes: process.env.EXPO_PUBLIC_BACKEND_URL
+    // que en producción web (sentinelx.iasoft.app) puede estar vacío porque
+    // el build tomó app.json extra.backendUrl en vez de la env var del sistema.
+    // Ahora usamos getBaseUrl() que hace la misma resolución que api/client.ts.
+    const { getBaseUrl } = await import("@/src/api/client");
+    const base = getBaseUrl() || "";
+    if (!base) {
+      alert("No se pudo determinar la URL del backend. Contactá al administrador.");
+      return;
+    }
     const url = `${base}/api/v1/export/${endpoint}?${params.toString()}`;
     try {
       const token = await storage.secureGet<string>(TOKEN_KEY, "");

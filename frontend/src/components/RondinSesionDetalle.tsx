@@ -77,10 +77,16 @@ export default function RondinSesionDetalle({ visible, sesionId, tz, refs, onClo
   const cli = sesion ? (refs.clientes || []).find((c) => c.id === sesion.cliente_id) : null;
   const puesto = sesion ? (refs.puestos || []).find((p) => p.id === sesion.puesto_id) : null;
   const enCurso = sesion?.estado === "en_curso";
-  const totalPts = sesion?.puntos_leidos?.length || 0;
+  // Iter 60 (Fix crash) — Garantizar que puntos_leidos sea array antes de
+  // usar .filter/.find/.length. En producción se detectó una sesión donde
+  // puntos_leidos venía como objeto (no array), lo que crasheaba la UI con
+  // "(l.puntos_leidos || []).filter is not a function". El fallback `|| []`
+  // NO cubre ese caso porque un objeto {} es truthy.
+  const puntos: any[] = Array.isArray(sesion?.puntos_leidos) ? sesion!.puntos_leidos : [];
+  const totalPts = puntos.length;
   const totalEsperados = expected?.total || 0;
   const completados = expected?.completados || 0;
-  const fotos: any[] = sesion?.fotos || [];
+  const fotos: any[] = Array.isArray(sesion?.fotos) ? sesion!.fotos : [];
 
   return (
     <Modal visible animationType="fade" transparent onRequestClose={onClose}>
@@ -155,7 +161,7 @@ export default function RondinSesionDetalle({ visible, sesionId, tz, refs, onClo
                   <Text style={styles.sectionTitle}>Puntos del recorrido</Text>
                   <View style={styles.timeline}>
                     {(expected?.esperados || []).map((p: any) => {
-                      const scanned = (sesion.puntos_leidos || []).find((s: any) => s.punto_id === p.id);
+                      const scanned = puntos.find((s: any) => s.punto_id === p.id);
                       return (
                         <View key={p.id} style={styles.tlRow}>
                           {scanned ? (
@@ -180,7 +186,7 @@ export default function RondinSesionDetalle({ visible, sesionId, tz, refs, onClo
                       );
                     })}
                     {/* Free-text scans (no punto_id) */}
-                    {(sesion.puntos_leidos || []).filter((s: any) => !s.punto_id).map((s: any, idx: number) => (
+                    {puntos.filter((s: any) => !s.punto_id).map((s: any, idx: number) => (
                       <View key={`free-${idx}`} style={styles.tlRow}>
                         <CheckCircle2 size={18} color={colors.tactical.warning} />
                         <View style={{ flex: 1 }}>

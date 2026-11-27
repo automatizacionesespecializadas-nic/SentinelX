@@ -1249,7 +1249,18 @@ render(0);
       key={`${points[0].t}|${points[points.length - 1].t}|${points.length}`}
       // @ts-ignore — srcDoc is the standard way to inline HTML into an iframe
       srcDoc={html}
-      style={{ width: "100%", height: 360, border: `1px solid ${colors.surface.border}`, borderRadius: 8, marginTop: spacing.md }}
+      // Iter 60 — Mapa a altura responsive para análisis en desktop.
+      // En web: calc(100vh - 280px) = aprox 70-80% del viewport descontando
+      // header, filtros, stats cards, barra de playback y padding.
+      // En native: altura fija 640px (suficiente para mobile).
+      style={{
+        width: "100%",
+        height: Platform.OS === "web" ? ("calc(100vh - 280px)" as any) : 640,
+        minHeight: 400,
+        border: `1px solid ${colors.surface.border}`,
+        borderRadius: 8,
+        marginTop: spacing.md,
+      }}
       title="Historial GPS Map"
     />
   );
