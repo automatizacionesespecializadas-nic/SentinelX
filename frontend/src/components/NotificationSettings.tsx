@@ -18,6 +18,20 @@ import {
   CARGOS_LABELS, TIPO_LABELS,
 } from "@/src/api/notifications";
 
+// Roles del sistema que pueden compartir ubicación GPS.
+// `agente_seguridad` queda SIEMPRE permitido (lo marcamos locked en la UI)
+// porque es el flujo original del guardia y se protege contra desactivarlo
+// por error. `cliente` no se expone — no tiene sentido rastrearlo.
+const GPS_SHAREABLE_ROLES: Array<{ key: string; label: string; locked?: boolean }> = [
+  { key: "agente_seguridad", label: "Oficial / Guardia", locked: true },
+  { key: "supervisor",       label: "Supervisor" },
+  { key: "monitoreo",        label: "Monitoreo" },
+  { key: "jefe",             label: "Jefe" },
+  { key: "gerente",          label: "Gerente" },
+  { key: "rrhh",             label: "RRHH" },
+  { key: "admin_empresa",    label: "Admin Empresa" },
+];
+
 export function NotificationSettingsPanel() {
   const { colors } = useTheme();
   const [settings, setSettings] = useState<NSettings | null>(null);
@@ -50,6 +64,22 @@ export function NotificationSettingsPanel() {
     setDirty(true);
   }, []);
 
+  const toggleGpsRole = useCallback((role: string) => {
+    setSettings((prev) => {
+      if (!prev) return prev;
+      const current = prev.gps_roles_permitidos || ["agente_seguridad"];
+      // agente_seguridad siempre presente — no se puede remover desde la UI.
+      if (role === "agente_seguridad") return prev;
+      const next = current.includes(role)
+        ? current.filter((r) => r !== role)
+        : [...current, role];
+      // Garantizamos que guardia siempre esté incluido (idempotente).
+      if (!next.includes("agente_seguridad")) next.unshift("agente_seguridad");
+      return { ...prev, gps_roles_permitidos: next };
+    });
+    setDirty(true);
+  }, []);
+
   const save = useCallback(async () => {
     if (!settings) return;
     setSaving(true);
@@ -60,6 +90,7 @@ export function NotificationSettingsPanel() {
       vencimiento_cadencia_dias: settings.vencimiento_cadencia_dias,
       vencimiento_final_dias: settings.vencimiento_final_dias,
       gps_sin_ping_minutos: settings.gps_sin_ping_minutos,
+      gps_roles_permitidos: settings.gps_roles_permitidos || ["agente_seguridad"],
       targets: settings.targets,
     });
     setSaving(false);
@@ -149,6 +180,47 @@ export function NotificationSettingsPanel() {
             onChange={(n) => patch({ gps_sin_ping_minutos: n })}
             colors={colors}
           />
+        </Section>
+
+        {/* ROLES AUTORIZADOS A COMPARTIR GPS */}
+        <Section title="Compartir ubicación · roles autorizados" colors={colors}>
+          <View style={{ padding: 12, gap: 8 }}>
+            <Text style={{ color: colors.text.muted, fontSize: 12, lineHeight: 18 }}>
+              Los usuarios con los roles marcados verán el botón <Text style={{ fontWeight: "700", color: colors.text.secondary }}>“Compartir ubicación”</Text> en su dashboard y aparecerán en el mapa GPS en vivo, incluso sin turno asignado. Las alertas de GPS sin ping e inactividad prolongada también los cubrirán.
+            </Text>
+            <View style={styles.cargoRow}>
+              {GPS_SHAREABLE_ROLES.map((r) => {
+                const active = (settings.gps_roles_permitidos || ["agente_seguridad"]).includes(r.key);
+                const locked = r.locked;
+                return (
+                  <TouchableOpacity
+                    key={r.key}
+                    onPress={() => !locked && toggleGpsRole(r.key)}
+                    disabled={locked}
+                    style={[
+                      styles.cargoChip,
+                      {
+                        backgroundColor: active ? colors.tactical.telemetry + "22" : "transparent",
+                        borderColor: active ? colors.tactical.telemetry : colors.surface.border,
+                        opacity: locked ? 0.75 : 1,
+                      },
+                    ]}
+                  >
+                    <Text style={{
+                      fontSize: 12,
+                      color: active ? colors.tactical.telemetry : colors.text.secondary,
+                      fontWeight: active ? "600" : "500",
+                    }}>
+                      {active ? "✓ " : ""}{r.label}{locked ? "  🔒" : ""}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+            <Text style={{ color: colors.text.muted, fontSize: 11, fontStyle: "italic" }}>
+              🔒 El rol Oficial / Guardia no se puede desactivar — es el flujo base del sistema.
+            </Text>
+          </View>
         </Section>
 
         {/* TARGETS por tipo */}

@@ -69,7 +69,16 @@ class SettingsPatch(BaseModel):
     vencimiento_cadencia_dias: Optional[int] = None
     vencimiento_final_dias: Optional[int] = None
     gps_sin_ping_minutos: Optional[int] = None
+    gps_roles_permitidos: Optional[List[str]] = None
     targets: Optional[dict] = None
+
+
+# Whitelist de roles aceptables para compartir GPS — evita que un payload
+# arbitrario inserte strings basura en la configuración del tenant.
+GPS_ROLES_WHITELIST = {
+    "agente_seguridad", "supervisor", "monitoreo", "jefe", "gerente",
+    "rrhh", "admin_empresa",
+}
 
 
 def _require_admin(user: CurrentUser) -> None:
@@ -102,6 +111,18 @@ async def update_notification_settings(
             for c in cargos:
                 if c not in ns.CARGOS_VALIDOS:
                     raise HTTPException(400, f"cargo inválido: {c}")
+    # Validar lista de roles GPS — whitelist + guardia siempre presente.
+    if "gps_roles_permitidos" in clean:
+        raw = clean["gps_roles_permitidos"] or []
+        if not isinstance(raw, list):
+            raise HTTPException(400, "gps_roles_permitidos debe ser lista")
+        invalid = [r for r in raw if r not in GPS_ROLES_WHITELIST]
+        if invalid:
+            raise HTTPException(400, f"rol GPS inválido: {', '.join(invalid)}")
+        # Deduplicamos y garantizamos que guardia esté siempre incluido —
+        # es el flujo base del sistema, removerlo rompería a los oficiales.
+        normalized = list({*raw, "agente_seguridad"})
+        clean["gps_roles_permitidos"] = normalized
     return await ns.update_settings(db, user.empresa_id, clean)
 
 
