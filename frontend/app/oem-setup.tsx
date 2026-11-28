@@ -47,10 +47,24 @@ export default function OemSetupScreen() {
   }, [guide.severity]);
 
   const markDone = useCallback(async () => {
-    try { await AsyncStorage.setItem(ACK_KEY, "1"); } catch {}
+    try {
+      // SX — Setear AMBAS banderas que la app consulta para decidir si
+      // mostrar el aviso de configuración:
+      //   - `sx_oem_onboarding_acked_v1` → tracking propio de esta pantalla
+      //   - `sentinelx_battery_opt_ok`   → bandera que mira el banner del
+      //     GuardScreen (PermissionGuideBanner). Sin esto, el usuario
+      //     completaba el onboarding y el banner seguía apareciendo.
+      // AsyncStorage sobrevive a cerrar app, reboot y matar proceso. Solo
+      // se limpia con "Borrar datos" o desinstalar/reinstalar. Comportamiento
+      // explícitamente pedido por el usuario.
+      await Promise.all([
+        AsyncStorage.setItem(ACK_KEY, "1"),
+        AsyncStorage.setItem("sentinelx_battery_opt_ok", "1"),
+      ]);
+    } catch {}
     Alert.alert(
       "Listo",
-      "Marcamos tu dispositivo como configurado. Si notás cortes en el servicio igual, volvé a esta pantalla.",
+      "Marcamos tu dispositivo como configurado. No volveremos a pedir estos pasos salvo que borres los datos de la app o la reinstales. Si el servicio se te corta igual, podés volver a esta pantalla cuando quieras.",
       [{ text: "OK", onPress: () => router.back() }],
     );
   }, []);
@@ -187,7 +201,7 @@ export default function OemSetupScreen() {
         </TouchableOpacity>
 
         <Text style={styles.footerHint}>
-          Marca · <Text style={{ color: colors.text.secondary }}>{brand}</Text>  ·  Si volvés a cambiar de equipo, podés abrir esta pantalla desde el dashboard.
+          Marca · <Text style={{ color: colors.text.secondary }}>{brand}</Text>  ·  No volveremos a pedir estos pasos salvo que borres los datos de la app o la reinstales.
         </Text>
       </ScrollView>
     </SafeAreaView>
