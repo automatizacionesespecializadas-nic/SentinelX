@@ -101,6 +101,7 @@ async function resizeRawBase64(raw: string): Promise<string> {
 // Lee dinámicamente Device.brand y Device.modelName para mensajes personalizados.
 // ══════════════════════════════════════════════════════════════════════════
 function PermissionGuideBanner() {
+  const router = useRouter();
   const [showBanner, setShowBanner] = useState(false);
   const [message, setMessage] = useState("Configuración pendiente para turnos largos.");
 
@@ -154,25 +155,15 @@ function PermissionGuideBanner() {
           paddingVertical: 6, 
           borderRadius: radius.sm 
         }}
-        onPress={async () => {
-          try {
-            const oem = await import("@/src/gps/oemBatteryHelper");
-            const opened = await oem.openBatteryOptimizationSettings();
-            if (!opened) {
-              Linking.openSettings();
-            }
-            const bgPerm = await Location.getBackgroundPermissionsAsync();
-            if (bgPerm.status !== "granted" && !(bgPerm as any).granted) {
-              await Location.requestBackgroundPermissionsAsync();
-            }
-            setShowBanner(false);
-          } catch (e) {
-            Linking.openSettings();
-          }
+        onPress={() => {
+          // SX — redirige a la guía por marca (Xiaomi, Samsung, Huawei, Honor, Oppo…).
+          // La pantalla detecta el fabricante y expone los atajos nativos correctos,
+          // además de pedir el permiso de ubicación 'siempre' si falta.
+          try { router.push("/oem-setup" as any); } catch { Linking.openSettings(); }
         }}
       >
         <Text style={{ color: colors.bg.obsidian, fontWeight: "700", fontSize: 12 }}>
-          Abrir Ajustes
+          Guía por marca
         </Text>
       </TouchableOpacity>
       <TouchableOpacity onPress={() => setShowBanner(false)} style={{ marginLeft: spacing.sm, padding: 4 }}>

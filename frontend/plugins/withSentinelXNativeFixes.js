@@ -205,23 +205,71 @@ import android.content.Context
 import android.os.Build
 import android.util.Log
 
+/**
+ * SX — Detector de fabricante. Cada fabricante Android con skin propio
+ * (MIUI, EMUI, MagicOS, ColorOS, FuntouchOS, OneUI…) impone capas de
+ * ahorro de bateria agresivas que matan FGS si el usuario no las desactiva
+ * manualmente. Esta clase expone detectBrand() → string normalizado
+ * que la UI JS lee para guiar al usuario a los ajustes correctos.
+ */
 object OemDetector {
     private const val TAG = "OemDetector"
     private const val PREFS_NAME = "sentinelx_oem_prefs"
-    private const val KEY_IS_HUAWEI = "is_huawei_honor"
+    private const val KEY_BRAND = "brand_code"
+    private const val KEY_IS_HUAWEI = "is_huawei_honor" // legacy — mantenido para compat
+
+    // Códigos estables usados por el frontend. Mantener sincronizados con
+    // src/utils/oemBattery.ts.
+    const val BRAND_XIAOMI    = "xiaomi"
+    const val BRAND_SAMSUNG   = "samsung"
+    const val BRAND_HUAWEI    = "huawei"
+    const val BRAND_HONOR     = "honor"
+    const val BRAND_OPPO      = "oppo"
+    const val BRAND_REALME    = "realme"
+    const val BRAND_VIVO      = "vivo"
+    const val BRAND_ONEPLUS   = "oneplus"
+    const val BRAND_MOTOROLA  = "motorola"
+    const val BRAND_GOOGLE    = "google"
+    const val BRAND_NOTHING   = "nothing"
+    const val BRAND_GENERIC   = "generic"
 
     fun detectAndSave(context: Context) {
-        val brand = Build.BRAND?.lowercase() ?: ""
-        val manufacturer = Build.MANUFACTURER?.lowercase() ?: ""
-        val isHuaweiHonor = brand.contains("huawei") || brand.contains("honor") || manufacturer.contains("huawei") || manufacturer.contains("honor")
-
+        val code = detectBrandCode()
+        val isHuaweiHonor = code == BRAND_HUAWEI || code == BRAND_HONOR
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_BRAND, code)
             .putBoolean(KEY_IS_HUAWEI, isHuaweiHonor)
             .apply()
-
-        Log.i(TAG, "OEM detectado: brand=\$brand, isHuaweiHonor=\$isHuaweiHonor")
+        Log.i(TAG, "OEM detectado: brand=\${Build.BRAND} manufacturer=\${Build.MANUFACTURER} → \$code")
     }
 
+    @JvmStatic
+    fun detectBrandCode(): String {
+        val brand = (Build.BRAND ?: "").lowercase()
+        val manuf = (Build.MANUFACTURER ?: "").lowercase()
+        val both  = "\$brand \$manuf"
+        return when {
+            "xiaomi"   in both || "redmi"    in both || "poco" in both -> BRAND_XIAOMI
+            "honor"    in both                                          -> BRAND_HONOR
+            "huawei"   in both                                          -> BRAND_HUAWEI
+            "samsung"  in both                                          -> BRAND_SAMSUNG
+            "realme"   in both                                          -> BRAND_REALME
+            "oppo"     in both                                          -> BRAND_OPPO
+            "vivo"     in both || "iqoo"    in both                     -> BRAND_VIVO
+            "oneplus"  in both                                          -> BRAND_ONEPLUS
+            "motorola" in both || "moto"    in both                     -> BRAND_MOTOROLA
+            "google"   in both || "pixel"   in both                     -> BRAND_GOOGLE
+            "nothing"  in both                                          -> BRAND_NOTHING
+            else                                                        -> BRAND_GENERIC
+        }
+    }
+
+    fun getBrand(context: Context): String {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_BRAND, null) ?: detectBrandCode()
+    }
+
+    // Compat — código existente aún llama a isHuaweiHonor.
     fun isHuaweiHonor(context: Context): Boolean {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(KEY_IS_HUAWEI, false)
     }
@@ -322,8 +370,17 @@ class SentinelxLocationService : Service() {
         private const val TAG = "SentinelxLocSvc"
         const val NOTIF_ID = 47823
         const val CHANNEL_ID_NATIVE = "sentinelx-gps-native"
-        private const val LOCATION_INTERVAL_MS = 15_000L
-        private const val LOCATION_MIN_INTERVAL_MS = 5_000L
+        private const val LOCATION_INTERVAL_MS = 30_000L
+        private const val LOCATION_MIN_INTERVAL_MS = 15_000L
+        // SX BATTERY — Desplazamiento mínimo entre callbacks de ubicación.
+        // Cuando el guardia está estático (sentado, en garita, en reposo),
+        // el FusedLocationProvider NO despierta el callback hasta que se
+        // mueva al menos esta distancia. Sin esto, con GPS activo se recibe
+        // un fix cada LOCATION_INTERVAL_MS aunque el teléfono esté quieto,
+        // despertando CPU, radio y red en vano. 20m es un umbral práctico:
+        // menor al largo de una ronda normal, mayor al drift típico del GPS
+        // en interior (que podría generar pings fantasma de ~5-10m).
+        private const val LOCATION_MIN_DISPLACEMENT_M = 20f
         const val PING_QUEUE_FILE = "sentinelx_native_pings.jsonl"
         const val STATUS_FILE = "native_fgs_alive.txt"
         const val STATUS_TMP_FILE = "native_fgs_alive.tmp"
@@ -537,8 +594,19 @@ class SentinelxLocationService : Service() {
                 stopSelf(); return
             }
             val client = fusedClient ?: return
-            val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, LOCATION_INTERVAL_MS)
-                .setMinUpdateIntervalMillis(LOCATION_MIN_INTERVAL_MS).setWaitForAccurateLocation(false).build()
+            // SX BATTERY — Prioridad BALANCED (no HIGH_ACCURACY). Diferencia real:
+            //   HIGH_ACCURACY  → GPS siempre on + WiFi scan continuo (~4-7% hora de bateria)
+            //   BALANCED       → prioriza red (cell+wifi), sube GPS sólo si hace falta
+            //                    precision ~20-100m, uso de bateria ~1-2% hora
+            // Para rastreo de guardia en calle BALANCED sobra. Si precisamos sub-10m
+            // (ej. puntos de control pegados), el setMinUpdateDistanceMeters igual
+            // no deja pasar updates imprecisos y el propio provider sube a GPS cuando
+            // la red no alcanza.
+            val req = LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, LOCATION_INTERVAL_MS)
+                .setMinUpdateIntervalMillis(LOCATION_MIN_INTERVAL_MS)
+                .setMinUpdateDistanceMeters(LOCATION_MIN_DISPLACEMENT_M)
+                .setWaitForAccurateLocation(false)
+                .build()
             val cb = object : LocationCallback() {
                 override fun onLocationResult(result: LocationResult) {
                     try { for (loc in result.locations) persistPing(loc) } catch (e: Throwable) {}
