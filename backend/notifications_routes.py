@@ -70,6 +70,7 @@ class SettingsPatch(BaseModel):
     vencimiento_final_dias: Optional[int] = None
     gps_sin_ping_minutos: Optional[int] = None
     gps_roles_permitidos: Optional[List[str]] = None
+    offline_cache_dias: Optional[int] = None
     targets: Optional[dict] = None
 
 
@@ -123,6 +124,15 @@ async def update_notification_settings(
         # es el flujo base del sistema, removerlo rompería a los oficiales.
         normalized = list({*raw, "agente_seguridad"})
         clean["gps_roles_permitidos"] = normalized
+    # Validar offline_cache_dias: 1-30 días (rango razonable).
+    if "offline_cache_dias" in clean:
+        try:
+            v = int(clean["offline_cache_dias"])
+        except Exception:
+            raise HTTPException(400, "offline_cache_dias debe ser número entero")
+        if v < 1 or v > 30:
+            raise HTTPException(400, "offline_cache_dias debe estar entre 1 y 30")
+        clean["offline_cache_dias"] = v
     return await ns.update_settings(db, user.empresa_id, clean)
 
 

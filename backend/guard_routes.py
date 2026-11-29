@@ -1141,3 +1141,109 @@ async def turno_actual(
         "puesto": puesto,
         "relevo": relevo,
     }
+
+
+# ========================================================================
+# FASE OFFLINE — Bundle completo para que el guardia funcione sin red
+# ========================================================================
+@guard_router.get("/guard/offline-bundle")
+async def offline_bundle(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Devuelve TODO lo que un guardia necesita para operar cuando se queda
+    sin red:
+      - profile: datos del guardia (sin PIN hash — el cliente arma su
+        propio fingerprint local tras un login online exitoso)
+      - empresa: datos básicos de la empresa + offline_cache_dias
+      - asignacion_actual: misma info que /oficial/turno-actual
+      - rondin_puntos: puntos de control del puesto si realiza_rondin
+      - cliente_contacto: info mínima de contacto del cliente
+      - server_time: timestamp del server (para validar expiración local)
+
+    El cliente lo invoca:
+      - Tras cada login online exitoso
+      - Cada vez que detecta vuelta de red + sesión válida
+      - Al abrir la app si han pasado >1h desde el último refresh
+    """
+    db = request.app.state.db
+    if user.role != "agente_seguridad":
+        raise HTTPException(status_code=403, detail="Solo guardias")
+
+    # 1) Empresa + settings
+    emp = await db.empresas.find_one({"id": user.empresa_id, "deleted_at": None}, {"_id": 0})
+    if not emp:
+        raise HTTPException(status_code=404, detail="Empresa no encontrada")
+    import notifications_service as ns
+    settings = await ns.get_settings(db, user.empresa_id)
+    offline_cache_dias = int(settings.get("offline_cache_dias", 3))
+
+    # 2) Profile — sin pin_hash ni campos sensibles.
+    profile_doc = await db.usuarios.find_one(
+        {"id": user.user_id},
+        {"_id": 0, "id": 1, "codigo_empleado": 1, "nombre": 1, "role": 1, "telefono": 1, "foto_url": 1},
+    )
+
+    # 3) Asignación completa (reusa lógica de /oficial/turno-actual).
+    fecha_op = await compute_fecha_operativa(db, user.empresa_id)
+    asign = await db.asignaciones.find_one(
+        {
+            "empresa_id": user.empresa_id,
+            "oficial_id": user.user_id,
+            "fecha": {"$lte": fecha_op},
+            "$or": [
+                {"fecha_fin": {"$gte": fecha_op}},
+                {"fecha_fin": {"$in": [None, ""]}, "fecha": fecha_op},
+            ],
+            "habilitado": True,
+            "deleted_at": None,
+        },
+        {"_id": 0},
+    )
+    objetivo = cliente = turno = puesto = relevo = None
+    rondin_puntos: List[Dict[str, Any]] = []
+    if asign:
+        if asign.get("turno_id"):
+            turno = await db.turnos.find_one({"id": asign["turno_id"], "deleted_at": None}, {"_id": 0})
+        objetivo = await db.objetivos.find_one({"id": asign["objetivo_id"]}, {"_id": 0})
+        cliente = await db.clientes.find_one({"id": asign["cliente_id"]}, {"_id": 0})
+        if asign.get("puesto_id"):
+            puesto = await db.puestos.find_one(
+                {"id": asign["puesto_id"], "deleted_at": None}, {"_id": 0}
+            )
+            if puesto:
+                for _f in ("realiza_rondin", "reporta_mortandad", "reporta_produccion", "modificar_hora"):
+                    puesto[_f] = bool(puesto.get(_f))
+                # Puntos de control del rondín (si corresponde)
+                if puesto.get("realiza_rondin"):
+                    pts = await db.puntos_control.find(
+                        {"puesto_id": puesto["id"], "deleted_at": None},
+                        {"_id": 0},
+                    ).to_list(length=500)
+                    rondin_puntos = pts or []
+        if asign.get("relevo_id"):
+            relevo = await db.usuarios.find_one(
+                {"id": asign["relevo_id"]},
+                {"_id": 0, "id": 1, "nombre": 1, "codigo_empleado": 1, "telefono": 1},
+            )
+
+    return {
+        "server_time": datetime.now(timezone.utc).isoformat(),
+        "offline_cache_dias": offline_cache_dias,
+        "empresa": {
+            "id": emp.get("id"),
+            "nombre": emp.get("nombre"),
+            "dominio_empresa": emp.get("dominio_empresa"),
+            "logo_url": emp.get("logo_url"),
+        },
+        "profile": profile_doc or {},
+        "fecha_operativa": fecha_op,
+        "asignacion": asign,
+        "objetivo": objetivo,
+        "cliente": cliente,
+        "turno": turno,
+        "puesto": puesto,
+        "relevo": relevo,
+        "rondin_puntos": rondin_puntos,
+    }

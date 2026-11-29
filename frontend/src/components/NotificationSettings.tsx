@@ -91,6 +91,7 @@ export function NotificationSettingsPanel() {
       vencimiento_final_dias: settings.vencimiento_final_dias,
       gps_sin_ping_minutos: settings.gps_sin_ping_minutos,
       gps_roles_permitidos: settings.gps_roles_permitidos || ["agente_seguridad"],
+      offline_cache_dias: Number(settings.offline_cache_dias ?? 3),
       targets: settings.targets,
     });
     setSaving(false);
@@ -221,6 +222,25 @@ export function NotificationSettingsPanel() {
               🔒 El rol Oficial / Guardia no se puede desactivar — es el flujo base del sistema.
             </Text>
           </View>
+        </Section>
+
+        {/* MODO OFFLINE */}
+        <Section title="Modo offline · TTL del cache local" colors={colors}>
+          <View style={{ padding: 12, gap: 6 }}>
+            <Text style={{ color: colors.text.muted, fontSize: 12, lineHeight: 18 }}>
+              Cuántos días puede un guardia entrar a la app <Text style={{ fontWeight: "700", color: colors.text.secondary }}>sin red</Text> usando sus credenciales cacheadas en el dispositivo. Pasado ese plazo sin lograr un login online, el cache expira y el guardia debe conectarse al menos una vez para re-habilitarse.
+            </Text>
+            <Text style={{ color: colors.text.muted, fontSize: 11, lineHeight: 16, fontStyle: "italic", marginTop: 2 }}>
+              Más corto = más seguro si despiden a un empleado y no entregan el teléfono. Más largo = más tolerancia a zonas remotas. Default 3 días.
+            </Text>
+          </View>
+          <NumberRow
+            label="Días de cache offline"
+            hint="Rango permitido: 1 a 30 días"
+            value={Number(settings.offline_cache_dias ?? 3)}
+            onChange={(n) => patch({ offline_cache_dias: Math.max(1, Math.min(30, n)) } as any)}
+            colors={colors}
+          />
         </Section>
 
         {/* TARGETS por tipo */}

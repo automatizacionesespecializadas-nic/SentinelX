@@ -59,6 +59,21 @@ export default function TenantAccess() {
    * are either platform-level hosts or marketing endpoints. Trying to resolve
    * them would surface a confusing "tenant not found" error to the operator.
    */
+  // SX OFFLINE — Prefill del último dominio usado. Acelera el reingreso
+  // del guardia (y es crítico cuando entra sin red: ya no tiene que escribir
+  // de memoria el dominio de su empresa). Solo aplica en mobile — en web
+  // el autoDetect por subdominio tiene prioridad.
+  useEffect(() => {
+    if (Platform.OS === "web") return;
+    (async () => {
+      try {
+        const { getLastDomain } = await import("@/src/offline/domainCache");
+        const last = await getLastDomain();
+        if (last) setDomain(last);
+      } catch {}
+    })();
+  }, []);
+
   useEffect(() => {
     if (Platform.OS !== "web") return;
     if (typeof window === "undefined" || !window.location) return;
@@ -90,6 +105,13 @@ export default function TenantAccess() {
       return;
     }
     await setTenant(res.data);
+    // Guardamos el dominio localmente — acelera próximas aperturas y es
+    // la primera cosa requerida para el login offline (sin esto, el guardia
+    // no sabría qué dominio poner si la red se cayó entre sesiones).
+    try {
+      const { setLastDomain } = await import("@/src/offline/domainCache");
+      await setLastDomain(d);
+    } catch {}
     router.replace("/login");
   };
 

@@ -197,6 +197,12 @@ export const api = {
     request<{ nombre: string }>("POST", "/auth/field-precheck", { tenant_code, codigo_empleado }),
   me: () => request<TokenResponse>("GET", "/auth/me", undefined, true),
 
+  // Bundle offline del guardia — devuelve asignación completa, puesto,
+  // turno, puntos de rondín, cliente, empresa. Se cachea localmente para
+  // que la app funcione sin red.
+  guardOfflineBundle: () =>
+    request<any>("GET", "/guard/offline-bundle", undefined, true),
+
   // Iter 48 (Fix vista super_admin multi-tenant) — Autoinyecta el
   // `tenant_code` derivado del subdominio de la PWA (ej.
   // `ultraseguridad.sentinelx-app.com`). El backend lo aplica sólo cuando

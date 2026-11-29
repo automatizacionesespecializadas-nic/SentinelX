@@ -27,6 +27,7 @@ export type NotificationSettings = {
   vencimiento_final_dias: number;
   gps_sin_ping_minutos: number;
   gps_roles_permitidos: string[];
+  offline_cache_dias?: number;
   targets: Record<string, string[]>;
 };
 

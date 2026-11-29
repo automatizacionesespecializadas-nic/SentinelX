@@ -73,6 +73,12 @@ DEFAULT_SETTINGS = {
     # Los roles listados reciben el toggle en su dashboard y entran al barrido
     # de los crons de gps_sin_ping + inactividad_prolongada.
     "gps_roles_permitidos": ["agente_seguridad"],
+    # Fase Offline — TTL del cache de credenciales offline del guardia
+    # (en días). Cuando el guardia pasa X días sin lograr un login online,
+    # su hash de PIN local expira y debe conectar para re-habilitarse.
+    # Default 3 días: cubre fin de semana largo + un día de margen.
+    # Editable desde Settings de Notificaciones → Offline.
+    "offline_cache_dias": 3,
     # Targets por tipo (cargos que reciben)
     "targets": DEFAULT_TARGETS,
 }
@@ -112,7 +118,7 @@ async def update_settings(db, empresa_id: str, patch: Dict[str, Any]) -> Dict[st
         "enabled", "channels", "vencimiento_anticipacion_dias",
         "vencimiento_cadencia_dias", "vencimiento_final_dias",
         "gps_sin_ping_minutos", "inactividad_minutos", "inactividad_radio_metros",
-        "gps_roles_permitidos", "targets",
+        "gps_roles_permitidos", "offline_cache_dias", "targets",
     }
     clean = {k: v for k, v in patch.items() if k in allowed}
     clean["updated_at"] = _now()

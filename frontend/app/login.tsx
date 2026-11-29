@@ -440,6 +440,10 @@ function MobilePinForm({
       deviceInfo = undefined;
     }
 
+    // SX OFFLINE — Flujo online-first con fallback offline silencioso.
+    // El `api.fieldLogin` del cliente actual wrapea la respuesta en
+    // ApiResult<T>. Mantenemos ese contrato: si falla por red (status=0),
+    // intentamos validar con cache local. Si el server rechaza, respetamos.
     const res = await api.fieldLogin(
       empresa.dominio_empresa,
       codigo.trim(),
@@ -448,27 +452,76 @@ function MobilePinForm({
       selfieBase64 || undefined,
     );
 
-    setLoading(false);
+    if (res.ok) {
+      setLoading(false);
+      setSelfieBase64(null);
+      const refreshToken = (res.data as any).refresh_token;
 
-    if (!res.ok) {
-      setError(res.error);
-      setPin("");
+      // Login online exitoso → cachear credencial + bundle para offline futuro.
+      // Lo hacemos DESPUÉS de onSuccess para que el token ya esté seteado
+      // en SecureStore y guardOfflineBundle pueda autenticar.
+      onSuccess(
+        res.data.access_token,
+        res.data.user,
+        res.data.empresa,
+        (res.data as any).permisos,
+        refreshToken,
+      );
+      try {
+        const { postLoginCacheRefresh } = await import("@/src/offline/loginOrchestrator");
+        // No bloqueamos la nav del guardia; el cache se completa en background.
+        postLoginCacheRefresh({
+          domain: empresa.dominio_empresa,
+          codigo: codigo.trim(),
+          pin: finalPin,
+          user: res.data.user as any,
+          empresa: res.data.empresa as any,
+        }).catch(() => {});
+      } catch {}
       return;
     }
 
-    // Clear selfie from memory after successful upload (defensive: no
-    // long-lived base64 sitting in state after we're done with it).
-    setSelfieBase64(null);
+    // ---------- Fallback offline SOLO si el error fue de red ----------
+    const isNetError = !res.status || res.status === 0;
+    if (isNetError) {
+      try {
+        const { tryOfflineLogin } = await import("@/src/offline/credentialsCache");
+        const outcome = await tryOfflineLogin(empresa.dominio_empresa, codigo.trim(), finalPin);
+        if (outcome.ok) {
+          setLoading(false);
+          setSelfieBase64(null);
+          const cred = outcome.credential;
+          // Levantar sesión offline con los datos cacheados. No tenemos
+          // access_token válido del server; usamos un pseudo-token que el
+          // AuthContext trata como sesión offline. Cuando la red vuelva, un
+          // bootstrap re-autentica silenciosamente.
+          onSuccess(
+            `offline::${cred.user.id}`,
+            cred.user as any,
+            cred.empresa as any,
+            [],
+            undefined,
+          );
+          return;
+        }
+        if (outcome.reason === "locked") {
+          const mins = Math.ceil((outcome.lock_remaining_ms || 60000) / 60000);
+          setError(`Demasiados intentos. Intente en ${mins} min.`);
+        } else if (outcome.reason === "wrong_pin") {
+          setError("PIN incorrecto");
+        } else {
+          // not_cached o expired → forzar conexión.
+          setError("Sin conexión. Conéctese al menos una vez para habilitar el modo sin red.");
+        }
+      } catch {
+        setError("Sin conexión. Verifique su red.");
+      }
+    } else {
+      setError(res.error);
+    }
 
-    // ✅ PATCH SIX SIGMA: Captura defensiva de refresh_token si el backend lo devuelve.
-    const refreshToken = (res.data as any).refresh_token;
-    onSuccess(
-      res.data.access_token,
-      res.data.user,
-      res.data.empresa,
-      (res.data as any).permisos,
-      refreshToken
-    );
+    setLoading(false);
+    setPin("");
   };
 
   const onDigit = (d: string) => {
