@@ -16,6 +16,8 @@
 import NetInfo from "@react-native-community/netinfo";
 import { storage } from "@/src/utils/storage";
 import { api } from "@/src/api/client";
+import { uploadPhotoToKey } from "@/src/utils/upload";
+import { deletePhotos, type LocalPhotoRef } from "@/src/offline/photoStorage";
 
 const QUEUE_KEY = "sentinelx_offline_queue";
 const DEADLETTER_KEY = "sentinelx_offline_deadletter";
@@ -32,6 +34,11 @@ export type QueueOp = {
    *  no deben sincronizar accidentalmente ops del guardia anterior con el
    *  token del nuevo. */
   userId?: string;
+  /** FASE 3 — Fotos locales que deben subirse ANTES del POST principal.
+   *  Al drenar: por cada foto, subimos a S3, recibimos `key`, reemplazamos
+   *  el campo correspondiente del body. Tras POST exitoso, borramos los
+   *  archivos locales del disco. */
+  local_photos?: LocalPhotoRef[];
 };
 
 export type DeadLetterOp = QueueOp & {
@@ -108,8 +115,17 @@ export const offlineQueue = {
   /**
    * Encolar una operación. Genera `client_id` y lo inyecta al body si no
    * existe, para que el backend pueda deduplicar al reintentar.
+   *
+   * Si la op tiene fotos capturadas sin red, pasarlas en `local_photos` —
+   * la cola las sube primero (al drenar) y reemplaza el campo bodyField
+   * con las keys antes de hacer el POST. Tras POST exitoso, borra las
+   * fotos locales del disco (ahorro de espacio como pediste).
    */
-  async enqueue(path: string, body: any): Promise<QueueOp> {
+  async enqueue(
+    path: string,
+    body: any,
+    opts?: { local_photos?: LocalPhotoRef[] },
+  ): Promise<QueueOp> {
     const id = generateId();
     const bodyWithClientId = {
       ...body,
@@ -122,6 +138,7 @@ export const offlineQueue = {
       createdAt: Date.now(),
       attempts: 0,
       userId: activeUserId || undefined,
+      local_photos: opts?.local_photos && opts.local_photos.length > 0 ? opts.local_photos : undefined,
     };
     const q = await readQueue();
     q.push(op);
@@ -162,17 +179,62 @@ export const offlineQueue = {
         // Teléfono compartido: no mandes ops de otro guardia con el token actual.
         if (op.userId && op.userId !== activeUserId) { kept.push(op); continue; }
 
+        // ─── FASE 3 — Subir fotos locales antes del POST principal ───
+        // Si falla la subida, la op queda en cola con las fotos todavía
+        // en disco. El próximo intento de drain reintenta el upload (que
+        // es idempotente del lado server porque usa content hash + path).
+        let uploadFailed = false;
+        if (op.local_photos && op.local_photos.length > 0) {
+          const keys: string[] = [];
+          for (const p of op.local_photos) {
+            try {
+              const res = await uploadPhotoToKey(p.localUri, p.kind, {
+                cliente_id: p.cliente_id || null,
+                objetivo_id: p.objetivo_id || null,
+                asignacion_id: p.asignacion_id || null,
+                record_id: p.record_id || op.body?.client_id || op.id,
+                foto_id: p.foto_id,
+              });
+              if (res?.key) keys.push(res.key);
+              else throw new Error("upload sin key");
+            } catch (e) {
+              uploadFailed = true;
+              break;
+            }
+          }
+          if (uploadFailed) {
+            // Dejamos la op para el próximo flush (con las fotos locales intactas).
+            op.attempts += 1;
+            kept.push(op);
+            continue;
+          }
+          // Inyectar keys en el campo correcto del body.
+          const firstField = op.local_photos[0]?.bodyField || "evidencias_keys";
+          if (firstField === "evidencia_key") {
+            op.body.evidencia_key = keys[0];
+          } else {
+            op.body.evidencias_keys = [...(op.body.evidencias_keys || []), ...keys];
+          }
+          // Removemos cualquier base64 que pudiera haber quedado como fallback.
+          delete op.body.evidencias_base64;
+          delete op.body.evidencia_base64;
+        }
+
         const res = await api.postOp(op.path, op.body);
         if (res.ok) {
           sent++;
           backoffMs = 2000;
+          // ✅ POST OK — borrar fotos locales (ahorro de espacio como pediste).
+          if (op.local_photos && op.local_photos.length > 0) {
+            try { await deletePhotos(op.local_photos.map((p) => p.localUri)); } catch {}
+          }
         } else if (res.status === 401 || res.status === 429 || res.status >= 500 || !res.status) {
-          // Reintetables: auth expirado, rate limit, 5xx, timeout/net error.
+          // Reintentables: auth expirado, rate limit, 5xx, timeout/net error.
           op.attempts += 1;
           kept.push(op);
         } else {
-          // 4xx (400/403/404/409...) → error permanente. Lo movemos al
-          // dead-letter para auditoría en lugar de borrarlo silencioso.
+          // 4xx permanente → dead-letter con las fotos aún referenciadas para
+          // que el admin pueda auditar/reprocesar manualmente si quisiera.
           dead.push({
             ...op,
             failedAt: Date.now(),

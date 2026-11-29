@@ -28,6 +28,14 @@ import * as Location from "expo-location";
 import { api } from "@/src/api/client";
 import { colors, spacing, radius } from "@/src/theme";
 import { createThemedStyles } from "@/src/utils/themedStyles";
+import { useAuth } from "@/src/context/AuthContext";
+import NetInfo from "@react-native-community/netinfo";
+import {
+  getLocalSession, createLocalSession, setServerId,
+  addLocalPunto, addLocalFoto, markFinalizing,
+  clearLocalSession, trySyncLocalSession,
+} from "@/src/offline/rondinSync";
+import { savePhotoToDisk } from "@/src/offline/photoStorage";
 
 type Sesion = {
   id: string;
@@ -46,6 +54,8 @@ type Props = {
 };
 
 export default function RondinSession({ enabled, puestoName }: Props) {
+  const { user } = useAuth();
+  const userId = user?.id || "";
   const [sesion, setSesion] = useState<Sesion | null>(null);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -57,20 +67,60 @@ export default function RondinSession({ enabled, puestoName }: Props) {
   const cameraRef = useRef<CameraView | null>(null);
   const scanLocked = useRef(false);
 
-  // Load active session on mount
+  // FASE 2.1 OFFLINE — Auto-sync cuando la red vuelve.
+  useEffect(() => {
+    if (!userId) return;
+    const unsub = NetInfo.addEventListener(async (state) => {
+      const online = !!state.isConnected && state.isInternetReachable !== false;
+      if (online) {
+        try {
+          const r = await trySyncLocalSession(userId);
+          // Si el sync finaliza la sesión, recargamos desde server.
+          if (r.finalized) {
+            setSesion(null);
+          } else if (r.startedServer || r.puntosSynced > 0 || r.fotosSynced > 0) {
+            // Refrescar desde server para reflejar estado real.
+            const res = await api.get<Sesion | null>("/rondines/sesion/activa");
+            if (res.ok) setSesion(res.data || null);
+          }
+        } catch {}
+      }
+    });
+    return () => unsub();
+  }, [userId]);
+
+  // Load active session on mount. Fallback: si no hay red o server no
+  // tiene sesión, hidratar desde la sesión local offline (si existe).
   useEffect(() => {
     let active = true;
     (async () => {
       const res = await api.get<Sesion | null>("/rondines/sesion/activa");
-      if (active) {
-        setSesion(res.ok ? res.data : null);
+      if (!active) return;
+      if (res.ok && res.data) {
+        setSesion(res.data);
         setLoading(false);
+        return;
       }
+      // No hay sesión online — chequear sesión local offline.
+      if (userId) {
+        const local = await getLocalSession(userId);
+        if (local) {
+          setSesion({
+            id: local.server_id || local.local_id,
+            estado: local.status === "finalizando" ? "finalizado" : "en_curso",
+            fecha_inicio: local.started_at,
+            puntos_leidos: local.puntos.map((p) => ({
+              qr_codigo: p.qr_codigo, nombre_punto: p.server_nombre, leido_at: p.leido_at,
+            })) as any,
+            fotos: local.fotos.map((f) => ({ tomada_at: f.tomada_at })),
+            puesto_id: local.puesto_id || undefined,
+          });
+        }
+      }
+      setLoading(false);
     })();
-    return () => {
-      active = false;
-    };
-  }, []);
+    return () => { active = false; };
+  }, [userId]);
 
   // Refresh expected points whenever the session changes
   useEffect(() => {
@@ -143,12 +193,29 @@ export default function RondinSession({ enabled, puestoName }: Props) {
           onPress: async () => {
             setSubmitting(true);
             const coords = await getCoords();
+            // FASE 2.1 OFFLINE — intento online primero; si falla, creo sesión local.
             const res = await api.post<Sesion>("/rondines/sesion/iniciar", { ...coords });
             setSubmitting(false);
             if (res.ok && res.data) {
               setSesion(res.data);
+              // Limpiar cualquier sesión local huérfana previa.
+              if (userId) await clearLocalSession(userId);
+            } else if ((res as any).status === 0 || !(res as any).status) {
+              // Red caída → crear sesión local.
+              if (!userId) {
+                Alert.alert("No se pudo iniciar", "Sesión no detectada.");
+                return;
+              }
+              const local = await createLocalSession({ userId, puestoId: undefined, coords });
+              setSesion({
+                id: local.local_id,
+                estado: "en_curso",
+                fecha_inicio: local.started_at,
+                puntos_leidos: [],
+                fotos: [],
+              });
             } else {
-              Alert.alert("No se pudo iniciar", res.ok ? "Error desconocido" : (res as any).error);
+              Alert.alert("No se pudo iniciar", (res as any).error || "Error");
             }
           },
         },
@@ -176,13 +243,48 @@ export default function RondinSession({ enabled, puestoName }: Props) {
           onPress: async () => {
             setSubmitting(true);
             const coords = await getCoords();
-            const res = await api.post(`/rondines/sesion/${sesion.id}/finalizar`, { ...coords });
-            setSubmitting(false);
-            if (res.ok) {
-              setSesion(null);
-            } else {
+            // FASE 2.1 OFFLINE — si la sesión local existe pero no tiene
+            // server_id, marcamos como "finalizando" y dejamos que el
+            // sync corra todo al volver red. Si tiene server_id, intentamos
+            // POST directo; en caso de fallo, igual marcamos finalizando.
+            const local = userId ? await getLocalSession(userId) : null;
+            const isLocalSession = !!local && !local.server_id;
+
+            if (!isLocalSession) {
+              const res = await api.post(`/rondines/sesion/${sesion.id}/finalizar`, { ...coords });
+              setSubmitting(false);
+              if (res.ok) {
+                setSesion(null);
+                if (userId) await clearLocalSession(userId);
+                return;
+              }
+              if ((res as any).status === 0 || !(res as any).status) {
+                // red caída — marcamos finalizando local y UI limpia
+                if (userId) {
+                  // Si todavía no había sesión local, creamos una stub mínima para el sync.
+                  if (!local) {
+                    await createLocalSession({ userId, puestoId: undefined, coords: undefined });
+                    await setServerId(userId, sesion.id);
+                  }
+                  await markFinalizing(userId, coords);
+                }
+                setSesion(null);
+                Alert.alert("Rondín finalizado (offline)", "Se enviará al volver la conexión.");
+                return;
+              }
               Alert.alert("No se pudo finalizar", (res as any).error || "Error");
+              return;
             }
+
+            // Sesión local pura
+            if (userId) {
+              await markFinalizing(userId, coords);
+              // Intento inmediato de sync (si hay red pero el /iniciar falló antes).
+              try { await trySyncLocalSession(userId); } catch {}
+            }
+            setSubmitting(false);
+            setSesion(null);
+            Alert.alert("Rondín finalizado", "Se enviará al volver la conexión si no se pudo ahora.");
           },
         },
       ],
@@ -214,35 +316,48 @@ export default function RondinSession({ enabled, puestoName }: Props) {
     setScannerVisible(false);
     setSubmitting(true);
     const coords = await getCoords();
-    const res = await api.post<{ ok: boolean; punto: any; total_puntos: number }>(
-      `/rondines/sesion/${sesion.id}/punto`,
-      { qr_codigo: data, ...coords },
+    // FASE 2.1 OFFLINE — si no hay red o la sesión es local (sin server_id),
+    // guardamos el punto localmente. El sync se encarga al volver red.
+    const local = userId ? await getLocalSession(userId) : null;
+    const isLocalSession = !!local && !local.server_id;
+
+    if (!isLocalSession) {
+      const res = await api.post<{ ok: boolean; punto: any; total_puntos: number }>(
+        `/rondines/sesion/${sesion.id}/punto`,
+        { qr_codigo: data, ...coords },
+      );
+      setSubmitting(false);
+      if (res.ok && res.data) {
+        setSesion((s) =>
+          s ? { ...s, puntos_leidos: [...(Array.isArray(s.puntos_leidos) ? s.puntos_leidos : []), res.data!.punto] } : s,
+        );
+        Alert.alert("✓ Punto registrado", res.data.punto?.nombre_punto ? `${res.data.punto.nombre_punto}` : `QR escaneado`);
+        return;
+      }
+      if ((res as any).status === 409) {
+        Alert.alert("⚠️ Punto ya leído", (res as any).error || "Este punto ya fue escaneado.");
+        return;
+      }
+      // Red caída → fallback a local.
+      if ((res as any).status === 0 || !(res as any).status) {
+        if (userId) await addLocalPunto(userId, data, coords);
+        setSesion((s) =>
+          s ? { ...s, puntos_leidos: [...(s.puntos_leidos || []), { qr_codigo: data, leido_at: new Date().toISOString() } as any] } : s,
+        );
+        Alert.alert("✓ Punto registrado (offline)", "Se sincronizará al volver la conexión.");
+        return;
+      }
+      Alert.alert("No se pudo registrar", (res as any).error || "Error");
+      return;
+    }
+
+    // Sesión local pura (sin server_id todavía)
+    if (userId) await addLocalPunto(userId, data, coords);
+    setSesion((s) =>
+      s ? { ...s, puntos_leidos: [...(s.puntos_leidos || []), { qr_codigo: data, leido_at: new Date().toISOString() } as any] } : s,
     );
     setSubmitting(false);
-    if (res.ok && res.data) {
-      // Optimistically push into local state so UI updates immediately
-      setSesion((s) =>
-        s
-          ? {
-              ...s,
-              puntos_leidos: [...(Array.isArray(s.puntos_leidos) ? s.puntos_leidos : []), res.data!.punto],
-            }
-          : s,
-      );
-      Alert.alert(
-        "✓ Punto registrado",
-        res.data.punto?.nombre_punto ? `${res.data.punto.nombre_punto}` : `QR escaneado`,
-      );
-    } else if (!res.ok && (res as any).status === 409) {
-      // Duplicate scan within the same session — guide the guard to
-      // continue with the next checkpoint instead of treating it as an error.
-      Alert.alert(
-        "⚠️ Punto ya leído",
-        (res as any).error || "Este punto ya fue escaneado en esta sesión. Diríjase al siguiente punto de control.",
-      );
-    } else {
-      Alert.alert("No se pudo registrar", (res as any).error || "Error");
-    }
+    Alert.alert("✓ Punto registrado (offline)", "Se sincronizará al volver la conexión.");
   };
 
   const onTomarFoto = async () => {
@@ -267,21 +382,44 @@ export default function RondinSession({ enabled, puestoName }: Props) {
       setCameraVisible(false);
       const coords = await getCoords();
       const dataUri = `data:image/jpeg;base64,${photo.base64}`;
-      const res = await api.post(`/rondines/sesion/${sesion.id}/foto`, {
-        foto_base64: dataUri,
-        ...coords,
-      });
-      setSubmitting(false);
-      if (res.ok) {
-        setSesion((s) =>
-          s
-            ? { ...s, fotos: [...(s.fotos || []), { tomada_at: new Date().toISOString() }] }
-            : s,
-        );
-        Alert.alert("📸 Foto guardada", "Documentación registrada");
-      } else {
+
+      // FASE 2.1 OFFLINE — chequear si estamos en sesión local o red caída.
+      const local = userId ? await getLocalSession(userId) : null;
+      const isLocalSession = !!local && !local.server_id;
+
+      if (!isLocalSession) {
+        const res = await api.post(`/rondines/sesion/${sesion.id}/foto`, {
+          foto_base64: dataUri,
+          ...coords,
+        });
+        setSubmitting(false);
+        if (res.ok) {
+          setSesion((s) => s ? { ...s, fotos: [...(s.fotos || []), { tomada_at: new Date().toISOString() }] } : s);
+          Alert.alert("📸 Foto guardada", "Documentación registrada");
+          return;
+        }
+        // Red caída → fallback local
+        if ((res as any).status === 0 || !(res as any).status) {
+          const localUri = await savePhotoToDisk(`rondin-foto-${Date.now()}`, { base64: photo.base64 });
+          if (localUri && userId) {
+            await addLocalFoto(userId, localUri, coords);
+            setSesion((s) => s ? { ...s, fotos: [...(s.fotos || []), { tomada_at: new Date().toISOString() }] } : s);
+            Alert.alert("📸 Foto guardada (offline)", "Se subirá al volver la conexión.");
+            return;
+          }
+        }
         Alert.alert("No se pudo guardar", (res as any).error || "Error");
+        return;
       }
+
+      // Sesión local pura — foto a disco directo.
+      const localUri = await savePhotoToDisk(`rondin-foto-${Date.now()}`, { base64: photo.base64 });
+      if (localUri && userId) {
+        await addLocalFoto(userId, localUri, coords);
+        setSesion((s) => s ? { ...s, fotos: [...(s.fotos || []), { tomada_at: new Date().toISOString() }] } : s);
+      }
+      setSubmitting(false);
+      Alert.alert("📸 Foto guardada (offline)", "Se subirá al volver la conexión.");
     } catch (e: any) {
       setSubmitting(false);
       Alert.alert("Error", e?.message || "No se pudo capturar la foto");

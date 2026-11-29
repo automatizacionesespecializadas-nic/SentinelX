@@ -189,10 +189,9 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
     if (tipoId) body.tipo_incidencia_id = tipoId;
     if (allowModificarHora && manualTime) body.fecha_hora = manualTime;
 
-    // Iter 56.2 — Subir fotos a S3 primero; fallback a base64 si hay offline
-    // o el bucket falla.
+    // Iter 56.2 → FASE 3 OFFLINE: fotos a disco en vez de base64 en cola.
     const keys: string[] = [];
-    const base64s: string[] = [];
+    const localPhotoRefs: import("@/src/offline/photoStorage").LocalPhotoRef[] = [];
     if (photos.length) {
       if (offlineQueue.isOnline()) {
         for (let i = 0; i < photos.length; i++) {
@@ -206,26 +205,46 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
             });
             keys.push(r.key);
           } catch {
-            if (ph.base64) base64s.push(ph.base64);
+            const { savePhotoToDisk } = await import("@/src/offline/photoStorage");
+            const localUri = await savePhotoToDisk(`evidencia-${i}`, { base64: ph.base64, uri: ph.uri });
+            if (localUri) {
+              localPhotoRefs.push({
+                localUri, kind: "incidencia_foto", foto_id: `evidencia-${i}`,
+                bodyField: "evidencias_keys", index: i,
+                cliente_id: turno?.cliente?.id || null,
+                objetivo_id: turno?.objetivo?.id || null,
+                asignacion_id: turno?.asignacion?.id || null,
+              });
+            }
           }
         }
       } else {
-        for (const ph of photos) if (ph.base64) base64s.push(ph.base64);
+        const { savePhotoToDisk } = await import("@/src/offline/photoStorage");
+        for (let i = 0; i < photos.length; i++) {
+          const ph = photos[i];
+          const localUri = await savePhotoToDisk(`evidencia-${i}`, { base64: ph.base64, uri: ph.uri });
+          if (localUri) {
+            localPhotoRefs.push({
+              localUri, kind: "incidencia_foto", foto_id: `evidencia-${i}`,
+              bodyField: "evidencias_keys", index: i,
+              cliente_id: turno?.cliente?.id || null,
+              objetivo_id: turno?.objetivo?.id || null,
+              asignacion_id: turno?.asignacion?.id || null,
+            });
+          }
+        }
       }
     }
     if (keys.length) {
       body.evidencia_key = keys[0];
       body.evidencias_keys = keys;
-    } else if (base64s.length) {
-      body.evidencia_base64 = base64s[0];
-      body.evidencias_base64 = base64s;
     }
 
-    if (offlineQueue.isOnline()) {
+    if (offlineQueue.isOnline() && localPhotoRefs.length === 0) {
       const res = await api.create("incidencias", body);
       if (!res.ok) await offlineQueue.enqueue("/incidencias", body);
     } else {
-      await offlineQueue.enqueue("/incidencias", body);
+      await offlineQueue.enqueue("/incidencias", body, { local_photos: localPhotoRefs });
     }
     setSubmitting(false);
     onClose();

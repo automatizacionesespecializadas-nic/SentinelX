@@ -149,11 +149,13 @@ function BitacoraForm({ turno, onClose }: { turno: Turno | null; onClose: () => 
     const body: Record<string, any> = { descripcion: text.trim(), origen };
     if (allowModificarHora && manualTime) body.fecha_hora = manualTime;
 
-    // Iter 56.2 — Pre-upload fotos a S3 (mientras hay conexión) y mandamos
-    // solo las `evidencia_key`. Si estamos offline o el bucket falla,
-    // caemos al modo legacy (base64 en payload) solo si tenemos base64.
+    // Iter 56.2 → FASE 3 OFFLINE:
+    //   - ONLINE: pre-upload fotos a S3 y pasamos solo `evidencias_keys`.
+    //   - OFFLINE: persistimos fotos en DISCO (no base64 inflando AsyncStorage)
+    //     y pasamos referencias `local_photos` a la cola; ésta se encarga de
+    //     subirlas y borrar el archivo local tras POST exitoso.
     const keys: string[] = [];
-    const base64s: string[] = [];
+    const localPhotoRefs: import("@/src/offline/photoStorage").LocalPhotoRef[] = [];
     if (photos.length) {
       if (offlineQueue.isOnline()) {
         for (let i = 0; i < photos.length; i++) {
@@ -167,28 +169,49 @@ function BitacoraForm({ turno, onClose }: { turno: Turno | null; onClose: () => 
             });
             keys.push(r.key);
           } catch {
-            // Falla upload de esta foto: fallback a base64 si lo tenemos.
-            if (ph.base64) base64s.push(ph.base64);
+            // Falla upload online: la pasamos como local_photo para que
+            // la cola reintente en background. NO base64 directo.
+            const { savePhotoToDisk } = await import("@/src/offline/photoStorage");
+            const localUri = await savePhotoToDisk(`evidencia-${i}`, { base64: ph.base64, uri: ph.uri });
+            if (localUri) {
+              localPhotoRefs.push({
+                localUri, kind: "bitacora_foto", foto_id: `evidencia-${i}`,
+                bodyField: "evidencias_keys", index: i,
+                cliente_id: turno?.cliente?.id || null,
+                objetivo_id: turno?.objetivo?.id || null,
+                asignacion_id: turno?.asignacion?.id || null,
+              });
+            }
           }
         }
       } else {
-        // Offline: solo base64 en cola.
-        for (const ph of photos) if (ph.base64) base64s.push(ph.base64);
+        // OFFLINE puro — a disco.
+        const { savePhotoToDisk } = await import("@/src/offline/photoStorage");
+        for (let i = 0; i < photos.length; i++) {
+          const ph = photos[i];
+          const localUri = await savePhotoToDisk(`evidencia-${i}`, { base64: ph.base64, uri: ph.uri });
+          if (localUri) {
+            localPhotoRefs.push({
+              localUri, kind: "bitacora_foto", foto_id: `evidencia-${i}`,
+              bodyField: "evidencias_keys", index: i,
+              cliente_id: turno?.cliente?.id || null,
+              objetivo_id: turno?.objetivo?.id || null,
+              asignacion_id: turno?.asignacion?.id || null,
+            });
+          }
+        }
       }
     }
     if (keys.length) {
       body.evidencia_key = keys[0];
       body.evidencias_keys = keys;
-    } else if (base64s.length) {
-      body.evidencia_base64 = base64s[0];
-      body.evidencias_base64 = base64s;
     }
 
-    if (offlineQueue.isOnline()) {
+    if (offlineQueue.isOnline() && localPhotoRefs.length === 0) {
       const res = await api.create("bitacora", body);
       if (!res.ok) await offlineQueue.enqueue("/bitacora", body);
     } else {
-      await offlineQueue.enqueue("/bitacora", body);
+      await offlineQueue.enqueue("/bitacora", body, { local_photos: localPhotoRefs });
     }
     setSubmitting(false);
     onClose();

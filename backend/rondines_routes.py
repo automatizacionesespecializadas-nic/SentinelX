@@ -397,13 +397,15 @@ async def registrar_foto(
 
     foto_b64 = payload.get("foto_base64")
     foto_url = payload.get("foto_url")
-    if not foto_b64 and not foto_url:
-        raise HTTPException(status_code=400, detail="foto_base64 o foto_url requerido")
+    foto_key_in: Optional[str] = payload.get("foto_key") if isinstance(payload.get("foto_key"), str) else None
+    if not foto_b64 and not foto_url and not foto_key_in:
+        raise HTTPException(status_code=400, detail="foto_base64, foto_url o foto_key requerido")
 
-    # Iter 56.1 — Subir al bucket y guardar solo la key.
+    # Iter 56.1 → FASE 3 OFFLINE — El cliente puede pasar `foto_key` ya
+    # subida al bucket (vía /files/upload). Si llega, saltamos el upload.
     foto_id = _uuid()
-    foto_key: Optional[str] = None
-    if foto_b64 and not foto_url:
+    foto_key: Optional[str] = foto_key_in or None
+    if foto_b64 and not foto_url and not foto_key:
         try:
             import storage_service as _st
             key = _st.key_for_rondin_foto(
