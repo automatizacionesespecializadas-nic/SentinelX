@@ -487,6 +487,10 @@ function LeafletMap({
     role: (m.role || "").replace(/'/g, "\\'"),
     ts: m.timestamp ? Date.parse(m.timestamp) : null,
     acc: typeof m.precision === "number" ? Math.round(m.precision) : null,
+    // FASE 5 — velocidad convertida a km/h (m/s * 3.6).
+    kmh: typeof (m as any).velocidad === "number" && (m as any).velocidad >= 0
+      ? Math.round((m as any).velocidad * 3.6)
+      : null,
   }));
 
   const zoom = center.zoom ?? 8;
@@ -562,12 +566,17 @@ function buildPopup(p, stale, nowMs) {
   const s = styleFor(p.role);
   const roleBadge = '<span style="display:inline-block;background:' + s.color + '22;color:' + s.color + ';border:1px solid ' + s.color + '66;border-radius:8px;padding:1px 6px;font-size:10px;margin-left:6px;vertical-align:middle">' + s.label + '</span>';
   const accTxt = (p.acc != null) ? '<br>±' + p.acc + 'm' : '';
+  // FASE 5 — velocidad en km/h. Solo la mostramos si NO está en estado "stale",
+  // porque en reposo el valor es engañoso (último fix guardado).
+  const kmhTxt = (!stale && typeof p.kmh === 'number')
+    ? '<br><span style="color:' + s.color + ';font-size:11px;">▸ ' + p.kmh + ' km/h</span>'
+    : '';
   const ageMs = (p.ts != null) ? (nowMs - p.ts) : Infinity;
   const ageMin = isFinite(ageMs) ? Math.round(ageMs / 60000) : null;
   const stateTxt = stale
     ? '<br><span style="color:#9aa6b2;font-weight:700"> Reposo · ' + (ageMin != null ? ageMin + ' min sin ping' : 'sin datos') + '</span>'
     : '<br><span style="color:' + s.color + ';font-weight:700">● Activo</span>';
-  return '<b>' + p.name + '</b>' + roleBadge + '<br>#' + p.code + accTxt + stateTxt;
+  return '<b>' + p.name + '</b>' + roleBadge + '<br>#' + p.code + accTxt + kmhTxt + stateTxt;
 }
 function paintAll(nowMs) {
   const currentCodes = {};

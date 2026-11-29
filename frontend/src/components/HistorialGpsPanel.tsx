@@ -173,13 +173,15 @@ export function HistorialGpsPanel() {
     };
     const header = [
       "fecha_hora", "latitud", "longitud", "regime",
-      "precision_m", "velocidad_ms", "heading", "heading_source",
+      "precision_m", "velocidad_ms", "velocidad_kmh", "heading", "heading_source",
       "altitude_m", "altitude_accuracy_m", "mocked", "provider",
     ].join(",");
     const lines = [
       header,
       ...data.items.map((p) => {
         const [lng, lat] = p.ubicacion.coordinates;
+        // FASE 5 — exportamos ambas: m/s (crudo) + km/h (operacional).
+        const kmh = typeof p.velocidad === "number" ? Math.round(p.velocidad * 3.6 * 10) / 10 : null;
         return [
           fmt(p.fecha_hora),
           fmt(lat),
@@ -187,6 +189,7 @@ export function HistorialGpsPanel() {
           fmt(p.regime),
           fmt(p.precision),
           fmt(p.velocidad),
+          fmt(kmh),
           fmt(p.heading),
           fmt(p.heading_source),
           fmt(p.altitude),
@@ -345,16 +348,10 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
     lng: p.ubicacion.coordinates[0],
     t: p.fecha_hora,
     r: p.regime || "",
-    // Precisión (accuracy del GPS). Si el dispositivo no la envía,
-    // usamos 8 m como fallback razonable.
     acc: typeof p.precision === "number" && p.precision > 0 ? p.precision : 8,
-    // Fase 1 — rumbo (0–359°). Si el dispositivo no lo envía (`null`)
-    // o el guarda estaba parado, lo derivamos por puntos consecutivos
-    // dentro de fetchMatch.
     hdg: typeof p.heading === "number" && p.heading >= 0 ? p.heading : null,
-    // Punto llegado desde cola offline del cliente (Doze Mode / sin red).
-    // El mapa pinta un dot GRIS encima del trazo para que el cliente vea
-    // de un vistazo qué tramos se registraron sin señal.
+    // FASE 5 — velocidad en km/h (redondeada a entero). m/s → km/h es *3.6.
+    v: typeof p.velocidad === "number" && p.velocidad >= 0 ? Math.round(p.velocidad * 3.6) : null,
     queued: (p as any).queued === true,
   }));
   const [snappedSegs, setSnappedSegs] = React.useState<SnapSeg[] | null>(null);
@@ -1202,7 +1199,9 @@ function render(i) {
   }
   nowMarker.setLatLng(pos);
   scrub.value = String(idx);
-  timeLabel.textContent = fmtTime(data[idx].t);
+  // FASE 5 — mostrar velocidad en km/h junto a la hora cuando está disponible.
+  const kmhTxt = (typeof data[idx].v === 'number') ? ('  ·  ' + data[idx].v + ' km/h') : '';
+  timeLabel.textContent = fmtTime(data[idx].t) + kmhTxt;
   progressInfo.textContent = (idx + 1) + ' / ' + data.length;
   regimeLabel.innerHTML = regimeBadge(data[idx].r);
 }
