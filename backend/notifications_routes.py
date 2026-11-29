@@ -71,6 +71,8 @@ class SettingsPatch(BaseModel):
     gps_sin_ping_minutos: Optional[int] = None
     gps_roles_permitidos: Optional[List[str]] = None
     offline_cache_dias: Optional[int] = None
+    velocidad_max_habilitado: Optional[bool] = None
+    velocidad_max_kmh: Optional[int] = None
     targets: Optional[dict] = None
 
 
@@ -133,6 +135,15 @@ async def update_notification_settings(
         if v < 1 or v > 30:
             raise HTTPException(400, "offline_cache_dias debe estar entre 1 y 30")
         clean["offline_cache_dias"] = v
+    # Validar umbral de velocidad: 20-200 km/h (fuera de rango = probable error).
+    if "velocidad_max_kmh" in clean:
+        try:
+            v = int(clean["velocidad_max_kmh"])
+        except Exception:
+            raise HTTPException(400, "velocidad_max_kmh debe ser número entero")
+        if v < 20 or v > 200:
+            raise HTTPException(400, "velocidad_max_kmh debe estar entre 20 y 200")
+        clean["velocidad_max_kmh"] = v
     return await ns.update_settings(db, user.empresa_id, clean)
 
 

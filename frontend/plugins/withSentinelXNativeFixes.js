@@ -414,6 +414,54 @@ class SentinelxLocationService : Service() {
             } catch (_: Throwable) { false }
         }
 
+        /**
+         * FASE — Fin de turno exacto.
+         * Lee desde RKStorage el epoch ms de finalización del turno.
+         * Si está vencido, el FGS se auto-apaga para que la notificación
+         * nativa desaparezca cuando toca (caso turnos 24h cruzando día).
+         *
+         * Devuelve:
+         *   >0  → epoch ms del fin del turno (compararlo con currentTimeMillis)
+         *    0  → sin turno_end seteado (se usa cuando el guardia es
+         *         supervisor/vendedor compartiendo sin turno — nunca expira)
+         *   -1  → error leyendo (tratamos como "no expirar" para no cerrar FGS
+         *         por un problema de lectura transitorio)
+         */
+        @JvmStatic
+        fun turnoEndAt(context: Context): Long {
+            return try {
+                val dbFile = context.getDatabasePath("RKStorage")
+                if (!dbFile.exists()) return 0L
+                val db = android.database.sqlite.SQLiteDatabase.openDatabase(
+                    dbFile.absolutePath, null,
+                    android.database.sqlite.SQLiteDatabase.OPEN_READONLY
+                )
+                try {
+                    val cursor = db.rawQuery(
+                        "SELECT value FROM catalystLocalStorage WHERE key = 'sentinelx_turno_end_at'",
+                        null
+                    )
+                    val raw = if (cursor.moveToFirst()) cursor.getString(0) else null
+                    cursor.close()
+                    // AsyncStorage guarda JSON — números vienen como "1699999999999".
+                    val clean = raw?.trim()?.trim('"') ?: return 0L
+                    if (clean.isEmpty() || clean == "null") 0L else clean.toLongOrNull() ?: 0L
+                } finally { db.close() }
+            } catch (_: Throwable) { -1L }
+        }
+
+        /**
+         * Verifica si el turno ya terminó. True solo si tenemos un valor
+         * válido >0 y currentTimeMillis >= ese valor. El valor -1 (error)
+         * nunca termina — fail-safe.
+         */
+        @JvmStatic
+        fun turnoYaTermino(context: Context): Boolean {
+            val end = turnoEndAt(context)
+            if (end <= 0L) return false
+            return System.currentTimeMillis() >= end
+        }
+
         @JvmStatic
         fun scheduleNextAlarm(context: Context) {
             try {
@@ -616,6 +664,17 @@ class SentinelxLocationService : Service() {
     @Synchronized
     private fun persistPing(loc: Location) {
         try {
+            // FASE — Chequeo quirúrgico de FIN DE TURNO.
+            // Si el JS seteó sentinelx_turno_end_at en AsyncStorage y ya
+            // pasó ese epoch, el FGS se auto-apaga para que la notificación
+            // nativa DESAPAREZCA exactamente cuando debe (incluido el caso
+            // de turnos de 24h que cruzan medianoche). Si el valor está
+            // vacío/0 (ej: supervisor compartiendo sin turno), NO expira.
+            if (SentinelxLocationService.turnoYaTermino(applicationContext)) {
+                Log.i(TAG, "Fin de turno alcanzado. Deteniendo servicio y notificación.")
+                try { stopSelf() } catch (_: Throwable) {}
+                return
+            }
             // Iter 60 (Notif sticky) — Re-postear la notificación de FGS
             // en cada ping. Si en Android 14+ el usuario logró swipear
             // (OS override), reaparece dentro de ~15s. Combinado con
@@ -1055,7 +1114,11 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
         // Iter 60 (Lifeline) — Gate: si el guardia no tiene compartir activo
         // (should_run != "true"), cancelamos la propia alarma y no revivimos
         // el FGS. Esto es lo que garantiza que post-logout la chain muere sola.
-        if (!SentinelxLocationService.shouldNativeBeRunning(context)) {
+        // FASE — También cancelamos si el fin de turno ya pasó (caso 24h
+        // en los que el app se cerró y solo queda la cadena de alarma).
+        val shouldRun = SentinelxLocationService.shouldNativeBeRunning(context)
+        val turnoFin = SentinelxLocationService.turnoYaTermino(context)
+        if (!shouldRun || turnoFin) {
             try {
                 val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
                 val pi = PendingIntent.getBroadcast(
@@ -1137,6 +1200,13 @@ class SentinelXBootReceiver : BroadcastReceiver() {
         try {
             if (!SentinelxLocationService.shouldNativeBeRunning(context)) {
                 Log.d("SentinelXBoot", "should_run=false → no revive post-boot")
+                return
+            }
+            // FASE — También frenamos si el fin de turno ya pasó mientras
+            // el teléfono estaba apagado. Evita que al reencender aparezca
+            // la notificación de un turno que ya terminó.
+            if (SentinelxLocationService.turnoYaTermino(context)) {
+                Log.i("SentinelXBoot", "turno_end ya pasó → no revive FGS")
                 return
             }
             Log.i("SentinelXBoot", "Boot completo + should_run=true → reviviendo lifeline")

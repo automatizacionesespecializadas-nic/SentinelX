@@ -26,6 +26,88 @@ from tenant_limits import enforce_gps_limit
 rt_router = APIRouter(prefix="/api/v1")
 
 
+
+# ========================================================================
+# FASE 4+ — Exceso de velocidad
+# ========================================================================
+# Cache en memoria de "último disparo por usuario" para cooldown de 5 min.
+# Si el server se reinicia se pierde, pero la peor consecuencia es UNA
+# notificación extra por guardia; costo bajo comparado con mantenerlo en
+# Mongo (query extra en cada ping — camino crítico).
+_EXCESO_COOLDOWN_SEC = 300  # 5 min
+_exceso_last_at: Dict[str, float] = {}
+
+
+async def _check_exceso_velocidad(db, user, doc, lat: float, lng: float) -> None:
+    """Dispara notificación si velocidad del ping > umbral configurado.
+
+    Lógica:
+      1. Lee settings (usa cache interno de notifications_service).
+      2. Si `velocidad_max_habilitado` es False → no-op.
+      3. Si velocidad (m/s) ausente o <= 0 → no-op (ping sin speed).
+      4. Convierte a km/h; si < umbral → no-op.
+      5. Cooldown de 5 min por `user_id` para evitar spam en autopistas.
+      6. Emite notificación tipo `gps_exceso_velocidad` con payload que
+         identifica al guardia, la velocidad detectada y la ubicación.
+    """
+    import notifications_service as ns
+
+    velocidad_ms = doc.get("velocidad")
+    if velocidad_ms is None or velocidad_ms <= 0:
+        return
+
+    settings = await ns.get_settings(db, user.empresa_id)
+    if not settings.get("velocidad_max_habilitado"):
+        return
+
+    umbral_kmh = int(settings.get("velocidad_max_kmh") or 80)
+    kmh = velocidad_ms * 3.6
+    if kmh < umbral_kmh:
+        return
+
+    import time as _time
+    now = _time.monotonic()
+    last = _exceso_last_at.get(user.user_id, 0.0)
+    if (now - last) < _EXCESO_COOLDOWN_SEC:
+        return
+    _exceso_last_at[user.user_id] = now
+
+    # Datos del guardia para el mensaje — un find_one chico.
+    guardia = await db.usuarios.find_one(
+        {"id": user.user_id}, {"_id": 0, "nombre": 1, "codigo_empleado": 1}
+    ) or {}
+    nombre = guardia.get("nombre") or "Guardia"
+    codigo = guardia.get("codigo_empleado") or ""
+
+    kmh_rounded = int(round(kmh))
+    try:
+        await ns.create_notification(
+            db,
+            user.empresa_id,
+            "gps_exceso_velocidad",
+            f"⚠️ Exceso de velocidad: {kmh_rounded} km/h",
+            (
+                f"{nombre}{f' (#{codigo})' if codigo else ''} circula a {kmh_rounded} km/h "
+                f"(umbral configurado: {umbral_kmh} km/h)."
+            ),
+            severity="warning",
+            dedup_key=f"gps_exceso_velocidad:{user.user_id}:{int(now // _EXCESO_COOLDOWN_SEC)}",
+            metadata={
+                "user_id": user.user_id,
+                "nombre": nombre,
+                "codigo_empleado": codigo,
+                "velocidad_kmh": kmh_rounded,
+                "umbral_kmh": umbral_kmh,
+                "lat": lat,
+                "lng": lng,
+                "timestamp": doc.get("timestamp").isoformat() if doc.get("timestamp") else None,
+            },
+        )
+    except Exception:
+        logging.exception("create_notification gps_exceso_velocidad falló")
+
+
+
 # ============== PUSH TOKEN REGISTRATION ==============
 @rt_router.post("/push/register")
 async def register_push(
@@ -195,6 +277,15 @@ async def gps_ping(
     except Exception:
         logging.exception("historial_gps insert failed")
     doc.pop("_id", None)
+    # ───── FASE 4+ · Detección de exceso de velocidad ─────
+    # Si la empresa habilitó la alerta y este ping supera el umbral,
+    # emitimos notificación al cargo "monitoreo/operaciones" con cooldown
+    # de 5 min por usuario (anti-spam en autopistas). Totalmente opt-in:
+    # empresas sin flota no ven ninguna notificación.
+    try:
+        await _check_exceso_velocidad(db, user, doc, lat, lng)
+    except Exception:
+        logging.exception("exceso_velocidad check falló")
     return {"ok": True, "id": doc["id"], "timestamp": doc["timestamp"].isoformat()}
 
 

@@ -717,6 +717,52 @@ export default function GuardScreen() {
   // Inicio (home) tab AND the panic confirmation modal is not open.
   useMobileAutoRefresh(loadTurno, 10_000, tab === "home" && !confirmPanic);
 
+  // ────────── FIN DE TURNO EXACTO (Kotlin auto-stop) ──────────
+  // Cuando compartir está activo + hay turno, calculamos el epoch ms del
+  // fin del turno y lo escribimos en AsyncStorage con la key que el FGS
+  // Kotlin lee. Soporta turnos que cruzan medianoche (22:00-06:00).
+  //
+  // Al apagar compartir, limpiamos el valor.
+  useEffect(() => {
+    (async () => {
+      if (Platform.OS !== "android") return;
+      const { setTurnoEndAt, clearTurnoEndAt } = await import("@/src/gps/nativeGpsBridge");
+      if (!gpsActive) {
+        await clearTurnoEndAt();
+        return;
+      }
+      // Calcular epoch ms del fin del turno.
+      try {
+        const t = (turno as any)?.turno;
+        const fechaOp = (turno as any)?.fecha_operativa;
+        if (!t || !t.hora_fin || !fechaOp) {
+          await clearTurnoEndAt();  // sin datos, mejor que nunca expirar
+          return;
+        }
+        const hi = String(t.hora_inicio || "00:00").slice(0, 5);
+        const hf = String(t.hora_fin).slice(0, 5);
+        const [hfH, hfM] = hf.split(":").map((v) => parseInt(v, 10));
+        // fechaOp es YYYY-MM-DD. Construimos ISO local con hora_fin.
+        // Si hora_fin <= hora_inicio, el turno cruza medianoche → +1 día.
+        const [y, mo, d] = fechaOp.split("-").map((v: string) => parseInt(v, 10));
+        const dt = new Date(y, mo - 1, d, hfH || 0, hfM || 0, 0, 0);
+        if (hf <= hi) dt.setDate(dt.getDate() + 1);
+        // Margen de 60s para que el ping final alcance a mandarse.
+        const endMs = dt.getTime() + 60_000;
+        if (!Number.isFinite(endMs) || endMs <= 0) {
+          await clearTurnoEndAt();
+          return;
+        }
+        await setTurnoEndAt(endMs);
+      } catch {
+        try {
+          const { clearTurnoEndAt } = await import("@/src/gps/nativeGpsBridge");
+          await clearTurnoEndAt();
+        } catch {}
+      }
+    })();
+  }, [gpsActive, turno?.turno?.nombre, turno?.turno?.hora_inicio, turno?.turno?.hora_fin, turno?.fecha_operativa]);
+
   // Iter 60 — Factor out del stop GPS. Se llama desde el Alert de
   // confirmación de toggleGps. Además de la lógica original de parada,
   // graba inmediatamente sentinelx_gps_active=false ANTES de los

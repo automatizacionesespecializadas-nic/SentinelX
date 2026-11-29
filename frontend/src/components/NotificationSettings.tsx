@@ -92,6 +92,8 @@ export function NotificationSettingsPanel() {
       gps_sin_ping_minutos: settings.gps_sin_ping_minutos,
       gps_roles_permitidos: settings.gps_roles_permitidos || ["agente_seguridad"],
       offline_cache_dias: Number(settings.offline_cache_dias ?? 3),
+      velocidad_max_habilitado: Boolean(settings.velocidad_max_habilitado),
+      velocidad_max_kmh: Number(settings.velocidad_max_kmh ?? 80),
       targets: settings.targets,
     });
     setSaving(false);
@@ -239,6 +241,34 @@ export function NotificationSettingsPanel() {
             hint="Rango permitido: 1 a 30 días"
             value={Number(settings.offline_cache_dias ?? 3)}
             onChange={(n) => patch({ offline_cache_dias: Math.max(1, Math.min(30, n)) } as any)}
+            colors={colors}
+          />
+        </Section>
+
+        {/* EXCESO DE VELOCIDAD */}
+        <Section title="Alerta de exceso de velocidad (vehículos)" colors={colors}>
+          <View style={{ padding: 12, gap: 6 }}>
+            <Text style={{ color: colors.text.muted, fontSize: 12, lineHeight: 18 }}>
+              Si un guardia en vehículo supera el <Text style={{ fontWeight: "700", color: colors.text.secondary }}>umbral configurado</Text>, se genera una notificación para monitoreo y operaciones. Hay cooldown de 5 minutos por guardia para evitar spam en viajes largos.
+            </Text>
+            <Text style={{ color: colors.text.muted, fontSize: 11, lineHeight: 16, fontStyle: "italic", marginTop: 2 }}>
+              Deshabilitado por defecto. Prendelo solo si tu equipo usa vehículos.
+            </Text>
+          </View>
+          <View style={{ padding: 12, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+            <Text style={{ color: colors.text.primary, fontSize: 14, fontWeight: "600" }}>
+              Habilitar alerta por velocidad
+            </Text>
+            <Switch
+              value={Boolean(settings.velocidad_max_habilitado)}
+              onValueChange={(v) => patch({ velocidad_max_habilitado: v } as any)}
+            />
+          </View>
+          <NumberRow
+            label="Umbral (km/h)"
+            hint="Rango permitido: 20 a 200 km/h"
+            value={Number(settings.velocidad_max_kmh ?? 80)}
+            onChange={(n) => patch({ velocidad_max_kmh: Math.max(20, Math.min(200, n)) } as any)}
             colors={colors}
           />
         </Section>

@@ -58,6 +58,11 @@ const KEY_SHOULD_RUN = "sentinelx_gps_should_run";
 // El nativo solo obedece si el comando es fresco (<60s desde now).
 const KEY_STOP_COMMAND = "sentinelx_native_stop_command";
 const KEY_NATIVE_STATS = "sentinelx_native_stats"; // opcional, para panel
+// FASE — epoch ms de fin de turno. El Kotlin lee esta key y auto-apaga
+// el FGS cuando currentTimeMillis >= valor. Soporta turnos que cruzan
+// medianoche (ej: 22:00-06:00). Si el guardia comparte sin turno (rol
+// supervisor/vendedor), se guarda 0 → nunca expira.
+const KEY_TURNO_END_AT = "sentinelx_turno_end_at";
 
 const HEARTBEAT_MAX_STALE_MS = 90_000; // >90s sin heartbeat = considerado muerto
 
@@ -214,6 +219,33 @@ export async function shouldNativeBeRunning(): Promise<boolean> {
     return false;
   }
 }
+
+
+/**
+ * FASE — Setea el epoch ms de FIN del turno en AsyncStorage para que el
+ * Kotlin lo lea y auto-apague el FGS cuando corresponda.
+ *   - endEpochMs > 0 → el FGS se detendrá al llegar ese momento (incluye
+ *     turnos de 24h que cruzan medianoche)
+ *   - endEpochMs = 0 → sin turno (supervisor/vendedor compartiendo libre)
+ *                      → el FGS nunca expira por tiempo, solo por stop manual
+ */
+export async function setTurnoEndAt(endEpochMs: number): Promise<void> {
+  if (Platform.OS !== "android") return;
+  try {
+    const val = Math.max(0, Math.floor(endEpochMs || 0));
+    await AsyncStorage.setItem(KEY_TURNO_END_AT, String(val));
+  } catch (e) {
+    console.warn("[nativeGpsBridge] setTurnoEndAt fallo", e);
+  }
+}
+
+export async function clearTurnoEndAt(): Promise<void> {
+  if (Platform.OS !== "android") return;
+  try {
+    await AsyncStorage.setItem(KEY_TURNO_END_AT, "0");
+  } catch {}
+}
+
 
 /**
  * Estadísticas opcionales que el nativo puede exponer:

@@ -28,6 +28,8 @@ export type NotificationSettings = {
   gps_sin_ping_minutos: number;
   gps_roles_permitidos: string[];
   offline_cache_dias?: number;
+  velocidad_max_habilitado?: boolean;
+  velocidad_max_kmh?: number;
   targets: Record<string, string[]>;
 };
 

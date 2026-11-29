@@ -48,6 +48,8 @@ DEFAULT_TARGETS = {
     "rondin_vencido":     ["monitoreo", "operaciones"],
     "incidencia_critica": ["operaciones", "dueno"],
     "gps_sin_ping":       ["monitoreo", "operaciones"],
+    # FASE 4+ — Guardia en vehículo supera umbral configurable (km/h).
+    "gps_exceso_velocidad": ["monitoreo", "operaciones"],
     # Iter 60 — Guardia sin desplazamiento durante X horas (posible
     # incidente de salud, dormido, teléfono abandonado, etc.)
     "inactividad_prolongada": ["monitoreo", "operaciones", "dueno"],
@@ -74,11 +76,14 @@ DEFAULT_SETTINGS = {
     # de los crons de gps_sin_ping + inactividad_prolongada.
     "gps_roles_permitidos": ["agente_seguridad"],
     # Fase Offline — TTL del cache de credenciales offline del guardia
-    # (en días). Cuando el guardia pasa X días sin lograr un login online,
-    # su hash de PIN local expira y debe conectar para re-habilitarse.
-    # Default 3 días: cubre fin de semana largo + un día de margen.
-    # Editable desde Settings de Notificaciones → Offline.
     "offline_cache_dias": 3,
+    # FASE 4+ — Alerta de exceso de velocidad (opt-in por empresa).
+    # Cuando el guardia manda un ping con velocidad > `velocidad_max_kmh`,
+    # el server emite notificación a sus supervisores con cooldown de 5 min
+    # (ver realtime_routes.py). Default deshabilitado para no generar
+    # alertas sorpresa en empresas que no usan vehículos.
+    "velocidad_max_habilitado": False,
+    "velocidad_max_kmh": 80,
     # Targets por tipo (cargos que reciben)
     "targets": DEFAULT_TARGETS,
 }
@@ -118,7 +123,9 @@ async def update_settings(db, empresa_id: str, patch: Dict[str, Any]) -> Dict[st
         "enabled", "channels", "vencimiento_anticipacion_dias",
         "vencimiento_cadencia_dias", "vencimiento_final_dias",
         "gps_sin_ping_minutos", "inactividad_minutos", "inactividad_radio_metros",
-        "gps_roles_permitidos", "offline_cache_dias", "targets",
+        "gps_roles_permitidos", "offline_cache_dias",
+        "velocidad_max_habilitado", "velocidad_max_kmh",
+        "targets",
     }
     clean = {k: v for k, v in patch.items() if k in allowed}
     clean["updated_at"] = _now()
