@@ -1,20 +1,43 @@
 /**
- * Sentinel X — Offline sync queue.
- * Stores operational POST requests (bitacora, rondines, etc.) when offline,
- * auto-flushes when network returns. Exponential retry on failures.
+ * Sentinel X — Offline sync queue (Fase 2).
+ *
+ * Mejoras sobre la versión original:
+ *  - `client_id` auto-generado y enviado en el body para idempotencia
+ *    end-to-end (si el server ya creó el doc pero el 2xx se perdió en red,
+ *    el reintento devuelve el doc existente en lugar de duplicar).
+ *  - `userId` scope por operación → en teléfonos compartidos, las ops
+ *    pendientes de un guardia NO se envían cuando otro guardia loguea.
+ *    (La cola drena solo ops cuyo userId == sesión activa o sin userId.)
+ *  - "Dead letter" local: si el server rechaza con 4xx !=401/429, la op
+ *    se mueve a una lista separada con la razón para auditar sin ensuciar
+ *    la UI del guardia.
+ *  - `size()` y `subscribe` cuentan SOLO las ops del guardia activo.
  */
 import NetInfo from "@react-native-community/netinfo";
 import { storage } from "@/src/utils/storage";
 import { api } from "@/src/api/client";
 
 const QUEUE_KEY = "sentinelx_offline_queue";
+const DEADLETTER_KEY = "sentinelx_offline_deadletter";
+const MAX_DEADLETTER = 200;
 
 export type QueueOp = {
-  id: string;
-  path: string;     // e.g. "/bitacora"
+  id: string;              // local UUID (también se usa como client_id)
+  path: string;            // e.g. "/bitacora"
   body: any;
   createdAt: number;
   attempts: number;
+  /** User ID del guardia que creó la operación. Si está presente, la op
+   *  SOLO sincroniza cuando ese userId está logueado. Teléfonos compartidos
+   *  no deben sincronizar accidentalmente ops del guardia anterior con el
+   *  token del nuevo. */
+  userId?: string;
+};
+
+export type DeadLetterOp = QueueOp & {
+  failedAt: number;
+  status: number;
+  reason: string;
 };
 
 type Listener = (count: number, online: boolean) => void;
@@ -22,133 +45,180 @@ const listeners = new Set<Listener>();
 let online = true;
 let flushing = false;
 let backoffMs = 2000;
-// SIX SIGMA v6 FQ-6 — timeout guard sobre el lock `flushing`.
-// Sin este guard, si `flush()` cuelga en un fetch sin timeout (VoIP mid-request),
-// el lock queda locked FOREVER y bitácora/rondines dejan de sincronizar.
-// Mismo patrón que FQ-4 en backgroundTask.ts para consistencia arquitectónica.
 let flushingStartedAt = 0;
 const FLUSHING_LOCK_TIMEOUT_MS = 60_000;
 
+/** Usuario actualmente logueado — setear desde AuthContext. Null = sin
+ *  sesión (cola NO drena para evitar enviar ops con credencial errónea). */
+let activeUserId: string | null = null;
+
 async function readQueue(): Promise<QueueOp[]> {
   const raw = await storage.getItem<string>(QUEUE_KEY, "[]");
-  try {
-    return JSON.parse(raw || "[]");
-  } catch {
-    return [];
-  }
+  try { return JSON.parse(raw || "[]"); } catch { return []; }
 }
 
 async function writeQueue(q: QueueOp[]) {
   await storage.setItem(QUEUE_KEY, JSON.stringify(q));
 }
 
+async function readDeadLetter(): Promise<DeadLetterOp[]> {
+  const raw = await storage.getItem<string>(DEADLETTER_KEY, "[]");
+  try { return JSON.parse(raw || "[]"); } catch { return []; }
+}
+
+async function writeDeadLetter(q: DeadLetterOp[]) {
+  // Cap tamaño para evitar crecimiento infinito (guardamos los más nuevos).
+  const trimmed = q.length > MAX_DEADLETTER ? q.slice(-MAX_DEADLETTER) : q;
+  await storage.setItem(DEADLETTER_KEY, JSON.stringify(trimmed));
+}
+
 function notify(count: number) {
-  listeners.forEach((l) => {
-    try { l(count, online); } catch {}
-  });
+  listeners.forEach((l) => { try { l(count, online); } catch {} });
+}
+
+/** Cuenta solo las ops pendientes del guardia activo (o sin dueño). */
+async function countForActive(): Promise<number> {
+  const q = await readQueue();
+  if (!activeUserId) return q.length;
+  return q.filter((op) => !op.userId || op.userId === activeUserId).length;
+}
+
+function generateId(): string {
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 export const offlineQueue = {
+  /** Setter desde AuthContext al crear/cerrar sesión. */
+  setActiveUser(userId: string | null): void {
+    activeUserId = userId;
+    countForActive().then((c) => notify(c));
+    if (userId && online) void offlineQueue.flush();
+  },
+
   subscribe(l: Listener): () => void {
     listeners.add(l);
-    readQueue().then((q) => l(q.length, online));
+    countForActive().then((c) => l(c, online));
     return () => listeners.delete(l);
   },
 
   async size(): Promise<number> {
-    const q = await readQueue();
-    return q.length;
+    return countForActive();
   },
 
+  /**
+   * Encolar una operación. Genera `client_id` y lo inyecta al body si no
+   * existe, para que el backend pueda deduplicar al reintentar.
+   */
   async enqueue(path: string, body: any): Promise<QueueOp> {
+    const id = generateId();
+    const bodyWithClientId = {
+      ...body,
+      client_id: (body && body.client_id) || id,
+    };
     const op: QueueOp = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      id,
       path,
-      body,
+      body: bodyWithClientId,
       createdAt: Date.now(),
       attempts: 0,
+      userId: activeUserId || undefined,
     };
     const q = await readQueue();
     q.push(op);
     await writeQueue(q);
-    notify(q.length);
-    // trigger flush
+    notify(await countForActive());
     void offlineQueue.flush();
     return op;
   },
 
-  async flush(): Promise<{ sent: number; remaining: number }> {
-    // SIX SIGMA v6 FQ-6 — Timeout guard sobre el lock global.
-    // Si `flushing` lleva > 60s activo, la operación previa colgó
-    // (network hang sin timeout interno). Forzamos liberación para
-    // evitar deadlock perpetuo.
+  async flush(): Promise<{ sent: number; remaining: number; failed: number }> {
     if (flushing) {
       const heldFor = Date.now() - flushingStartedAt;
       if (heldFor < FLUSHING_LOCK_TIMEOUT_MS) {
-        const q = await readQueue();
-        return { sent: 0, remaining: q.length };
+        return { sent: 0, remaining: await countForActive(), failed: 0 };
       }
-      // Lock stale → forzar liberación
-      console.warn(`[offlineQueue] Lock stale ${heldFor}ms — forcing release`);
+      console.warn(`[offlineQueue] Lock stale ${heldFor}ms — forzando release`);
       flushing = false;
     }
     if (!online) {
-      const q = await readQueue();
-      return { sent: 0, remaining: q.length };
+      return { sent: 0, remaining: await countForActive(), failed: 0 };
     }
+    // Sin sesión activa no drenamos — una op con client_id puede pertenecer
+    // a otro guardia que todavía no volvió al teléfono.
+    if (!activeUserId) {
+      return { sent: 0, remaining: await countForActive(), failed: 0 };
+    }
+
     flushing = true;
     flushingStartedAt = Date.now();
     try {
       let q = await readQueue();
+      const dead = await readDeadLetter();
       let sent = 0;
+      let failed = 0;
       const kept: QueueOp[] = [];
+
       for (const op of q) {
+        // Teléfono compartido: no mandes ops de otro guardia con el token actual.
+        if (op.userId && op.userId !== activeUserId) { kept.push(op); continue; }
+
         const res = await api.postOp(op.path, op.body);
         if (res.ok) {
           sent++;
-          backoffMs = 2000; // reset backoff
-        } else if (res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 429) {
-          // permanent client error → drop (do NOT keep forever)
-          sent++; // count as processed
-        } else {
+          backoffMs = 2000;
+        } else if (res.status === 401 || res.status === 429 || res.status >= 500 || !res.status) {
+          // Reintetables: auth expirado, rate limit, 5xx, timeout/net error.
           op.attempts += 1;
           kept.push(op);
+        } else {
+          // 4xx (400/403/404/409...) → error permanente. Lo movemos al
+          // dead-letter para auditoría en lugar de borrarlo silencioso.
+          dead.push({
+            ...op,
+            failedAt: Date.now(),
+            status: res.status,
+            reason: res.error || "rechazado por el servidor",
+          });
+          failed++;
         }
       }
       await writeQueue(kept);
-      notify(kept.length);
-      if (kept.length > 0) {
-        // schedule retry with exponential backoff
+      await writeDeadLetter(dead);
+      notify(await countForActive());
+      if (kept.some((op) => !op.userId || op.userId === activeUserId)) {
         backoffMs = Math.min(backoffMs * 2, 60_000);
         setTimeout(() => { void offlineQueue.flush(); }, backoffMs);
       }
-      return { sent, remaining: kept.length };
+      return { sent, remaining: kept.length, failed };
     } finally {
       flushing = false;
       flushingStartedAt = 0;
     }
   },
 
+  /** Útil para pantallas de diagnóstico (ej: admin ve ops fallidas). */
+  async getDeadLetter(): Promise<DeadLetterOp[]> {
+    return readDeadLetter();
+  },
+
+  async clearDeadLetter(): Promise<void> {
+    await writeDeadLetter([]);
+  },
+
   startMonitor(): () => void {
     const unsub = NetInfo.addEventListener((state) => {
       const wasOnline = online;
       online = !!state.isConnected && state.isInternetReachable !== false;
-      readQueue().then((q) => notify(q.length));
-      if (!wasOnline && online) {
-        // came back online → flush
-        void offlineQueue.flush();
-      }
+      countForActive().then((c) => notify(c));
+      if (!wasOnline && online) void offlineQueue.flush();
     });
-    // initial check
     NetInfo.fetch().then((state) => {
       online = !!state.isConnected && state.isInternetReachable !== false;
-      readQueue().then((q) => notify(q.length));
-      if (online) void offlineQueue.flush();
+      countForActive().then((c) => notify(c));
+      if (online && activeUserId) void offlineQueue.flush();
     });
     return () => unsub();
   },
 
-  isOnline(): boolean {
-    return online;
-  },
+  isOnline(): boolean { return online; },
 };

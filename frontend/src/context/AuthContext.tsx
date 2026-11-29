@@ -79,6 +79,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setUser(res.data.user);
           setEmpresa(res.data.empresa);
           setPermisos((res.data as any).permisos || {});
+          // FASE 2 OFFLINE — también al bootstrap post-rehidratación.
+          try { offlineQueue.setActiveUser(res.data.user.id); } catch {}
           await storage.setItem(TENANT_KEY, JSON.stringify(res.data.empresa));
         } else if (res.status === 401 || res.status === 403) {
           // SIX SIGMA Iter 36 (P0) — Discriminar entre token INVALIDADO
@@ -232,6 +234,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(u);
     setEmpresa(e);
     setPermisos(p || {});
+    // FASE 2 OFFLINE — informar a la cola quién es el guardia activo.
+    // Scope: ops encoladas por este guardia solo se envían con SU token.
+    // Si el teléfono lo usa después otro, la cola NO drena las ops del
+    // anterior con el token nuevo.
+    try { offlineQueue.setActiveUser(u.id); } catch {}
 
     // Iter 58 — Registro de push token (best-effort, no bloquea login).
     // Import ESTÁTICO (no `await import`) para evitar lazy-chunks que
@@ -305,6 +312,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // 4. Resetear estado de React
     setUser(null);
     setPermisos({});
+    // FASE 2 OFFLINE — desconectar el active user. La cola deja de drenar
+    // ops hasta que otro guardia loguee. Las ops pendientes quedan en
+    // storage: el próximo login del MISMO guardia las drenará cuando
+    // haya red.
+    try { offlineQueue.setActiveUser(null); } catch {}
     // Conservamos `empresa` y `TENANT_KEY` intactos para UX multi-tenant.
   };
 

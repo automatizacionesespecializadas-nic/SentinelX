@@ -112,6 +112,33 @@ async def require_assignment(db, user: CurrentUser, fecha: str) -> Optional[dict
     return asign
 
 
+# ========================================================================
+# FASE OFFLINE — Idempotencia por client_id
+# ========================================================================
+async def dedup_by_client_id(
+    db, collection: str, empresa_id: str, client_id: Optional[str]
+) -> Optional[Dict[str, Any]]:
+    """Si el cliente envía un `client_id` (UUID generado en el dispositivo
+    al encolar la operación offline), verificamos antes de crear si ya
+    existe un documento con ese ID en esa colección para este tenant. Si
+    existe, lo devolvemos tal cual → el cliente recibe la respuesta esperada
+    y la cola marca la operación como sincronizada, SIN crear duplicado.
+
+    Patrón estándar: "poor man's idempotency" sin necesidad de un sistema
+    de idempotency keys complejo. Costo: una query indexada extra por POST.
+    """
+    if not client_id or not isinstance(client_id, str):
+        return None
+    try:
+        return await db[collection].find_one(
+            {"empresa_id": empresa_id, "client_id": client_id, "deleted_at": None},
+            {"_id": 0},
+        )
+    except Exception:
+        return None
+
+
+
 # ---------------- BITACORA ----------------
 async def _resolve_created_at(db, asign, payload, user) -> datetime:
     """Return the timestamp to stamp on a new bitácora / incidencia.
@@ -161,6 +188,13 @@ async def create_bitacora(
     # (agente_seguridad por default, admin/gerente por bypass) pueden crear.
     # Bloquea monitoreo/cliente/jefe que sólo tienen view.
     await enforce_perm(db, user, "bitacora", "create")
+    # FASE OFFLINE — idempotencia por client_id. Si la cola re-envía el
+    # mismo doc después de un fallo de red post-insert, el server devuelve
+    # el documento ya creado sin insertar duplicado.
+    client_id = payload.get("client_id") or None
+    existing = await dedup_by_client_id(db, "bitacora", user.empresa_id, client_id)
+    if existing:
+        return existing
     fecha_op = await compute_fecha_operativa(db, user.empresa_id)
     asign = await require_assignment(db, user, fecha_op)
 
@@ -240,6 +274,8 @@ async def create_bitacora(
     doc = {
         "id": bitacora_id,
         "empresa_id": user.empresa_id,
+        # FASE OFFLINE — persistimos client_id para idempotencia futura.
+        "client_id": client_id,
         "oficial_id": user.user_id,
         "objetivo_id": objetivo_id,
         "cliente_id": cliente_id,
@@ -334,6 +370,11 @@ async def create_incidencia(
     db = request.app.state.db
     # SIX SIGMA — Matriz de permisos: `incidencias.create`.
     await enforce_perm(db, user, "incidencias", "create")
+    # FASE OFFLINE — idempotencia por client_id.
+    client_id = payload.get("client_id") or None
+    existing = await dedup_by_client_id(db, "incidencias", user.empresa_id, client_id)
+    if existing:
+        return existing
     fecha_op = await compute_fecha_operativa(db, user.empresa_id)
     asign = await require_assignment(db, user, fecha_op)
 
@@ -420,6 +461,7 @@ async def create_incidencia(
     doc = {
         "id": incidencia_id,
         "empresa_id": user.empresa_id,
+        "client_id": client_id,  # FASE OFFLINE — idempotencia
         "oficial_id": user.user_id,
         "objetivo_id": objetivo_id,
         "cliente_id": cliente_id,
@@ -886,6 +928,11 @@ async def create_produccion(
     # Usamos "bitacora.create" como resource-key hasta que existan
     # entradas dedicadas en RESOURCE_CATALOG.
     await enforce_perm(db, user, "bitacora", "create")
+    # FASE OFFLINE — idempotencia por client_id.
+    client_id = payload.get("client_id") or None
+    existing = await dedup_by_client_id(db, "produccion", user.empresa_id, client_id)
+    if existing:
+        return existing
     fecha_op = await compute_fecha_operativa(db, user.empresa_id)
     asign = await require_assignment(db, user, fecha_op)
 
@@ -909,6 +956,7 @@ async def create_produccion(
     doc = {
         "id": _uuid(),
         "empresa_id": user.empresa_id,
+        "client_id": client_id,  # FASE OFFLINE
         "oficial_id": user.user_id,
         "objetivo_id": objetivo_id,
         "fecha_operativa": fecha_op,
@@ -955,6 +1003,11 @@ async def create_mortandad(
     db = request.app.state.db
     # SIX SIGMA — mismo criterio que producción (bitacora.create).
     await enforce_perm(db, user, "bitacora", "create")
+    # FASE OFFLINE — idempotencia por client_id.
+    client_id = payload.get("client_id") or None
+    existing = await dedup_by_client_id(db, "mortandad", user.empresa_id, client_id)
+    if existing:
+        return existing
     fecha_op = await compute_fecha_operativa(db, user.empresa_id)
     asign = await require_assignment(db, user, fecha_op)
 
@@ -1013,6 +1066,7 @@ async def create_mortandad(
     doc = {
         "id": mortandad_id,
         "empresa_id": user.empresa_id,
+        "client_id": client_id,  # FASE OFFLINE
         "oficial_id": user.user_id,
         "objetivo_id": objetivo_id,
         "cliente_id": cliente_id,
