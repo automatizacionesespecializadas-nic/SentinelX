@@ -1046,12 +1046,17 @@ export default function GuardScreen() {
                   }
 
                   if (Platform.OS === "android") {
-                    const BATT_ASKED_KEY = "sentinelx_batt_opt_asked_at";
-                    const last = parseInt((await AsyncStorage.getItem(BATT_ASKED_KEY)) || "0", 10);
-                    const shouldPrompt = Date.now() - last > 12 * 60 * 60 * 1000;
+                    // SX — Un prompt ÚNICO por install (salvo forced-by-kill).
+                    // Antes usábamos throttle 12h → molestaba al usuario que
+                    // veía el Alert cada día. Ahora: si ya se mostró y aceptó/
+                    // descartó, nunca más vuelve a aparecer — a menos que el
+                    // sistema haya matado el proceso recientemente (en cuyo
+                    // caso es info útil mostrar el prompt otra vez).
+                    const BATT_ASKED_KEY = "sentinelx_batt_opt_asked_once";
+                    const alreadyAsked = (await AsyncStorage.getItem(BATT_ASKED_KEY)) === "1";
                     
                     let forcedByKill = false;
-                    if (!shouldPrompt) {
+                    if (alreadyAsked) {
                       try {
                         const raw = await AsyncStorage.getItem("sentinelx_gps_event_log");
                         if (raw) {
@@ -1080,11 +1085,11 @@ export default function GuardScreen() {
                       } catch { /* silent — fallback al throttle normal */ }
                     }
 
-                    const promptNow = shouldPrompt || forcedByKill;
+                    const promptNow = !alreadyAsked || forcedByKill;
                     if (promptNow) {
-                      await AsyncStorage.setItem(BATT_ASKED_KEY, String(Date.now()));
+                      await AsyncStorage.setItem(BATT_ASKED_KEY, "1");
                       if (!forcedByKill) {
-                        logEvent("BATTERY_OPT_PROMPT_SHOWN", { reason: "throttle_elapsed" }).catch(() => {});
+                        logEvent("BATTERY_OPT_PROMPT_SHOWN", { reason: "first_time" }).catch(() => {});
                       }
                       setTimeout(() => {
                         Alert.alert(
@@ -1120,7 +1125,7 @@ export default function GuardScreen() {
                         );
                       }, 1500);
                     } else {
-                      logEvent("BATTERY_OPT_PROMPT_SKIPPED", { last_prompt_age_ms: Date.now() - last }).catch(() => {});
+                      logEvent("BATTERY_OPT_PROMPT_SKIPPED", { already_asked: true }).catch(() => {});
                     }
                   }
                 } catch (e: any) {
@@ -1144,7 +1149,10 @@ export default function GuardScreen() {
   return (
     <View style={styles.container} testID="guard-screen">
       <NetStatusBar pending={pending} online={online} />
-      <PermissionGuideBanner />
+      {/* SX — PermissionGuideBanner + /oem-setup removidos por pedido del
+          usuario. Los permisos se piden de forma nativa estándar en el
+          momento que se activa Compartir ubicación (Android los pregunta
+          una sola vez por install; después hay que ir a Ajustes manualmente). */}
       <AuthExpiredBanner />
 
       {/* Iter 48 (Fix E) — Banner con estado REAL del pipeline nativo. */}

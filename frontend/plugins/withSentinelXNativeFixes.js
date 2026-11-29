@@ -370,38 +370,17 @@ class SentinelxLocationService : Service() {
         private const val TAG = "SentinelxLocSvc"
         const val NOTIF_ID = 47823
         const val CHANNEL_ID_NATIVE = "sentinelx-gps-native"
-        // SX ENERGÍA ADAPTATIVA — Dos perfiles de LocationRequest:
-        //
-        //   HIGH_ACCURACY   → Perfil histórico de producción (lo que YA funciona bien).
-        //                     Se usa mientras el guardia está EN MOVIMIENTO o al inicio
-        //                     del servicio. 15 s interval / 5 s mínimo / 5 m displacement.
-        //                     Precisión ~10 m. Consumo real ~4-7% hora con GPS.
-        //
-        //   BALANCED_POWER  → Se activa SOLO cuando se confirma que el guardia está
-        //                     estático (speed < 1.4 m/s por 3 fixes O no se movió >20 m
-        //                     durante 3 minutos). 30 s interval / 15 s mínimo / 20 m
-        //                     displacement. Consumo ~1-2% hora. Precisión ~20-100 m.
-        //
-        // Cualquier fix con speed ≥ 1.4 m/s (5 km/h) o desplazamiento ≥ 50 m dispara
-        // upgrade inmediato a HIGH. La histéresis evita flapping entre modos.
-        //
-        // NO DEGRADA LA UX ACTUAL — arranca en HIGH (comportamiento histórico).
-        // La transición a BALANCED exige evidencia explícita de reposo prolongado.
-        private const val HIGH_INTERVAL_MS = 15_000L
-        private const val HIGH_MIN_INTERVAL_MS = 5_000L
-        private const val HIGH_MIN_DISPLACEMENT_M = 5f
-
-        private const val BAL_INTERVAL_MS = 30_000L
-        private const val BAL_MIN_INTERVAL_MS = 15_000L
-        private const val BAL_MIN_DISPLACEMENT_M = 20f
-
-        // Umbrales de decisión
-        private const val MOVING_SPEED_MPS = 1.4f        // 5 km/h
-        private const val STATIONARY_FIXES_REQUIRED = 3  // 3 fixes seguidos en reposo → BALANCED
-        private const val STATIONARY_TIME_MS = 3L * 60L * 1000L  // o 3 min sin movimiento
-        private const val BIG_MOVE_M = 50f               // salto espacial → forzar HIGH
-
-        enum class LocProfile { HIGH, BALANCED }
+        // SX — Configuración única HIGH_ACCURACY. Es el perfil que YA estaba
+        // probado en producción y funciona bien en todas las marcas (incluso
+        // Xiaomi/MIUI). El intento anterior de switch adaptativo (HIGH/BALANCED)
+        // generaba re-register del callback cada transición, provocando:
+        //   - 100-300 ms sin callback → la UI veía "Kotlin: No detectado"
+        //   - En MIUI el modo BALANCED dependía demasiado de red y daba ruta picada
+        //   - El scheduler de pings y el heartbeat quedaban desincronizados
+        // Rollback simple y estable. Sin setMinUpdateDistanceMeters: queremos
+        // TODOS los fixes para que la ruta quede continua en el historial GPS.
+        private const val LOCATION_INTERVAL_MS = 15_000L
+        private const val LOCATION_MIN_INTERVAL_MS = 5_000L
         const val PING_QUEUE_FILE = "sentinelx_native_pings.jsonl"
         const val STATUS_FILE = "native_fgs_alive.txt"
         const val STATUS_TMP_FILE = "native_fgs_alive.tmp"
@@ -489,14 +468,6 @@ class SentinelxLocationService : Service() {
     private var cachedToken: String? = null
     private var cachedBaseUrl: String? = null
     private var cachedRefreshToken: String? = null
-
-    // SX ENERGÍA ADAPTATIVA — estado para decidir HIGH vs BALANCED.
-    // Se actualiza en cada callback y gobierna reregistros del LocationRequest.
-    @Volatile private var currentProfile: LocProfile = LocProfile.HIGH
-    @Volatile private var lastMovingAt: Long = 0L          // último fix con speed ≥ umbral
-    @Volatile private var lastMoveFixLat: Double = Double.NaN
-    @Volatile private var lastMoveFixLng: Double = Double.NaN
-    @Volatile private var stationaryStreak: Int = 0        // fixes consecutivos en reposo
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -617,116 +588,22 @@ class SentinelxLocationService : Service() {
         }
     }
 
-    private fun buildLocationRequest(profile: LocProfile): LocationRequest {
-        return if (profile == LocProfile.HIGH) {
-            LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, HIGH_INTERVAL_MS)
-                .setMinUpdateIntervalMillis(HIGH_MIN_INTERVAL_MS)
-                .setMinUpdateDistanceMeters(HIGH_MIN_DISPLACEMENT_M)
-                .setWaitForAccurateLocation(false)
-                .build()
-        } else {
-            LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, BAL_INTERVAL_MS)
-                .setMinUpdateIntervalMillis(BAL_MIN_INTERVAL_MS)
-                .setMinUpdateDistanceMeters(BAL_MIN_DISPLACEMENT_M)
-                .setWaitForAccurateLocation(false)
-                .build()
-        }
-    }
-
-    /**
-     * SX — Evalúa cada fix y decide si cambiar de perfil (HIGH ↔ BALANCED).
-     * Reglas:
-     *  1) HIGH es el default (lo que el APK en producción ya usa). No degradamos.
-     *  2) Downgrade a BALANCED solo con evidencia explícita de reposo:
-     *       - STATIONARY_FIXES_REQUIRED fixes con speed < MOVING_SPEED_MPS, O
-     *       - no se detectó speed, pero pasó STATIONARY_TIME_MS sin movimiento > BIG_MOVE/2
-     *  3) Upgrade a HIGH inmediato ante:
-     *       - speed ≥ MOVING_SPEED_MPS en el fix actual, O
-     *       - salto espacial ≥ BIG_MOVE_M desde la última posición conocida
-     *  4) Histéresis: un único fix no cambia nada. Se necesita streak consistente.
-     *
-     * Devuelve true si cambió el perfil activo (para que el caller re-registre).
-     */
-    private fun evaluateProfileTransition(loc: Location): Boolean {
-        val now = System.currentTimeMillis()
-        val hasValidSpeed = loc.hasSpeed() && loc.speed.isFinite() && loc.speed >= 0f
-        val speed = if (hasValidSpeed) loc.speed else -1f  // -1 = desconocido
-
-        // Distancia desde la última posición de "movimiento confirmado"
-        var movedMeters = 0f
-        if (!lastMoveFixLat.isNaN() && !lastMoveFixLng.isNaN()) {
-            val tmp = FloatArray(1)
-            try {
-                Location.distanceBetween(lastMoveFixLat, lastMoveFixLng, loc.latitude, loc.longitude, tmp)
-                movedMeters = tmp[0]
-            } catch (_: Throwable) {}
-        }
-
-        val isMoving = (speed >= MOVING_SPEED_MPS) || (movedMeters >= BIG_MOVE_M)
-
-        if (isMoving) {
-            lastMovingAt = now
-            lastMoveFixLat = loc.latitude
-            lastMoveFixLng = loc.longitude
-            stationaryStreak = 0
-            if (currentProfile != LocProfile.HIGH) {
-                currentProfile = LocProfile.HIGH
-                Log.i(TAG, "📈 Perfil → HIGH (speed=\${speed} moved=\${movedMeters}m)")
-                return true
-            }
-            return false
-        }
-
-        // Reposo en este fix
-        if (hasValidSpeed) stationaryStreak += 1
-        val timeInReposo = if (lastMovingAt == 0L) now - startedAt else now - lastMovingAt
-
-        val shouldGoBalanced = (stationaryStreak >= STATIONARY_FIXES_REQUIRED) ||
-                               (timeInReposo >= STATIONARY_TIME_MS)
-
-        if (shouldGoBalanced && currentProfile != LocProfile.BALANCED) {
-            currentProfile = LocProfile.BALANCED
-            Log.i(TAG, "📉 Perfil → BALANCED (streak=\$stationaryStreak reposo=\${timeInReposo / 1000}s)")
-            return true
-        }
-        return false
-    }
-
-    private fun reregisterWithCurrentProfile() {
-        try {
-            val client = fusedClient ?: return
-            val cb = locationCallback ?: return
-            client.removeLocationUpdates(cb)
-            val req = buildLocationRequest(currentProfile)
-            client.requestLocationUpdates(req, cb, Looper.getMainLooper())
-        } catch (e: Throwable) {
-            Log.w(TAG, "reregister fallo: \${e.message}")
-        }
-    }
-
     private fun registerLocationUpdates() {
         try {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
                 stopSelf(); return
             }
             val client = fusedClient ?: return
-            // SX ENERGÍA ADAPTATIVA — arranca SIEMPRE en HIGH (perfil histórico de
-            // producción). Solo baja a BALANCED tras confirmar reposo (ver
-            // evaluateProfileTransition). Esto preserva 100% de la UX actual y
-            // únicamente AHORRA batería cuando objetivamente no hace falta GPS fino.
-            currentProfile = LocProfile.HIGH
-            stationaryStreak = 0
-            val req = buildLocationRequest(currentProfile)
+            // SX — Config simple y estable. Un solo perfil HIGH_ACCURACY idéntico
+            // al que estaba antes de los intentos adaptativos. Sin
+            // setMinUpdateDistanceMeters (queremos cada fix para ruta continua).
+            val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, LOCATION_INTERVAL_MS)
+                .setMinUpdateIntervalMillis(LOCATION_MIN_INTERVAL_MS)
+                .setWaitForAccurateLocation(false)
+                .build()
             val cb = object : LocationCallback() {
                 override fun onLocationResult(result: LocationResult) {
-                    try {
-                        for (loc in result.locations) {
-                            persistPing(loc)
-                            if (evaluateProfileTransition(loc)) {
-                                reregisterWithCurrentProfile()
-                            }
-                        }
-                    } catch (e: Throwable) {}
+                    try { for (loc in result.locations) persistPing(loc) } catch (e: Throwable) {}
                 }
             }
             locationCallback = cb
