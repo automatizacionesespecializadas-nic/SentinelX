@@ -271,6 +271,50 @@ export function NotificationSettingsPanel() {
             onChange={(n) => patch({ velocidad_max_kmh: Math.max(20, Math.min(200, n)) } as any)}
             colors={colors}
           />
+          {/* Destinatarios — chips in-situ para que el admin resuelva
+              todo desde un mismo lugar sin bajar hasta "Operaciones
+              críticas" (donde también aparece el mismo selector). */}
+          <View style={{ padding: 12, borderTopWidth: 1, borderTopColor: colors.surface.border }}>
+            <Text style={{ color: colors.text.primary, fontSize: 13, fontWeight: "600", marginBottom: 6 }}>
+              ¿Quién recibe esta alerta?
+            </Text>
+            <Text style={{ color: colors.text.muted, fontSize: 11, marginBottom: 10 }}>
+              Las notificaciones llegan a los usuarios con las "Funciones de notificación"
+              marcadas. Un usuario sin ninguna de estas funciones no recibirá la alerta,
+              aunque sea admin.
+            </Text>
+            <View style={styles.cargoRow}>
+              {Object.entries(CARGOS_LABELS).map(([cargo, label]) => {
+                const active = (settings.targets?.gps_exceso_velocidad || []).includes(cargo);
+                return (
+                  <TouchableOpacity
+                    key={cargo}
+                    onPress={() => toggleCargo("gps_exceso_velocidad", cargo)}
+                    style={[
+                      styles.cargoChip,
+                      {
+                        backgroundColor: active ? colors.tactical.telemetry + "22" : "transparent",
+                        borderColor: active ? colors.tactical.telemetry : colors.surface.border,
+                      },
+                    ]}
+                  >
+                    <Text style={{
+                      fontSize: 12,
+                      color: active ? colors.tactical.telemetry : colors.text.secondary,
+                      fontWeight: active ? "600" : "500",
+                    }}>
+                      {label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+            {(settings.targets?.gps_exceso_velocidad || []).length === 0 ? (
+              <Text style={{ color: colors.tactical.warning, fontSize: 11, marginTop: 8, fontWeight: "600" }}>
+                ⚠ Sin destinatarios marcados — la alerta se generará pero nadie la recibirá.
+              </Text>
+            ) : null}
+          </View>
         </Section>
 
         {/* TARGETS por tipo */}
