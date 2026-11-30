@@ -36,6 +36,7 @@ function iconForTipo(tipo: string, severity: string, color: string) {
   if (tipo.startsWith("venc_")) return <Clock size={size} color={color} />;
   if (tipo === "rondin_vencido") return <FileWarning size={size} color={color} />;
   if (tipo === "gps_sin_ping") return <AlertTriangle size={size} color={color} />;
+  if (tipo === "gps_exceso_velocidad") return <AlertTriangle size={size} color={color} />;
   if (tipo === "incidencia_critica") return <AlertCircle size={size} color={color} />;
   if (tipo.startsWith("turno_")) return <Info size={size} color={color} />;
   return <Bell size={size} color={color} />;

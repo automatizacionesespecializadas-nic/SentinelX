@@ -38,39 +38,102 @@ _EXCESO_COOLDOWN_SEC = 300  # 5 min
 _exceso_last_at: Dict[str, float] = {}
 
 
+def _haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Distancia en metros entre dos coords. Usado como fallback de velocidad
+    cuando el chip Android no reporta speed (común en Redmi/MIUI y en
+    algunos builds Fused viejos).
+    """
+    import math
+    R = 6371000.0
+    rlat1 = math.radians(lat1); rlat2 = math.radians(lat2)
+    dlat = math.radians(lat2 - lat1); dlng = math.radians(lng2 - lng1)
+    a = math.sin(dlat/2)**2 + math.cos(rlat1) * math.cos(rlat2) * math.sin(dlng/2)**2
+    return 2 * R * math.asin(math.sqrt(a))
+
+
 async def _check_exceso_velocidad(db, user, doc, lat: float, lng: float) -> None:
     """Dispara notificación si velocidad del ping > umbral configurado.
 
     Lógica:
       1. Lee settings (usa cache interno de notifications_service).
       2. Si `velocidad_max_habilitado` es False → no-op.
-      3. Si velocidad (m/s) ausente o <= 0 → no-op (ping sin speed).
+      3. Si velocidad (m/s) ausente o <= 0 → intenta FALLBACK por distancia
+         contra el ping anterior del mismo guardia (5-90s atrás, ≥50m).
+         A 60 km/h recorre 83m en 5s — muy por encima del jitter GPS típico
+         (<20m), así que el fallback es seguro.
       4. Convierte a km/h; si < umbral → no-op.
       5. Cooldown de 5 min por `user_id` para evitar spam en autopistas.
       6. Emite notificación tipo `gps_exceso_velocidad` con payload que
          identifica al guardia, la velocidad detectada y la ubicación.
+
+    LOGs a nivel INFO describen todo rechazo cuando la alerta está habilitada,
+    para diagnosticar desde Railway sin instrumentar código adicional.
     """
     import notifications_service as ns
-
-    velocidad_ms = doc.get("velocidad")
-    if velocidad_ms is None or velocidad_ms <= 0:
-        return
 
     settings = await ns.get_settings(db, user.empresa_id)
     if not settings.get("velocidad_max_habilitado"):
         return
 
     umbral_kmh = int(settings.get("velocidad_max_kmh") or 80)
+    velocidad_ms = doc.get("velocidad")
+    speed_source = "gnss"
+
+    # Fallback: calcular velocidad por distancia si el chip no la reporta.
+    if velocidad_ms is None or velocidad_ms <= 0:
+        try:
+            cur_ts = doc.get("timestamp")
+            prev = await db.gps_pings.find_one(
+                {
+                    "empresa_id": user.empresa_id,
+                    "user_id": user.user_id,
+                    "timestamp": {"$lt": cur_ts, "$gte": cur_ts - timedelta(seconds=90)},
+                },
+                sort=[("timestamp", -1)],
+            )
+            if prev:
+                dt_s = (cur_ts - prev["timestamp"]).total_seconds()
+                if 5.0 <= dt_s <= 90.0:
+                    dist_m = _haversine_m(
+                        float(prev["lat"]), float(prev["lng"]), lat, lng
+                    )
+                    if dist_m >= 50.0:
+                        velocidad_ms = dist_m / dt_s
+                        speed_source = "distance_fallback"
+        except Exception:
+            logging.exception("velocidad fallback por distancia falló")
+
+    if velocidad_ms is None or velocidad_ms <= 0:
+        logger = logging.getLogger("exceso_velocidad")
+        logger.info(
+            "ping sin velocidad utilizable (empresa=%s user=%s): descartado",
+            user.empresa_id, user.user_id,
+        )
+        return
+
     kmh = velocidad_ms * 3.6
+    logger = logging.getLogger("exceso_velocidad")
     if kmh < umbral_kmh:
+        logger.info(
+            "velocidad %.1f km/h < umbral %d km/h (source=%s empresa=%s user=%s)",
+            kmh, umbral_kmh, speed_source, user.empresa_id, user.user_id,
+        )
         return
 
     import time as _time
     now = _time.monotonic()
     last = _exceso_last_at.get(user.user_id, 0.0)
     if (now - last) < _EXCESO_COOLDOWN_SEC:
+        logger.info(
+            "cooldown activo (user=%s): %.0fs restantes",
+            user.user_id, _EXCESO_COOLDOWN_SEC - (now - last),
+        )
         return
     _exceso_last_at[user.user_id] = now
+    logger.warning(
+        "EXCESO velocidad %.1f km/h >= %d km/h (source=%s empresa=%s user=%s)",
+        kmh, umbral_kmh, speed_source, user.empresa_id, user.user_id,
+    )
 
     # Datos del guardia para el mensaje — un find_one chico.
     guardia = await db.usuarios.find_one(
@@ -100,6 +163,7 @@ async def _check_exceso_velocidad(db, user, doc, lat: float, lng: float) -> None
                 "umbral_kmh": umbral_kmh,
                 "lat": lat,
                 "lng": lng,
+                "speed_source": speed_source,
                 "timestamp": doc.get("timestamp").isoformat() if doc.get("timestamp") else None,
             },
         )
