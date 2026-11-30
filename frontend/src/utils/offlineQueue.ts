@@ -114,6 +114,33 @@ export const offlineQueue = {
   },
 
   /**
+   * Devuelve los items PENDIENTES para una ruta concreta (ej. "/bitacora",
+   * "/incidencias"), con shape compatible con lo que el server devuelve.
+   * Cada item incluye:
+   *   - id = client_id de la operación (usado para deduplicar al llegar
+   *     el mismo registro desde el server después del flush)
+   *   - created_at = timestamp local de cuando se encoló
+   *   - _pending = true (flag para que la UI pinte un badge "Pendiente")
+   *   - _localPhotos = referencias a fotos aún en disco (para render local)
+   *   - resto: todo el body del POST (descripcion, origen, etc.)
+   *
+   * Filtra por `activeUserId` para teléfonos compartidos (el feed de un
+   * guardia nunca ve los pendientes de otro).
+   */
+  async getPendingItems(path: string): Promise<any[]> {
+    const q = await readQueue();
+    return q
+      .filter((op) => op.path === path && (!op.userId || op.userId === activeUserId))
+      .map((op) => ({
+        ...op.body,
+        id: op.body?.client_id || op.id,
+        created_at: new Date(op.createdAt).toISOString(),
+        _pending: true,
+        _localPhotos: op.local_photos || [],
+      }));
+  },
+
+  /**
    * Encolar una operación. Genera `client_id` y lo inyecta al body si no
    * existe, para que el backend pueda deduplicar al reintentar.
    *

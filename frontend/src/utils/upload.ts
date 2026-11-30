@@ -95,16 +95,30 @@ export async function uploadForm<T = any>(
 
   const baseUrl = getBaseUrl() || "";
   const url = `${baseUrl}${path}`;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { ...authHeaders, ...headers },
-    body: form as any,
-  });
-  if (!res.ok) {
-    const txt = await res.text().catch(() => "");
-    throw new Error(`Upload ${res.status}: ${txt.slice(0, 200)}`);
+  // Hard timeout 30 s — sin esto una red flaky dejaba el upload colgado
+  // indefinidamente y el lock de la cola offline retenido 60 s por op.
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 30_000) : null;
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { ...authHeaders, ...headers },
+      body: form as any,
+      signal: controller?.signal,
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => "");
+      throw new Error(`Upload ${res.status}: ${txt.slice(0, 200)}`);
+    }
+    return (await res.json()) as T;
+  } catch (e: any) {
+    if (e?.name === "AbortError") {
+      throw new Error("Upload timeout (30s)");
+    }
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  return (await res.json()) as T;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

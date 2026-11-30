@@ -36,12 +36,29 @@ export default function BitacoraTab({ turno }: { turno: Turno | null }) {
 
   const fecha = turno?.fecha_operativa;
   const load = useCallback(async () => {
-    if (!fecha) { setItems([]); setLoading(false); return; }
-    const res = await api.list<any>("bitacora", { fecha });
-    if (res.ok) setItems(res.data);
+    const [res, pending] = await Promise.all([
+      fecha ? api.list<any>("bitacora", { fecha }) : Promise.resolve({ ok: true, data: [] } as any),
+      offlineQueue.getPendingItems("/bitacora"),
+    ]);
+    const serverItems = res.ok ? (res.data || []) : [];
+    // Deduplicar por client_id: si el servidor ya tiene el registro, el
+    // pending equivalente se oculta (porque el próximo flush lo borrará).
+    const serverClientIds = new Set<string>(
+      serverItems.map((x: any) => x.client_id || x.id).filter(Boolean),
+    );
+    const notYetSynced = pending.filter((p: any) => !serverClientIds.has(p.id));
+    // Pendientes arriba (más recientes), luego servidor.
+    setItems([...notYetSynced.reverse(), ...serverItems]);
     setLoading(false);
   }, [fecha]);
   useEffect(() => { load(); }, [load]);
+  // Cada cambio en la cola (enqueue / flush exitoso / dead-letter) dispara
+  // re-render de la lista para que el badge "Pendiente" aparezca/desaparezca
+  // sin necesidad de recargar manualmente.
+  useEffect(() => {
+    const unsub = offlineQueue.subscribe(() => { load(); });
+    return () => unsub();
+  }, [load]);
 
   return (
     <View style={{ flex: 1 }}>
@@ -53,12 +70,27 @@ export default function BitacoraTab({ turno }: { turno: Turno | null }) {
       ) : (
         <ScrollView contentContainerStyle={styles.tabContent}>
           {items.map((it) => {
-            const canEdit = it.origen !== "sistema";
+            const isPending = (it as any)._pending === true;
+            const canEdit = it.origen !== "sistema" && !isPending;
             return (
-              <View key={it.id} style={styles.entryCard}>
+              <View key={it.id} style={[
+                styles.entryCard,
+                isPending && { borderLeftWidth: 3, borderLeftColor: colors.tactical.warning, opacity: 0.85 },
+              ]}>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.xs, marginBottom: 4 }}>
                   {it.origen === "voz" ? <Mic size={14} color={colors.tactical.telemetry} /> : <ClipboardList size={14} color={colors.text.muted} />}
                   <Text style={styles.entryMeta}>{formatDateTime(it.created_at, tz)}</Text>
+                  {isPending ? (
+                    <View style={{
+                      backgroundColor: colors.tactical.warning + "33",
+                      borderWidth: 1, borderColor: colors.tactical.warning,
+                      paddingHorizontal: 6, paddingVertical: 1, borderRadius: 4,
+                    }}>
+                      <Text style={{ color: colors.tactical.warning, fontSize: 10, fontWeight: "700" }}>
+                        PENDIENTE
+                      </Text>
+                    </View>
+                  ) : null}
                   <View style={{ flex: 1 }} />
                   {canEdit ? (
                     <TouchableOpacity
@@ -72,6 +104,20 @@ export default function BitacoraTab({ turno }: { turno: Turno | null }) {
                 </View>
                 <Text style={styles.entryText}>{it.descripcion}</Text>
                 {(() => {
+                  // Pendientes: renderizar fotos locales (file://...) del disco.
+                  if (isPending) {
+                    const locals: any[] = (it as any)._localPhotos || [];
+                    if (locals.length) {
+                      return (
+                        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+                          {locals.map((p: any, idx: number) => (
+                            <Image key={idx} source={{ uri: p.localUri }} style={styles.entryPhoto} />
+                          ))}
+                        </View>
+                      );
+                    }
+                    return null;
+                  }
                   // Iter 56.2 — Preferir URLs presigned (S3). Fallback a
                   // base64 legacy solo si el bucket falló en la creación.
                   const urls: string[] = Array.isArray(it.evidencias_url) && it.evidencias_url.length

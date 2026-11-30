@@ -37,12 +37,23 @@ export default function IncidenciasTab({ turno }: { turno: Turno | null }) {
 
   const fecha = turno?.fecha_operativa;
   const load = useCallback(async () => {
-    if (!fecha) { setItems([]); setLoading(false); return; }
-    const res = await api.list<any>("incidencias", { fecha });
-    if (res.ok) setItems(res.data);
+    const [res, pending] = await Promise.all([
+      fecha ? api.list<any>("incidencias", { fecha }) : Promise.resolve({ ok: true, data: [] } as any),
+      offlineQueue.getPendingItems("/incidencias"),
+    ]);
+    const serverItems = res.ok ? (res.data || []) : [];
+    const serverClientIds = new Set<string>(
+      serverItems.map((x: any) => x.client_id || x.id).filter(Boolean),
+    );
+    const notYetSynced = pending.filter((p: any) => !serverClientIds.has(p.id));
+    setItems([...notYetSynced.reverse(), ...serverItems]);
     setLoading(false);
   }, [fecha]);
   useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    const unsub = offlineQueue.subscribe(() => { load(); });
+    return () => unsub();
+  }, [load]);
 
   return (
     <View style={{ flex: 1 }}>
@@ -59,20 +70,39 @@ export default function IncidenciasTab({ turno }: { turno: Turno | null }) {
         <Text style={styles.empty}>Sin incidencias reportadas. Toque Reportar para crear una.</Text>
       ) : (
         <ScrollView contentContainerStyle={styles.tabContent}>
-          {items.map((it) => (
-            <View key={it.id} style={[styles.entryCard, { borderLeftWidth: 3, borderLeftColor: colors.tactical.warning }]}>
+          {items.map((it) => {
+            const isPending = (it as any)._pending === true;
+            return (
+            <View key={it.id} style={[
+              styles.entryCard,
+              { borderLeftWidth: 3, borderLeftColor: colors.tactical.warning },
+              isPending && { opacity: 0.85 },
+            ]}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.xs, marginBottom: 4 }}>
                 <AlertTriangle size={14} color={colors.tactical.warning} />
                 <Text style={styles.entryMeta}>{formatDateTime(it.created_at, tz)}</Text>
                 {it.origen === "voz" ? <Mic size={12} color={colors.tactical.telemetry} /> : null}
+                {isPending ? (
+                  <View style={{
+                    backgroundColor: colors.tactical.warning + "33",
+                    borderWidth: 1, borderColor: colors.tactical.warning,
+                    paddingHorizontal: 6, paddingVertical: 1, borderRadius: 4,
+                  }}>
+                    <Text style={{ color: colors.tactical.warning, fontSize: 10, fontWeight: "700" }}>
+                      PENDIENTE
+                    </Text>
+                  </View>
+                ) : null}
                 <View style={{ flex: 1 }} />
-                <TouchableOpacity
-                  onPress={() => setEditing(it)}
-                  hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-                  testID={`incidencia-edit-${it.id}`}
-                >
-                  <Pencil size={16} color={colors.tactical.telemetry} />
-                </TouchableOpacity>
+                {!isPending ? (
+                  <TouchableOpacity
+                    onPress={() => setEditing(it)}
+                    hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                    testID={`incidencia-edit-${it.id}`}
+                  >
+                    <Pencil size={16} color={colors.tactical.telemetry} />
+                  </TouchableOpacity>
+                ) : null}
               </View>
               {(it.objetivo_nombre || it.cliente_nombre) ? (
                 <Text style={[styles.entryMeta, { color: colors.text.secondary }]} numberOfLines={1}>
@@ -83,6 +113,24 @@ export default function IncidenciasTab({ turno }: { turno: Turno | null }) {
               ) : null}
               <Text style={styles.entryText}>{it.descripcion}</Text>
               {(() => {
+                if (isPending) {
+                  const locals: any[] = (it as any)._localPhotos || [];
+                  if (locals.length) {
+                    return (
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+                        {locals.map((p: any, idx: number) => (
+                          <Image
+                            key={idx}
+                            source={{ uri: p.localUri }}
+                            style={styles.entryPhotoSmall}
+                            resizeMode="contain"
+                          />
+                        ))}
+                      </View>
+                    );
+                  }
+                  return null;
+                }
                 // Iter 56.2 — Preferir URLs presigned (S3) sobre base64 legacy.
                 const urls: string[] = Array.isArray(it.evidencias_url) && it.evidencias_url.length
                   ? it.evidencias_url
@@ -118,7 +166,8 @@ export default function IncidenciasTab({ turno }: { turno: Turno | null }) {
                 ) : null;
               })()}
             </View>
-          ))}
+            );
+          })}
         </ScrollView>
       )}
       <Modal visible={showForm} animationType="slide" transparent onRequestClose={() => setShowForm(false)}>
