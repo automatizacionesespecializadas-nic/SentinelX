@@ -368,6 +368,30 @@ export default function GuardScreen() {
     // baja. Cero side-effects: no arranca ni detiene servicios, solo
     // espeja el estado real.
     if (Platform.OS !== "web") {
+      // ──────────────────────────────────────────────────────────────
+      // FAST PATH (Iter 65 — swipe-up retorno rápido)
+      // ──────────────────────────────────────────────────────────────
+      // Antes de la verificación robusta con isBackgroundGpsRunning()
+      // (que lee heartbeat + stats + call-native, puede tardar 1-3s en
+      // Redmi/MIUI), hacemos UNA sola lectura rápida a AsyncStorage del
+      // flag `sentinelx_gps_active`. Este flag se setea a true SOLO
+      // cuando el guardia aprieta explícitamente el toggle y se limpia
+      // en toggleGps/logout/turno-end. Es la "intención del usuario".
+      // Si está en true, pintamos verde inmediatamente. La verificación
+      // profunda abajo detecta y corrige si en realidad el FGS murió.
+      (async () => {
+        try {
+          const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
+          const flag = await AsyncStorage.getItem("sentinelx_gps_active");
+          const active = flag === JSON.stringify(true) || flag === "true";
+          if (active) {
+            console.log("[GPS] Mount fast-path: flag=true → UI verde inmediata.");
+            setGpsActive(true);
+            gpsActiveRef.current = true;
+          }
+        } catch { /* defensive — si falla, el tick() hace el trabajo */ }
+      })();
+
       // Iter 60 (Fix hidratación lenta) — Reintentar la verificación hasta
       // 10 veces (cada 3s, max 30s). Antes corría solo al montar y si
       // TaskManager/heartbeat aún no estaba listo, el botón se quedaba
@@ -454,6 +478,29 @@ export default function GuardScreen() {
 
         // La lógica de recuperación post-VoIP y zombie detection SOLO aplica cuando la app vuelve a 'active'
         if (state !== "active") return;
+
+        // ══════════════════════════════════════════════════════════════
+        // FAST PATH (Iter 65 — swipe-up retorno rápido)
+        // ══════════════════════════════════════════════════════════════
+        // Antes de la verificación robusta (VoIP, zombie, lastOk reads,
+        // isBackgroundGpsRunning que puede tardar 1-3s en Redmi/MIUI),
+        // una sola lectura a AsyncStorage del flag `sentinelx_gps_active`.
+        // Si es true + UI gris → subimos UI a verde en < 50 ms. Esto le
+        // devuelve al usuario feedback inmediato al volver de recientes.
+        // La verificación profunda abajo detecta y corrige si en realidad
+        // el FGS murió.
+        try {
+          if (!gpsActiveRef.current) {
+            const AS = (await import("@react-native-async-storage/async-storage")).default;
+            const flag = await AS.getItem("sentinelx_gps_active");
+            const active = flag === JSON.stringify(true) || flag === "true";
+            if (active) {
+              console.log("[GPS] AppState fast-path: flag=true + UI gris → subiendo a verde.");
+              setGpsActive(true);
+              gpsActiveRef.current = true;
+            }
+          }
+        } catch { /* defensive — el camino lento abajo corrige si hace falta */ }
 
         try {
           const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
