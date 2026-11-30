@@ -42,9 +42,92 @@ export function getBaseUrl(): string | undefined { return BASE_URL; }
 const API_PREFIX = "/api/v1";
 
 export const TOKEN_KEY = "sentinelx_token";
+export const REFRESH_TOKEN_KEY = "sentinelx_refresh_token";
 export const TENANT_KEY = "sentinelx_tenant";
 
 export type ApiResult<T> = { ok: true; data: T } | { ok: false; error: string; status: number; code?: string };
+
+// ═══════════════════════════════════════════════════════════════════════
+// Iter 66 — JWT silent refresh (single-flight)
+// ═══════════════════════════════════════════════════════════════════════
+// Problema anterior: access token duraba 60 min y el cliente JS no
+// refrescaba automáticamente. Al expirar, cualquier request devolvía
+// 401 y el usuario quedaba deslogueado — "token inválido" al abrir
+// la app después de un rato.
+//
+// Diseño del fix (del playbook integration_expert):
+//   1. En cada request autenticado que recibe 401, dispara refresh
+//      UNA sola vez (single-flight) y reintenta el request original
+//      una sola vez.
+//   2. Si N requests paralelos reciben 401 al mismo tiempo, todos
+//      esperan el MISMO refresh — no se hacen N llamadas a /auth/refresh.
+//   3. Si el refresh falla con 401 definitivo → logout (el refresh
+//      token también expiró o fue revocado). Si falla con 5xx/timeout
+//      → NO logout (puede ser red flaky; se reintenta en la próxima).
+//   4. Compatible con el refresh Kotlin existente (no rota el refresh
+//      token). Backend no invalida el refresh al usarlo, así que JS y
+//      Kotlin pueden refrescar en paralelo sin colisión.
+// ═══════════════════════════════════════════════════════════════════════
+
+let _refreshInFlight: Promise<string | null> | null = null;
+// Callback opcional que AuthContext registra para ejecutar logout global
+// (limpiar user/empresa/permisos + redirigir a login) cuando el refresh
+// token queda definitivamente inválido. Se setea al construir el provider.
+let _onAuthLost: (() => Promise<void> | void) | null = null;
+export function registerAuthLostHandler(fn: () => Promise<void> | void) {
+  _onAuthLost = fn;
+}
+
+async function _performRefresh(): Promise<string | null> {
+  try {
+    const refreshToken = await hardTimeout(
+      storage.secureGet<string>(REFRESH_TOKEN_KEY, ""),
+      3_000,
+      "secureGet-refresh",
+    ).catch(() => "");
+    if (!refreshToken || typeof refreshToken !== "string" || refreshToken.length < 20) {
+      return null;
+    }
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const t = controller ? setTimeout(() => controller.abort(), 15_000) : null;
+    try {
+      const res = await fetch(`${BASE_URL}${API_PREFIX}/auth/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refreshToken }),
+        signal: controller?.signal,
+      });
+      if (res.status === 401) {
+        // Refresh token definitivamente rechazado — logout real.
+        try { await storage.secureRemove(TOKEN_KEY); } catch {}
+        try { await storage.secureRemove(REFRESH_TOKEN_KEY); } catch {}
+        if (_onAuthLost) { try { await _onAuthLost(); } catch {} }
+        return null;
+      }
+      if (!res.ok) {
+        // 5xx / red flaky → mantenemos tokens, próximo intento re-tratará.
+        return null;
+      }
+      const data: any = await res.json().catch(() => null);
+      const newToken = data?.token;
+      if (!newToken) return null;
+      try { await storage.secureSet(TOKEN_KEY, newToken); } catch {}
+      return newToken;
+    } finally {
+      if (t) clearTimeout(t);
+    }
+  } catch {
+    // Errores de red → no borramos nada, reintentamos la próxima vez.
+    return null;
+  }
+}
+
+function _refreshAccessToken(): Promise<string | null> {
+  if (!_refreshInFlight) {
+    _refreshInFlight = _performRefresh().finally(() => { _refreshInFlight = null; });
+  }
+  return _refreshInFlight;
+}
 
 /**
  * Race a promise against a hard timeout using pure-JS setTimeout.
@@ -92,6 +175,7 @@ async function request<T>(
   path: string,
   body?: object,
   auth: boolean = false,
+  _isRetry: boolean = false,
 ): Promise<ApiResult<T>> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (auth) {
@@ -133,6 +217,29 @@ async function request<T>(
       data = { detail: text };
     }
     if (!res.ok) {
+      // ──────────────────────────────────────────────────────────────
+      // Iter 66 — Silent refresh on 401.
+      // Solo intenta refresh si: (a) request era autenticado, (b) no es
+      // un reintento previo, (c) el path no es /auth/refresh en sí,
+      // (d) status es exactamente 401. El refresh usa single-flight
+      // para no estampidar 20 refreshes si 20 requests expiran a la vez.
+      // ──────────────────────────────────────────────────────────────
+      if (
+        res.status === 401 &&
+        auth &&
+        !_isRetry &&
+        !path.startsWith("/auth/refresh")
+      ) {
+        const newToken = await _refreshAccessToken();
+        if (newToken) {
+          // Retry ONCE con el token nuevo. El flag _isRetry corta la
+          // recursión: si el retry también da 401, no vuelve a refrescar.
+          return request<T>(method, path, body, auth, true);
+        }
+        // Si _refreshAccessToken devolvió null → sin refresh token o
+        // refresh definitivamente rechazado. El handler de _onAuthLost
+        // ya se encargó del logout. Devolvemos el 401 al caller.
+      }
       let errMsg: string = "Error desconocido";
       const detail = data?.detail;
       if (typeof detail === "string") {

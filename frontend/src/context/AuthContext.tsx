@@ -6,7 +6,7 @@ import React, { createContext, useContext, useEffect, useState, ReactNode } from
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { Platform } from "react-native";
 import { storage } from "@/src/utils/storage";
-import { api, TOKEN_KEY, TENANT_KEY, EmpresaPublic, UsuarioPublic } from "@/src/api/client";
+import { api, TOKEN_KEY, TENANT_KEY, EmpresaPublic, UsuarioPublic, registerAuthLostHandler } from "@/src/api/client";
 import { offlineQueue } from "@/src/utils/offlineQueue";
 
 type CrudAction = "view" | "create" | "edit" | "delete";
@@ -208,27 +208,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     }
 
-    // ✅ NUEVO PATCH SIX SIGMA: Persistir refresh_token para auto-refresh nativo.
-    // El servicio Kotlin (SentinelxLocationService) lee esta key desde RKStorage
-    // cuando detecta HTTP 401 y usa el refresh_token para obtener un nuevo
-    // access_token SIN intervención del usuario.
+    // Iter 66 — Persistir refresh_token en TODAS las plataformas.
+    // Antes el bloque era `Platform.OS !== "web"` pensando solo en el
+    // Kotlin FGS. Ahora el cliente JS también necesita el refresh_token
+    // para hacer silent-refresh cuando el access expira (60 min) sin
+    // echar al usuario de sesión. En web el refresh_token queda en
+    // localStorage (vía AsyncStorage adapter) — tradeoff XSS aceptado
+    // para evitar el pánico de "token inválido" en cada reload.
     //
     // 🛡️ POKA-YOKE DEFENSIVO: Solo persistir si:
-    //   1. Estamos en native (no web).
-    //   2. refreshToken existe y es una cadena no vacía.
-    //   3. Tiene longitud razonable (>20 chars, típicamente JWT).
-    // Si el backend NO devuelve refresh_token, este bloque se salta
-    // silenciosamente y el auto-refresh nativo no funcionará (comportamiento
-    // actual, sin romper nada).
-    if (Platform.OS !== "web" && refreshToken && typeof refreshToken === "string" && refreshToken.length > 20) {
+    //   1. refreshToken existe y es una cadena no vacía.
+    //   2. Tiene longitud razonable (>20 chars, típicamente JWT).
+    if (refreshToken && typeof refreshToken === "string" && refreshToken.length > 20) {
       try {
-        await AsyncStorage.setItem("sentinelx_refresh_token", refreshToken);
-        console.log("[AuthContext] ✅ refresh_token persistido para auto-refresh nativo");
+        await storage.secureSet("sentinelx_refresh_token", refreshToken);
+        console.log("[AuthContext] ✅ refresh_token persistido (silent-refresh JS + Kotlin FGS)");
       } catch (e) {
         console.warn("[AuthContext] ⚠️ Fallo al persistir refresh_token:", e);
       }
-    } else if (Platform.OS !== "web" && !refreshToken) {
-      console.warn("[AuthContext] ⚠️ Backend no devolvió refresh_token. Auto-refresh nativo no funcionará.");
+    } else if (!refreshToken) {
+      console.warn("[AuthContext] ⚠️ Backend no devolvió refresh_token. Silent-refresh y FGS no funcionarán.");
     }
 
     setUser(u);
@@ -286,6 +285,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // detecta el cache y va directo a login. Si quiere cambiar de empresa,
     // hay un botón explícito "Cambiar empresa" que llama a clearTenant().
     await storage.secureRemove(TOKEN_KEY);
+    // Iter 66 — refresh_token también se limpia vía secureRemove (funciona
+    // en web+native). El entry de AsyncStorage.multiRemove abajo queda como
+    // belt-and-braces por si Platform native tenía mirror paralelo.
+    try { await storage.secureRemove("sentinelx_refresh_token"); } catch {}
     try { await AsyncStorage.removeItem(TOKEN_KEY); } catch {}
     try { await storage.removeItem("sentinelx_me_cache"); } catch {}
 
@@ -325,6 +328,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await storage.removeItem(TENANT_KEY);
     setEmpresa(null);
   };
+
+  // Iter 66 — Registrar el handler global que el client.ts invoca cuando
+  // el refresh_token también expira (401 definitivo del endpoint /auth/refresh).
+  // Esto hace que la UI muestre login en vez de quedarse con pantalla vacía
+  // y requests fallando silenciosamente. Se re-registra cada vez que logout
+  // cambia de identidad (en la práctica una sola vez, pero es un ref estable
+  // igualmente).
+  useEffect(() => {
+    registerAuthLostHandler(async () => {
+      try { await logout(); } catch {}
+    });
+  }, []);
 
   const refreshUser = async () => {
     // Re-pull /auth/me so any server-side flag changes (must_change_password
