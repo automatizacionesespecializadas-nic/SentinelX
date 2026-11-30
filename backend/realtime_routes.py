@@ -80,6 +80,9 @@ async def _check_exceso_velocidad(db, user, doc, lat: float, lng: float) -> None
     speed_source = "gnss"
 
     # Fallback: calcular velocidad por distancia si el chip no la reporta.
+    # Ventana ampliada (2-120 s) y distancia mínima bajada a 30 m para
+    # cazar velocidades bajas también (10 km/h ≈ 28 m en 10 s). 30 m sigue
+    # muy por encima del jitter GPS típico (<20 m) así que no genera falsos.
     if velocidad_ms is None or velocidad_ms <= 0:
         try:
             cur_ts = doc.get("timestamp")
@@ -87,17 +90,17 @@ async def _check_exceso_velocidad(db, user, doc, lat: float, lng: float) -> None
                 {
                     "empresa_id": user.empresa_id,
                     "user_id": user.user_id,
-                    "timestamp": {"$lt": cur_ts, "$gte": cur_ts - timedelta(seconds=90)},
+                    "timestamp": {"$lt": cur_ts, "$gte": cur_ts - timedelta(seconds=120)},
                 },
                 sort=[("timestamp", -1)],
             )
             if prev:
                 dt_s = (cur_ts - prev["timestamp"]).total_seconds()
-                if 5.0 <= dt_s <= 90.0:
+                if 2.0 <= dt_s <= 120.0:
                     dist_m = _haversine_m(
                         float(prev["lat"]), float(prev["lng"]), lat, lng
                     )
-                    if dist_m >= 50.0:
+                    if dist_m >= 30.0:
                         velocidad_ms = dist_m / dt_s
                         speed_source = "distance_fallback"
         except Exception:
@@ -464,6 +467,28 @@ async def gps_ping_batch(
         await db.historial_gps.insert_many(hist_docs, ordered=False)
     except Exception:
         logging.exception("historial_gps batch insert failed")
+
+    # ──────────────────────────────────────────────────────────────────
+    # Iter 66 — Chequeo de exceso de velocidad TAMBIÉN en batch endpoint.
+    # Antes el check solo corría en /gps/ping (singular). Si el guardia
+    # perdía red 1-2 min en zona de mala cobertura, los pings con velocidad
+    # real alta entraban por batch y nunca se disparaba la alerta al
+    # supervisor. Ahora iteramos los pings "frescos" (<= 120 s de edad)
+    # del batch y les corremos el mismo check. Pings viejos NO alertan
+    # (evita avisos tardíos cuando un offline largo flushea de golpe).
+    # ──────────────────────────────────────────────────────────────────
+    try:
+        for i, doc in enumerate(live_docs):
+            if doc.get("timestamp") is None:
+                continue
+            age_s = (_now_dt - doc["timestamp"]).total_seconds()
+            if age_s > 120:
+                continue
+            await _check_exceso_velocidad(
+                db, user, doc, float(doc["lat"]), float(doc["lng"])
+            )
+    except Exception:
+        logging.exception("exceso_velocidad batch check falló")
 
     return {
         "ok": True,

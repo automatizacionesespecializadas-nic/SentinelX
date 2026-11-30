@@ -375,21 +375,26 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
         return 2 * R_EARTH * Math.asin(Math.sqrt(a));
       };
       // ─────────────────────────────────────────────────────────────────
-      // Iter 64 — FILTRO DE OUTLIERS pre-stop-collapse.
-      // El historial crudo del Fused/MIUI contiene "spikes" (puntos que
-      // saltan 100-300 m y vuelven al segundo siguiente) y pings con
-      // accuracy > 100 m que arruinan el map matching. Aplicamos tres
-      // filtros clásicos, SOLO en render — no se borran de la BD.
-      //   1. accuracy > 100 m → descartado (deriva pura).
-      //   2. mocked=true → descartado (GPS falseado detectado).
-      //   3. spike geométrico: si d(prev,cur) + d(cur,next) > 3 * d(prev,next)
-      //      Y el salto es > 80 m, el punto intermedio es un outlier.
-      // Los límites (100 m / 80 m / 3×) son conservadores: dejan pasar
-      // tramos reales a alta velocidad (ej. 100 km/h durante 10 s avanza
-      // 278 m — no se filtra porque va "recto adelante", no es spike).
+      // Iter 66 — FILTRO DE OUTLIERS pre-stop-collapse (endurecido).
+      // Problema reportado: en Redmi/MIUI el Fused emite rachas de 4-10
+      // pings con precisión 50-200 m que arman "diagonales" cruzando
+      // manzanas fuera de la calle. El filtro de Iter 64 (accuracy≤100 m
+      // + spike una pasada) solo cazaba picos aislados, no cadenas.
+      //
+      // Fix:
+      //   1. Accuracy cap más estricto: 50 m (deriva real en GNSS abierto
+      //      está siempre <20 m; si viene 50-200 es triangulación cell/wifi
+      //      disfrazada de "fused").
+      //   2. Mocked descartado.
+      //   3. Spike geométrico multi-pass (hasta 3 iteraciones): cada pasada
+      //      quita los outliers "en la punta" de una cadena, exponiendo al
+      //      siguiente candidato. Converge en 1-3 vueltas y luego se corta.
+      //
+      // Siguen siendo límites seguros: un coche a 100 km/h durante 10 s
+      // avanza 278 m — no se filtra porque va recto, no es spike.
       // ─────────────────────────────────────────────────────────────────
       let arr = points.slice();
-      const ACC_MAX_M = 100;
+      const ACC_MAX_M = 50;
       const SPIKE_JUMP_MIN_M = 80;
       const SPIKE_RATIO = 3;
       // 1) accuracy / mocked
@@ -398,8 +403,9 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
         if (typeof p.acc === "number" && p.acc > ACC_MAX_M) return false;
         return true;
       });
-      // 2) spike geométrico (una sola pasada; suficiente para el 99% de casos)
-      if (arr.length >= 3) {
+      // 2) spike geométrico multi-pass
+      for (let pass = 0; pass < 3 && arr.length >= 3; pass++) {
+        const before = arr.length;
         const kept: typeof arr = [arr[0]];
         for (let i = 1; i < arr.length - 1; i++) {
           const prev = arr[i - 1];
@@ -415,6 +421,7 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
         }
         kept.push(arr[arr.length - 1]);
         arr = kept;
+        if (arr.length === before) break; // converge, no más outliers
       }
       // (b) Stop collapse: paradas reales se reducen a 2 anclas.
       const stopList: { lat: number; lng: number; mins: number; t0: string; t1: string }[] = [];
