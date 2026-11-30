@@ -14,6 +14,7 @@
  *  - `size()` y `subscribe` cuentan SOLO las ops del guardia activo.
  */
 import NetInfo from "@react-native-community/netinfo";
+import { AppState } from "react-native";
 import { storage } from "@/src/utils/storage";
 import { api } from "@/src/api/client";
 import { uploadPhotoToKey } from "@/src/utils/upload";
@@ -279,7 +280,39 @@ export const offlineQueue = {
       countForActive().then((c) => notify(c));
       if (online && activeUserId) void offlineQueue.flush();
     });
-    return () => unsub();
+    // ──────────────────────────────────────────────────────────────────
+    // Iter 65 — AppState resync.
+    // Android suspende el JS runtime cuando la app vive >15-30 min en
+    // background. Mientras está suspendido, los cambios de NetInfo (red
+    // que vuelve) NO disparan el listener de arriba — se pierden. Cuando
+    // el usuario reabre la app, `online` queda en false y la cola nunca
+    // drena, aunque haya red y sesión activa (bug reportado: bitácora
+    // offline no salió en 5 horas con internet).
+    //
+    // Fix: cada vez que AppState vuelve a "active", consultamos NetInfo
+    // fresco; si hay red + sesión + ops pendientes, forzamos flush.
+    // Idempotente y seguro: si no hay red o no hay sesión, no hace nada.
+    // ──────────────────────────────────────────────────────────────────
+    const appSub = AppState.addEventListener("change", (s) => {
+      if (s !== "active") return;
+      NetInfo.fetch().then((state) => {
+        const wasOnline = online;
+        online = !!state.isConnected && state.isInternetReachable !== false;
+        countForActive().then((c) => notify(c));
+        // Dispara flush tanto si cambió el estado (cubre pérdida de
+        // evento durante el suspend) como si ya estaba online (cubre el
+        // caso donde el listener de NetInfo se perdió el toggle).
+        if (online && activeUserId) {
+          if (!wasOnline) {
+            console.log("[offlineQueue] AppState active: red recuperada → flush");
+          } else {
+            console.log("[offlineQueue] AppState active: flush resync");
+          }
+          void offlineQueue.flush();
+        }
+      }).catch(() => { /* defensive */ });
+    });
+    return () => { unsub(); appSub.remove(); };
   },
 
   isOnline(): boolean { return online; },
