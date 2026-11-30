@@ -353,6 +353,7 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
     // FASE 5 — velocidad en km/h (redondeada a entero). m/s → km/h es *3.6.
     v: typeof p.velocidad === "number" && p.velocidad >= 0 ? Math.round(p.velocidad * 3.6) : null,
     queued: (p as any).queued === true,
+    mocked: (p as any).mocked === true,
   }));
   const [snappedSegs, setSnappedSegs] = React.useState<SnapSeg[] | null>(null);
   const [stops, setStops] = React.useState<{ lat: number; lng: number; mins: number; t0: string; t1: string }[]>([]);
@@ -373,7 +374,48 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
           Math.cos(toRad(la1)) * Math.cos(toRad(la2)) * Math.sin(dLon / 2) ** 2;
         return 2 * R_EARTH * Math.asin(Math.sqrt(a));
       };
+      // ─────────────────────────────────────────────────────────────────
+      // Iter 64 — FILTRO DE OUTLIERS pre-stop-collapse.
+      // El historial crudo del Fused/MIUI contiene "spikes" (puntos que
+      // saltan 100-300 m y vuelven al segundo siguiente) y pings con
+      // accuracy > 100 m que arruinan el map matching. Aplicamos tres
+      // filtros clásicos, SOLO en render — no se borran de la BD.
+      //   1. accuracy > 100 m → descartado (deriva pura).
+      //   2. mocked=true → descartado (GPS falseado detectado).
+      //   3. spike geométrico: si d(prev,cur) + d(cur,next) > 3 * d(prev,next)
+      //      Y el salto es > 80 m, el punto intermedio es un outlier.
+      // Los límites (100 m / 80 m / 3×) son conservadores: dejan pasar
+      // tramos reales a alta velocidad (ej. 100 km/h durante 10 s avanza
+      // 278 m — no se filtra porque va "recto adelante", no es spike).
+      // ─────────────────────────────────────────────────────────────────
       let arr = points.slice();
+      const ACC_MAX_M = 100;
+      const SPIKE_JUMP_MIN_M = 80;
+      const SPIKE_RATIO = 3;
+      // 1) accuracy / mocked
+      arr = arr.filter((p) => {
+        if ((p as any).mocked === true) return false;
+        if (typeof p.acc === "number" && p.acc > ACC_MAX_M) return false;
+        return true;
+      });
+      // 2) spike geométrico (una sola pasada; suficiente para el 99% de casos)
+      if (arr.length >= 3) {
+        const kept: typeof arr = [arr[0]];
+        for (let i = 1; i < arr.length - 1; i++) {
+          const prev = arr[i - 1];
+          const cur = arr[i];
+          const next = arr[i + 1];
+          const d1 = hav(prev.lat, prev.lng, cur.lat, cur.lng);
+          const d2 = hav(cur.lat, cur.lng, next.lat, next.lng);
+          const dSkip = hav(prev.lat, prev.lng, next.lat, next.lng);
+          const isSpike =
+            d1 + d2 > SPIKE_RATIO * Math.max(dSkip, 1) &&
+            Math.min(d1, d2) > SPIKE_JUMP_MIN_M;
+          if (!isSpike) kept.push(cur);
+        }
+        kept.push(arr[arr.length - 1]);
+        arr = kept;
+      }
       // (b) Stop collapse: paradas reales se reducen a 2 anclas.
       const stopList: { lat: number; lng: number; mins: number; t0: string; t1: string }[] = [];
       if (arr.length >= 2) {
