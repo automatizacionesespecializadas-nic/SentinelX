@@ -491,6 +491,10 @@ function LeafletMap({
     kmh: typeof (m as any).velocidad === "number" && (m as any).velocidad >= 0
       ? Math.round((m as any).velocidad * 3.6)
       : null,
+    // Iter 66 — flag de exceso: viene del backend si la empresa tiene
+    // la alerta habilitada y la velocidad >= umbral. Marcador rojo.
+    exceso: (m as any).exceso_velocidad === true,
+    umbral: typeof (m as any).umbral_kmh === "number" ? (m as any).umbral_kmh : null,
   }));
 
   const zoom = center.zoom ?? 8;
@@ -549,18 +553,26 @@ const ROLE_STYLE = {
 function styleFor(role) {
   return ROLE_STYLE[role] || { color: '#9E9E9E', glow: 'rgba(158,158,158,0.75)', shape: 'diamond', label: role || 'Otro' };
 }
-function buildIcon(stale, role) {
+function buildIcon(stale, role, exceso) {
   const s = styleFor(role);
-  const color = stale ? '#9aa6b2' : s.color;
-  const glow  = stale ? 'rgba(154,166,178,0.45)' : s.glow;
+  // Iter 66 — EXCESO DE VELOCIDAD: pinta el marker ROJO con glow
+  // rojo pulsante. Prioridad visual máxima: sobrescribe el color
+  // del rol (para no perder visibilidad en un dashboard lleno).
+  // Aun mantiene la forma original del rol (diamante/círculo) así
+  // operaciones sigue sabiendo quién es quién.
+  const color = exceso ? '#FF1744' : (stale ? '#9aa6b2' : s.color);
+  const glow  = exceso ? 'rgba(255,23,68,0.95)' : (stale ? 'rgba(154,166,178,0.45)' : s.glow);
+  // Marco negro MÁS grueso cuando hay exceso para resaltar.
+  const border = exceso ? '3px solid #000' : '2px solid #050505';
+  // Tamaño ligeramente mayor con exceso para saltar a la vista.
+  const dim = exceso ? '17px' : '14px';
   let html;
   if (s.shape === 'diamond') {
-    // Diamante 14x14 → diferenciación de forma además de color.
-    html = '<div style="width:14px;height:14px;background:' + color + ';border:2px solid #050505;box-shadow:0 0 8px ' + glow + ';transform:rotate(45deg)"></div>';
+    html = '<div style="width:' + dim + ';height:' + dim + ';background:' + color + ';border:' + border + ';box-shadow:0 0 10px ' + glow + ';transform:rotate(45deg)"></div>';
   } else {
-    html = '<div style="width:14px;height:14px;border-radius:50%;background:' + color + ';border:2px solid #050505;box-shadow:0 0 8px ' + glow + '"></div>';
+    html = '<div style="width:' + dim + ';height:' + dim + ';border-radius:50%;background:' + color + ';border:' + border + ';box-shadow:0 0 10px ' + glow + '"></div>';
   }
-  return L.divIcon({ className:'', html: html, iconSize:[18,18], iconAnchor:[9,9] });
+  return L.divIcon({ className:'', html: html, iconSize:[22,22], iconAnchor:[11,11] });
 }
 function buildPopup(p, stale, nowMs) {
   const s = styleFor(p.role);
@@ -568,27 +580,35 @@ function buildPopup(p, stale, nowMs) {
   const accTxt = (p.acc != null) ? '<br>±' + p.acc + 'm' : '';
   // FASE 5 — velocidad en km/h. Solo la mostramos si NO está en estado "stale",
   // porque en reposo el valor es engañoso (último fix guardado).
+  // Iter 66 — Si hay exceso, el texto va en rojo bold.
+  const velColor = p.exceso ? '#FF1744' : s.color;
+  const velWeight = p.exceso ? 'font-weight:700;' : '';
+  const velLabel = p.exceso ? ' ⚠ EXCESO' : '';
   const kmhTxt = (!stale && typeof p.kmh === 'number')
-    ? '<br><span style="color:' + s.color + ';font-size:11px;">▸ ' + p.kmh + ' km/h</span>'
+    ? '<br><span style="color:' + velColor + ';font-size:11px;' + velWeight + '">▸ ' + p.kmh + ' km/h' + velLabel + '</span>'
+    : '';
+  const umbralTxt = (p.exceso && typeof p.umbral === 'number')
+    ? '<br><span style="color:#FF1744;font-size:10px;">umbral: ' + p.umbral + ' km/h</span>'
     : '';
   const ageMs = (p.ts != null) ? (nowMs - p.ts) : Infinity;
   const ageMin = isFinite(ageMs) ? Math.round(ageMs / 60000) : null;
   const stateTxt = stale
     ? '<br><span style="color:#9aa6b2;font-weight:700"> Reposo · ' + (ageMin != null ? ageMin + ' min sin ping' : 'sin datos') + '</span>'
     : '<br><span style="color:' + s.color + ';font-weight:700">● Activo</span>';
-  return '<b>' + p.name + '</b>' + roleBadge + '<br>#' + p.code + accTxt + kmhTxt + stateTxt;
+  return '<b>' + p.name + '</b>' + roleBadge + '<br>#' + p.code + accTxt + kmhTxt + umbralTxt + stateTxt;
 }
 function paintAll(nowMs) {
   const currentCodes = {};
   data.forEach(function(p) {
     currentCodes[p.code] = true;
     const stale = (p.ts != null) ? (nowMs - p.ts) >= STALE_MS : true;
+    const exceso = p.exceso === true && !stale;
     if (markerLayers[p.code]) {
       markerLayers[p.code].setLatLng([p.lat, p.lng]);
-      markerLayers[p.code].setIcon(buildIcon(stale, p.role));
+      markerLayers[p.code].setIcon(buildIcon(stale, p.role, exceso));
       markerLayers[p.code].setPopupContent(buildPopup(p, stale, nowMs));
     } else {
-      const mk = L.marker([p.lat, p.lng], { icon: buildIcon(stale, p.role) })
+      const mk = L.marker([p.lat, p.lng], { icon: buildIcon(stale, p.role, exceso) })
         .bindPopup(buildPopup(p, stale, nowMs))
         .addTo(mapObj);
       markerLayers[p.code] = mk;

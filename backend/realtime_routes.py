@@ -599,6 +599,58 @@ async def gps_active(
             # Sent to all admins to avoid extra branching; frontend gates the display.
             if u.get("last_device"):
                 last["last_device"] = u["last_device"]
+        # ──────────────────────────────────────────────────────────────
+        # Iter 66 — Enriquecimiento de VELOCIDAD para el mapa en vivo.
+        # Algunos chips GNSS (típicos de gamas medias/bajas y ciertos
+        # Qualcomm viejos) NO exponen Location.hasSpeed()=true aunque
+        # haya fix válido. Resultado: el marker nunca muestra velocidad
+        # aunque esté corriendo. Para dar paridad entre dispositivos:
+        #   1. Si el ping actual tiene velocidad > 0 → usar esa.
+        #   2. Si es null o 0 → calcular por distancia vs. ping previo
+        #      (ventana 5-120 s, min 25 m para evitar jitter).
+        #   3. Si nada da → dejar null (el frontend lo muestra como "—").
+        # ──────────────────────────────────────────────────────────────
+        vel_ms = last.get("velocidad")
+        if vel_ms is None or vel_ms <= 0:
+            try:
+                cur_ts = last.get("timestamp") if isinstance(last.get("timestamp"), datetime) else None
+                if cur_ts is not None:
+                    prev = await db.gps_pings.find_one(
+                        {
+                            "empresa_id": last.get("empresa_id"),
+                            "user_id": last.get("user_id"),
+                            "timestamp": {"$lt": cur_ts, "$gte": cur_ts - timedelta(seconds=120)},
+                        },
+                        {"_id": 0, "lat": 1, "lng": 1, "timestamp": 1},
+                        sort=[("timestamp", -1)],
+                    )
+                    if prev:
+                        dt_s = (cur_ts - prev["timestamp"]).total_seconds()
+                        if 5.0 <= dt_s <= 120.0:
+                            dist_m = _haversine_m(
+                                float(prev["lat"]), float(prev["lng"]),
+                                float(last["lat"]), float(last["lng"]),
+                            )
+                            if dist_m >= 25.0:
+                                vel_ms = dist_m / dt_s
+                                last["velocidad"] = vel_ms
+                                last["velocidad_source"] = "distance"
+            except Exception:
+                logging.exception("fallback velocidad live map falló")
+        # Iter 66 — Bandera de EXCESO para el mapa pintar en rojo.
+        # Lee el umbral de settings del tenant una sola vez (cacheado
+        # en notifications_service). Pasa a false si la empresa tiene
+        # la alerta deshabilitada (no queremos pins rojos arbitrarios).
+        try:
+            import notifications_service as ns
+            settings = await ns.get_settings(db, last.get("empresa_id"))
+            if settings.get("velocidad_max_habilitado") and vel_ms is not None and vel_ms > 0:
+                umbral_kmh = int(settings.get("velocidad_max_kmh") or 80)
+                kmh = vel_ms * 3.6
+                last["exceso_velocidad"] = kmh >= umbral_kmh
+                last["umbral_kmh"] = umbral_kmh
+        except Exception:
+            logging.exception("flag exceso_velocidad falló")
         # serialize timestamp
         if isinstance(last.get("timestamp"), datetime):
             last["timestamp"] = last["timestamp"].isoformat()
