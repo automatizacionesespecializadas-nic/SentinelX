@@ -371,36 +371,27 @@ class SentinelxLocationService : Service() {
         const val NOTIF_ID = 47823
         const val CHANNEL_ID_NATIVE = "sentinelx-gps-native"
         // ───────────────────────────────────────────────────────────
-        // SX — Perfil dinámico por régimen de movimiento (Iter 66).
-        // Antes: INTERVAL fijo 15 s, sin filtro de distancia → en reposo
-        // se guardaban decenas de pings redundantes y la ruta histórica
-        // tenía nubes de puntos superpuestos.
+        // SX — Config estable HIGH_ACCURACY (post-Iter-66 revert).
+        // El Iter 66 agregó setMinUpdateDistanceMeters(10f) + re-register
+        // dinámico. Ambos resultaron degradar la app:
+        //   - setMinUpdateDistanceMeters(10f) → en quietud NO llegan
+        //     fixes → la UI/supervisor cree que el guardia está muerto.
+        //   - re-register con hysteresis → gaps de callback de 100-300ms.
         //
-        // Ahora: la interval se ajusta al régimen detectado (static /
-        // walking / vehicle). Sólo CAMBIA el interval — la Priority se
-        // queda SIEMPRE en HIGH_ACCURACY. Esto evita la regresión del
-        // intento anterior (switch HIGH↔BALANCED) que daba "Kotlin:
-        // No detectado" en MIUI.
+        // Revert: perfil ÚNICO HIGH_ACCURACY a 10s, sin filtro de
+        // distancia, sin re-register nunca. Cada fix llega.
         //
-        // Se añade setMinUpdateDistanceMeters(10f) para filtrar jitter
-        // en quietud (recupera comportamiento del Kotlin pre-adaptativo,
-        // consumo ~30-40% menor sin perder calidad de ruta en movimiento).
-        //
-        // Hysteresis: para evitar thrashing, hace falta 3 pings seguidos
-        // en el nuevo régimen antes de re-registrar. Y entre re-registros
-        // hay un cooldown mínimo de 60 s.
+        // El "ping dinámico" (30s/20s/10s por régimen) se hace por
+        // RATE-LIMIT en software dentro de persistPing(): aunque el
+        // chip entregue cada 10s, solo mandamos HTTP cada 10/20/30s
+        // según régimen. Cero riesgo al Fused.
         // ───────────────────────────────────────────────────────────
-        private const val INTERVAL_VEHICLE_MS  = 10_000L  // en vehículo: 10 s
-        private const val INTERVAL_WALKING_MS  = 15_000L  // caminando:   15 s (default)
-        private const val INTERVAL_STATIC_MS   = 30_000L  // quieto:      30 s
+        private const val LOCATION_INTERVAL_MS = 10_000L
         private const val LOCATION_MIN_INTERVAL_MS = 5_000L
-        private const val MIN_DISPLACEMENT_M = 10f         // filtra jitter < 10 m
-        // Cuántos pings seguidos en el nuevo régimen hacen falta antes
-        // de cambiar la config del chip (evita cambios por 1 lectura rara).
-        private const val REGIME_HYSTERESIS_COUNT = 3
-        // Cooldown mínimo entre re-registros (1 min) para no estresar
-        // al Fused con reconfiguraciones seguidas.
-        private const val REGIME_REREGISTER_MIN_MS = 60_000L
+        // Rate-limits por régimen (ms mínimos entre pings HTTP):
+        private const val PING_THROTTLE_VEHICLE_MS = 10_000L  // en vehículo: 10 s
+        private const val PING_THROTTLE_WALKING_MS = 20_000L  // caminando:  20 s
+        private const val PING_THROTTLE_STATIC_MS  = 30_000L  // quieto:     30 s
         const val PING_QUEUE_FILE = "sentinelx_native_pings.jsonl"
         const val STATUS_FILE = "native_fgs_alive.txt"
         const val STATUS_TMP_FILE = "native_fgs_alive.tmp"
@@ -531,15 +522,9 @@ class SentinelxLocationService : Service() {
     // Se persiste en AsyncStorage vía writeAsyncStorageKey para que la UI
     // pueda mostrarlo aunque el proceso muera y reviva.
     @Volatile private var firstPingAt: Long = 0L
-
-    // Iter 66 — Perfil dinámico por régimen de movimiento.
-    // currentIntervalMs guarda el intervalo activo del Fused. Cuando
-    // detectamos un régimen sostenido distinto, re-registramos con el
-    // intervalo nuevo. Hysteresis + cooldown evitan thrashing.
-    @Volatile private var currentIntervalMs: Long = INTERVAL_WALKING_MS
-    @Volatile private var pendingRegime: String = ""
-    @Volatile private var pendingRegimeCount: Int = 0
-    @Volatile private var lastRegimeChangeAt: Long = 0L
+    // Post-Iter-66 revert — rate-limit por régimen (ms).
+    // Rellenado por persistPing() basándose en el speed de cada fix.
+    @Volatile private var currentThrottleMs: Long = PING_THROTTLE_WALKING_MS
 
     // Credenciales volátiles en memoria
     private var cachedToken: String? = null
@@ -671,91 +656,25 @@ class SentinelxLocationService : Service() {
                 stopSelf(); return
             }
             val client = fusedClient ?: return
-            // Iter 66 — HIGH_ACCURACY siempre (no tocamos Priority, evita
-            // regresión del switch HIGH↔BALANCED anterior). Interval
-            // inicial = default (walking). persistPing() lo puede subir
-            // o bajar via maybeSwitchProfile() con hysteresis.
-            buildAndRequest(client, currentIntervalMs)
-        } catch (e: Throwable) {
-            try { stopSelf() } catch (_: Throwable) {}
-        }
-    }
-
-    /**
-     * Construye y registra el LocationRequest con el interval dado.
-     * Siempre HIGH_ACCURACY + setMinUpdateDistanceMeters(10f).
-     * Reemplaza al callback anterior si existía.
-     */
-    private fun buildAndRequest(client: FusedLocationProviderClient, intervalMs: Long) {
-        try {
-            val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, intervalMs)
+            // Config simple y estable: HIGH_ACCURACY + interval fijo 10s,
+            // SIN setMinUpdateDistanceMeters (queremos TODOS los fixes
+            // incluso parado para heartbeat + ruta continua). El rate-limit
+            // por régimen vive en persistPing() (sin tocar el chip).
+            val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, LOCATION_INTERVAL_MS)
                 .setMinUpdateIntervalMillis(LOCATION_MIN_INTERVAL_MS)
-                .setMinUpdateDistanceMeters(MIN_DISPLACEMENT_M)
                 .setWaitForAccurateLocation(false)
                 .build()
-            // Si ya hay callback registrado, quitarlo antes para evitar
-            // doble delivery. El nuevo callback hereda el estado interno.
-            val oldCb = locationCallback
-            if (oldCb != null) {
-                try { client.removeLocationUpdates(oldCb) } catch (_: Throwable) {}
-            }
             val cb = object : LocationCallback() {
                 override fun onLocationResult(result: LocationResult) {
                     try { for (loc in result.locations) persistPing(loc) } catch (e: Throwable) {}
                 }
             }
             locationCallback = cb
-            currentIntervalMs = intervalMs
             client.requestLocationUpdates(req, cb, Looper.getMainLooper())
-            Log.i(TAG, "LocationRequest activo: interval=\${intervalMs}ms, HIGH_ACCURACY, minDist=10m")
+            Log.i(TAG, "LocationRequest activo: HIGH_ACCURACY 10s, sin filtro distancia")
         } catch (e: Throwable) {
-            Log.e(TAG, "buildAndRequest fallo", e)
+            try { stopSelf() } catch (_: Throwable) {}
         }
-    }
-
-    /**
-     * Iter 66 — Hysteresis + cooldown para cambios de régimen.
-     *
-     * Reglas:
-     *   - Mismo régimen del actual → reset contador.
-     *   - Régimen distinto del actual → acumula; si llega a REGIME_HYSTERESIS_COUNT
-     *     (3 pings seguidos) y ya pasó REGIME_REREGISTER_MIN_MS (60s) desde
-     *     el último switch, re-registra con el nuevo interval.
-     *
-     * Mapa régimen → interval:
-     *   vehicle → 10 s  (ruta fina a alta velocidad)
-     *   walking → 15 s  (default)
-     *   static  → 30 s  (ahorra batería + filtro MIN_DISPLACEMENT corta jitter)
-     */
-    private fun maybeSwitchProfile(regime: String) {
-        val targetMs = when (regime) {
-            "vehicle" -> INTERVAL_VEHICLE_MS
-            "walking" -> INTERVAL_WALKING_MS
-            "static"  -> INTERVAL_STATIC_MS
-            else      -> return
-        }
-        if (targetMs == currentIntervalMs) {
-            pendingRegime = ""
-            pendingRegimeCount = 0
-            return
-        }
-        // Acumular hysteresis
-        if (pendingRegime == regime) {
-            pendingRegimeCount += 1
-        } else {
-            pendingRegime = regime
-            pendingRegimeCount = 1
-        }
-        if (pendingRegimeCount < REGIME_HYSTERESIS_COUNT) return
-        // Cooldown entre re-registros
-        val now = System.currentTimeMillis()
-        if (now - lastRegimeChangeAt < REGIME_REREGISTER_MIN_MS) return
-        lastRegimeChangeAt = now
-        pendingRegime = ""
-        pendingRegimeCount = 0
-        val client = fusedClient ?: return
-        Log.i(TAG, "Switch régimen → \$regime (interval=\${targetMs}ms)")
-        buildAndRequest(client, targetMs)
     }
 
     @Synchronized
@@ -810,10 +729,31 @@ class SentinelxLocationService : Service() {
                 else -> "vehicle"
             }
             val provider = "fused-native-\$regime"
-            // Iter 66 — intenta ajustar el perfil del Fused según el régimen.
-            // Con hysteresis (3 pings seguidos) + cooldown 60s para no
-            // estresar el chip con re-registros constantes.
-            try { maybeSwitchProfile(regime) } catch (_: Throwable) {}
+
+            // ─────────────────────────────────────────────────────────
+            // Post-Iter-66 revert — RATE-LIMIT por régimen (sin tocar
+            // el Fused). El chip entrega cada 10s; nosotros decidimos
+            // cuáles mandamos por HTTP:
+            //   static:  1 ping cada 30s  (cada 3er fix)
+            //   walking: 1 ping cada 20s  (cada 2do fix)
+            //   vehicle: cada fix (10s)
+            // Cero re-registros del LocationRequest → cero riesgo de
+            // "Kotlin: No detectado". El GPS físico siempre está activo,
+            // solo se reduce el tráfico HTTP + consumo de radio.
+            // ─────────────────────────────────────────────────────────
+            currentThrottleMs = when (regime) {
+                "static"  -> PING_THROTTLE_STATIC_MS
+                "walking" -> PING_THROTTLE_WALKING_MS
+                else      -> PING_THROTTLE_VEHICLE_MS
+            }
+            val nowMs = System.currentTimeMillis()
+            val sinceLast = nowMs - lastPingAt
+            if (lastPingAt != 0L && sinceLast < currentThrottleMs - 500L) {
+                // Aún no toca enviar este fix. Pero sí actualizamos el
+                // heartbeat (la UI puede ver que el servicio está vivo).
+                writeAsyncStorageKey("sentinelx_native_alive_at", nowMs.toString())
+                return
+            }
 
             // Iter 47 — altitude_accuracy solo disponible desde API 26
             val altAcc: Any = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasVerticalAccuracy())
