@@ -154,6 +154,7 @@ async def resolve_recipients(
     recipients: set[str] = set(extra_user_ids or [])
 
     # Cargos → usuarios con ese cargo en el tenant
+    initial_count = len(recipients)
     if cargos:
         cursor = db.usuarios.find(
             {
@@ -168,6 +169,60 @@ async def resolve_recipients(
             uid = doc.get("id")
             if uid:
                 recipients.add(uid)
+
+    # ──────────────────────────────────────────────────────────────────
+    # Iter 67 — Fallback automático por `role` cuando NADIE del tenant
+    # tiene `cargos_notif` poblado para el target.
+    #
+    # Problema UX: muchos admins nunca abren el formulario de Usuarios y
+    # no marcan los checkboxes de "Funciones de notificación". Resultado:
+    # cargos_notif=[] para todos y ninguna notificación llega a nadie,
+    # ni siquiera a los supervisores con rol="monitoreo". La config del
+    # toggle (velocidad/pánico/vencimientos) aparece como funcionando
+    # pero en el fondo se descarta todo.
+    #
+    # Fallback: si el match por cargos_notif no agregó NINGÚN destinatario
+    # nuevo, intentamos un match por `role` usando este mapeo:
+    #   monitoreo    → role in {monitoreo, supervisor}
+    #   operaciones  → role in {operaciones}
+    #   gerencia     → role in {gerente}
+    #   rrhh         → role in {rrhh}
+    #   supervisor   → role in {supervisor}
+    # Mantiene retrocompatibilidad: si el admin SÍ configuró cargos_notif,
+    # ese match tiene prioridad y el fallback no corre.
+    # ──────────────────────────────────────────────────────────────────
+    if cargos and len(recipients) == initial_count:
+        role_map = {
+            "monitoreo":   ["monitoreo", "supervisor"],
+            "operaciones": ["operaciones"],
+            "gerencia":    ["gerente"],
+            "rrhh":        ["rrhh"],
+            "supervisor":  ["supervisor"],
+            # "dueno" se agrega abajo vía rama admin_empresa/super_admin.
+        }
+        roles_expand: set[str] = set()
+        for c in cargos:
+            for r in role_map.get(c, []):
+                roles_expand.add(r)
+        if roles_expand:
+            cursor = db.usuarios.find(
+                {
+                    "empresa_id": empresa_id,
+                    "deleted_at": None,
+                    "is_active": True,
+                    "role": {"$in": list(roles_expand)},
+                },
+                {"id": 1, "_id": 0},
+            )
+            async for doc in cursor:
+                uid = doc.get("id")
+                if uid:
+                    recipients.add(uid)
+            if len(recipients) > initial_count:
+                logging.getLogger("notifications").info(
+                    "resolve_recipients fallback-by-role: tipo=%s empresa=%s cargos=%s roles=%s → %d dest.",
+                    tipo, empresa_id, cargos, sorted(roles_expand), len(recipients) - initial_count,
+                )
 
     # Admin del tenant siempre recibe eventos que incluyen "dueno" o "admin"
     # (para no depender de que cada admin tenga el cargo "dueno" seteado).
