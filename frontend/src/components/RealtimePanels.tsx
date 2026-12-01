@@ -320,8 +320,36 @@ export function GpsMapPanel() {
                 const ageMs = it.timestamp
                   ? Date.now() - Date.parse(it.timestamp)
                   : Infinity;
-                const stale = ageMs >= 5 * 60 * 1000;
-                const accent = stale ? "#9aa6b2" : colors.tactical.telemetry;
+                // Iter 70 — Estados coherentes con el mapa:
+                //   exceso     → ping fresco y velocidad > umbral     (ROJO)
+                //   sin_senal  → sin pings > 3 min                    (NARANJA pulse)
+                //   reposo     → ping fresco, régimen estático        (GRIS)
+                //   en_linea   → ping fresco y en movimiento          (CYAN rol)
+                const sinSenal = ageMs >= 3 * 60 * 1000;
+                const exceso = !sinSenal && (it as any).exceso_velocidad === true;
+                const reg = typeof (it as any).regime === "string"
+                  ? (it as any).regime.toLowerCase()
+                  : "";
+                const isStaticRegime = reg === "static" || reg === "static_heartbeat";
+                const kmhNow = typeof (it as any).velocidad === "number"
+                  ? (it as any).velocidad * 3.6
+                  : null;
+                const reposo = !sinSenal && !exceso && (isStaticRegime || (kmhNow != null && kmhNow < 1));
+                const state = exceso ? "exceso" : sinSenal ? "sin_senal" : reposo ? "reposo" : "en_linea";
+                const accent = exceso
+                  ? "#FF1744"
+                  : sinSenal
+                    ? "#FF9800"
+                    : reposo
+                      ? "#78909C"
+                      : colors.tactical.telemetry;
+                const stateLabel = exceso
+                  ? "⚠ EXCESO"
+                  : sinSenal
+                    ? `📡 Sin señal · ${Math.round(ageMs / 60000)}m`
+                    : reposo
+                      ? "⏸ En reposo"
+                      : "● En línea";
 
                 // SS4-2: Solo super_admin ve el modelo/marca
                 const deviceModel = superAdmin ? getDeviceModel(it) : null;
@@ -383,6 +411,33 @@ export function GpsMapPanel() {
                             : "—"}
                         </Text>
                       </View>
+                    </View>
+
+                    {/* Iter 70 — Badge de estado operativo. Para operaciones
+                        es la señal más rápida de qué pasa con cada guardia:
+                        en línea (color del rol), en reposo (gris), sin señal
+                        (naranja), o exceso de velocidad (rojo). */}
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginTop: 4 }}>
+                      <Text
+                        style={{
+                          color: accent,
+                          fontSize: 11,
+                          fontWeight: "700",
+                          backgroundColor: accent + "18",
+                          borderWidth: 1,
+                          borderColor: accent + "55",
+                          paddingVertical: 2,
+                          paddingHorizontal: 6,
+                          borderRadius: 6,
+                        }}
+                      >
+                        {stateLabel}
+                      </Text>
+                      {state === "en_linea" && typeof (it as any).velocidad === "number" && (it as any).velocidad > 0 && (
+                        <Text style={{ color: accent, fontSize: 11, fontWeight: "600" }}>
+                          {Math.round(((it as any).velocidad as number) * 3.6)} km/h
+                        </Text>
+                      )}
                     </View>
 
                     {/* SS4-2: Modelo/marca del dispositivo (solo super_admin) */}
@@ -495,6 +550,10 @@ function LeafletMap({
     // la alerta habilitada y la velocidad >= umbral. Marcador rojo.
     exceso: (m as any).exceso_velocidad === true,
     umbral: typeof (m as any).umbral_kmh === "number" ? (m as any).umbral_kmh : null,
+    // Iter 70 — Régimen reportado por el FGS móvil. Usado para distinguir
+    // "en reposo" (guardia parado con pings lentos pero vivos) de
+    // "en línea" (guardia moviéndose) y de "sin señal" (sin pings).
+    regime: typeof (m as any).regime === "string" ? (m as any).regime : null,
   }));
 
   const zoom = center.zoom ?? 8;
@@ -511,6 +570,14 @@ html,body,#map{margin:0;padding:0;height:100%;background:#050505;}
 .leaflet-container{background:#0a0f14;}
 .leaflet-control-attribution{background:rgba(5,5,5,0.7) !important;color:#9aa6b2 !important;}
 .leaflet-control-attribution a{color:#00E5FF !important;}
+/* Iter 70 — Pulso para markers "sin señal" (naranja). Atrae la vista de
+   operaciones sin ser tan agresivo como el exceso de velocidad (rojo). */
+@keyframes sxPulse {
+  0%   { transform: scale(1);   opacity: 1;    }
+  50%  { transform: scale(1.3); opacity: 0.6;  }
+  100% { transform: scale(1);   opacity: 1;    }
+}
+.sx-pulse { animation: sxPulse 1.4s ease-in-out infinite; }
 </style>
 </head><body><div id="map"></div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -537,7 +604,7 @@ L.control.layers(baseLayers, null, { position: 'topright', collapsed: false }).a
 mapObj.on('baselayerchange', function(e){
   try { localStorage.setItem('sx_gps_layer', e.name === 'Satélite' ? 'satellite' : 'street'); } catch(e){}
 });
-const STALE_MS = 5 * 60 * 1000;
+const STALE_MS = 3 * 60 * 1000; // Iter 70 — "Sin señal" tras 3 min sin ping
 const data = ${JSON.stringify(points)};
 const markerLayers = {};
 // Paleta por rol — operaciones distingue de un vistazo guardia vs supervisor vs
@@ -553,38 +620,61 @@ const ROLE_STYLE = {
 function styleFor(role) {
   return ROLE_STYLE[role] || { color: '#9E9E9E', glow: 'rgba(158,158,158,0.75)', shape: 'diamond', label: role || 'Otro' };
 }
-function buildIcon(stale, role, exceso) {
+// Iter 70 — Deriva el estado visual del guardia a partir de los datos:
+//   • 'exceso'    → velocidad > umbral (rojo + pulse)
+//   • 'sin_senal' → último ping > 3 min (naranja pulsante)
+//   • 'reposo'    → ping fresco pero régimen estático (gris-verde)
+//   • 'en_linea'  → ping fresco y en movimiento (color del rol)
+function stateOf(p, nowMs) {
+  const age = (p.ts != null) ? (nowMs - p.ts) : Infinity;
+  if (age >= STALE_MS) return 'sin_senal';
+  if (p.exceso === true) return 'exceso';
+  // Régimen estático = "static" | "static_heartbeat" (nombres del FGS Kotlin).
+  // También marcamos reposo si la velocidad viene y es < 1 km/h (parado real).
+  const r = (p.regime || '').toLowerCase();
+  const isStaticRegime = r === 'static' || r === 'static_heartbeat';
+  const nearZeroSpeed = (typeof p.kmh === 'number' && p.kmh < 1);
+  if (isStaticRegime || nearZeroSpeed) return 'reposo';
+  return 'en_linea';
+}
+function buildIcon(state, role) {
   const s = styleFor(role);
-  // Iter 66 — EXCESO DE VELOCIDAD: pinta el marker ROJO con glow
-  // rojo pulsante. Prioridad visual máxima: sobrescribe el color
-  // del rol (para no perder visibilidad en un dashboard lleno).
-  // Aun mantiene la forma original del rol (diamante/círculo) así
-  // operaciones sigue sabiendo quién es quién.
-  const color = exceso ? '#FF1744' : (stale ? '#9aa6b2' : s.color);
-  const glow  = exceso ? 'rgba(255,23,68,0.95)' : (stale ? 'rgba(154,166,178,0.45)' : s.glow);
-  // Marco negro MÁS grueso cuando hay exceso para resaltar.
-  const border = exceso ? '3px solid #000' : '2px solid #050505';
-  // Tamaño ligeramente mayor con exceso para saltar a la vista.
-  const dim = exceso ? '17px' : '14px';
-  let html;
-  if (s.shape === 'diamond') {
-    html = '<div style="width:' + dim + ';height:' + dim + ';background:' + color + ';border:' + border + ';box-shadow:0 0 10px ' + glow + ';transform:rotate(45deg)"></div>';
+  // Iter 66 → Iter 70 — Colores según estado del guardia:
+  //   exceso     → rojo intenso + borde grueso
+  //   sin_senal  → naranja pulsante (necesita atención — no sabemos si está bien)
+  //   reposo     → gris apagado (ok pero no se mueve)
+  //   en_linea   → color del rol (full saturación)
+  let color, glow, border, dim, pulseCls = '';
+  if (state === 'exceso') {
+    color = '#FF1744'; glow = 'rgba(255,23,68,0.95)'; border = '3px solid #000'; dim = '17px';
+  } else if (state === 'sin_senal') {
+    color = '#FF9800'; glow = 'rgba(255,152,0,0.95)'; border = '2px solid #000'; dim = '15px';
+    pulseCls = 'sx-pulse';
+  } else if (state === 'reposo') {
+    color = '#78909C'; glow = 'rgba(120,144,156,0.55)'; border = '2px solid #050505'; dim = '13px';
   } else {
-    html = '<div style="width:' + dim + ';height:' + dim + ';border-radius:50%;background:' + color + ';border:' + border + ';box-shadow:0 0 10px ' + glow + '"></div>';
+    color = s.color; glow = s.glow; border = '2px solid #050505'; dim = '14px';
+  }
+  let html;
+  const inner = '<div class="' + pulseCls + '" style="width:' + dim + ';height:' + dim + ';background:' + color + ';border:' + border + ';box-shadow:0 0 10px ' + glow + ';';
+  if (s.shape === 'diamond') {
+    html = inner + 'transform:rotate(45deg)"></div>';
+  } else {
+    html = inner + 'border-radius:50%"></div>';
   }
   return L.divIcon({ className:'', html: html, iconSize:[22,22], iconAnchor:[11,11] });
 }
-function buildPopup(p, stale, nowMs) {
+function buildPopup(p, state, nowMs) {
   const s = styleFor(p.role);
   const roleBadge = '<span style="display:inline-block;background:' + s.color + '22;color:' + s.color + ';border:1px solid ' + s.color + '66;border-radius:8px;padding:1px 6px;font-size:10px;margin-left:6px;vertical-align:middle">' + s.label + '</span>';
   const accTxt = (p.acc != null) ? '<br>±' + p.acc + 'm' : '';
-  // FASE 5 — velocidad en km/h. Solo la mostramos si NO está en estado "stale",
-  // porque en reposo el valor es engañoso (último fix guardado).
-  // Iter 66 — Si hay exceso, el texto va en rojo bold.
+  // Iter 70 — Mostrar km/h solo si el guardia está realmente en movimiento.
+  // En reposo / sin señal el valor es engañoso (último fix cacheado).
+  const showSpeed = state === 'en_linea' || state === 'exceso';
   const velColor = p.exceso ? '#FF1744' : s.color;
   const velWeight = p.exceso ? 'font-weight:700;' : '';
   const velLabel = p.exceso ? ' ⚠ EXCESO' : '';
-  const kmhTxt = (!stale && typeof p.kmh === 'number')
+  const kmhTxt = (showSpeed && typeof p.kmh === 'number')
     ? '<br><span style="color:' + velColor + ';font-size:11px;' + velWeight + '">▸ ' + p.kmh + ' km/h' + velLabel + '</span>'
     : '';
   const umbralTxt = (p.exceso && typeof p.umbral === 'number')
@@ -592,17 +682,27 @@ function buildPopup(p, stale, nowMs) {
     : '';
   const ageMs = (p.ts != null) ? (nowMs - p.ts) : Infinity;
   const ageMin = isFinite(ageMs) ? Math.round(ageMs / 60000) : null;
-  const stateTxt = stale
-    ? '<br><span style="color:#9aa6b2;font-weight:700"> Reposo · ' + (ageMin != null ? ageMin + ' min sin ping' : 'sin datos') + '</span>'
-    : '<br><span style="color:' + s.color + ';font-weight:700">● Activo</span>';
+  let stateTxt;
+  if (state === 'sin_senal') {
+    // Naranja — necesita atención del supervisor.
+    stateTxt = '<br><span style="color:#FF9800;font-weight:700">📡 Sin señal · ' + (ageMin != null ? ageMin + ' min' : 'sin datos') + '</span>'
+      + '<br><span style="color:#9aa6b2;font-size:10px">Última posición conocida — al recuperar red se sincroniza la ruta.</span>';
+  } else if (state === 'reposo') {
+    stateTxt = '<br><span style="color:#B0BEC5;font-weight:700">⏸ En reposo</span>'
+      + (ageMin != null && ageMin > 0 ? '<br><span style="color:#9aa6b2;font-size:10px">último ping hace ' + ageMin + ' min</span>' : '');
+  } else if (state === 'exceso') {
+    stateTxt = '<br><span style="color:#FF1744;font-weight:700">⚠ EXCESO DE VELOCIDAD</span>';
+  } else {
+    stateTxt = '<br><span style="color:' + s.color + ';font-weight:700">● En línea</span>';
+  }
   return '<b>' + p.name + '</b>' + roleBadge + '<br>#' + p.code + accTxt + kmhTxt + umbralTxt + stateTxt;
 }
 function paintAll(nowMs) {
   const currentCodes = {};
   data.forEach(function(p) {
     currentCodes[p.code] = true;
-    const stale = (p.ts != null) ? (nowMs - p.ts) >= STALE_MS : true;
-    const exceso = p.exceso === true && !stale;
+    const state = stateOf(p, nowMs);
+    const stale = state === 'sin_senal';
     if (markerLayers[p.code]) {
       // ──────────────────────────────────────────────────────────────
       // Iter 67 — Interpolación suave entre pings (Waze-like).
@@ -641,11 +741,11 @@ function paintAll(nowMs) {
         }
         mk._animRaf = requestAnimationFrame(step);
       }
-      mk.setIcon(buildIcon(stale, p.role, exceso));
-      mk.setPopupContent(buildPopup(p, stale, nowMs));
+      mk.setIcon(buildIcon(state, p.role));
+      mk.setPopupContent(buildPopup(p, state, nowMs));
     } else {
-      const mk = L.marker([p.lat, p.lng], { icon: buildIcon(stale, p.role, exceso) })
-        .bindPopup(buildPopup(p, stale, nowMs))
+      const mk = L.marker([p.lat, p.lng], { icon: buildIcon(state, p.role) })
+        .bindPopup(buildPopup(p, state, nowMs))
         .addTo(mapObj);
       markerLayers[p.code] = mk;
     }
