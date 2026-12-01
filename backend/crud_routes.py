@@ -1340,7 +1340,93 @@ async def list_asignaciones(
         ]
     if oficial_id:
         extra["oficial_id"] = oficial_id
-    return await _list(request.app.state.db, "asignaciones", user, extra or None)
+    result = await _list(request.app.state.db, "asignaciones", user, extra or None)
+    # Iter 67 — Regla de descanso 24 h.
+    # Cuando el admin pide `?fecha=X`, debemos excluir las asignaciones
+    # cuyo turno es 24 h y X cae en día de descanso. Así "¿quién está
+    # hoy?" refleja la verdad operativa. Mantenemos el flag `is_rest_day`
+    # para que el frontend pueda, si quiere, pintar un badge "DESCANSO".
+    if fecha and isinstance(result, list) and result:
+        try:
+            from asignacion_patron import is_working_day, _turno_requires_rest_next_day
+            db = request.app.state.db
+            # Precargar turnos involucrados en 1 query (evita N+1).
+            turno_ids = list({a.get("turno_id") for a in result if a.get("turno_id")})
+            turnos_map: Dict[str, Dict[str, Any]] = {}
+            if turno_ids:
+                async for t in db.turnos.find(
+                    {"id": {"$in": turno_ids}, "empresa_id": user.empresa_id, "deleted_at": None},
+                    {"_id": 0, "id": 1, "duracion_horas": 1, "nombre": 1},
+                ):
+                    turnos_map[t["id"]] = t
+            filtered: list = []
+            for a in result:
+                t = turnos_map.get(a.get("turno_id") or "")
+                if _turno_requires_rest_next_day(t) and not is_working_day(a, t, fecha):
+                    # Día de descanso → no sale en la lista del día solicitado.
+                    continue
+                filtered.append(a)
+            return filtered
+        except Exception:
+            # Degradar al comportamiento clásico ante cualquier error.
+            return result
+    return result
+
+
+# Iter 67 — Preview endpoint: calcular los días laborables de una
+# propuesta de asignación antes de crearla. La UI lo llama cuando el
+# admin elige turno + rango de fechas para pintar un chip tipo
+# "4 días laborables: 1, 3, 5, 7" y "3 días de descanso: 2, 4, 6".
+from pydantic import BaseModel as _BaseModel
+
+
+class _AsignacionPreviewReq(_BaseModel):
+    turno_id: str
+    fecha: str
+    fecha_fin: Optional[str] = None
+
+
+@crud_router.post("/asignaciones/preview-dias")
+async def preview_dias_asignacion(
+    body: _AsignacionPreviewReq,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    db = request.app.state.db
+    t = await db.turnos.find_one(
+        {"id": body.turno_id, "empresa_id": user.empresa_id, "deleted_at": None},
+        {"_id": 0, "duracion_horas": 1, "nombre": 1},
+    )
+    if not t:
+        raise HTTPException(status_code=404, detail="Turno no encontrado")
+    from asignacion_patron import working_days_in_range, _turno_requires_rest_next_day
+    asign_shape = {
+        "fecha": str(body.fecha)[:10],
+        "fecha_fin": str(body.fecha_fin or body.fecha)[:10],
+    }
+    laborables = working_days_in_range(asign_shape, t)
+    from datetime import timedelta, datetime as _dt
+    try:
+        f_ini = _dt.fromisoformat(asign_shape["fecha"]).date()
+        f_fin = _dt.fromisoformat(asign_shape["fecha_fin"]).date()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Fechas inválidas")
+    all_days = []
+    d = f_ini
+    while d <= f_fin:
+        all_days.append(d.isoformat())
+        d += timedelta(days=1)
+    set_lab = set(laborables)
+    descanso = [x for x in all_days if x not in set_lab]
+    return {
+        "requires_rest": _turno_requires_rest_next_day(t),
+        "dias_laborables": laborables,
+        "dias_descanso": descanso,
+        "total_dias_rango": len(all_days),
+        "total_laborables": len(laborables),
+        "total_descanso": len(descanso),
+    }
+
 
 
 @crud_router.post("/asignaciones")

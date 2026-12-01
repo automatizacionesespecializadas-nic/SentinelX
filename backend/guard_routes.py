@@ -109,6 +109,33 @@ async def require_assignment(db, user: CurrentUser, fecha: str) -> Optional[dict
             status_code=400,
             detail="No tiene una asignación activa para hoy. Contacte a su supervisor.",
         )
+    # Iter 67 — Regla de descanso obligatorio turnos 24 h.
+    # Aunque el rango incluya `fecha`, si el turno es 24 h y `fecha` cae
+    # en día PAR+1 (día de descanso), consideramos que el guardia NO tiene
+    # asignación operativa hoy. Debe descansar — la ley manda recuperación
+    # tras jornada continua de 24 h.
+    try:
+        from asignacion_patron import is_working_day, _turno_requires_rest_next_day
+        turno_doc = None
+        if asign.get("turno_id"):
+            turno_doc = await db.turnos.find_one(
+                {"id": asign["turno_id"], "empresa_id": user.empresa_id, "deleted_at": None},
+                {"_id": 0, "duracion_horas": 1, "nombre": 1},
+            )
+        if _turno_requires_rest_next_day(turno_doc) and not is_working_day(asign, turno_doc, fecha):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Hoy es día de descanso obligatorio (turno de 24 h). "
+                    "La asignación aplica día por medio."
+                ),
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        # Degradar silenciosamente para no romper si el turno no existe o
+        # tiene schema viejo — mantenemos el comportamiento clásico.
+        pass
     return asign
 
 

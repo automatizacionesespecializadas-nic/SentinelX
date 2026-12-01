@@ -271,11 +271,11 @@ export const RESOURCES: Record<string, ResourceDef> = {
     singular: "Asignación",
     fields: [
       { key: "fecha", label: "Fecha inicio", type: "date", required: true },
-      { key: "fecha_fin", label: "Fecha fin", type: "date", required: true, help: "Último día inclusivo del rango. Igual a fecha inicio para asignación de 1 solo día." },
+      { key: "fecha_fin", label: "Fecha fin", type: "date", required: true, help: "Último día inclusivo del rango. Igual a fecha inicio para asignación de 1 solo día. En turnos de 24 h se aplica día por medio (día siguiente = descanso obligatorio)." },
       { key: "oficial_id", label: "Oficial", type: "ref", refResource: "empleados", refLabelKey: "nombre", required: true },
       { key: "cliente_id", label: "Cliente", type: "ref", refResource: "clientes", refLabelKey: "nombre", required: true },
       { key: "objetivo_id", label: "Objetivo", type: "ref", refResource: "objetivos", refLabelKey: "nombre", required: true, filterBy: { source: "cliente_id", refKey: "cliente_id" } },
-      { key: "turno_id", label: "Turno", type: "ref", refResource: "turnos", refLabelKey: "nombre" },
+      { key: "turno_id", label: "Turno", type: "ref", refResource: "turnos", refLabelKey: "nombre", help: "Turnos de 24 h aplican día por medio (descanso obligatorio al día siguiente). 12 h o menos: aplican todos los días del rango." },
       { key: "puesto_id", label: "Puesto", type: "ref", refResource: "puestos", refLabelKey: "nombre", filterBy: { source: "objetivo_id", refKey: "objetivo_id" } },
       { key: "relevo_id", label: "Relevo (oficial)", type: "ref", refResource: "empleados", refLabelKey: "nombre" },
       { key: "habilitado", label: "Habilitado", type: "boolean" },

@@ -21,7 +21,7 @@ async def _find_today_asignacion(db, empresa_id: str, oficial_id: str, fecha: st
     # el colchón post-medianoche del turno (ver `asignacion_efectiva.py`).
     from asignacion_efectiva import fecha_operativa_efectiva
     fecha = await fecha_operativa_efectiva(db, empresa_id, oficial_id) or fecha
-    return await db.asignaciones.find_one(
+    asign = await db.asignaciones.find_one(
         {
             "empresa_id": empresa_id,
             "oficial_id": oficial_id,
@@ -35,6 +35,23 @@ async def _find_today_asignacion(db, empresa_id: str, oficial_id: str, fecha: st
         },
         {"_id": 0},
     )
+    if not asign:
+        return None
+    # Iter 67 — Regla de descanso 24 h. Si el turno es 24 h y `fecha` cae
+    # en día de descanso, devolvemos None → attendance NO se genera ese
+    # día (no se exige entrada/salida, no se marca ausencia).
+    try:
+        from asignacion_patron import is_working_day, _turno_requires_rest_next_day
+        if asign.get("turno_id"):
+            t = await db.turnos.find_one(
+                {"id": asign["turno_id"], "empresa_id": empresa_id, "deleted_at": None},
+                {"_id": 0, "duracion_horas": 1, "nombre": 1},
+            )
+            if _turno_requires_rest_next_day(t) and not is_working_day(asign, t, fecha):
+                return None
+    except Exception:
+        pass
+    return asign
 
 
 async def _turno_nombre(db, empresa_id: str, turno_id: Optional[str]) -> str:
