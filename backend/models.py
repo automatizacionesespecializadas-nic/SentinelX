@@ -313,6 +313,16 @@ class Asignacion(BaseModel):
     fecha: str  # ISO date YYYY-MM-DD (fecha_operativa de inicio)
     fecha_fin: str  # ISO date YYYY-MM-DD (último día inclusivo del rango)
     habilitado: bool = True
+    # Iter 68 — Lockdown por defecto. La asignación nace locked=True; para
+    # editar hace falta que gerente/admin_empresa/super_admin la desbloquee
+    # (y nunca el creador). Audit completo.
+    locked: bool = True
+    created_by: Optional[str] = None
+    locked_at: Optional[str] = None
+    unlocked_by: Optional[str] = None
+    unlocked_at: Optional[str] = None
+    last_edited_by: Optional[str] = None
+    last_edited_at: Optional[str] = None
     created_at: datetime = Field(default_factory=_now)
     deleted_at: Optional[datetime] = None
 

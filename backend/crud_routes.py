@@ -1471,7 +1471,91 @@ async def create_asignacion(
                 f"entre {overlap.get('fecha')} y {overlap.get('fecha_fin') or overlap.get('fecha')}."
             ),
         )
+    # Iter 68 — Lockdown por defecto.
+    # Toda asignación nace BLOQUEADA. Para editar hace falta que
+    # un rol privilegiado (super_admin / admin_empresa / gerente)
+    # la desbloquee explícitamente vía POST /asignaciones/{id}/unlock.
+    # Audit: guardamos created_by y timestamps.
+    payload["locked"] = True
+    payload["created_by"] = user.user_id
+    payload["locked_at"] = datetime.now(timezone.utc).isoformat()
+    payload["unlocked_by"] = None
+    payload["unlocked_at"] = None
     return await _create(db, "asignaciones", Asignacion, payload, user)
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Iter 68 — UNLOCK / LOCK endpoints para asignaciones.
+# Regla: la asignación nace locked=True. Para editarla hace falta que
+# un rol privilegiado la desbloquee. El CREADOR no puede desbloquearla
+# ni siquiera si tiene rol privilegiado (sin trampas).
+#
+# Roles con permiso para desbloquear:
+#   - super_admin
+#   - admin_empresa
+#   - gerente  (asumido como "gerente de operaciones")
+# ──────────────────────────────────────────────────────────────────────
+_ASIGN_UNLOCK_ROLES = ("super_admin", "admin_empresa", "gerente")
+
+
+@crud_router.post("/asignaciones/{item_id}/unlock")
+async def unlock_asignacion(
+    item_id: str,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if user.role not in _ASIGN_UNLOCK_ROLES:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Solo el gerente, el admin del tenant o super_admin pueden "
+                "desbloquear una asignación para edición."
+            ),
+        )
+    db = request.app.state.db
+    doc = await db.asignaciones.find_one({"id": item_id, "empresa_id": user.empresa_id, "deleted_at": None})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Asignación no encontrada")
+    # El creador NO puede desbloquear su propia asignación (anti-trampa).
+    if doc.get("created_by") == user.user_id:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "No podés desbloquear una asignación que vos creaste. "
+                "Pedile a otro gerente, al admin o al super_admin que la habilite."
+            ),
+        )
+    now = datetime.now(timezone.utc).isoformat()
+    await db.asignaciones.update_one(
+        {"id": item_id, "empresa_id": user.empresa_id},
+        {"$set": {
+            "locked": False,
+            "unlocked_by": user.user_id,
+            "unlocked_at": now,
+            "updated_at": now,
+        }},
+    )
+    return {"ok": True, "locked": False, "unlocked_by": user.user_id, "unlocked_at": now}
+
+
+@crud_router.post("/asignaciones/{item_id}/lock")
+async def lock_asignacion(
+    item_id: str,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Re-bloquea manualmente una asignación. Cualquiera con perm 'edit' puede."""
+    await enforce_perm(request.app.state.db, user, "asignaciones", "edit")
+    db = request.app.state.db
+    doc = await db.asignaciones.find_one({"id": item_id, "empresa_id": user.empresa_id, "deleted_at": None})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Asignación no encontrada")
+    now = datetime.now(timezone.utc).isoformat()
+    await db.asignaciones.update_one(
+        {"id": item_id, "empresa_id": user.empresa_id},
+        {"$set": {"locked": True, "locked_at": now, "updated_at": now}},
+    )
+    return {"ok": True, "locked": True}
 
 
 @crud_router.put("/asignaciones/{item_id}")
@@ -1482,41 +1566,78 @@ async def update_asignacion(
     user: CurrentUser = Depends(get_current_user),
 ):
     await enforce_perm(request.app.state.db, user, "asignaciones", "edit")
-    if "fecha" in payload and payload["fecha"]:
-        payload["fecha"] = str(payload["fecha"])[:10]
-    if "fecha_fin" in payload and payload["fecha_fin"]:
-        payload["fecha_fin"] = str(payload["fecha_fin"])[:10]
-    # Range overlap validation on edit
     db = request.app.state.db
-    existing = await db.asignaciones.find_one({"id": item_id, "empresa_id": user.empresa_id})
-    if existing:
-        new_fecha = payload.get("fecha", existing.get("fecha"))
-        new_fin = payload.get("fecha_fin", existing.get("fecha_fin") or new_fecha)
-        new_cli = payload.get("cliente_id", existing.get("cliente_id"))
-        new_obj = payload.get("objetivo_id", existing.get("objetivo_id"))
-        if new_fin < new_fecha:
-            raise HTTPException(status_code=400, detail="fecha_fin no puede ser anterior a fecha de inicio.")
-        overlap = await db.asignaciones.find_one({
-            "id": {"$ne": item_id},
-            "empresa_id": user.empresa_id,
-            "oficial_id": existing["oficial_id"],
-            "habilitado": True,
-            "deleted_at": None,
-            "fecha": {"$lte": new_fin},
-            "fecha_fin": {"$gte": new_fecha},
-            "$or": [
-                {"cliente_id": {"$ne": new_cli}},
-                {"objetivo_id": {"$ne": new_obj}},
-            ],
-        })
-        if overlap:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"El oficial ya tiene una asignación a otro objetivo/cliente "
-                    f"entre {overlap.get('fecha')} y {overlap.get('fecha_fin') or overlap.get('fecha')}."
-                ),
-            )
+    existing = await db.asignaciones.find_one({"id": item_id, "empresa_id": user.empresa_id, "deleted_at": None})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Asignación no encontrada")
+    # ──────────────────────────────────────────────────────────────────
+    # Iter 68 — Enforce lockdown + inmutabilidad de fechas.
+    # ──────────────────────────────────────────────────────────────────
+    # 1. Rechazar edición si está bloqueada.
+    if existing.get("locked", True):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "La asignación está bloqueada. Pedile al gerente, al admin del "
+                "tenant o al super_admin que la habilite para edición (unlock)."
+            ),
+        )
+    # 2. Fechas son inmutables — identifican la asignación. Para extender
+    #    o modificar fechas hay que crear una NUEVA asignación.
+    if "fecha" in payload and payload["fecha"] and str(payload["fecha"])[:10] != existing.get("fecha"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "No se puede cambiar la fecha de inicio. Las fechas identifican "
+                "la asignación. Creá una nueva en vez de editar esta."
+            ),
+        )
+    if "fecha_fin" in payload and payload["fecha_fin"] and str(payload["fecha_fin"])[:10] != existing.get("fecha_fin"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "No se puede cambiar la fecha fin. Las fechas identifican la "
+                "asignación. Creá una nueva en vez de editar esta."
+            ),
+        )
+    if "fecha" in payload:
+        payload["fecha"] = str(payload["fecha"])[:10]
+    if "fecha_fin" in payload:
+        payload["fecha_fin"] = str(payload["fecha_fin"])[:10]
+    new_fecha = payload.get("fecha", existing.get("fecha"))
+    new_fin = payload.get("fecha_fin", existing.get("fecha_fin") or new_fecha)
+    new_cli = payload.get("cliente_id", existing.get("cliente_id"))
+    new_obj = payload.get("objetivo_id", existing.get("objetivo_id"))
+    if new_fin < new_fecha:
+        raise HTTPException(status_code=400, detail="fecha_fin no puede ser anterior a fecha de inicio.")
+    overlap = await db.asignaciones.find_one({
+        "id": {"$ne": item_id},
+        "empresa_id": user.empresa_id,
+        "oficial_id": existing["oficial_id"],
+        "habilitado": True,
+        "deleted_at": None,
+        "fecha": {"$lte": new_fin},
+        "fecha_fin": {"$gte": new_fecha},
+        "$or": [
+            {"cliente_id": {"$ne": new_cli}},
+            {"objetivo_id": {"$ne": new_obj}},
+        ],
+    })
+    if overlap:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"El oficial ya tiene una asignación a otro objetivo/cliente "
+                f"entre {overlap.get('fecha')} y {overlap.get('fecha_fin') or overlap.get('fecha')}."
+            ),
+        )
+    # 3. Audit: registrar última edición y RE-LOCKEAR automáticamente.
+    #    El admin debe re-desbloquear si quiere editar otra vez.
+    now = datetime.now(timezone.utc).isoformat()
+    payload["last_edited_by"] = user.user_id
+    payload["last_edited_at"] = now
+    payload["locked"] = True
+    payload["locked_at"] = now
     return await _update(db, "asignaciones", item_id, payload, user)
 
 
@@ -1537,7 +1658,20 @@ async def toggle_asignacion(
     user: CurrentUser = Depends(get_current_user),
 ):
     await enforce_perm(request.app.state.db, user, "asignaciones", "edit")
-    return await _toggle(request.app.state.db, "asignaciones", item_id, user)
+    db = request.app.state.db
+    existing = await db.asignaciones.find_one({"id": item_id, "empresa_id": user.empresa_id, "deleted_at": None})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Asignación no encontrada")
+    # Iter 68 — toggle también cuenta como "modificación".
+    if existing.get("locked", True):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "La asignación está bloqueada. Pedile al gerente, al admin del "
+                "tenant o al super_admin que la habilite para edición (unlock)."
+            ),
+        )
+    return await _toggle(db, "asignaciones", item_id, user)
 
 
 # ---------------- FECHA OPERATIVA helper ----------------

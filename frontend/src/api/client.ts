@@ -395,6 +395,38 @@ export const api = {
       undefined,
       true,
     ),
+
+  // Iter 68 — Lockdown de asignaciones.
+  // Las asignaciones nacen locked=true. Solo gerente/admin_empresa/
+  // super_admin (y DISTINTOS al creador) pueden desbloquear.
+  unlockAsignacion: (id: string) =>
+    request<{ ok: boolean; locked: boolean; unlocked_by: string; unlocked_at: string }>(
+      "POST",
+      `/asignaciones/${id}/unlock`,
+      undefined,
+      true,
+    ),
+  lockAsignacion: (id: string) =>
+    request<{ ok: boolean; locked: boolean }>(
+      "POST",
+      `/asignaciones/${id}/lock`,
+      undefined,
+      true,
+    ),
+  previewDiasAsignacion: (turno_id: string, fecha: string, fecha_fin?: string) =>
+    request<{
+      requires_rest: boolean;
+      dias_laborables: string[];
+      dias_descanso: string[];
+      total_dias_rango: number;
+      total_laborables: number;
+      total_descanso: number;
+    }>(
+      "POST",
+      "/asignaciones/preview-dias",
+      { turno_id, fecha, fecha_fin },
+      true,
+    ),
   // Generic ops post for offline-replay
   postOp: <T = any>(path: string, body: object) =>
     request<T>("POST", path, body, true),
