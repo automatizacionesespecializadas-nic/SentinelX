@@ -320,21 +320,24 @@ export function GpsMapPanel() {
                 const ageMs = it.timestamp
                   ? Date.now() - Date.parse(it.timestamp)
                   : Infinity;
-                // Iter 70 — Estados coherentes con el mapa:
-                //   exceso     → ping fresco y velocidad > umbral     (ROJO)
-                //   sin_senal  → sin pings > 3 min                    (NARANJA pulse)
-                //   reposo     → ping fresco, régimen estático        (GRIS)
-                //   en_linea   → ping fresco y en movimiento          (CYAN rol)
+                // Iter 70 — Estados coherentes con el mapa.
+                // Priorizamos la velocidad calculada (más confiable que el
+                // `regime` del chip, que muchos dispositivos reportan como
+                // "static" aunque el guardia se esté moviendo).
                 const sinSenal = ageMs >= 3 * 60 * 1000;
                 const exceso = !sinSenal && (it as any).exceso_velocidad === true;
+                const kmhNow = typeof (it as any).velocidad === "number"
+                  ? (it as any).velocidad * 3.6
+                  : null;
                 const reg = typeof (it as any).regime === "string"
                   ? (it as any).regime.toLowerCase()
                   : "";
                 const isStaticRegime = reg === "static" || reg === "static_heartbeat";
-                const kmhNow = typeof (it as any).velocidad === "number"
-                  ? (it as any).velocidad * 3.6
-                  : null;
-                const reposo = !sinSenal && !exceso && (isStaticRegime || (kmhNow != null && kmhNow < 1));
+                // Reposo: velocidad conocida y baja, O (sin dato de velocidad Y regime static).
+                const reposo = !sinSenal && !exceso && (
+                  (kmhNow != null && kmhNow < 1)
+                  || (kmhNow == null && isStaticRegime)
+                );
                 const state = exceso ? "exceso" : sinSenal ? "sin_senal" : reposo ? "reposo" : "en_linea";
                 const accent = exceso
                   ? "#FF1744"
@@ -623,19 +626,29 @@ function styleFor(role) {
 // Iter 70 — Deriva el estado visual del guardia a partir de los datos:
 //   • 'exceso'    → velocidad > umbral (rojo + pulse)
 //   • 'sin_senal' → último ping > 3 min (naranja pulsante)
-//   • 'reposo'    → ping fresco pero régimen estático (gris-verde)
+//   • 'reposo'    → ping fresco y realmente quieto (gris-verde)
 //   • 'en_linea'  → ping fresco y en movimiento (color del rol)
+//
+// Prioridad: la velocidad CALCULADA por el backend (que ya hace fallback
+// por distancia cuando el chip no reporta hasSpeed) es mas confiable que
+// el regime del Kotlin (que muchos chips marcan static aunque el
+// guardia camine). Por eso: si kmh >= 1 --> en_linea (sin dudar), sin
+// importar el regime. Solo caemos a reposo si la velocidad es baja.
 function stateOf(p, nowMs) {
   const age = (p.ts != null) ? (nowMs - p.ts) : Infinity;
   if (age >= STALE_MS) return 'sin_senal';
   if (p.exceso === true) return 'exceso';
-  // Régimen estático = "static" | "static_heartbeat" (nombres del FGS Kotlin).
-  // También marcamos reposo si la velocidad viene y es < 1 km/h (parado real).
+  const kmh = (typeof p.kmh === 'number') ? p.kmh : null;
+  // Guardia en movimiento comprobado (chip o backend lo detecto).
+  if (kmh != null && kmh >= 1) return 'en_linea';
+  // Velocidad cero/baja CONFIRMADA --> reposo.
+  if (kmh != null && kmh < 1) return 'reposo';
+  // Sin dato de velocidad (kmh=null, raro): usamos el regime como
+  // ultimo recurso. Si Kotlin dice static, esta en reposo; si no,
+  // asumimos en_linea para no castigar al guardia con marker gris.
   const r = (p.regime || '').toLowerCase();
   const isStaticRegime = r === 'static' || r === 'static_heartbeat';
-  const nearZeroSpeed = (typeof p.kmh === 'number' && p.kmh < 1);
-  if (isStaticRegime || nearZeroSpeed) return 'reposo';
-  return 'en_linea';
+  return isStaticRegime ? 'reposo' : 'en_linea';
 }
 function buildIcon(state, role) {
   const s = styleFor(role);

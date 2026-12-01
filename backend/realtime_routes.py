@@ -749,7 +749,14 @@ async def gps_active(
                                 float(prev["lat"]), float(prev["lng"]),
                                 float(last["lat"]), float(last["lng"]),
                             )
-                            if dist_m >= 25.0:
+                            # Iter 70 — Umbral bajado de 25 m a 8 m.
+                            # Con pings cada 10 s y caminata ~1 m/s el
+                            # desplazamiento es ~10 m; con 25 m el fallback
+                            # NUNCA disparaba para peatones y el marker
+                            # quedaba en "reposo" aunque el guardia se
+                            # moviera. 8 m es > margen típico de ruido
+                            # GPS (precisión 5 m) y detecta caminata.
+                            if dist_m >= 8.0:
                                 vel_ms = dist_m / dt_s
                                 last["velocidad"] = vel_ms
                                 last["velocidad_source"] = "distance"
