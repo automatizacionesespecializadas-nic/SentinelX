@@ -604,9 +604,45 @@ function paintAll(nowMs) {
     const stale = (p.ts != null) ? (nowMs - p.ts) >= STALE_MS : true;
     const exceso = p.exceso === true && !stale;
     if (markerLayers[p.code]) {
-      markerLayers[p.code].setLatLng([p.lat, p.lng]);
-      markerLayers[p.code].setIcon(buildIcon(stale, p.role, exceso));
-      markerLayers[p.code].setPopupContent(buildPopup(p, stale, nowMs));
+      // ──────────────────────────────────────────────────────────────
+      // Iter 67 — Interpolación suave entre pings (Waze-like).
+      // Antes: setLatLng() teletransportaba el marker de A a B en
+      // 1 frame. Con intervalos de 5-10s eso se ve como "saltos" por
+      // el mapa. Ahora animamos la posición vía requestAnimationFrame
+      // durante ANIM_MS. El marker "camina" suavemente del punto viejo
+      // al nuevo, exactamente como lo hace Waze. Si el salto es > 150 m
+      // (típico de un nuevo fix tras pérdida de señal), cortamos el
+      // easing para no mentir con un "camino" por el aire.
+      // ──────────────────────────────────────────────────────────────
+      const mk = markerLayers[p.code];
+      const cur = mk.getLatLng();
+      const dx = p.lat - cur.lat, dy = p.lng - cur.lng;
+      // ~ metros (aprox lat 1deg = 111km)
+      const distApproxM = Math.hypot(dx*111000, dy*111000*Math.cos(cur.lat*Math.PI/180));
+      if (distApproxM > 150 || stale) {
+        // Salto grande o guardia inactivo: teleport sin animación.
+        if (mk._animRaf) cancelAnimationFrame(mk._animRaf);
+        mk._animRaf = null;
+        mk.setLatLng([p.lat, p.lng]);
+      } else {
+        // Animación suave de 1500 ms con easing.
+        if (mk._animRaf) cancelAnimationFrame(mk._animRaf);
+        const fromLat = cur.lat, fromLng = cur.lng;
+        const toLat = p.lat, toLng = p.lng;
+        const t0 = performance.now();
+        const ANIM_MS = 1500;
+        function step(now) {
+          const t = Math.min(1, (now - t0) / ANIM_MS);
+          // easeInOutQuad
+          const e = t < 0.5 ? 2*t*t : 1 - Math.pow(-2*t+2, 2)/2;
+          mk.setLatLng([fromLat + (toLat-fromLat)*e, fromLng + (toLng-fromLng)*e]);
+          if (t < 1) mk._animRaf = requestAnimationFrame(step);
+          else mk._animRaf = null;
+        }
+        mk._animRaf = requestAnimationFrame(step);
+      }
+      mk.setIcon(buildIcon(stale, p.role, exceso));
+      mk.setPopupContent(buildPopup(p, stale, nowMs));
     } else {
       const mk = L.marker([p.lat, p.lng], { icon: buildIcon(stale, p.role, exceso) })
         .bindPopup(buildPopup(p, stale, nowMs))

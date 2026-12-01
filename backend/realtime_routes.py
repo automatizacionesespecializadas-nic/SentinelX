@@ -26,6 +26,61 @@ from tenant_limits import enforce_gps_limit
 rt_router = APIRouter(prefix="/api/v1")
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# Iter 67 — Road snapping para el mapa en vivo (Waze-like).
+# ═══════════════════════════════════════════════════════════════════════
+# Antes: el marker del mapa en vivo se pintaba en la lat/lng cruda del
+# Fused. En zonas urbanas densas, un fix con accuracy 15-30m puede caer
+# "en medio de una manzana" o en el techo de un edificio. El operador
+# ve al guardia dentro de un patio o cruzando una propiedad privada.
+#
+# Fix: cuando el guardia va EN MOVIMIENTO (velocidad > 1 m/s, excluye
+# quietud donde el snap es engañoso), snapeamos la coord a la calle
+# más cercana usando OSRM /nearest. Si cae a <= 25 m, pintamos la
+# snapeada. Si falla / lejos / timeout: coord original.
+#
+# Costo: 1 request HTTP por marker activo por tick de /gps/active.
+# Protecciones:
+#   - timeout 1.5s por llamada (jamás ralentiza el endpoint)
+#   - concurrencia asyncio.gather para N guardias en paralelo
+#   - skip si el guardia está quieto (snap no aplica)
+#   - OSRM público (router.project-osrm.org) — mismo que usamos en historial
+#
+# El cliente SIEMPRE recibe también `lat_raw`/`lng_raw` para auditoría
+# forense ("qué dijo el chip realmente antes del snap").
+# ═══════════════════════════════════════════════════════════════════════
+_OSRM_NEAREST_URL = "https://router.project-osrm.org/nearest/v1/driving/{lng},{lat}?number=1"
+_SNAP_MAX_DIST_M = 25.0
+_SNAP_TIMEOUT_S = 1.5
+
+async def _snap_to_road(lat: float, lng: float) -> Optional[tuple[float, float, float]]:
+    """Devuelve (snapped_lat, snapped_lng, distance_m) o None si falla/muy lejos.
+
+    No levanta excepciones: todo error devuelve None y el caller usa la
+    coord original. OSRM responde en el formato:
+      { waypoints: [{ location: [lng, lat], distance: meters }] }
+    """
+    try:
+        url = _OSRM_NEAREST_URL.format(lng=lng, lat=lat)
+        async with httpx.AsyncClient(timeout=_SNAP_TIMEOUT_S) as client:
+            r = await client.get(url)
+            if r.status_code != 200:
+                return None
+            data = r.json()
+            wps = data.get("waypoints") or []
+            if not wps:
+                return None
+            loc = wps[0].get("location") or []
+            dist = float(wps[0].get("distance") or 0.0)
+            if len(loc) != 2:
+                return None
+            if dist > _SNAP_MAX_DIST_M:
+                return None
+            return (float(loc[1]), float(loc[0]), dist)
+    except Exception:
+        return None
+
+
 
 # ========================================================================
 # FASE 4+ — Exceso de velocidad
@@ -656,6 +711,51 @@ async def gps_active(
             last["timestamp"] = last["timestamp"].isoformat()
         items.append(last)
         active_user_ids.append(last["user_id"])
+
+    # ──────────────────────────────────────────────────────────────────
+    # Iter 67 — Road snapping para markers EN MOVIMIENTO (Waze-like).
+    # Snapeamos la coord a la calle más cercana si:
+    #   - velocidad > 1 m/s (en movimiento — snap en quietud es engañoso)
+    #   - está activo (no stale): el ping es reciente y relevante
+    #   - OSRM responde en <1.5s (si no, fallback a coord original)
+    # Procesamos todos los markers EN PARALELO vía asyncio.gather.
+    # ──────────────────────────────────────────────────────────────────
+    try:
+        import asyncio as _asyncio
+        snap_targets_idx: List[int] = []
+        snap_coros = []
+        now_ts_utc = datetime.now(timezone.utc)
+        for i, it in enumerate(items):
+            vel = it.get("velocidad")
+            if not (isinstance(vel, (int, float)) and vel > 1.0):
+                continue
+            ts_str = it.get("timestamp")
+            if ts_str:
+                try:
+                    ts_dt = datetime.fromisoformat(ts_str)
+                    if (now_ts_utc - ts_dt).total_seconds() > 120:
+                        continue  # stale → sin sentido snapear
+                except Exception:
+                    pass
+            lat_i = it.get("lat"); lng_i = it.get("lng")
+            if lat_i is None or lng_i is None:
+                continue
+            snap_targets_idx.append(i)
+            snap_coros.append(_snap_to_road(float(lat_i), float(lng_i)))
+        if snap_coros:
+            results = await _asyncio.gather(*snap_coros, return_exceptions=True)
+            for idx, res in zip(snap_targets_idx, results):
+                if isinstance(res, Exception) or res is None:
+                    continue
+                snapped_lat, snapped_lng, dist_m = res
+                it = items[idx]
+                it["lat_raw"] = it["lat"]
+                it["lng_raw"] = it["lng"]
+                it["lat"] = snapped_lat
+                it["lng"] = snapped_lng
+                it["snap_distance_m"] = round(dist_m, 1)
+    except Exception:
+        logging.exception("road snapping /gps/active falló (non-fatal)")
 
     # SIX SIGMA — Enriquecer con la selfie de "Inicia turno" (último 24h)
     # ------------------------------------------------------------------
