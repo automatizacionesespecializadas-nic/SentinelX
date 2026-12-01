@@ -167,7 +167,14 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
   const loadRefs = useCallback(async () => {
     const next: Record<string, any[]> = {};
     for (const r of refResources) {
-      const res = await api.list(r);
+      // Iter 70 — Para `empleados` pedimos payload ligero (ref=1) que NO
+      // requiere permiso `empleados:view`. Así roles como monitoreo /
+      // operaciones pueden resolver `oficial_id → nombre` en el grid de
+      // asignaciones aunque no tengan permiso para ver PII de empleados.
+      // Para otros refs (clientes, objetivos, turnos, puestos) seguimos
+      // con el listado normal.
+      const params = r === "empleados" ? { ref: "1" } : undefined;
+      const res = await api.list(r, params);
       if (res.ok) next[r] = res.data;
     }
     setRefs(next);

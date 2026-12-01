@@ -372,10 +372,38 @@ async def list_empleados(
             "activo (subdominio PWA). Otros roles: se ignora."
         ),
     ),
+    ref: Optional[int] = Query(
+        0,
+        description=(
+            "Si =1, devuelve payload LIGERO (id/nombre/codigo/role/habilitado) "
+            "sin requerir permiso empleados:view. Usado por formularios y "
+            "grids que necesitan resolver `oficial_id` → nombre pero cuyo "
+            "actor no tiene permiso para ver PII de empleados "
+            "(monitoreo/operaciones con access a asignaciones)."
+        ),
+    ),
     user: CurrentUser = Depends(get_current_user),
 ):
     """List operational employees (all tenant roles except super_admin)."""
     db = request.app.state.db
+    # Iter 70 — Si el caller pide ref=1 (lookup para formularios/grids),
+    # bypass del gate de PII. Retornamos SOLO campos mínimos: id, nombre,
+    # codigo_empleado, role, habilitado. Esto fija el bug "OFICIAL: —"
+    # en el grid de asignaciones para roles monitoreo/operaciones que
+    # pueden ver asignaciones pero NO tienen empleados:view.
+    if ref:
+        override_eid = await _resolve_tenant_scope(db, user, tenant_code)
+        q = _tenant_query(
+            user,
+            {"role": {"$ne": "super_admin"}},
+            override_empresa_id=override_eid,
+        )
+        cursor = db.usuarios.find(
+            q,
+            {"_id": 0, "id": 1, "nombre": 1, "codigo_empleado": 1,
+             "role": 1, "habilitado": 1, "empresa_id": 1},
+        ).sort("nombre", 1)
+        return [doc async for doc in cursor]
     # SIX SIGMA — Gate de matriz: PII sensible (cédula, DAEM, teléfono,
     # email). Bloquea listados a roles con `no_access` en `empleados`
     # (monitoreo, cliente, agente_seguridad). super_admin/admin_empresa
