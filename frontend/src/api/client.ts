@@ -5,6 +5,8 @@
  * Auto-attaches JWT token from secure storage.
  */
 import Constants from "expo-constants";
+import { Platform } from "react-native";
+import { fetch as expoFetch } from "expo/fetch";
 import { storage } from "@/src/utils/storage";
 import { getTenantScopeParams } from "@/src/utils/superAdminTenantScope";
 
@@ -438,38 +440,48 @@ export const api = {
   // IMPORTANTE: NO usar el patrón `fd.append("file", { uri, name, type })` —
   // el runtime de expo/fetch (nuevo networking de Expo SDK 54+) lo rechaza
   // con "Unsupported FormDataPart implementation" en dispositivo real,
-  // aunque la preview web lo acepte. Delegamos en uploadForm() que ya
-  // convierte el file:// a Blob mediante expo/fetch.
+  // aunque la preview web lo acepte. Convertimos el file:// a Blob con
+  // expo/fetch inline (evitamos import dinámico de upload.ts que crearía
+  // dependencia circular client.ts ⇄ upload.ts).
   transcribe: async (
     audioUri: string,
     language = "es",
   ): Promise<ApiResult<{ text: string; language: string }>> => {
     try {
-      const { uploadForm } = await import("@/src/utils/upload");
       const parts = audioUri.split(".");
       const extRaw = (parts[parts.length - 1] || "m4a").toLowerCase().split("?")[0];
       const ext = extRaw.length > 0 && extRaw.length <= 5 ? extRaw : "m4a";
-      // Mapa mínimo de mimes para audio: m4a/mp4/webm/wav/3gp/aac/ogg.
       const mimeMap: Record<string, string> = {
         m4a: "audio/mp4", mp4: "audio/mp4", aac: "audio/aac",
         webm: "audio/webm", wav: "audio/wav", "3gp": "audio/3gpp",
         ogg: "audio/ogg", mp3: "audio/mpeg",
       };
-      const data = await uploadForm<{ text: string; language: string }>(
-        `${API_PREFIX}/bitacora/transcribe`,
-        {
-          fileUri: audioUri,
-          filename: `voz.${ext}`,
-          mimeType: mimeMap[ext] || "audio/mp4",
-          fields: { language },
-        },
-      );
+      const mime = mimeMap[ext] || "audio/mp4";
+
+      // Lectura del archivo → Blob usando expo/fetch (maneja file:// en nativo).
+      let blob: Blob;
+      if (Platform.OS === "web") {
+        const r = await fetch(audioUri);
+        blob = await r.blob();
+      } else {
+        blob = (await (await expoFetch(audioUri)).blob()) as unknown as Blob;
+      }
+
+      const form = new FormData();
+      form.append("file", blob as any, `voz.${ext}`);
+      form.append("language", language);
+
+      const token = await storage.secureGet<string>(TOKEN_KEY, "");
+      const res = await fetch(`${BASE_URL}${API_PREFIX}/bitacora/transcribe`, {
+        method: "POST",
+        body: form as any,
+        headers: { Authorization: token ? `Bearer ${token}` : "", "X-Audio-Mime": mime },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return { ok: false, error: data?.detail || "Error", status: res.status };
       return { ok: true, data };
     } catch (e: any) {
-      const msg = e?.message || "Error de red";
-      // Extraer HTTP code si está en el mensaje (uploadForm lanza "Upload 4xx: ...")
-      const m = msg.match(/Upload (\d+):/);
-      return { ok: false, error: msg, status: m ? parseInt(m[1], 10) : 0 };
+      return { ok: false, error: e?.message || "Error de red", status: 0 };
     }
   },
 

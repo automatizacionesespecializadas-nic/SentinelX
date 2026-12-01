@@ -1605,9 +1605,23 @@ async def update_asignacion(
             ),
         )
     if "fecha" in payload:
-        payload["fecha"] = str(payload["fecha"])[:10]
+        if payload["fecha"]:
+            payload["fecha"] = str(payload["fecha"])[:10]
+        else:
+            # Null/empty → no permitir vaciarla; dejar la existente.
+            payload.pop("fecha", None)
     if "fecha_fin" in payload:
-        payload["fecha_fin"] = str(payload["fecha_fin"])[:10]
+        if payload["fecha_fin"]:
+            payload["fecha_fin"] = str(payload["fecha_fin"])[:10]
+        else:
+            # Iter 70 — CRÍTICO: nunca convertir None/null a la string "None".
+            # Si el form envía fecha_fin vacío y el documento es legacy sin
+            # fecha_fin, usamos fecha como fin (asignación de 1 día).
+            # Si ya había un valor, dejarlo intacto.
+            if existing.get("fecha_fin"):
+                payload.pop("fecha_fin", None)
+            else:
+                payload["fecha_fin"] = payload.get("fecha") or existing.get("fecha")
     new_fecha = payload.get("fecha", existing.get("fecha"))
     new_fin = payload.get("fecha_fin", existing.get("fecha_fin") or new_fecha)
     new_cli = payload.get("cliente_id", existing.get("cliente_id"))
