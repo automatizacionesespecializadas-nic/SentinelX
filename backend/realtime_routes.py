@@ -559,17 +559,44 @@ async def gps_off(
     user: CurrentUser = Depends(get_current_user),
 ):
     """Officer stops sharing GPS. Inserts a marker so the live map drops
-    them right away instead of waiting for the 15-min window to expire.
+    them right away, AND persists an `authoritative` flag on the user doc
+    so that late-arriving pings (heartbeat/wake de Kotlin con stop lento
+    en Redmi/MIUI) no reactivan el marker.
     """
     db = request.app.state.db
+    now = _now()
     await db.gps_pings.insert_one({
         "id": _uuid(),
         "empresa_id": user.empresa_id,
         "user_id": user.user_id,
         "role": user.role,
         "off": True,
-        "timestamp": _now(),
+        "timestamp": now,
     })
+    # Iter 68 — Flag autoritativo "no está compartiendo".
+    # El marker se oculta hasta que vuelva a pulsar "compartir" (que
+    # hará POST /gps/on → pone gps_sharing=True + timestamp). Entre
+    # ambos eventos, cualquier ping entrante se ignora en /gps/active.
+    await db.usuarios.update_one(
+        {"id": user.user_id, "empresa_id": user.empresa_id},
+        {"$set": {"gps_sharing": False, "gps_off_at": now}},
+    )
+    return {"ok": True}
+
+
+@rt_router.post("/gps/on")
+async def gps_on(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Officer resumes sharing — flips the authoritative flag so the live
+    map starts honoring their pings again. Idempotent.
+    """
+    db = request.app.state.db
+    await db.usuarios.update_one(
+        {"id": user.user_id, "empresa_id": user.empresa_id},
+        {"$set": {"gps_sharing": True, "gps_on_at": _now()}},
+    )
     return {"ok": True}
 
 
@@ -638,12 +665,26 @@ async def gps_active(
         # waiting for the inactivity window.
         if last.get("off") is True or last.get("regime") == "offline":
             continue
+        # Iter 68 — Autoridad final: user.gps_sharing.
+        # Si el guardia hizo "off" explícito, SU FLAG queda en False
+        # hasta un nuevo "on". Pings posteriores (heartbeats de Kotlin
+        # mal muerto en Redmi/MIUI) NO reactivan el marker. Esto es la
+        # única garantía 100% contra marker-zombie.
         # enrich with officer name + last known device (for super_admin UI)
         u = await db.usuarios.find_one(
             {"id": last["user_id"]},
-            {"_id": 0, "nombre": 1, "codigo_empleado": 1, "last_device": 1, "role": 1},
+            {"_id": 0, "nombre": 1, "codigo_empleado": 1, "last_device": 1, "role": 1, "gps_sharing": 1, "gps_off_at": 1, "gps_on_at": 1},
         )
         if u:
+            # Respetar el flag autoritativo: si está en False Y el "off_at"
+            # es MÁS RECIENTE que el "on_at", ocultar.
+            gps_sharing = u.get("gps_sharing")
+            off_at = u.get("gps_off_at")
+            on_at = u.get("gps_on_at")
+            if gps_sharing is False:
+                # Si nunca hubo "on" o el "off" fue después del "on" → ocultar.
+                if not on_at or (off_at and off_at >= on_at):
+                    continue
             last["nombre"] = u.get("nombre")
             last["codigo_empleado"] = u.get("codigo_empleado")
             # Rol del usuario → el frontend pinta un marker distinto para

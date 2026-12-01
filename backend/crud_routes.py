@@ -1516,15 +1516,6 @@ async def unlock_asignacion(
     doc = await db.asignaciones.find_one({"id": item_id, "empresa_id": user.empresa_id, "deleted_at": None})
     if not doc:
         raise HTTPException(status_code=404, detail="Asignación no encontrada")
-    # El creador NO puede desbloquear su propia asignación (anti-trampa).
-    if doc.get("created_by") == user.user_id:
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                "No podés desbloquear una asignación que vos creaste. "
-                "Pedile a otro gerente, al admin o al super_admin que la habilite."
-            ),
-        )
     now = datetime.now(timezone.utc).isoformat()
     await db.asignaciones.update_one(
         {"id": item_id, "empresa_id": user.empresa_id},

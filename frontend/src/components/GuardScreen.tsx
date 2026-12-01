@@ -934,6 +934,11 @@ export default function GuardScreen() {
         {
           text: "Aceptar",
           onPress: async () => {
+            // Iter 68 — Avisar al server ANTES de empezar a pingear.
+            // Setea el flag autoritativo gps_sharing=true. Sin esto,
+            // si el guardia había hecho "off" antes, el server seguiría
+            // ocultándolo en el mapa aunque llegaran pings.
+            try { await api.gpsOn(); } catch { /* best-effort — ping los repone */ }
             // Movement thresholds — cadencias adaptativas por régimen
             const VEHICLE_SPEED_MS = 1.67;        // 6 km/h
             const PEDESTRIAN_DIST_M = 7;          // peatón: >=7 m considerado movimiento
