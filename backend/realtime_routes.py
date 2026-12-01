@@ -21,6 +21,7 @@ from permisos_routes import enforce_perm
 from crud_routes import _tenant_query, ADMIN_ROLES
 from models import _now, _uuid
 from tenant_limits import enforce_gps_limit
+from tz_utils import get_tenant_tz, now_in_tenant
 
 
 rt_router = APIRouter(prefix="/api/v1")
@@ -591,13 +592,167 @@ async def gps_on(
 ):
     """Officer resumes sharing — flips the authoritative flag so the live
     map starts honoring their pings again. Idempotent.
+    
+    Iter 70 — Gate por franja horaria del turno:
+      Para rol `agente_seguridad`, validamos que la hora LOCAL del tenant
+      esté dentro de la ventana [hora_inicio - 15 min, hora_fin + 30 min]
+      del turno de su asignación vigente. Fuera de esa ventana el toggle
+      "Compartir ubicación" responde 400 con un mensaje que indica
+      cuándo podrá activarlo.
+    
+      Grace periods (sensibles, no configurables aún):
+        • 15 min antes del inicio → permitir llegada temprana al puesto.
+        • 30 min después del fin   → permitir cierre de bitácora/handoff.
+    
+      Roles no-guardia (supervisor, monitoreo, admin, etc.) pueden
+      compartir SIN gate horario — su acceso está controlado por
+      `gps_roles_permitidos` del tenant.
+    
+      Casos open (permitir aunque falle la validación):
+        • Asignación sin `turno_id` (legacy).
+        • `turno_id` inválido / turno borrado.
+        • Horarios con formato corrupto (no parseables).
+        • Falla al leer timezone del tenant.
+      Preferimos fail-open para no bloquear al guardia por un bug de
+      catálogo; el admin puede corregir el catálogo sin dejar a nadie
+      sin poder patrullar.
     """
     db = request.app.state.db
+    if (user.role or "") == "agente_seguridad":
+        allowed, err = await _check_turno_horario(db, user)
+        if not allowed:
+            raise HTTPException(status_code=400, detail=err)
     await db.usuarios.update_one(
         {"id": user.user_id, "empresa_id": user.empresa_id},
         {"$set": {"gps_sharing": True, "gps_on_at": _now()}},
     )
     return {"ok": True}
+
+
+# Grace periods del gate horario (ver _check_turno_horario).
+_GPS_ON_GRACE_BEFORE_MIN = 15
+_GPS_ON_GRACE_AFTER_MIN = 30
+
+
+async def _check_turno_horario(db, user: CurrentUser) -> tuple[bool, str]:
+    """Valida que la hora local del tenant caiga dentro de la ventana
+    [hora_inicio - 15min, hora_fin + 30min] del turno asignado hoy.
+    
+    Returns (allowed, error_message). Si allowed=True, el segundo valor
+    es irrelevante. Si allowed=False, es un mensaje humano para mostrar
+    al guardia ("Tu turno inicia a las 06:00. Faltan 45 min.").
+    
+    Fail-open: cualquier excepción o dato faltante → permite compartir.
+    """
+    try:
+        tz = await get_tenant_tz(db, user.empresa_id)
+        now_local = now_in_tenant(tz)
+        fecha_hoy = now_local.strftime("%Y-%m-%d")
+        # Buscamos la asignación operativa del día. La misma lógica que
+        # /guard/session/start pero sólo para resolver el turno.
+        asign = await db.asignaciones.find_one(
+            {
+                "empresa_id": user.empresa_id,
+                "oficial_id": user.user_id,
+                "fecha": {"$lte": fecha_hoy},
+                "$or": [
+                    {"fecha_fin": {"$gte": fecha_hoy}},
+                    {"fecha_fin": {"$in": [None, ""]}, "fecha": fecha_hoy},
+                ],
+                "habilitado": True,
+                "deleted_at": None,
+            },
+            {"_id": 0, "turno_id": 1},
+        )
+        if not asign:
+            # Sin asignación: /guard/session/start ya bloquea. Aquí
+            # devolvemos un mensaje coherente aunque técnicamente el
+            # error llegará al guardia desde otro endpoint primero.
+            return False, (
+                "No tenés una asignación operativa para hoy. "
+                "Contactá a tu supervisor."
+            )
+        turno_id = asign.get("turno_id")
+        if not turno_id:
+            # Asignación legacy sin turno → fail-open (permitir).
+            return True, ""
+        turno = await db.turnos.find_one(
+            {"id": turno_id, "empresa_id": user.empresa_id, "deleted_at": None},
+            {"_id": 0, "hora_inicio": 1, "hora_fin": 1, "cruza_medianoche": 1, "nombre": 1},
+        )
+        if not turno:
+            return True, ""  # fail-open
+        hora_inicio = turno.get("hora_inicio") or ""
+        hora_fin = turno.get("hora_fin") or ""
+        cruza = bool(turno.get("cruza_medianoche"))
+        # Parsear HH:MM. Si falla → fail-open.
+        try:
+            hi_h, hi_m = [int(x) for x in hora_inicio.split(":")]
+            hf_h, hf_m = [int(x) for x in hora_fin.split(":")]
+        except Exception:
+            return True, ""
+        # Construir los bordes del turno en la zona local del tenant.
+        today_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        start_dt = today_local.replace(hour=hi_h, minute=hi_m)
+        end_dt = today_local.replace(hour=hf_h, minute=hf_m)
+        # Nocturno (cruza medianoche o hora_fin <= hora_inicio en HH:MM).
+        if cruza or end_dt <= start_dt:
+            # Dos interpretaciones posibles para "fin":
+            #   (a) end_dt es MAÑANA (el turno empezó ayer y termina hoy).
+            #   (b) end_dt es MAÑANA (el turno empieza hoy y termina mañana).
+            # Chequeamos las DOS ventanas para cubrir ambos casos.
+            # Ventana 1: start=HOY hi, end=MAÑANA hf.
+            w1_start = start_dt - timedelta(minutes=_GPS_ON_GRACE_BEFORE_MIN)
+            w1_end = (end_dt + timedelta(days=1)) + timedelta(minutes=_GPS_ON_GRACE_AFTER_MIN)
+            # Ventana 2: start=AYER hi, end=HOY hf.
+            w2_start = (start_dt - timedelta(days=1)) - timedelta(minutes=_GPS_ON_GRACE_BEFORE_MIN)
+            w2_end = end_dt + timedelta(minutes=_GPS_ON_GRACE_AFTER_MIN)
+            if w1_start <= now_local <= w1_end or w2_start <= now_local <= w2_end:
+                return True, ""
+            # Fuera de ambas → el inicio relevante es w1_start (más cercano a hoy futuro).
+            delta = w1_start - now_local
+            delta_min = int(delta.total_seconds() / 60)
+            if delta_min < 0:
+                return False, (
+                    f"Tu turno '{turno.get('nombre') or ''}' terminó a las {hora_fin}. "
+                    "Pedile autorización a tu supervisor si necesitás compartir fuera de horario."
+                )
+            if delta_min < 60:
+                return False, (
+                    f"Tu turno '{turno.get('nombre') or ''}' inicia a las {hora_inicio}. "
+                    f"Podrás activar compartir en {delta_min} min."
+                )
+            h, m = divmod(delta_min, 60)
+            return False, (
+                f"Tu turno '{turno.get('nombre') or ''}' inicia a las {hora_inicio}. "
+                f"Aún faltan {h}h {m}min."
+            )
+        # Diurno (no cruza medianoche).
+        w_start = start_dt - timedelta(minutes=_GPS_ON_GRACE_BEFORE_MIN)
+        w_end = end_dt + timedelta(minutes=_GPS_ON_GRACE_AFTER_MIN)
+        if w_start <= now_local <= w_end:
+            return True, ""
+        if now_local < w_start:
+            delta = w_start - now_local
+            delta_min = int(delta.total_seconds() / 60)
+            if delta_min < 60:
+                return False, (
+                    f"Tu turno '{turno.get('nombre') or ''}' inicia a las {hora_inicio}. "
+                    f"Podrás activar compartir en {delta_min} min."
+                )
+            h, m = divmod(delta_min, 60)
+            return False, (
+                f"Tu turno '{turno.get('nombre') or ''}' inicia a las {hora_inicio}. "
+                f"Aún faltan {h}h {m}min."
+            )
+        # Después del fin.
+        return False, (
+            f"Tu turno '{turno.get('nombre') or ''}' terminó a las {hora_fin}. "
+            "Pedile autorización a tu supervisor si necesitás compartir fuera de horario."
+        )
+    except Exception:
+        logging.exception("[_check_turno_horario] falla — fail-open")
+        return True, ""
 
 
 # ───── Iter 60 — ¿Este usuario puede usar "Compartir ubicación"? ──────

@@ -973,7 +973,31 @@ export default function GuardScreen() {
             // Setea el flag autoritativo gps_sharing=true. Sin esto,
             // si el guardia había hecho "off" antes, el server seguiría
             // ocultándolo en el mapa aunque llegaran pings.
-            try { await api.gpsOn(); } catch { /* best-effort — ping los repone */ }
+            //
+            // Iter 70 — El backend ahora rechaza con HTTP 400 si el
+            // guardia intenta activar compartir FUERA de la franja
+            // horaria de su turno (ventana [hora_inicio - 15min,
+            // hora_fin + 30min]). En ese caso mostramos el mensaje
+            // humano que viene del backend ("Tu turno inicia a las
+            // 06:00. Faltan 45 min.") y ABORTAMOS la activación —
+            // no queremos que el FGS arranque a pingear si el
+            // backend lo va a ocultar.
+            try {
+              const r = await api.gpsOn();
+              if (!r.ok) {
+                Alert.alert(
+                  "No se puede compartir aún",
+                  r.error || "Tu turno no está dentro de la franja horaria permitida.",
+                );
+                return;  // no arrancar el tick ni el FGS
+              }
+            } catch (e: any) {
+              Alert.alert(
+                "Error de red",
+                "No pude conectar con el servidor. Verificá tu conexión e intentá de nuevo.",
+              );
+              return;
+            }
             // Movement thresholds — cadencias adaptativas por régimen
             const VEHICLE_SPEED_MS = 1.67;        // 6 km/h
             const PEDESTRIAN_DIST_M = 7;          // peatón: >=7 m considerado movimiento
