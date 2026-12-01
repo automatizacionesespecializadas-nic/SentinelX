@@ -1590,7 +1590,7 @@ async def update_asignacion(
     if not existing:
         raise HTTPException(status_code=404, detail="Asignación no encontrada")
     # ──────────────────────────────────────────────────────────────────
-    # Iter 68 — Enforce lockdown + inmutabilidad de fechas.
+    # Iter 68/70 — Enforce lockdown. Fechas son editables tras unlock.
     # ──────────────────────────────────────────────────────────────────
     # 1. Rechazar edición si está bloqueada.
     if existing.get("locked", True):
@@ -1601,37 +1601,28 @@ async def update_asignacion(
                 "tenant o al super_admin que la habilite para edición (unlock)."
             ),
         )
-    # 2. Fechas son inmutables — identifican la asignación. Para extender
-    #    o modificar fechas hay que crear una NUEVA asignación.
-    # Excepción: si la asignación legacy NO tenía fecha_fin guardada
-    # (schema viejo), permitimos COMPLETARLA (null→valor) en el primer
-    # edit. Esto evita que asignaciones históricas queden "atascadas".
-    existing_fecha = existing.get("fecha")
-    existing_fin = existing.get("fecha_fin")
-    if (
-        "fecha" in payload and payload["fecha"]
-        and existing_fecha
-        and str(payload["fecha"])[:10] != existing_fecha
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "No se puede cambiar la fecha de inicio. Las fechas identifican "
-                "la asignación. Creá una nueva en vez de editar esta."
-            ),
-        )
-    if (
-        "fecha_fin" in payload and payload["fecha_fin"]
-        and existing_fin  # solo validamos si ya existe un valor real; legacy null pasa.
-        and str(payload["fecha_fin"])[:10] != existing_fin
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "No se puede cambiar la fecha fin. Las fechas identifican la "
-                "asignación. Creá una nueva en vez de editar esta."
-            ),
-        )
+    # 2. Iter 70 — RELAJADA la regla de "fechas inmutables".
+    #
+    # Historia:
+    #   Antes (iter 68) bloqueábamos cualquier cambio en `fecha` o
+    #   `fecha_fin` con 400 "No se puede cambiar la fecha de inicio".
+    #   La idea era que cada periodo fuera un registro nuevo. En la
+    #   práctica, esa regla IMPEDÍA al admin desbloquear + editar
+    #   fechas incluso después de haber confirmado explícitamente
+    #   que quería modificar la asignación.
+    #
+    # Nueva política:
+    #   - La protección contra "cualquier editor puede mover fechas
+    #     libremente" la garantiza el flag `locked=true` + la restricción
+    #     de unlock solo para super_admin / admin_empresa / gerente.
+    #   - Si un rol privilegiado se tomó el trabajo de desbloquear la
+    #     asignación, es porque realmente quiere modificarla (incluyendo
+    #     fechas). Hacer que vuelva a crear otro registro sólo porque
+    #     cambió un día de inicio es operativamente molesto.
+    #   - Igual validamos:
+    #       * fecha_fin >= fecha_inicio
+    #       * no haya overlap con otra asignación del mismo oficial
+    existing_fecha = existing.get("fecha")  # preservado para normalización
     if "fecha" in payload:
         if payload["fecha"]:
             payload["fecha"] = str(payload["fecha"])[:10]
