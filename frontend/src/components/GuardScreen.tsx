@@ -274,9 +274,27 @@ export default function GuardScreen() {
   // el SQLite de AsyncStorage para decidir si revivir el FGS tras un
   // kill del sistema (WhatsApp VoIP, Doze, LMK, etc.). Sin este write,
   // el watchdog nativo NUNCA sabe que el GPS estuvo activo y no revive.
+  //
+  // Iter 70 — BUG FIX: NO escribir en el primer render.
+  // El initial state `useState(false)` disparaba este effect al montar
+  // y SOBRESCRIBÍA el "true" que la sesión previa dejó en AsyncStorage.
+  // El resultado: al reabrir la app tras swipe-up, el fast-path leía
+  // "false" y el botón tardaba ~30-60s en volver a verde (solo cuando
+  // el slow path lograba detectar el FGS nativo vivo). Con el guard el
+  // primer write se salta y el fast-path puede leer el valor real
+  // persistido → UI verde en < 100 ms.
+  const gpsFlagHydratedRef = useRef(false);
   useEffect(() => {
     (async () => {
       try {
+        // Skip the first fire (initial render con gpsActive=false). Esto
+        // preserva el flag persistido para que el fast-path del mount lo
+        // pueda leer y restaurar la UI. A partir del 2º fire (cambio
+        // real de gpsActive via toggle o fast-path) escribimos normal.
+        if (!gpsFlagHydratedRef.current) {
+          gpsFlagHydratedRef.current = true;
+          return;
+        }
         const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
         await AsyncStorage.setItem("sentinelx_gps_active", JSON.stringify(gpsActive));
       } catch { /* defensive */ }
@@ -452,6 +470,27 @@ export default function GuardScreen() {
         // ════════════════════════════════════════════════════════════════
         // ARQUITECTURA SINGLE NATIVE FGS: Manejo de transiciones Foreground/Background
         // ════════════════════════════════════════════════════════════════
+        // Iter 70 — FAST PATH (ANTES de todo trabajo lento).
+        // Al volver a foreground queremos que el botón "Compartir" vuelva
+        // a verde en < 100 ms si el flag persistido dice que debería
+        // estarlo. ANTES corría después del bloque de Single-FGS cleanup
+        // + isBackgroundGpsRunning() + VoIP checks, acumulando 1-3 s de
+        // awaits antes de tocar la UI. Lo subimos al tope.
+        if (state === "active") {
+          try {
+            if (!gpsActiveRef.current) {
+              const AS = (await import("@react-native-async-storage/async-storage")).default;
+              const flag = await AS.getItem("sentinelx_gps_active");
+              const active = flag === JSON.stringify(true) || flag === "true";
+              if (active) {
+                console.log("[GPS] AppState fast-path (top): flag=true + UI gris → verde.");
+                setGpsActive(true);
+                gpsActiveRef.current = true;
+              }
+            }
+          } catch { /* defensive — el camino lento corrige si hace falta */ }
+        }
+
         // Iter 48 (Fix Dual-Notif) — En modo Nativo/Híbrido el servicio
         // Kotlin (SentinelxLocationService) es dueño exclusivo del GPS y
         // publica ubicaciones al bridge (`sentinelx_gps_last_from_native`).
@@ -481,22 +520,17 @@ export default function GuardScreen() {
         if (state !== "active") return;
 
         // ══════════════════════════════════════════════════════════════
-        // FAST PATH (Iter 65 — swipe-up retorno rápido)
+        // FAST PATH antiguo (ahora redundante con el fast-path tope,
+        // lo dejamos como fallback por si el usuario volvió con la app
+        // en un estado raro. Es idempotente y barato (~5 ms).
         // ══════════════════════════════════════════════════════════════
-        // Antes de la verificación robusta (VoIP, zombie, lastOk reads,
-        // isBackgroundGpsRunning que puede tardar 1-3s en Redmi/MIUI),
-        // una sola lectura a AsyncStorage del flag `sentinelx_gps_active`.
-        // Si es true + UI gris → subimos UI a verde en < 50 ms. Esto le
-        // devuelve al usuario feedback inmediato al volver de recientes.
-        // La verificación profunda abajo detecta y corrige si en realidad
-        // el FGS murió.
         try {
           if (!gpsActiveRef.current) {
             const AS = (await import("@react-native-async-storage/async-storage")).default;
             const flag = await AS.getItem("sentinelx_gps_active");
             const active = flag === JSON.stringify(true) || flag === "true";
             if (active) {
-              console.log("[GPS] AppState fast-path: flag=true + UI gris → subiendo a verde.");
+              console.log("[GPS] AppState fast-path (post-cleanup): flag=true + UI gris → verde.");
               setGpsActive(true);
               gpsActiveRef.current = true;
             }
