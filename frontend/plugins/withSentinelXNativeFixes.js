@@ -370,28 +370,17 @@ class SentinelxLocationService : Service() {
         private const val TAG = "SentinelxLocSvc"
         const val NOTIF_ID = 47823
         const val CHANNEL_ID_NATIVE = "sentinelx-gps-native"
-        // ───────────────────────────────────────────────────────────
-        // SX — Config estable HIGH_ACCURACY (post-Iter-66 revert).
-        // El Iter 66 agregó setMinUpdateDistanceMeters(10f) + re-register
-        // dinámico. Ambos resultaron degradar la app:
-        //   - setMinUpdateDistanceMeters(10f) → en quietud NO llegan
-        //     fixes → la UI/supervisor cree que el guardia está muerto.
-        //   - re-register con hysteresis → gaps de callback de 100-300ms.
-        //
-        // Revert: perfil ÚNICO HIGH_ACCURACY a 10s, sin filtro de
-        // distancia, sin re-register nunca. Cada fix llega.
-        //
-        // El "ping dinámico" (30s/20s/10s por régimen) se hace por
-        // RATE-LIMIT en software dentro de persistPing(): aunque el
-        // chip entregue cada 10s, solo mandamos HTTP cada 10/20/30s
-        // según régimen. Cero riesgo al Fused.
-        // ───────────────────────────────────────────────────────────
-        private const val LOCATION_INTERVAL_MS = 10_000L
+        // SX — Configuración única HIGH_ACCURACY. Es el perfil que YA estaba
+        // probado en producción y funciona bien en todas las marcas (incluso
+        // Xiaomi/MIUI). El intento anterior de switch adaptativo (HIGH/BALANCED)
+        // generaba re-register del callback cada transición, provocando:
+        //   - 100-300 ms sin callback → la UI veía "Kotlin: No detectado"
+        //   - En MIUI el modo BALANCED dependía demasiado de red y daba ruta picada
+        //   - El scheduler de pings y el heartbeat quedaban desincronizados
+        // Rollback simple y estable. Sin setMinUpdateDistanceMeters: queremos
+        // TODOS los fixes para que la ruta quede continua en el historial GPS.
+        private const val LOCATION_INTERVAL_MS = 15_000L
         private const val LOCATION_MIN_INTERVAL_MS = 5_000L
-        // Rate-limits por régimen (ms mínimos entre pings HTTP):
-        private const val PING_THROTTLE_VEHICLE_MS = 10_000L  // en vehículo: 10 s
-        private const val PING_THROTTLE_WALKING_MS = 20_000L  // caminando:  20 s
-        private const val PING_THROTTLE_STATIC_MS  = 30_000L  // quieto:     30 s
         const val PING_QUEUE_FILE = "sentinelx_native_pings.jsonl"
         const val STATUS_FILE = "native_fgs_alive.txt"
         const val STATUS_TMP_FILE = "native_fgs_alive.tmp"
@@ -522,9 +511,6 @@ class SentinelxLocationService : Service() {
     // Se persiste en AsyncStorage vía writeAsyncStorageKey para que la UI
     // pueda mostrarlo aunque el proceso muera y reviva.
     @Volatile private var firstPingAt: Long = 0L
-    // Post-Iter-66 revert — rate-limit por régimen (ms).
-    // Rellenado por persistPing() basándose en el speed de cada fix.
-    @Volatile private var currentThrottleMs: Long = PING_THROTTLE_WALKING_MS
 
     // Credenciales volátiles en memoria
     private var cachedToken: String? = null
@@ -656,10 +642,9 @@ class SentinelxLocationService : Service() {
                 stopSelf(); return
             }
             val client = fusedClient ?: return
-            // Config simple y estable: HIGH_ACCURACY + interval fijo 10s,
-            // SIN setMinUpdateDistanceMeters (queremos TODOS los fixes
-            // incluso parado para heartbeat + ruta continua). El rate-limit
-            // por régimen vive en persistPing() (sin tocar el chip).
+            // SX — Config simple y estable. Un solo perfil HIGH_ACCURACY idéntico
+            // al que estaba antes de los intentos adaptativos. Sin
+            // setMinUpdateDistanceMeters (queremos cada fix para ruta continua).
             val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, LOCATION_INTERVAL_MS)
                 .setMinUpdateIntervalMillis(LOCATION_MIN_INTERVAL_MS)
                 .setWaitForAccurateLocation(false)
@@ -671,7 +656,6 @@ class SentinelxLocationService : Service() {
             }
             locationCallback = cb
             client.requestLocationUpdates(req, cb, Looper.getMainLooper())
-            Log.i(TAG, "LocationRequest activo: HIGH_ACCURACY 10s, sin filtro distancia")
         } catch (e: Throwable) {
             try { stopSelf() } catch (_: Throwable) {}
         }
@@ -729,31 +713,6 @@ class SentinelxLocationService : Service() {
                 else -> "vehicle"
             }
             val provider = "fused-native-\$regime"
-
-            // ─────────────────────────────────────────────────────────
-            // Post-Iter-66 revert — RATE-LIMIT por régimen (sin tocar
-            // el Fused). El chip entrega cada 10s; nosotros decidimos
-            // cuáles mandamos por HTTP:
-            //   static:  1 ping cada 30s  (cada 3er fix)
-            //   walking: 1 ping cada 20s  (cada 2do fix)
-            //   vehicle: cada fix (10s)
-            // Cero re-registros del LocationRequest → cero riesgo de
-            // "Kotlin: No detectado". El GPS físico siempre está activo,
-            // solo se reduce el tráfico HTTP + consumo de radio.
-            // ─────────────────────────────────────────────────────────
-            currentThrottleMs = when (regime) {
-                "static"  -> PING_THROTTLE_STATIC_MS
-                "walking" -> PING_THROTTLE_WALKING_MS
-                else      -> PING_THROTTLE_VEHICLE_MS
-            }
-            val nowMs = System.currentTimeMillis()
-            val sinceLast = nowMs - lastPingAt
-            if (lastPingAt != 0L && sinceLast < currentThrottleMs - 500L) {
-                // Aún no toca enviar este fix. Pero sí actualizamos el
-                // heartbeat (la UI puede ver que el servicio está vivo).
-                writeAsyncStorageKey("sentinelx_native_alive_at", nowMs.toString())
-                return
-            }
 
             // Iter 47 — altitude_accuracy solo disponible desde API 26
             val altAcc: Any = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasVerticalAccuracy())
@@ -945,13 +904,15 @@ class SentinelxLocationService : Service() {
                     // (código HTTP no exitoso). flushOfflineBatch drenará
                     // en el próximo envío exitoso.
                     try { enqueueFailedPing(json) } catch (_: Throwable) {}
-                    // Iter 70 — Contabilizar fallo HTTP para que el panel
-                    // de diagnóstico muestre un número honesto en "Fallos".
-                    // Antes NUNCA incrementaba → el panel decía "Fallos: 0"
-                    // incluso con 200 pings encolados por red caída.
+                    // Iter 70 (quirúrgico preservado) — contador honesto
+                    // de fallos. Antes nunca incrementaba → el panel de
+                    // diagnóstico mostraba "Fallos: 0" aunque se cayera
+                    // la red y los pings fueran a la cola nativa.
                     incrementNativeStats("pings_failed_total")
-                    // Persistir el último "fallo" al bridge para que la UI
-                    // sepa que estamos offline (http_status != 200).
+                    // Marcamos al bridge que el último ping NO llegó al
+                    // servidor, así la UI puede mostrar "📡 Offline —
+                    // encolando pings" en el badge superior en lugar
+                    // del falso verde "Enviando en vivo".
                     try {
                         val bridgeJson = JSONObject(json.toString()).apply {
                             put("sent_ok", false); put("server_status", responseCode)
@@ -964,8 +925,9 @@ class SentinelxLocationService : Service() {
                 // Iter 48 (Fix Dup) — encolar SOLO ante fallo real
                 // (excepción de red, timeout, DNS, TLS, etc.).
                 try { enqueueFailedPing(json) } catch (_: Throwable) {}
-                // Iter 70 — Fallo por excepción de red (sin WiFi/datos, DNS,
-                // TLS, timeout). También cuenta como fallo honesto.
+                // Iter 70 (quirúrgico preservado) — fallo por excepción
+                // de red cuenta como fallo honesto para el panel de
+                // diagnóstico.
                 incrementNativeStats("pings_failed_total")
                 try {
                     val bridgeJson = JSONObject(json.toString()).apply {
@@ -1090,9 +1052,9 @@ class SentinelxLocationService : Service() {
             val cur = stats.optInt(field, 0)
             stats.put(field, cur + 1)
             stats.put("last_updated_at", System.currentTimeMillis())
-            // Iter 70 — Exponer también el tamaño actual de la cola nativa
-            // (sentinelx_native_pings.jsonl). El panel de diagnóstico lo
-            // muestra como "Cola nativa pendiente" junto a la cola JS.
+            // Iter 70 (quirúrgico preservado) — exponer tamaño de la cola
+            // nativa (sentinelx_native_pings.jsonl). El panel de diagnóstico
+            // lo muestra como "Cola nativa pendiente" junto a la cola JS.
             try {
                 val qf = File(filesDir, PING_QUEUE_FILE)
                 val qCount = if (qf.exists()) qf.readLines().count { it.isNotBlank() } else 0
