@@ -18,16 +18,17 @@
 import { useEffect, useState, useCallback, useRef } from "react";
 import { AppState, Platform } from "react-native";
 import { getGpsOwner, type GpsOwner } from "@/src/gps/gpsOwnerFlag";
-import { getNativeFgsStatus } from "@/src/gps/nativeGpsBridge";
+import { getNativeFgsStatus, getLastPingFromNative } from "@/src/gps/nativeGpsBridge";
 import { isFailoverActive } from "@/src/gps/failoverMonitor";
 
 export type NativeHealthState =
-  | "alive"       // heartbeat <60s
-  | "warning"     // heartbeat 60-120s
-  | "failover"    // JS respaldo activo
-  | "stale"       // heartbeat >120s, sin failover aún
-  | "down"        // sin heartbeat en absoluto o >5min
-  | "disabled";   // modo js/iOS
+  | "alive"              // heartbeat <60s, último POST OK
+  | "offline_capturing"  // heartbeat <60s pero el último POST falló → GPS captura y encola
+  | "warning"            // heartbeat 60-120s
+  | "failover"           // JS respaldo activo
+  | "stale"              // heartbeat >120s, sin failover aún
+  | "down"               // sin heartbeat en absoluto o >5min
+  | "disabled";          // modo js/iOS
 
 export type NativeGpsHealth = {
   state: NativeHealthState;
@@ -50,7 +51,13 @@ function labelFor(owner: GpsOwner): string {
   }
 }
 
-function computeState(owner: GpsOwner, ageMs: number, failoverOn: boolean): NativeHealthState {
+function computeState(
+  owner: GpsOwner,
+  ageMs: number,
+  failoverOn: boolean,
+  lastSentOk: boolean | null,
+  lastPingAgeMs: number,
+): NativeHealthState {
   if (Platform.OS !== "android") return "disabled";
   if (owner === "js") return "disabled";
   // Iter 59 (Fix) — Si el nativo revivió (heartbeat <60s) PERO la flag
@@ -58,7 +65,18 @@ function computeState(owner: GpsOwner, ageMs: number, failoverOn: boolean): Nati
   // priorizamos "alive" y dejamos que el failoverMonitor apague JS en el
   // próximo tick (30s). Antes: la UI mostraba "respaldo JS activo"
   // inmediatamente aunque el nativo estuviera corriendo bien.
-  if (Number.isFinite(ageMs) && ageMs < 60_000) return "alive";
+  if (Number.isFinite(ageMs) && ageMs < 60_000) {
+    // Iter 70 — Verificar si realmente estamos llegando al servidor.
+    // Antes el badge siempre decía "Enviando en vivo" en verde aunque
+    // la última transmisión hubiera fallado por falta de red. Ahora:
+    //   - sent_ok=true y ping reciente → alive (verde, "enviando en vivo")
+    //   - sent_ok=false reciente        → offline_capturing (ámbar, "GPS ok, sin red")
+    //   - sin ping aún (null)           → alive (evitamos falsa alarma al arranque)
+    if (lastSentOk === false && Number.isFinite(lastPingAgeMs) && lastPingAgeMs < 5 * 60_000) {
+      return "offline_capturing";
+    }
+    return "alive";
+  }
   if (failoverOn) return "failover";
   if (!Number.isFinite(ageMs)) return "down";
   if (ageMs < 120_000) return "warning";
@@ -70,6 +88,11 @@ function metaFor(state: NativeHealthState, ageMs: number): { color: string; emoj
   switch (state) {
     case "alive":
       return { color: "#00B37E", emoji: "✅", msg: "Tracking activo · enviando en vivo" };
+    case "offline_capturing":
+      // Ámbar — el FGS captura localmente pero no hay red. Los pings
+      // quedan en la cola nativa (JSONL) y se descargan automáticamente
+      // en el próximo POST exitoso vía /gps/ping/batch.
+      return { color: "#F0A500", emoji: "📡", msg: "GPS capturando · sin red, encolando pings" };
     case "warning":
       return { color: "#F0A500", emoji: "⚠️", msg: `Retraso en tracking · último ping hace ${Math.round(ageMs/1000)}s` };
     case "failover":
@@ -97,13 +120,16 @@ export function useNativeGpsHealth(): NativeGpsHealth {
 
   const refresh = useCallback(async () => {
     try {
-      const [owner, status, failoverOn] = await Promise.all([
+      const [owner, status, failoverOn, lastPing] = await Promise.all([
         getGpsOwner(),
         getNativeFgsStatus(),
         isFailoverActive(),
+        getLastPingFromNative(),
       ]);
       const ageMs = status.ageMs ?? Number.POSITIVE_INFINITY;
-      const s = computeState(owner, ageMs, failoverOn);
+      const lastPingAgeMs = lastPing?.ts ? Date.now() - lastPing.ts : Number.POSITIVE_INFINITY;
+      const lastSentOk = lastPing ? lastPing.sent_ok : null;
+      const s = computeState(owner, ageMs, failoverOn, lastSentOk, lastPingAgeMs);
       const meta = metaFor(s, ageMs);
       if (!mounted.current) return;
       setState({

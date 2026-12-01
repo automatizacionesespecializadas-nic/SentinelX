@@ -945,12 +945,35 @@ class SentinelxLocationService : Service() {
                     // (código HTTP no exitoso). flushOfflineBatch drenará
                     // en el próximo envío exitoso.
                     try { enqueueFailedPing(json) } catch (_: Throwable) {}
+                    // Iter 70 — Contabilizar fallo HTTP para que el panel
+                    // de diagnóstico muestre un número honesto en "Fallos".
+                    // Antes NUNCA incrementaba → el panel decía "Fallos: 0"
+                    // incluso con 200 pings encolados por red caída.
+                    incrementNativeStats("pings_failed_total")
+                    // Persistir el último "fallo" al bridge para que la UI
+                    // sepa que estamos offline (http_status != 200).
+                    try {
+                        val bridgeJson = JSONObject(json.toString()).apply {
+                            put("sent_ok", false); put("server_status", responseCode)
+                        }
+                        writeAsyncStorageKey("sentinelx_gps_last_from_native", bridgeJson.toString())
+                    } catch (_: Throwable) {}
                 }
             } catch (e: Throwable) {
                 Log.e(TAG, "Error enviando ping nativo HTTP", e)
                 // Iter 48 (Fix Dup) — encolar SOLO ante fallo real
                 // (excepción de red, timeout, DNS, TLS, etc.).
                 try { enqueueFailedPing(json) } catch (_: Throwable) {}
+                // Iter 70 — Fallo por excepción de red (sin WiFi/datos, DNS,
+                // TLS, timeout). También cuenta como fallo honesto.
+                incrementNativeStats("pings_failed_total")
+                try {
+                    val bridgeJson = JSONObject(json.toString()).apply {
+                        put("sent_ok", false); put("server_status", 0)
+                        put("error", e.message ?: "network error")
+                    }
+                    writeAsyncStorageKey("sentinelx_gps_last_from_native", bridgeJson.toString())
+                } catch (_: Throwable) {}
             } finally {
                 connection?.disconnect()
             }
@@ -1067,6 +1090,14 @@ class SentinelxLocationService : Service() {
             val cur = stats.optInt(field, 0)
             stats.put(field, cur + 1)
             stats.put("last_updated_at", System.currentTimeMillis())
+            // Iter 70 — Exponer también el tamaño actual de la cola nativa
+            // (sentinelx_native_pings.jsonl). El panel de diagnóstico lo
+            // muestra como "Cola nativa pendiente" junto a la cola JS.
+            try {
+                val qf = File(filesDir, PING_QUEUE_FILE)
+                val qCount = if (qf.exists()) qf.readLines().count { it.isNotBlank() } else 0
+                stats.put("native_queue_pending", qCount)
+            } catch (_: Throwable) {}
             writeAsyncStorageKey("sentinelx_native_stats", stats.toString())
         } catch (_: Throwable) {}
     }

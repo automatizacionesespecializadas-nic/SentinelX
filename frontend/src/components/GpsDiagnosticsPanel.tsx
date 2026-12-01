@@ -248,17 +248,41 @@ export default function GpsDiagnosticsPanel() {
           }
         />
         <Row
-          label="Pings enviados"
+          label="Pings enviados OK"
           value={String(state.stats?.pings_sent_total ?? 0)}
         />
         <Row
-          label="Fallos"
+          label="Pings fallidos"
           value={String(state.stats?.pings_failed_total ?? 0)}
+          valueColor={(state.stats?.pings_failed_total ?? 0) > 0 ? "#F0A500" : undefined}
+        />
+        {/* Iter 70 — Estado de red derivado del último ping. Si el último
+            ping tiene sent_ok=false, operamos en modo offline y los
+            pings se acumulan en la cola nativa (archivo JSONL en disco).
+            Al volver la red, el próximo ping OK dispara flushOfflineBatch. */}
+        {state.lastPing != null && (
+          <Row
+            label="Conectividad al servidor"
+            value={state.lastPing.sent_ok
+              ? "✅ Enviando en vivo"
+              : "📡 Offline — encolando pings"}
+            valueColor={state.lastPing.sent_ok ? "#00B37E" : "#F0A500"}
+          />
+        )}
+        {/* Cola nativa (JSONL) — pings capturados pero aún no confirmados
+            por el servidor. Se drenan automáticamente en el próximo POST
+            exitoso vía /gps/ping/batch. */}
+        <Row
+          label="Cola nativa (sin enviar)"
+          value={String(state.stats?.native_queue_pending ?? 0)}
+          valueColor={(state.stats?.native_queue_pending ?? 0) > 0 ? "#F0A500" : undefined}
         />
       </View>
 
       {/* LAST PING */}
-      <Text style={styles.sectionTitle}>Última ubicación enviada</Text>
+      <Text style={styles.sectionTitle}>
+        Último ping (último intento — enviado o no)
+      </Text>
       <View style={styles.card}>
         {state.lastPing ? (
           <>
@@ -278,9 +302,15 @@ export default function GpsDiagnosticsPanel() {
               }
             />
             <Row
-              label="Enviado OK"
-              value={state.lastPing.sent_ok ? "✅" : "❌"}
-              valueColor={state.lastPing.sent_ok ? "#00B37E" : "#FF5C5C"}
+              label="¿Llegó al servidor?"
+              value={state.lastPing.sent_ok
+                ? "✅ Sí"
+                : `❌ No (quedó en cola${
+                    state.lastPing.server_status != null && state.lastPing.server_status !== 0
+                      ? ` · HTTP ${state.lastPing.server_status}`
+                      : " · sin red"
+                  })`}
+              valueColor={state.lastPing.sent_ok ? "#00B37E" : "#F0A500"}
             />
             <Row
               label="HTTP status"
@@ -301,10 +331,14 @@ export default function GpsDiagnosticsPanel() {
         )}
       </View>
 
-      {/* QUEUE */}
-      <Text style={styles.sectionTitle}>Cola JS pendiente</Text>
+      {/* QUEUE (JS — bitácora/incidencias/rondines) */}
+      <Text style={styles.sectionTitle}>Cola JS (bitácora, incidencias)</Text>
       <View style={styles.card}>
-        <Row label="Pings en cola" value={String(state.jsQueueSize)} />
+        <Row label="Operaciones pendientes" value={String(state.jsQueueSize)} />
+        <Text style={[styles.emptyTxt, { marginTop: 4, fontSize: 11 }]}>
+          Esta cola es para bitácora/incidencias offline — NO son pings GPS.
+          Los pings GPS pendientes aparecen arriba como "Cola nativa".
+        </Text>
       </View>
 
       {/* ACTIONS */}
