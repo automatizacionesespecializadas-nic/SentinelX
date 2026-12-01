@@ -14,6 +14,7 @@ import { ClipboardList, Mic, MicOff, Camera as CameraIcon, X, Pencil } from "luc
 import { useVoiceRecorder } from "@/src/utils/voiceRecorder";
 import { uploadPhotoToKey } from "@/src/utils/upload";
 import { compressPhoto } from "@/src/utils/imageCompress";
+import { newClientId } from "@/src/utils/clientId";
 import type { PickedPhoto } from "./shared";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
@@ -193,7 +194,12 @@ function BitacoraForm({ turno, onClose }: { turno: Turno | null; onClose: () => 
   const submit = async () => {
     if (!text.trim()) { Alert.alert("Validación", "La descripción es obligatoria"); return; }
     setSubmitting(true);
-    const body: Record<string, any> = { descripcion: text.trim(), origen };
+    // Iter 70 — client_id para idempotencia end-to-end.
+    // Si el POST online persiste pero la respuesta se pierde, la cola
+    // offline re-envía con el MISMO client_id → backend hace dedup y
+    // devuelve el registro existente en lugar de duplicar.
+    const client_id = newClientId();
+    const body: Record<string, any> = { descripcion: text.trim(), origen, client_id };
     if (allowModificarHora && manualTime) body.fecha_hora = manualTime;
 
     // Iter 56.2 → FASE 3 OFFLINE:

@@ -17,6 +17,7 @@ import {
 import { useVoiceRecorder } from "@/src/utils/voiceRecorder";
 import { uploadPhotoToKey } from "@/src/utils/upload";
 import { compressPhoto } from "@/src/utils/imageCompress";
+import { newClientId } from "@/src/utils/clientId";
 import type { PickedPhoto } from "./shared";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
@@ -235,7 +236,9 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
     if (!text.trim()) { Alert.alert("Validación", "La descripción del incidente es obligatoria"); return; }
     if (!tipoId && tipos.length > 0) { Alert.alert("Validación", "Seleccione el tipo de incidencia"); return; }
     setSubmitting(true);
-    const body: any = { descripcion: text.trim(), origen };
+    // Iter 70 — client_id idempotencia end-to-end (ver BitacoraTab).
+    const client_id = newClientId();
+    const body: any = { descripcion: text.trim(), origen, client_id };
     if (tipoId) body.tipo_incidencia_id = tipoId;
     if (allowModificarHora && manualTime) body.fecha_hora = manualTime;
 

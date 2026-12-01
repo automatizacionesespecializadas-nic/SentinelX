@@ -63,6 +63,7 @@ import { useAuth } from "@/src/context/AuthContext";
 import { formatDateTime, formatIsoDate } from "@/src/utils/datetime";
 import { useMobileAutoRefresh } from "@/src/utils/useMobileAutoRefresh";
 import { offlineQueue } from "@/src/utils/offlineQueue";
+import { newClientId } from "@/src/utils/clientId";
 import {
   startBackgroundGps,
   startGpsWatchdog,
@@ -1685,7 +1686,11 @@ function NumericForm({
 
   const submit = async () => {
     setSubmitting(true);
-    const body: any = { ...data };
+    // Iter 70 — client_id idempotencia end-to-end (ver BitacoraTab).
+    // Si POST online se confirma pero la respuesta se pierde, el
+    // reintento por la cola usa el mismo client_id y el backend hace
+    // dedup. Aplica a producción / mortandad / cualquier path soportado.
+    const body: any = { ...data, client_id: newClientId() };
     if (allowPhoto && photo) {
       if (offlineQueue.isOnline()) {
         try {
