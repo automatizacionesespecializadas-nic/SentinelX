@@ -16,6 +16,7 @@ import {
 // Grabación de voz vía expo-audio (migrado desde expo-av en SDK 54).
 import { useVoiceRecorder } from "@/src/utils/voiceRecorder";
 import { uploadPhotoToKey } from "@/src/utils/upload";
+import { compressPhoto } from "@/src/utils/imageCompress";
 import type { PickedPhoto } from "./shared";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
@@ -239,27 +240,41 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
     if (allowModificarHora && manualTime) body.fecha_hora = manualTime;
 
     // Iter 56.2 → FASE 3 OFFLINE: fotos a disco en vez de base64 en cola.
+    // Iter 70 — Compresión + subida en paralelo (ver BitacoraTab para detalle).
     const keys: string[] = [];
     const localPhotoRefs: import("@/src/offline/photoStorage").LocalPhotoRef[] = [];
     if (photos.length) {
       if (offlineQueue.isOnline()) {
-        for (let i = 0; i < photos.length; i++) {
-          const ph = photos[i];
-          try {
-            const r = await uploadPhotoToKey(ph.uri, "incidencia_foto", {
-              cliente_id: turno?.cliente?.id || null,
-              objetivo_id: turno?.objetivo?.id || null,
-              asignacion_id: turno?.asignacion?.id || null,
-              foto_id: `evidencia-${i}-${Date.now()}`,
-            });
+        const timestamp = Date.now();
+        const results = await Promise.all(
+          photos.map(async (ph, i) => {
+            try {
+              const compressedUri = await compressPhoto(ph.uri, ph.width, ph.height);
+              const r = await uploadPhotoToKey(compressedUri, "incidencia_foto", {
+                cliente_id: turno?.cliente?.id || null,
+                objetivo_id: turno?.objetivo?.id || null,
+                asignacion_id: turno?.asignacion?.id || null,
+                foto_id: `evidencia-${i}-${timestamp}`,
+              });
+              return { ok: true as const, index: i, key: r.key };
+            } catch {
+              return { ok: false as const, index: i, photo: ph };
+            }
+          }),
+        );
+        results.sort((a, b) => a.index - b.index);
+        for (const r of results) {
+          if (r.ok) {
             keys.push(r.key);
-          } catch {
+          } else {
             const { savePhotoToDisk } = await import("@/src/offline/photoStorage");
-            const localUri = await savePhotoToDisk(`evidencia-${i}`, { base64: ph.base64, uri: ph.uri });
+            const localUri = await savePhotoToDisk(`evidencia-${r.index}`, {
+              base64: r.photo.base64, uri: r.photo.uri,
+            });
             if (localUri) {
               localPhotoRefs.push({
-                localUri, kind: "incidencia_foto", foto_id: `evidencia-${i}`,
-                bodyField: "evidencias_keys", index: i,
+                localUri, kind: "incidencia_foto", foto_id: `evidencia-${r.index}`,
+                bodyField: "evidencias_keys", index: r.index,
                 cliente_id: turno?.cliente?.id || null,
                 objetivo_id: turno?.objetivo?.id || null,
                 asignacion_id: turno?.asignacion?.id || null,

@@ -677,14 +677,36 @@ async def gps_active(
         )
         if u:
             # Respetar el flag autoritativo: si está en False Y el "off_at"
-            # es MÁS RECIENTE que el "on_at", ocultar.
+            # es MÁS RECIENTE que el "on_at" Y el último ping NO es más
+            # reciente que el "off_at" → ocultar.
+            #
+            # Iter 70 — Auto-rearme: si el último ping es POSTERIOR al
+            # gps_off_at, el usuario volvió a compartir (desde la app
+            # pulsó "Compartir"), pero el POST /gps/on pudo haber
+            # fallado silenciosamente (red flaky, token expirado, etc.).
+            # En ese caso debemos MOSTRAR el marker y además reponer el
+            # flag `gps_sharing=True` de forma oportunista para no
+            # ocultarlo en el siguiente tick.
             gps_sharing = u.get("gps_sharing")
             off_at = u.get("gps_off_at")
             on_at = u.get("gps_on_at")
+            last_ts = last.get("timestamp")
             if gps_sharing is False:
-                # Si nunca hubo "on" o el "off" fue después del "on" → ocultar.
-                if not on_at or (off_at and off_at >= on_at):
-                    continue
+                # Si el último ping es más reciente que el gps_off_at,
+                # el usuario reactivó pero /gps/on falló → autorearme.
+                if last_ts and off_at and last_ts > off_at:
+                    try:
+                        await db.usuarios.update_one(
+                            {"id": last["user_id"], "empresa_id": last.get("empresa_id")},
+                            {"$set": {"gps_sharing": True, "gps_on_at": last_ts}},
+                        )
+                    except Exception:
+                        pass
+                    # Mostrar en este mismo tick.
+                else:
+                    # Si nunca hubo "on" o el "off" fue después del "on" → ocultar.
+                    if not on_at or (off_at and off_at >= on_at):
+                        continue
             last["nombre"] = u.get("nombre")
             last["codigo_empleado"] = u.get("codigo_empleado")
             # Rol del usuario → el frontend pinta un marker distinto para

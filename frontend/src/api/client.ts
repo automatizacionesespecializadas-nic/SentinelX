@@ -434,25 +434,42 @@ export const api = {
     request<T>("POST", path, body, true),
 
   // Whisper transcription (multipart). Returns transcript text.
-  transcribe: async (audioUri: string, language = "es"): Promise<ApiResult<{ text: string; language: string }>> => {
-    const token = await storage.secureGet<string>(TOKEN_KEY, "");
-    const fd = new FormData();
-    const parts = audioUri.split(".");
-    const ext = parts[parts.length - 1] || "m4a";
-    // @ts-ignore — RN FormData accepts uri/name/type tuple
-    fd.append("file", { uri: audioUri, name: `voz.${ext}`, type: `audio/${ext}` });
-    fd.append("language", language);
+  //
+  // IMPORTANTE: NO usar el patrón `fd.append("file", { uri, name, type })` —
+  // el runtime de expo/fetch (nuevo networking de Expo SDK 54+) lo rechaza
+  // con "Unsupported FormDataPart implementation" en dispositivo real,
+  // aunque la preview web lo acepte. Delegamos en uploadForm() que ya
+  // convierte el file:// a Blob mediante expo/fetch.
+  transcribe: async (
+    audioUri: string,
+    language = "es",
+  ): Promise<ApiResult<{ text: string; language: string }>> => {
     try {
-      const res = await fetch(`${BASE_URL}${API_PREFIX}/bitacora/transcribe`, {
-        method: "POST",
-        body: fd,
-        headers: { Authorization: token ? `Bearer ${token}` : "" },
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) return { ok: false, error: data?.detail || "Error", status: res.status };
+      const { uploadForm } = await import("@/src/utils/upload");
+      const parts = audioUri.split(".");
+      const extRaw = (parts[parts.length - 1] || "m4a").toLowerCase().split("?")[0];
+      const ext = extRaw.length > 0 && extRaw.length <= 5 ? extRaw : "m4a";
+      // Mapa mínimo de mimes para audio: m4a/mp4/webm/wav/3gp/aac/ogg.
+      const mimeMap: Record<string, string> = {
+        m4a: "audio/mp4", mp4: "audio/mp4", aac: "audio/aac",
+        webm: "audio/webm", wav: "audio/wav", "3gp": "audio/3gpp",
+        ogg: "audio/ogg", mp3: "audio/mpeg",
+      };
+      const data = await uploadForm<{ text: string; language: string }>(
+        `${API_PREFIX}/bitacora/transcribe`,
+        {
+          fileUri: audioUri,
+          filename: `voz.${ext}`,
+          mimeType: mimeMap[ext] || "audio/mp4",
+          fields: { language },
+        },
+      );
       return { ok: true, data };
     } catch (e: any) {
-      return { ok: false, error: e?.message || "Error de red", status: 0 };
+      const msg = e?.message || "Error de red";
+      // Extraer HTTP code si está en el mensaje (uploadForm lanza "Upload 4xx: ...")
+      const m = msg.match(/Upload (\d+):/);
+      return { ok: false, error: msg, status: m ? parseInt(m[1], 10) : 0 };
     }
   },
 
