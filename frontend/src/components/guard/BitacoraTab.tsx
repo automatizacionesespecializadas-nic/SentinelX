@@ -284,9 +284,20 @@ function BitacoraForm({ turno, onClose }: { turno: Turno | null; onClose: () => 
       body.evidencias_keys = keys;
     }
 
-    if (offlineQueue.isOnline() && localPhotoRefs.length === 0) {
+    // Iter 71 — Fix "PENDIENTE" indebido cuando está online:
+    //   Antes: si CUALQUIER foto fallaba la subida, toda la bitácora se
+    //   enviaba a la cola offline → aparecía como PENDIENTE aunque el
+    //   guardia tuviera red. Operativamente malo: el texto / metadata
+    //   se podría haber publicado inmediatamente.
+    //   Ahora: si estamos online siempre intentamos POST directo con
+    //   las keys que SÍ subieron. Si el POST directo falla a su vez
+    //   (red cayó en ese instante), recién ahí caemos a la cola con
+    //   local_photos preservado para reintento en background.
+    if (offlineQueue.isOnline()) {
       const res = await api.create("bitacora", body);
-      if (!res.ok) await offlineQueue.enqueue("/bitacora", body);
+      if (!res.ok) {
+        await offlineQueue.enqueue("/bitacora", body, { local_photos: localPhotoRefs });
+      }
     } else {
       await offlineQueue.enqueue("/bitacora", body, { local_photos: localPhotoRefs });
     }

@@ -533,12 +533,22 @@ async def gps_ping_batch(
     # del batch y les corremos el mismo check. Pings viejos NO alertan
     # (evita avisos tardíos cuando un offline largo flushea de golpe).
     # ──────────────────────────────────────────────────────────────────
+    # Iter 71 — Chequeo de exceso aplica a pings insertados en los últimos
+    # 30 min (antes 120 s). Motivo: si el guardia venía ONLINE+OFFLINE
+    # alternando (zona montañosa, saldo bajo) y viajó a 80 km/h durante
+    # 5-20 min sin red, al reconectar su cola nativa flushea como batch.
+    # Con la ventana vieja (120 s) esos pings se consideraban "viejos"
+    # y la alerta nunca disparaba, aunque el exceso fuera REAL y fresco
+    # (menos de 30 min). Con 30 min cubrimos el caso típico de "zona
+    # ciega en carretera" sin backfill de días históricos. El cooldown
+    # de 5 min por user_id en _check_exceso_velocidad evita spam.
+    # ──────────────────────────────────────────────────────────────────
     try:
         for i, doc in enumerate(live_docs):
             if doc.get("timestamp") is None:
                 continue
             age_s = (_now_dt - doc["timestamp"]).total_seconds()
-            if age_s > 120:
+            if age_s > 1800:
                 continue
             await _check_exceso_velocidad(
                 db, user, doc, float(doc["lat"]), float(doc["lng"])
@@ -919,6 +929,53 @@ async def gps_active(
                         last["velocidad_source"] = "distance"
             except Exception:
                 logging.exception("fallback velocidad live map falló")
+        # ──────────────────────────────────────────────────────────────
+        # Iter 71 — "Estático de verdad" con gracia de 15 min.
+        # Buscamos el ping MÁS RECIENTE del guardia en los últimos 25 min
+        # que esté a >= 20 m de la posición actual. Ese es el "último
+        # momento de movimiento real". La diferencia entre AHORA y ese
+        # momento = cuánto tiempo lleva verdaderamente estático.
+        # Si nunca encontramos un ping lejano en 25 min → asumimos 25 min
+        # estático (suficiente para el umbral de 15 min).
+        # Si no hay pings previos (sesión recién empezada) → 0 min →
+        # frontend lo tratará como "En línea" por defecto, evitando el
+        # falso "Reposo" al inicio del turno.
+        last["static_since_min"] = 0
+        try:
+            cur_ts = last.get("timestamp") if isinstance(last.get("timestamp"), datetime) else None
+            if cur_ts is not None:
+                cur_lat = float(last["lat"]); cur_lng = float(last["lng"])
+                found_far_at = None
+                had_any_prev = False
+                async for prev in db.gps_pings.find(
+                    {
+                        "empresa_id": last.get("empresa_id"),
+                        "user_id": last.get("user_id"),
+                        "timestamp": {"$lt": cur_ts, "$gte": cur_ts - timedelta(minutes=25)},
+                    },
+                    {"_id": 0, "lat": 1, "lng": 1, "timestamp": 1},
+                    sort=[("timestamp", -1)],
+                ):
+                    had_any_prev = True
+                    d = _haversine_m(
+                        float(prev["lat"]), float(prev["lng"]),
+                        cur_lat, cur_lng,
+                    )
+                    if d >= 20.0:
+                        found_far_at = prev["timestamp"]
+                        break
+                if found_far_at is not None:
+                    last["static_since_min"] = int(
+                        (cur_ts - found_far_at).total_seconds() / 60
+                    )
+                elif had_any_prev:
+                    # No encontramos un ping >20 m en 25 min → estático de
+                    # largo plazo. Reportamos 25 para que el frontend marque
+                    # inmediatamente "Estático" (>15 min).
+                    last["static_since_min"] = 25
+                # else: no hubo pings previos — dejamos 0 (en_linea default).
+        except Exception:
+            logging.exception("fallback static_since_min falló")
         # Iter 66 — Bandera de EXCESO para el mapa pintar en rojo.
         # Lee el umbral de settings del tenant una sola vez (cacheado
         # en notifications_service). Pasa a false si la empresa tiene

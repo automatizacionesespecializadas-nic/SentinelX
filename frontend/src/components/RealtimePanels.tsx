@@ -320,38 +320,35 @@ export function GpsMapPanel() {
                 const ageMs = it.timestamp
                   ? Date.now() - Date.parse(it.timestamp)
                   : Infinity;
-                // Iter 70 — Estados coherentes con el mapa.
-                // Priorizamos la velocidad calculada (más confiable que el
-                // `regime` del chip, que muchos dispositivos reportan como
-                // "static" aunque el guardia se esté moviendo).
+                // Iter 71 — Lógica alineada con el mapa:
+                //   - 'exceso' si el backend marcó exceso_velocidad
+                //   - 'sin_senal' si el último ping > 3 min
+                //   - 'estatico' si el backend reporta static_since_min >= 15
+                //   - 'en_linea' por defecto (al arranque, en movimiento, etc.)
                 const sinSenal = ageMs >= 3 * 60 * 1000;
                 const exceso = !sinSenal && (it as any).exceso_velocidad === true;
                 const kmhNow = typeof (it as any).velocidad === "number"
                   ? (it as any).velocidad * 3.6
                   : null;
-                const reg = typeof (it as any).regime === "string"
-                  ? (it as any).regime.toLowerCase()
-                  : "";
-                const isStaticRegime = reg === "static" || reg === "static_heartbeat";
-                // Reposo: velocidad conocida y baja, O (sin dato de velocidad Y regime static).
-                const reposo = !sinSenal && !exceso && (
-                  (kmhNow != null && kmhNow < 1)
-                  || (kmhNow == null && isStaticRegime)
-                );
-                const state = exceso ? "exceso" : sinSenal ? "sin_senal" : reposo ? "reposo" : "en_linea";
+                const staticMin = typeof (it as any).static_since_min === "number"
+                  ? (it as any).static_since_min
+                  : 0;
+                const moving = kmhNow != null && kmhNow >= 1;
+                const estatico = !sinSenal && !exceso && !moving && staticMin >= 15;
+                const state = exceso ? "exceso" : sinSenal ? "sin_senal" : estatico ? "estatico" : "en_linea";
                 const accent = exceso
                   ? "#FF1744"
                   : sinSenal
                     ? "#FF9800"
-                    : reposo
+                    : estatico
                       ? "#78909C"
                       : colors.tactical.telemetry;
                 const stateLabel = exceso
                   ? "⚠ EXCESO"
                   : sinSenal
                     ? `📡 Sin señal · ${Math.round(ageMs / 60000)}m`
-                    : reposo
-                      ? "⏸ En reposo"
+                    : estatico
+                      ? `⏸ Estático · ${staticMin}m`
                       : "● En línea";
 
                 // SS4-2: Solo super_admin ve el modelo/marca
@@ -557,6 +554,12 @@ function LeafletMap({
     // "en reposo" (guardia parado con pings lentos pero vivos) de
     // "en línea" (guardia moviéndose) y de "sin señal" (sin pings).
     regime: typeof (m as any).regime === "string" ? (m as any).regime : null,
+    // Iter 71 — Minutos que el guardia lleva estático (sin moverse >20m).
+    // El backend calcula esto con una ventana de 25 min de pings. Umbral
+    // visual: >= 15 min → marker gris "Estático". Al arranque sin
+    // histórico, el backend devuelve 0 → mapa por defecto "En línea".
+    static_since_min: typeof (m as any).static_since_min === "number"
+      ? (m as any).static_since_min : 0,
   }));
 
   const zoom = center.zoom ?? 8;
@@ -623,47 +626,39 @@ const ROLE_STYLE = {
 function styleFor(role) {
   return ROLE_STYLE[role] || { color: '#9E9E9E', glow: 'rgba(158,158,158,0.75)', shape: 'diamond', label: role || 'Otro' };
 }
-// Iter 70 — Deriva el estado visual del guardia a partir de los datos:
+// Iter 71 — Deriva el estado visual del guardia:
 //   • 'exceso'    → velocidad > umbral (rojo + pulse)
 //   • 'sin_senal' → último ping > 3 min (naranja pulsante)
-//   • 'reposo'    → ping fresco y realmente quieto (gris-verde)
-//   • 'en_linea'  → ping fresco y en movimiento (color del rol)
+//   • 'estatico'  → 15+ min en la misma posición (gris apagado)
+//   • 'en_linea'  → todo lo demás (color del rol, incluye arranque reciente)
 //
-// Prioridad: la velocidad CALCULADA por el backend (que ya hace fallback
-// por distancia cuando el chip no reporta hasSpeed) es mas confiable que
-// el regime del Kotlin (que muchos chips marcan static aunque el
-// guardia camine). Por eso: si kmh >= 1 --> en_linea (sin dudar), sin
-// importar el regime. Solo caemos a reposo si la velocidad es baja.
+// REGLAS:
+//   - Al INICIO del turno (sesión recién arrancada, sin histórico) →
+//     static_since_min = 0 → 'en_linea' por defecto. Nunca empezar en gris.
+//   - Si la velocidad calculada es >= 1 km/h → siempre 'en_linea', sin
+//     importar static_since_min (si se está moviendo, no es estático).
+//   - Para pintar 'estatico' pedimos EVIDENCIA SÓLIDA: 15 min o más sin
+//     moverse >20 m. El backend lo computa en /gps/active con una query
+//     sobre los últimos 25 min de pings del guardia.
 function stateOf(p, nowMs) {
   const age = (p.ts != null) ? (nowMs - p.ts) : Infinity;
   if (age >= STALE_MS) return 'sin_senal';
   if (p.exceso === true) return 'exceso';
   const kmh = (typeof p.kmh === 'number') ? p.kmh : null;
-  // Guardia en movimiento comprobado (chip o backend lo detecto).
   if (kmh != null && kmh >= 1) return 'en_linea';
-  // Velocidad cero/baja CONFIRMADA --> reposo.
-  if (kmh != null && kmh < 1) return 'reposo';
-  // Sin dato de velocidad (kmh=null, raro): usamos el regime como
-  // ultimo recurso. Si Kotlin dice static, esta en reposo; si no,
-  // asumimos en_linea para no castigar al guardia con marker gris.
-  const r = (p.regime || '').toLowerCase();
-  const isStaticRegime = r === 'static' || r === 'static_heartbeat';
-  return isStaticRegime ? 'reposo' : 'en_linea';
+  const staticMin = (typeof p.static_since_min === 'number') ? p.static_since_min : 0;
+  if (staticMin >= 15) return 'estatico';
+  return 'en_linea';
 }
 function buildIcon(state, role) {
   const s = styleFor(role);
-  // Iter 66 → Iter 70 — Colores según estado del guardia:
-  //   exceso     → rojo intenso + borde grueso
-  //   sin_senal  → naranja pulsante (necesita atención — no sabemos si está bien)
-  //   reposo     → gris apagado (ok pero no se mueve)
-  //   en_linea   → color del rol (full saturación)
   let color, glow, border, dim, pulseCls = '';
   if (state === 'exceso') {
     color = '#FF1744'; glow = 'rgba(255,23,68,0.95)'; border = '3px solid #000'; dim = '17px';
   } else if (state === 'sin_senal') {
     color = '#FF9800'; glow = 'rgba(255,152,0,0.95)'; border = '2px solid #000'; dim = '15px';
     pulseCls = 'sx-pulse';
-  } else if (state === 'reposo') {
+  } else if (state === 'estatico') {
     color = '#78909C'; glow = 'rgba(120,144,156,0.55)'; border = '2px solid #050505'; dim = '13px';
   } else {
     color = s.color; glow = s.glow; border = '2px solid #050505'; dim = '14px';
@@ -697,11 +692,10 @@ function buildPopup(p, state, nowMs) {
   const ageMin = isFinite(ageMs) ? Math.round(ageMs / 60000) : null;
   let stateTxt;
   if (state === 'sin_senal') {
-    // Naranja — necesita atención del supervisor.
     stateTxt = '<br><span style="color:#FF9800;font-weight:700">📡 Sin señal · ' + (ageMin != null ? ageMin + ' min' : 'sin datos') + '</span>'
       + '<br><span style="color:#9aa6b2;font-size:10px">Última posición conocida — al recuperar red se sincroniza la ruta.</span>';
-  } else if (state === 'reposo') {
-    stateTxt = '<br><span style="color:#B0BEC5;font-weight:700">⏸ En reposo</span>'
+  } else if (state === 'estatico') {
+    stateTxt = '<br><span style="color:#B0BEC5;font-weight:700">⏸ Estático</span>'
       + (ageMin != null && ageMin > 0 ? '<br><span style="color:#9aa6b2;font-size:10px">último ping hace ' + ageMin + ' min</span>' : '');
   } else if (state === 'exceso') {
     stateTxt = '<br><span style="color:#FF1744;font-weight:700">⚠ EXCESO DE VELOCIDAD</span>';
@@ -717,22 +711,12 @@ function paintAll(nowMs) {
     const state = stateOf(p, nowMs);
     const stale = state === 'sin_senal';
     if (markerLayers[p.code]) {
-      // ──────────────────────────────────────────────────────────────
-      // Iter 67 — Interpolación suave entre pings (Waze-like).
-      // Antes: setLatLng() teletransportaba el marker de A a B en
-      // 1 frame. Con intervalos de 5-10s eso se ve como "saltos" por
-      // el mapa. Ahora animamos la posición vía requestAnimationFrame
-      // durante ANIM_MS. El marker "camina" suavemente del punto viejo
-      // al nuevo, exactamente como lo hace Waze. Si el salto es > 150 m
-      // (típico de un nuevo fix tras pérdida de señal), cortamos el
-      // easing para no mentir con un "camino" por el aire.
-      // ──────────────────────────────────────────────────────────────
       const mk = markerLayers[p.code];
       const cur = mk.getLatLng();
       const dx = p.lat - cur.lat, dy = p.lng - cur.lng;
       // ~ metros (aprox lat 1deg = 111km)
       const distApproxM = Math.hypot(dx*111000, dy*111000*Math.cos(cur.lat*Math.PI/180));
-      if (distApproxM > 150 || stale) {
+      if (distApproxM > 150 || stale || state === 'estatico') {
         // Salto grande o guardia inactivo: teleport sin animación.
         if (mk._animRaf) cancelAnimationFrame(mk._animRaf);
         mk._animRaf = null;

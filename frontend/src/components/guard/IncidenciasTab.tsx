@@ -307,9 +307,12 @@ function IncidenciaForm({ turno, onClose }: { turno: Turno | null; onClose: () =
       body.evidencias_keys = keys;
     }
 
-    if (offlineQueue.isOnline() && localPhotoRefs.length === 0) {
+    // Iter 71 — Mismo fix que BitacoraTab: siempre POST directo si online.
+    if (offlineQueue.isOnline()) {
       const res = await api.create("incidencias", body);
-      if (!res.ok) await offlineQueue.enqueue("/incidencias", body);
+      if (!res.ok) {
+        await offlineQueue.enqueue("/incidencias", body, { local_photos: localPhotoRefs });
+      }
     } else {
       await offlineQueue.enqueue("/incidencias", body, { local_photos: localPhotoRefs });
     }
