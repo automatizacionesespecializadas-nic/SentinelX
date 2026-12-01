@@ -676,37 +676,24 @@ async def gps_active(
             {"_id": 0, "nombre": 1, "codigo_empleado": 1, "last_device": 1, "role": 1, "gps_sharing": 1, "gps_off_at": 1, "gps_on_at": 1},
         )
         if u:
-            # Respetar el flag autoritativo: si está en False Y el "off_at"
-            # es MÁS RECIENTE que el "on_at" Y el último ping NO es más
-            # reciente que el "off_at" → ocultar.
+            # Iter 68 — Autoridad final: user.gps_sharing.
+            # Si el guardia hizo "off" explícito, SU FLAG queda en False
+            # hasta un nuevo "on" EXPLICITO del usuario. Pings posteriores
+            # (heartbeats del FGS Kotlin tardando en morir en Redmi/MIUI)
+            # NO reactivan el marker. Esto es la única garantía 100% contra
+            # marker-zombie.
             #
-            # Iter 70 — Auto-rearme: si el último ping es POSTERIOR al
-            # gps_off_at, el usuario volvió a compartir (desde la app
-            # pulsó "Compartir"), pero el POST /gps/on pudo haber
-            # fallado silenciosamente (red flaky, token expirado, etc.).
-            # En ese caso debemos MOSTRAR el marker y además reponer el
-            # flag `gps_sharing=True` de forma oportunista para no
-            # ocultarlo en el siguiente tick.
+            # Iter 70 — REVERTIDO el auto-rearme. Rompía el apagado real:
+            # cuando el guardia tocaba OFF, el Kotlin FGS tardaba 30-60 s
+            # en apagarse del todo y sus pings zombis tenían timestamp
+            # POSTERIOR a gps_off_at → el auto-rearme los interpretaba
+            # como "el usuario volvió a prender" y lo re-mostraba. Si
+            # /gps/on realmente falla, el usuario verá el botón gris y
+            # puede tocar on/off de nuevo. Mejor fallar visible que
+            # romper el apagado explícito.
             gps_sharing = u.get("gps_sharing")
-            off_at = u.get("gps_off_at")
-            on_at = u.get("gps_on_at")
-            last_ts = last.get("timestamp")
             if gps_sharing is False:
-                # Si el último ping es más reciente que el gps_off_at,
-                # el usuario reactivó pero /gps/on falló → autorearme.
-                if last_ts and off_at and last_ts > off_at:
-                    try:
-                        await db.usuarios.update_one(
-                            {"id": last["user_id"], "empresa_id": last.get("empresa_id")},
-                            {"$set": {"gps_sharing": True, "gps_on_at": last_ts}},
-                        )
-                    except Exception:
-                        pass
-                    # Mostrar en este mismo tick.
-                else:
-                    # Si nunca hubo "on" o el "off" fue después del "on" → ocultar.
-                    if not on_at or (off_at and off_at >= on_at):
-                        continue
+                continue
             last["nombre"] = u.get("nombre")
             last["codigo_empleado"] = u.get("codigo_empleado")
             # Rol del usuario → el frontend pinta un marker distinto para
@@ -733,7 +720,22 @@ async def gps_active(
             try:
                 cur_ts = last.get("timestamp") if isinstance(last.get("timestamp"), datetime) else None
                 if cur_ts is not None:
-                    prev = await db.gps_pings.find_one(
+                    # Iter 70 — Estrategia robusta de detección de movimiento:
+                    # Buscamos TODOS los pings del guardia en los últimos
+                    # 120 s y elegimos el que MAXIMIZA la distancia respecto
+                    # al ping actual. Así, aunque el guardia camine lento
+                    # (0.5-1 m/s) y entre pings consecutivos solo haya 5 m
+                    # de desplazamiento, acumulando 60-90 s obtenemos 30-60 m
+                    # → detección confiable del régimen "en movimiento".
+                    #
+                    # Antes: solo comparábamos con el ping ANTERIOR (30 s).
+                    # Con pings cada 30 s y caminata lenta, delta era ~5-10 m
+                    # → bajo el umbral → marker se quedaba en "reposo" aunque
+                    # el guardia caminara varias cuadras.
+                    cur_lat = float(last["lat"]); cur_lng = float(last["lng"])
+                    best_dist = 0.0
+                    best_dt = 0.0
+                    async for prev in db.gps_pings.find(
                         {
                             "empresa_id": last.get("empresa_id"),
                             "user_id": last.get("user_id"),
@@ -741,25 +743,25 @@ async def gps_active(
                         },
                         {"_id": 0, "lat": 1, "lng": 1, "timestamp": 1},
                         sort=[("timestamp", -1)],
-                    )
-                    if prev:
+                        limit=8,
+                    ):
                         dt_s = (cur_ts - prev["timestamp"]).total_seconds()
-                        if 5.0 <= dt_s <= 120.0:
-                            dist_m = _haversine_m(
-                                float(prev["lat"]), float(prev["lng"]),
-                                float(last["lat"]), float(last["lng"]),
-                            )
-                            # Iter 70 — Umbral bajado de 25 m a 8 m.
-                            # Con pings cada 10 s y caminata ~1 m/s el
-                            # desplazamiento es ~10 m; con 25 m el fallback
-                            # NUNCA disparaba para peatones y el marker
-                            # quedaba en "reposo" aunque el guardia se
-                            # moviera. 8 m es > margen típico de ruido
-                            # GPS (precisión 5 m) y detecta caminata.
-                            if dist_m >= 8.0:
-                                vel_ms = dist_m / dt_s
-                                last["velocidad"] = vel_ms
-                                last["velocidad_source"] = "distance"
+                        if not (5.0 <= dt_s <= 120.0):
+                            continue
+                        d = _haversine_m(
+                            float(prev["lat"]), float(prev["lng"]),
+                            cur_lat, cur_lng,
+                        )
+                        if d > best_dist:
+                            best_dist = d
+                            best_dt = dt_s
+                    # Umbral ajustado: 8 m en el PAR que maximiza la distancia.
+                    # Con la nueva estrategia (hasta 8 pings) una caminata
+                    # de 0.5 m/s por 60 s = 30 m → bien por encima del umbral.
+                    if best_dist >= 8.0 and best_dt > 0:
+                        vel_ms = best_dist / best_dt
+                        last["velocidad"] = vel_ms
+                        last["velocidad_source"] = "distance"
             except Exception:
                 logging.exception("fallback velocidad live map falló")
         # Iter 66 — Bandera de EXCESO para el mapa pintar en rojo.
