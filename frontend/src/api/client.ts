@@ -109,7 +109,9 @@ async function _performRefresh(): Promise<string | null> {
         return null;
       }
       const data: any = await res.json().catch(() => null);
-      const newToken = data?.token;
+      // Backend devuelve {access_token} (OAuth-style) pero mantenemos
+      // fallback a {token} por retrocompat con versiones anteriores.
+      const newToken = data?.access_token || data?.token;
       if (!newToken) return null;
       try { await storage.secureSet(TOKEN_KEY, newToken); } catch {}
       return newToken;

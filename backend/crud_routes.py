@@ -1575,7 +1575,16 @@ async def update_asignacion(
         )
     # 2. Fechas son inmutables — identifican la asignación. Para extender
     #    o modificar fechas hay que crear una NUEVA asignación.
-    if "fecha" in payload and payload["fecha"] and str(payload["fecha"])[:10] != existing.get("fecha"):
+    # Excepción: si la asignación legacy NO tenía fecha_fin guardada
+    # (schema viejo), permitimos COMPLETARLA (null→valor) en el primer
+    # edit. Esto evita que asignaciones históricas queden "atascadas".
+    existing_fecha = existing.get("fecha")
+    existing_fin = existing.get("fecha_fin")
+    if (
+        "fecha" in payload and payload["fecha"]
+        and existing_fecha
+        and str(payload["fecha"])[:10] != existing_fecha
+    ):
         raise HTTPException(
             status_code=400,
             detail=(
@@ -1583,7 +1592,11 @@ async def update_asignacion(
                 "la asignación. Creá una nueva en vez de editar esta."
             ),
         )
-    if "fecha_fin" in payload and payload["fecha_fin"] and str(payload["fecha_fin"])[:10] != existing.get("fecha_fin"):
+    if (
+        "fecha_fin" in payload and payload["fecha_fin"]
+        and existing_fin  # solo validamos si ya existe un valor real; legacy null pasa.
+        and str(payload["fecha_fin"])[:10] != existing_fin
+    ):
         raise HTTPException(
             status_code=400,
             detail=(
