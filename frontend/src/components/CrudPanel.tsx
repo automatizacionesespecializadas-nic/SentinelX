@@ -16,7 +16,7 @@ import {
   Platform,
   Alert,
 } from "react-native";
-import { Plus, Edit3, Trash2, X, Power, AlertTriangle, Search, QrCode, Download, Upload, FileSpreadsheet, Calendar as CalendarIcon } from "lucide-react-native";
+import { Plus, Edit3, Trash2, X, Power, AlertTriangle, Search, QrCode, Download, Upload, FileSpreadsheet, Calendar as CalendarIcon, Lock, Unlock } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 import { subscribeTenantScope } from "@/src/utils/superAdminTenantScope";
@@ -84,6 +84,12 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
   const canCreate = isAdminBypass || (resPerms ? resPerms.create === true : true);
   const canEdit = isAdminBypass || (resPerms ? resPerms.edit === true : true);
   const canDelete = isAdminBypass || (resPerms ? resPerms.delete === true : true);
+  // Iter 68 — Lockdown de asignaciones. Solo super_admin/admin_empresa/
+  // gerente pueden habilitar edición (unlock). El resto, aunque tenga
+  // perm `edit`, NO ve el lápiz mientras está bloqueada.
+  const isAssignmentsResource = resource.name === "asignaciones";
+  const role = String(user?.role || "");
+  const canUnlock = role === "super_admin" || role === "admin_empresa" || role === "gerente";
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -674,19 +680,57 @@ export default function CrudPanel({ resource, onToggleIntercept, onChanged, onAf
                       <QrCode size={16} color={colors.tactical.warning} />
                     </TouchableOpacity>
                   )}
-                  <TouchableOpacity
-                    ref={(n) => setTitleAttr(n, !canEdit ? "No tienes permiso para editar" : "Editar")}
-                    onPress={() => {
-                      setEditing(item);
-                      setShowForm(true);
-                    }}
-                    style={[styles.actionBtn, !canEdit && { opacity: 0.35 }]}
-                    testID={`crud-${resource.name}-edit-${item.id}`}
-                    disabled={!canEdit}
-                    accessibilityLabel={!canEdit ? "Sin permiso para editar" : "Editar"}
-                  >
-                    <Edit3 size={16} color={colors.tactical.telemetry} />
-                  </TouchableOpacity>
+                  {/* Iter 68 — Asignaciones bloqueadas: ocultar el
+                      lápiz y, si el usuario es super_admin/admin_empresa/
+                      gerente, mostrar en su lugar el botón 🔓 Unlock. */}
+                  {isAssignmentsResource && item.locked !== false ? (
+                    canUnlock ? (
+                      <TouchableOpacity
+                        ref={(n) => setTitleAttr(n, "Habilitar edición")}
+                        onPress={async () => {
+                          try {
+                            const res = await api.unlockAsignacion(item.id);
+                            if (res.ok) {
+                              // Refrescar la lista para que `locked` llegue a false.
+                              await load();
+                            } else {
+                              setError(res.error || "No se pudo desbloquear");
+                            }
+                          } catch (e: any) {
+                            setError(e?.message || "Error al desbloquear");
+                          }
+                        }}
+                        style={[styles.actionBtn, { backgroundColor: colors.tactical.warning + "22", borderColor: colors.tactical.warning + "66", borderWidth: 1 }]}
+                        testID={`crud-${resource.name}-unlock-${item.id}`}
+                        accessibilityLabel="Habilitar edición"
+                      >
+                        <Unlock size={16} color={colors.tactical.warning} />
+                      </TouchableOpacity>
+                    ) : (
+                      // Rol común + asignación bloqueada → indicador 🔒 inerte,
+                      // para que el usuario sepa que está esperando desbloqueo.
+                      <View
+                        style={[styles.actionBtn, { opacity: 0.6 }]}
+                        accessibilityLabel="Bloqueada — solicite habilitación"
+                      >
+                        <Lock size={16} color={colors.text.muted} />
+                      </View>
+                    )
+                  ) : (
+                    <TouchableOpacity
+                      ref={(n) => setTitleAttr(n, !canEdit ? "No tienes permiso para editar" : "Editar")}
+                      onPress={() => {
+                        setEditing(item);
+                        setShowForm(true);
+                      }}
+                      style={[styles.actionBtn, !canEdit && { opacity: 0.35 }]}
+                      testID={`crud-${resource.name}-edit-${item.id}`}
+                      disabled={!canEdit}
+                      accessibilityLabel={!canEdit ? "Sin permiso para editar" : "Editar"}
+                    >
+                      <Edit3 size={16} color={colors.tactical.telemetry} />
+                    </TouchableOpacity>
+                  )}
                   <TouchableOpacity
                     ref={(n) => setTitleAttr(n, !canEdit ? "No tienes permiso para activar/desactivar" : "Activar / Desactivar")}
                     onPress={() => onToggle(item)}

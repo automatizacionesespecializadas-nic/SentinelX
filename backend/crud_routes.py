@@ -1639,7 +1639,22 @@ async def delete_asignacion(
     user: CurrentUser = Depends(get_current_user),
 ):
     await enforce_perm(request.app.state.db, user, "asignaciones", "delete")
-    return await _delete(request.app.state.db, "asignaciones", item_id, user)
+    db = request.app.state.db
+    existing = await db.asignaciones.find_one({"id": item_id, "empresa_id": user.empresa_id, "deleted_at": None})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Asignación no encontrada")
+    # Iter 68 — Eliminar también cuenta como "modificación".
+    # Si el delete estuviera libre, un creador podría borrar+crear la asignación
+    # cambiando datos y saltarse el lock. Bloqueamos salvo que esté unlocked.
+    if existing.get("locked", True):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "La asignación está bloqueada. Para eliminarla, primero pedile "
+                "al gerente, al admin del tenant o al super_admin que la habilite."
+            ),
+        )
+    return await _delete(db, "asignaciones", item_id, user)
 
 
 @crud_router.patch("/asignaciones/{item_id}/toggle")
