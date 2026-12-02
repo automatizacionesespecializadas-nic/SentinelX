@@ -271,6 +271,20 @@ export function NotificationSettingsPanel() {
             onChange={(n) => patch({ velocidad_max_kmh: Math.max(20, Math.min(200, n)) } as any)}
             colors={colors}
           />
+          <NumberRow
+            label="Margen de tolerancia (km/h)"
+            hint="Compensa el retraso típico del GPS (2-3 km/h menos que velocidad real). Dispara a (umbral − margen)."
+            value={Number(settings.velocidad_max_margen_kmh ?? 2)}
+            onChange={(n) => patch({ velocidad_max_margen_kmh: Math.max(0, Math.min(10, n)) } as any)}
+            colors={colors}
+          />
+          <NumberRow
+            label="Duración mínima del exceso (segundos)"
+            hint="Evita falsas alarmas por picos puntuales del GPS. Con pings cada 15s, el valor efectivo mínimo real es ~15s."
+            value={Number(settings.velocidad_max_duracion_s ?? 5)}
+            onChange={(n) => patch({ velocidad_max_duracion_s: Math.max(0, Math.min(120, n)) } as any)}
+            colors={colors}
+          />
           {/* Destinatarios — chips in-situ para que el admin resuelva
               todo desde un mismo lugar sin bajar hasta "Operaciones
               críticas" (donde también aparece el mismo selector). */}

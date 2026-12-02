@@ -132,6 +132,11 @@ async def _check_exceso_velocidad(db, user, doc, lat: float, lng: float) -> None
         return
 
     umbral_kmh = int(settings.get("velocidad_max_kmh") or 80)
+    # Iter 75 — Margen de tolerancia (compensa retraso típico del chip GNSS).
+    margen_kmh = int(settings.get("velocidad_max_margen_kmh") or 0)
+    umbral_efectivo = max(1, umbral_kmh - margen_kmh)
+    # Iter 75 — Duración mínima del exceso para disparar.
+    duracion_min_s = int(settings.get("velocidad_max_duracion_s") or 0)
     velocidad_ms = doc.get("velocidad")
     speed_source = "gnss"
 
@@ -172,12 +177,43 @@ async def _check_exceso_velocidad(db, user, doc, lat: float, lng: float) -> None
 
     kmh = velocidad_ms * 3.6
     logger = logging.getLogger("exceso_velocidad")
-    if kmh < umbral_kmh:
+    if kmh < umbral_efectivo:
         logger.info(
-            "velocidad %.1f km/h < umbral %d km/h (source=%s empresa=%s user=%s)",
-            kmh, umbral_kmh, speed_source, user.empresa_id, user.user_id,
+            "velocidad %.1f km/h < umbral_efectivo %d km/h (umbral=%d margen=%d source=%s empresa=%s user=%s)",
+            kmh, umbral_efectivo, umbral_kmh, margen_kmh, speed_source, user.empresa_id, user.user_id,
         )
         return
+
+    # Iter 75 — Duración mínima: requiere que un ping anterior dentro de
+    # [duracion_min_s, duracion_min_s + 30] segundos TAMBIÉN haya superado
+    # el umbral efectivo. Previene falsos positivos por spikes del GNSS.
+    # Si duracion_min_s = 0 → check desactivado, mantiene comportamiento
+    # legacy de disparar en el primer ping que excede.
+    if duracion_min_s > 0:
+        try:
+            cur_ts = doc.get("timestamp")
+            if cur_ts is not None:
+                ventana_inf = cur_ts - timedelta(seconds=duracion_min_s + 30)
+                ventana_sup = cur_ts - timedelta(seconds=duracion_min_s)
+                umbral_ms = umbral_efectivo / 3.6
+                prev_exceso = await db.gps_pings.find_one(
+                    {
+                        "empresa_id": user.empresa_id,
+                        "user_id": user.user_id,
+                        "timestamp": {"$gte": ventana_inf, "$lte": ventana_sup},
+                        "velocidad": {"$gte": umbral_ms},
+                    },
+                    {"_id": 0, "velocidad": 1, "timestamp": 1},
+                    sort=[("timestamp", -1)],
+                )
+                if not prev_exceso:
+                    logger.info(
+                        "sostenido<%ds (user=%s): spike único a %.1f km/h, no se dispara",
+                        duracion_min_s, user.user_id, kmh,
+                    )
+                    return
+        except Exception:
+            logging.exception("check de duración mínima falló — se dispara igual")
 
     import time as _time
     now = _time.monotonic()
@@ -190,8 +226,9 @@ async def _check_exceso_velocidad(db, user, doc, lat: float, lng: float) -> None
         return
     _exceso_last_at[user.user_id] = now
     logger.warning(
-        "EXCESO velocidad %.1f km/h >= %d km/h (source=%s empresa=%s user=%s)",
-        kmh, umbral_kmh, speed_source, user.empresa_id, user.user_id,
+        "EXCESO velocidad %.1f km/h >= %d km/h (umbral=%d margen=%d dur>=%ds source=%s empresa=%s user=%s)",
+        kmh, umbral_efectivo, umbral_kmh, margen_kmh, duracion_min_s,
+        speed_source, user.empresa_id, user.user_id,
     )
 
     # Datos del guardia para el mensaje — un find_one chico.

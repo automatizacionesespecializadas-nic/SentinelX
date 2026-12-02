@@ -30,6 +30,8 @@ export type NotificationSettings = {
   offline_cache_dias?: number;
   velocidad_max_habilitado?: boolean;
   velocidad_max_kmh?: number;
+  velocidad_max_margen_kmh?: number;
+  velocidad_max_duracion_s?: number;
   targets: Record<string, string[]>;
 };
 

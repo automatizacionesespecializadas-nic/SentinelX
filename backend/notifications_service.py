@@ -84,6 +84,14 @@ DEFAULT_SETTINGS = {
     # alertas sorpresa en empresas que no usan vehículos.
     "velocidad_max_habilitado": False,
     "velocidad_max_kmh": 80,
+    # Iter 75 — Margen de tolerancia (compensa latencia del chip GPS que
+    # suele reportar 2-3 km/h menos que el real). Default 2: una alarma
+    # configurada a 60 km/h dispara a los 58 reportados por el GNSS.
+    "velocidad_max_margen_kmh": 2,
+    # Iter 75 — Duración mínima del exceso para disparar. Previene falsos
+    # por spikes puntuales del GNSS. El código busca que el exceso se vea
+    # en al menos 2 pings separados por >= N segundos.
+    "velocidad_max_duracion_s": 5,
     # Targets por tipo (cargos que reciben)
     "targets": DEFAULT_TARGETS,
 }
@@ -125,6 +133,7 @@ async def update_settings(db, empresa_id: str, patch: Dict[str, Any]) -> Dict[st
         "gps_sin_ping_minutos", "inactividad_minutos", "inactividad_radio_metros",
         "gps_roles_permitidos", "offline_cache_dias",
         "velocidad_max_habilitado", "velocidad_max_kmh",
+        "velocidad_max_margen_kmh", "velocidad_max_duracion_s",
         "targets",
     }
     clean = {k: v for k, v in patch.items() if k in allowed}
