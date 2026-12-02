@@ -333,7 +333,8 @@ export function GpsMapPanel() {
                 const staticMin = typeof (it as any).static_since_min === "number"
                   ? (it as any).static_since_min
                   : 0;
-                const moving = kmhNow != null && kmhNow >= 1;
+                // Iter 75 — Umbral 1 → 3 km/h: ver stateOf() para razón.
+                const moving = kmhNow != null && kmhNow >= 3;
                 const estatico = !sinSenal && !exceso && !moving && staticMin >= 15;
                 const state = exceso ? "exceso" : sinSenal ? "sin_senal" : estatico ? "estatico" : "en_linea";
                 const accent = exceso
@@ -646,7 +647,12 @@ function stateOf(p, nowMs) {
   if (age >= STALE_MS) return 'sin_senal';
   if (p.exceso === true) return 'exceso';
   const kmh = (typeof p.kmh === 'number') ? p.kmh : null;
-  if (kmh != null && kmh >= 1) return 'en_linea';
+  // Iter 75 — Umbral subido de 1 → 3 km/h. El fallback por distancia del
+  // backend puede calcular 1-2 km/h por acumulación de jitter GPS (fixes
+  // oscilando ±5m) cuando el guardia está realmente parado. Caminata
+  // lenta real es ≥ 5 km/h; el guardia parado da ≤ 2 km/h de puro
+  // ruido del chip. 3 es el punto medio seguro.
+  if (kmh != null && kmh >= 3) return 'en_linea';
   const staticMin = (typeof p.static_since_min === 'number') ? p.static_since_min : 0;
   if (staticMin >= 15) return 'estatico';
   return 'en_linea';
