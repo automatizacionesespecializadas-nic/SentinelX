@@ -145,7 +145,11 @@ export function GpsMapPanel() {
   }, [superAdmin]);
 
   const load = useCallback(async () => {
-    const r = await api.gpsActive(10);
+    // Iter 76 — Pedimos 24h de lookback (1440 min). El backend filtra por
+    // `gps_sharing=true` → el marker se mantiene visible mientras el
+    // guardia esté compartiendo aunque pase un gap sin pings. Se pinta
+    // "Sin señal · Xmin" cuando el último ping es >3min.
+    const r = await api.gpsActive(1440);
     if (r.ok) setItems(r.data);
     setLoading(false);
   }, []);

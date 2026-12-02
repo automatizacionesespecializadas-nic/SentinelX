@@ -497,7 +497,11 @@ export const api = {
   gpsCanShare: () => request<{ allowed: boolean; role: string }>("GET", "/gps/can-share", undefined, true),
   // Guard taps Cerrar sesión → writes the "Finaliza turno" attendance line.
   fieldLogout: () => request<{ ok: boolean }>("POST", "/auth/field-logout", {}, true),
-  gpsActive: (minutes = 10) =>
+  // Iter 76 — Default 1440 min (24h). Combinado con el filtro de
+  // `gps_sharing=true` en backend, el marker NO desaparece mientras el
+  // guardia esté compartiendo, aunque pase un gap de 15-60 min sin pings
+  // por Doze/MIUI/pérdida de red (se pinta "Sin señal" en vez de ocultarse).
+  gpsActive: (minutes = 1440) =>
     request<any[]>("GET", `/gps/active?minutes=${minutes}`, undefined, true),
   // Historical GPS track for a single user (audit / provider trail).
   historialGps: (

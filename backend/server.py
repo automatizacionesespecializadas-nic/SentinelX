@@ -452,7 +452,14 @@ async def field_login(payload: FieldLoginRequest, request: Request):
         from attendance import mark_shift_start
         await mark_shift_start(db, user, foto_login_base64=payload.foto_login_base64)
     except Exception:
-        pass
+        # Iter 76 — Antes se silenciaba completamente. Dejábamos al guardia
+        # sin saber que la línea "Inicia turno" no se creó. Ahora logeamos
+        # para poder diagnosticar en Railway cuando el user reporte.
+        import logging
+        logging.getLogger("sentinelx.field_login").exception(
+            "mark_shift_start falló para user=%s empresa=%s (login sigue válido)",
+            user.get("id"), user.get("empresa_id"),
+        )
         
     return TokenResponse(
         access_token=token,
