@@ -40,16 +40,25 @@ export type UploadFormOptions = {
   headers?: Record<string, string>;
 };
 
-/** Convierte una URI local a Blob usando el fetcher correcto de cada plataforma. */
-async function uriToBlob(uri: string): Promise<Blob> {
+/** Convierte una URI local a Blob usando el fetcher correcto de cada plataforma.
+ *  Fuerza `type` al mime indicado — `expo/fetch` sobre `file://` suele devolver
+ *  Blobs con `type=""`, lo que hace que el multipart envíe `Content-Type:
+ *  application/octet-stream` y el backend responda 415 (bug visto en fotos
+ *  offline que se quedaban reencoladas al drenar).
+ */
+async function uriToBlob(uri: string, mime: string): Promise<Blob> {
   if (Platform.OS === "web") {
     // En web los URIs son blob:... o data:...; el `fetch` nativo los maneja bien.
     const r = await fetch(uri);
-    return await r.blob();
+    const b = await r.blob();
+    // Si el browser no infirió un type útil, lo normalizamos al esperado.
+    return b.type ? b : new Blob([b], { type: mime });
   }
   // En iOS/Android, `expo/fetch` maneja `file://` sin extra permissions.
   const r = await expoFetch(uri);
-  return (await r.blob()) as unknown as Blob;
+  const b = (await r.blob()) as unknown as Blob;
+  // ¡Clave!: envolver el Blob para garantizar el content-type correcto.
+  return new Blob([b], { type: mime });
 }
 
 function guessMime(uri: string, fallback = "image/jpeg"): string {
@@ -77,7 +86,7 @@ export async function uploadForm<T = any>(
 ): Promise<T> {
   const { fields = {}, fileUri, fileField = "file", filename, mimeType, headers = {} } = opts;
   const mime = mimeType || guessMime(fileUri);
-  const blob = await uriToBlob(fileUri);
+  const blob = await uriToBlob(fileUri, mime);
   const form = new FormData();
   for (const [k, v] of Object.entries(fields)) {
     if (v !== undefined && v !== null && v !== "") form.append(k, String(v));

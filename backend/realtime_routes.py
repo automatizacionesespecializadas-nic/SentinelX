@@ -946,7 +946,7 @@ async def gps_active(
             if cur_ts is not None:
                 cur_lat = float(last["lat"]); cur_lng = float(last["lng"])
                 found_far_at = None
-                had_any_prev = False
+                oldest_near_ts = None  # ping más viejo DENTRO del radio
                 async for prev in db.gps_pings.find(
                     {
                         "empresa_id": last.get("empresa_id"),
@@ -954,9 +954,8 @@ async def gps_active(
                         "timestamp": {"$lt": cur_ts, "$gte": cur_ts - timedelta(minutes=25)},
                     },
                     {"_id": 0, "lat": 1, "lng": 1, "timestamp": 1},
-                    sort=[("timestamp", -1)],
+                    sort=[("timestamp", -1)],  # más recientes primero
                 ):
-                    had_any_prev = True
                     d = _haversine_m(
                         float(prev["lat"]), float(prev["lng"]),
                         cur_lat, cur_lng,
@@ -964,15 +963,21 @@ async def gps_active(
                     if d >= 20.0:
                         found_far_at = prev["timestamp"]
                         break
+                    # ping dentro del radio — tracker del más antiguo
+                    oldest_near_ts = prev["timestamp"]
                 if found_far_at is not None:
+                    # Hubo movimiento real → tiempo estático = tiempo desde ese ping lejano.
                     last["static_since_min"] = int(
                         (cur_ts - found_far_at).total_seconds() / 60
                     )
-                elif had_any_prev:
-                    # No encontramos un ping >20 m en 25 min → estático de
-                    # largo plazo. Reportamos 25 para que el frontend marque
-                    # inmediatamente "Estático" (>15 min).
-                    last["static_since_min"] = 25
+                elif oldest_near_ts is not None:
+                    # Todos los pings previos están cerca → estático ≈ tiempo
+                    # desde el ping más viejo que tenemos. Al iniciar compartir,
+                    # el ping más viejo es muy reciente → ~0 min → "En línea".
+                    # Solo tras llevar >15 min sin moverse llegará al umbral.
+                    last["static_since_min"] = int(
+                        (cur_ts - oldest_near_ts).total_seconds() / 60
+                    )
                 # else: no hubo pings previos — dejamos 0 (en_linea default).
         except Exception:
             logging.exception("fallback static_since_min falló")

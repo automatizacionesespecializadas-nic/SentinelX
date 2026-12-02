@@ -183,6 +183,25 @@ async def upload_multipart(
     if len(body) == 0:
         raise HTTPException(400, "Archivo vacío")
     content_type = file.content_type or "application/octet-stream"
+    # Safety net: algunos clientes móviles (expo/fetch sobre file://) mandan
+    # Blobs sin type → multipart envía application/octet-stream. Si el filename
+    # tiene extensión reconocible, inferimos el mime antes de rechazar 415.
+    if content_type == "application/octet-stream" and file.filename:
+        lower = file.filename.lower()
+        if lower.endswith(".jpg") or lower.endswith(".jpeg"):
+            content_type = "image/jpeg"
+        elif lower.endswith(".png"):
+            content_type = "image/png"
+        elif lower.endswith(".webp"):
+            content_type = "image/webp"
+        elif lower.endswith(".heic"):
+            content_type = "image/heic"
+        elif lower.endswith(".heif"):
+            content_type = "image/heif"
+        elif lower.endswith(".pdf"):
+            content_type = "application/pdf"
+        elif lower.endswith(".gif"):
+            content_type = "image/gif"
     if content_type not in _ALLOWED_MIMES:
         raise HTTPException(415, f"Content-type no permitido: {content_type}")
 
