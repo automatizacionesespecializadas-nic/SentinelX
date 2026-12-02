@@ -796,12 +796,19 @@ async def gps_can_share(
 @rt_router.get("/gps/active")
 async def gps_active(
     request: Request,
-    minutes: int = 10,
+    minutes: int = 1440,
     user: CurrentUser = Depends(get_current_user),
 ):
-    """Admin view: latest position for each officer within last N minutes.
-    Officers whose *latest* event is a `gps/off` marker are excluded so the
-    map updates immediately when they toggle their location off.
+    """Admin view: latest position for each officer whose GPS está compartiendo.
+
+    Iter 74 — El marker NO desaparece nunca mientras `gps_sharing=True`.
+    Antes el default era 10 min: si un guardia quedaba estático en una zona
+    con baja señal o el FGS pausaba pings, su marker se caía del aggregate.
+    Ahora la autoridad final es el flag `user.gps_sharing` — mostramos el
+    último ping conocido sin importar su antigüedad, y el frontend usa
+    `stale_seconds` para pintar el estado "Sin señal" visual cuando el
+    último ping es muy viejo. Un `/gps/off` o logout ponen el flag en false
+    y el marker SÍ se oculta inmediatamente.
     """
     db = request.app.state.db
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=minutes)
