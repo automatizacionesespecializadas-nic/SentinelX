@@ -922,6 +922,93 @@ export default function GuardScreen() {
     }
   };
 
+  // ─────────────────────────────────────────────────────────────────
+  // Iter 72 — Auto-stop JS cuando se cumple hora_fin del turno.
+  //
+  // Complementa (no reemplaza) al bridge Kotlin `turnoYaTermino()` que
+  // vive en el FGS. La ventaja de hacerlo también en JS:
+  //   • Funciona SIN rebuild de APK (se actualiza con Expo publish).
+  //   • Si el usuario ya tiene la app abierta, el stop es inmediato.
+  //   • Cubre el escenario donde JS está vivo pero el FGS no leyó el
+  //     flag turnoEndAt a tiempo.
+  //
+  // Idempotente: si Kotlin detuvo primero, `executeStopGps` ya grabó
+  // gpsActive=false y este chequeo ve !gpsActive → no hace nada.
+  //
+  // Limitaciones honestas (para no mentir en finish):
+  //   - setInterval se PAUSA cuando la app está en background. Si el
+  //     turno termina mientras la app está suspendida, el auto-stop JS
+  //     corre al volver a foreground. Mientras tanto, el Kotlin FGS
+  //     (si el user tiene la build nueva) o el backend (que seguirá
+  //     recibiendo pings pero ya sabrá que el turno terminó) son el
+  //     safety net.
+  //   - También hacemos un chequeo manual en el listener de AppState
+  //     "active" para reducir la ventana ciega.
+  // ─────────────────────────────────────────────────────────────────
+  const executeStopGpsRef = useRef(executeStopGps);
+  useEffect(() => {
+    executeStopGpsRef.current = executeStopGps;
+  });
+
+  useEffect(() => {
+    if (!gpsActive) return;
+    const t = (turno as any)?.turno;
+    const fechaOp = (turno as any)?.fecha_operativa;
+    if (!t || !t.hora_fin || !fechaOp) return;
+    let endMs = 0;
+    try {
+      const hi = String(t.hora_inicio || "00:00").slice(0, 5);
+      const hf = String(t.hora_fin).slice(0, 5);
+      const [hfH, hfM] = hf.split(":").map((v: string) => parseInt(v, 10));
+      const [y, mo, d] = String(fechaOp).split("-").map((v: string) => parseInt(v, 10));
+      const dt = new Date(y, mo - 1, d, hfH || 0, hfM || 0, 0, 0);
+      if (hf <= hi) dt.setDate(dt.getDate() + 1);
+      // +60s de gracia para que el último ping alcance a mandarse
+      // antes de apagar; coincide con el margen del bridge Kotlin.
+      endMs = dt.getTime() + 60_000;
+      if (!Number.isFinite(endMs) || endMs <= 0) return;
+    } catch {
+      return;
+    }
+
+    let stopped = false;
+    const check = async () => {
+      if (stopped) return;
+      if (Date.now() < endMs) return;
+      stopped = true;
+      try {
+        await executeStopGpsRef.current();
+        Alert.alert(
+          "Turno finalizado",
+          "Se detuvo automáticamente la compartición de ubicación porque terminó tu turno.",
+        );
+      } catch (e: any) {
+        console.warn("[GPS] auto-stop fin-de-turno falló:", e?.message);
+      }
+    };
+
+    // Chequeo inmediato (cubre el caso: usuario abre app ya con turno vencido).
+    void check();
+    // Mientras está en foreground: tick cada 30s para reaccionar en ≤30s.
+    const id = setInterval(check, 30_000);
+    // Tick extra al volver de background — cubre el gap del setInterval pausado.
+    const appSub = AppState.addEventListener("change", (s) => {
+      if (s === "active") void check();
+    });
+
+    return () => {
+      stopped = true;
+      clearInterval(id);
+      appSub.remove();
+    };
+  }, [
+    gpsActive,
+    turno?.turno?.nombre,
+    turno?.turno?.hora_inicio,
+    turno?.turno?.hora_fin,
+    turno?.fecha_operativa,
+  ]);
+
   // GPS tracking toggle — ADAPTIVE rate based on movement regime:
   //   • Vehicle (≥6 km/h): ping every 7 s          (range 5–10 s)
   //   • On foot (moved ≥10 m, <6 km/h): every 22 s (range 15–30 s)
