@@ -433,11 +433,12 @@ export function GpsMapPanel() {
                       >
                         {stateLabel}
                       </Text>
-                      {state === "en_linea" && typeof (it as any).velocidad === "number" && (it as any).velocidad > 0 && (
-                        <Text style={{ color: accent, fontSize: 11, fontWeight: "600" }}>
-                          {Math.round(((it as any).velocidad as number) * 3.6)} km/h
-                        </Text>
-                      )}
+                      {/* Iter 74 — Velocidad en km/h oculta en la card por
+                          decisión de producto (la frecuencia de ping HTTP
+                          es cada 15 s, lo que hace que el valor se vea
+                          "a saltos" vs apps tipo Waze a 1 Hz). Se mantiene
+                          el cálculo porque el estado "en_linea" vs "estatico"
+                          sigue dependiendo del régimen de movimiento. */}
                     </View>
 
                     {/* SS4-2: Modelo/marca del dispositivo (solo super_admin) */}
@@ -676,18 +677,11 @@ function buildPopup(p, state, nowMs) {
   const s = styleFor(p.role);
   const roleBadge = '<span style="display:inline-block;background:' + s.color + '22;color:' + s.color + ';border:1px solid ' + s.color + '66;border-radius:8px;padding:1px 6px;font-size:10px;margin-left:6px;vertical-align:middle">' + s.label + '</span>';
   const accTxt = (p.acc != null) ? '<br>±' + p.acc + 'm' : '';
-  // Iter 70 — Mostrar km/h solo si el guardia está realmente en movimiento.
-  // En reposo / sin señal el valor es engañoso (último fix cacheado).
-  const showSpeed = state === 'en_linea' || state === 'exceso';
-  const velColor = p.exceso ? '#FF1744' : s.color;
-  const velWeight = p.exceso ? 'font-weight:700;' : '';
-  const velLabel = p.exceso ? ' ⚠ EXCESO' : '';
-  const kmhTxt = (showSpeed && typeof p.kmh === 'number')
-    ? '<br><span style="color:' + velColor + ';font-size:11px;' + velWeight + '">▸ ' + p.kmh + ' km/h' + velLabel + '</span>'
-    : '';
-  const umbralTxt = (p.exceso && typeof p.umbral === 'number')
-    ? '<br><span style="color:#FF1744;font-size:10px;">umbral: ' + p.umbral + ' km/h</span>'
-    : '';
+  // Iter 74 — Velocidad km/h oculta del popup por decisión de producto.
+  // El cálculo se mantiene porque el estado 'exceso' / coloración roja
+  // del marker depende de la lógica de exceso_velocidad en backend.
+  const kmhTxt = '';
+  const umbralTxt = '';
   const ageMs = (p.ts != null) ? (nowMs - p.ts) : Infinity;
   const ageMin = isFinite(ageMs) ? Math.round(ageMs / 60000) : null;
   let stateTxt;
