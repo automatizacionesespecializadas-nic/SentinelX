@@ -15,6 +15,12 @@ export type Turno = {
   turno?: { nombre: string; hora_inicio: string; hora_fin: string; duracion_horas: number; cruza_medianoche?: boolean } | null;
   puesto?: { nombre: string; descripcion?: string | null; realiza_rondin?: boolean; reporta_mortandad?: boolean; reporta_produccion?: boolean; modificar_hora?: boolean } | null;
   relevo?: { nombre: string; codigo_empleado?: string | null; telefono?: string | null } | null;
+  proximo_turno?: {
+    fecha: string;
+    turno?: { nombre?: string; hora_inicio?: string; hora_fin?: string } | null;
+    objetivo?: { nombre?: string } | null;
+    cliente?: { nombre?: string } | null;
+  } | null;
 };
 
 /** Resultado del picker: `uri` local para upload binario a S3, `base64` opcional

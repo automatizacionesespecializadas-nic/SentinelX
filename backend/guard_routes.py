@@ -1213,6 +1213,63 @@ async def turno_actual(
                 {"id": asign["relevo_id"]},
                 {"_id": 0, "id": 1, "nombre": 1, "codigo_empleado": 1, "telefono": 1},
             )
+    # Iter 73 — Próximo turno del guardia.
+    # Se devuelve siempre (independiente de si hay asignación hoy) para que
+    # la UI pueda mostrar "Turno finalizado — próximo turno: … el …" sin
+    # requerir una llamada adicional.
+    proximo_turno = None
+    try:
+        from tz_utils import now_in_tenant, get_tenant_tz
+        tz_p = await get_tenant_tz(db, user.empresa_id)
+        now_local_p = now_in_tenant(tz_p)
+        hhmm_now = now_local_p.strftime("%H:%M")
+        # Candidatos: asignaciones futuras (fecha > hoy) o la misma fecha
+        # con turno cuya hora_inicio aún no ha pasado.
+        async for a in db.asignaciones.find(
+            {
+                "empresa_id": user.empresa_id,
+                "oficial_id": user.user_id,
+                "habilitado": True,
+                "deleted_at": None,
+                "$or": [
+                    {"fecha": {"$gt": fecha_op}},
+                    {"fecha": fecha_op},
+                ],
+            },
+            {"_id": 0},
+            sort=[("fecha", 1)],
+            limit=10,
+        ):
+            # Si es la asignación activa actual, ignoramos.
+            if asign and a.get("id") == asign.get("id"):
+                continue
+            t_prox = None
+            if a.get("turno_id"):
+                t_prox = await db.turnos.find_one(
+                    {"id": a["turno_id"], "deleted_at": None}, {"_id": 0}
+                )
+            # Para el mismo día, asegurarnos que la hora_inicio del turno
+            # todavía no ocurre.
+            if a.get("fecha") == fecha_op and t_prox:
+                hi = (t_prox.get("hora_inicio") or "00:00")[:5]
+                if hi <= hhmm_now:
+                    continue
+            o_prox = await db.objetivos.find_one({"id": a.get("objetivo_id")}, {"_id": 0}) if a.get("objetivo_id") else None
+            c_prox = await db.clientes.find_one({"id": a.get("cliente_id")}, {"_id": 0}) if a.get("cliente_id") else None
+            proximo_turno = {
+                "fecha": a.get("fecha"),
+                "turno": t_prox and {
+                    "nombre": t_prox.get("nombre"),
+                    "hora_inicio": t_prox.get("hora_inicio"),
+                    "hora_fin": t_prox.get("hora_fin"),
+                },
+                "objetivo": o_prox and {"nombre": o_prox.get("nombre")},
+                "cliente": c_prox and {"nombre": c_prox.get("nombre")},
+            }
+            break
+    except Exception:
+        logging.getLogger("sentinelx.guard").warning("proximo_turno lookup falló", exc_info=True)
+
     return {
         "fecha_operativa": fecha_op,
         "asignacion": asign,
@@ -1221,6 +1278,7 @@ async def turno_actual(
         "turno": turno,
         "puesto": puesto,
         "relevo": relevo,
+        "proximo_turno": proximo_turno,
     }
 
 

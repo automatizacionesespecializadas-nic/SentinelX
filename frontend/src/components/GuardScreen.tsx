@@ -207,6 +207,11 @@ export default function GuardScreen() {
   const [pending, setPending] = useState(0);
   const [online, setOnline] = useState(true);
   const [gpsActive, setGpsActive] = useState(false);
+  // Iter 73 — Flag que indica que el turno recién terminó (auto-stop
+  // del GPS por hora_fin o el backend ya retornó asignacion=None tras
+  // haber tenido una activa). Al ponerse en true, la UI de home pasa
+  // de "Sin asignación" genérica a "Turno finalizado — próximo turno…"
+  const [turnoAcaboDeFinalizar, setTurnoAcaboDeFinalizar] = useState(false);
 
   // Espejo sincronizado de `gpsActive` para lecturas dentro de
   // callbacks de larga vida (AppState listener) que se montan UNA
@@ -360,11 +365,22 @@ export default function GuardScreen() {
     if (!prev) return; // primer load, no comparar
     const prevActive = !!prev.asignacion;
     const nowActive = !!turno?.asignacion;
-    if (prevActive && !nowActive && gpsActiveRef.current) {
-      console.log("[GPS] Turno cerrado detectado → auto-stop GPS (sin confirmación)");
-      executeStopGps().catch((e) => {
-        console.warn("[GPS] auto-stop on turno-close falló:", e?.message);
-      });
+    if (prevActive && !nowActive) {
+      // El backend ya ve el turno cerrado — marcamos para que la UI
+      // muestre la pantalla "Turno finalizado + próximo turno" en lugar
+      // de la genérica "Sin asignación".
+      setTurnoAcaboDeFinalizar(true);
+      if (gpsActiveRef.current) {
+        console.log("[GPS] Turno cerrado detectado → auto-stop GPS (sin confirmación)");
+        executeStopGps().catch((e) => {
+          console.warn("[GPS] auto-stop on turno-close falló:", e?.message);
+        });
+      }
+    }
+    // Si vuelve a aparecer una asignación activa (próximo turno comenzó),
+    // reseteamos el flag para que la UI normal regrese.
+    if (!prevActive && nowActive) {
+      setTurnoAcaboDeFinalizar(false);
     }
   }, [turno]);
 
@@ -978,10 +994,10 @@ export default function GuardScreen() {
       stopped = true;
       try {
         await executeStopGpsRef.current();
-        Alert.alert(
-          "Turno finalizado",
-          "Se detuvo automáticamente la compartición de ubicación porque terminó tu turno.",
-        );
+        // En lugar de un Alert, marcamos el flag y refrescamos turno para
+        // que el backend confirme el cierre y nos envíe el `proximo_turno`.
+        setTurnoAcaboDeFinalizar(true);
+        void loadTurno();
       } catch (e: any) {
         console.warn("[GPS] auto-stop fin-de-turno falló:", e?.message);
       }
@@ -1412,6 +1428,8 @@ export default function GuardScreen() {
             onToggleGps={toggleGps}
             confirmPanic={confirmPanic}
             setConfirmPanic={setConfirmPanic}
+            turnoAcaboDeFinalizar={turnoAcaboDeFinalizar}
+            onReloadTurno={loadTurno}
           />
         ) : tab === "bitacora" ? (
           <BitacoraTab turno={turno} />
@@ -1521,12 +1539,16 @@ function HomeTab({
   onToggleGps,
   confirmPanic,
   setConfirmPanic,
+  turnoAcaboDeFinalizar,
+  onReloadTurno,
 }: {
   turno: Turno | null;
   gpsActive: boolean;
   onToggleGps: () => void;
   confirmPanic: boolean;
   setConfirmPanic: (v: boolean) => void;
+  turnoAcaboDeFinalizar: boolean;
+  onReloadTurno: () => void;
 }) {
   const [sendingPanic, setSendingPanic] = useState(false);
   const _puesto = (turno as any)?.puesto;
@@ -1560,6 +1582,67 @@ function HomeTab({
   };
 
   if (!turno?.asignacion) {
+    // Iter 73 — Variante "Turno finalizado" cuando el guardia TERMINÓ
+    // recién su turno (auto-stop JS o backend lo cerró por horario).
+    // Diferencia con el estado "Sin asignación" genérico: aquí sí tuvo
+    // un turno hoy, ya se completó, y queremos darle visibilidad del
+    // próximo turno programado.
+    if (turnoAcaboDeFinalizar) {
+      const px = turno?.proximo_turno;
+      const pxFechaIso = px?.fecha ? formatIsoDate(px.fecha) : null;
+      const pxTurnoLabel = px?.turno
+        ? `${px.turno.nombre || "Turno"} · ${px.turno.hora_inicio || "--:--"}–${px.turno.hora_fin || "--:--"}`
+        : null;
+      const pxObjetivo = px?.objetivo?.nombre;
+      const pxCliente = px?.cliente?.nombre;
+      return (
+        <ScrollView contentContainerStyle={styles.tabContent}>
+          <View style={styles.alertCard}>
+            <CheckCircle2 size={32} color={colors.tactical.safe} />
+            <Text style={styles.alertTitle}>Turno finalizado</Text>
+            <Text style={styles.alertText}>
+              Tu turno operativo terminó. La compartición de ubicación se
+              detuvo automáticamente.
+            </Text>
+          </View>
+
+          {px ? (
+            <View style={[styles.shiftCard, { padding: 12, gap: 6 }]}>
+              <View style={{ flexDirection: "row", alignItems: "center", marginBottom: 4 }}>
+                <Clock size={16} color={colors.tactical.telemetry} />
+                <Text style={[styles.heroLabel, { marginLeft: 8 }]}>PRÓXIMO TURNO</Text>
+              </View>
+              <Text style={[styles.heroValue, { fontSize: 16 }]}>
+                {pxFechaIso || "Fecha por confirmar"}
+              </Text>
+              {pxTurnoLabel && (
+                <Text style={styles.shiftValue}>{pxTurnoLabel}</Text>
+              )}
+              {(pxObjetivo || pxCliente) && (
+                <Text style={styles.heroSmall}>
+                  {pxObjetivo || "—"}
+                  {pxCliente ? ` · ${pxCliente}` : ""}
+                </Text>
+              )}
+            </View>
+          ) : (
+            <View style={[styles.shiftCard, { padding: 12 }]}>
+              <Text style={styles.alertText}>
+                No tienes un próximo turno programado. Contacta a tu
+                supervisor para confirmar tu siguiente asignación.
+              </Text>
+            </View>
+          )}
+
+          <TouchableOpacity
+            style={[styles.submitBtn, { marginTop: 12 }]}
+            onPress={() => onReloadTurno()}
+          >
+            <Text style={styles.submitText}>Actualizar</Text>
+          </TouchableOpacity>
+        </ScrollView>
+      );
+    }
     return (
       <ScrollView contentContainerStyle={styles.tabContent}>
         <View style={styles.alertCard}>
