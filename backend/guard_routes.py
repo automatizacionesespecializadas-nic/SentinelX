@@ -1192,7 +1192,11 @@ async def turno_actual(
                 hi_parts = (hora_ini_str.split(":") + ["0"])[:2]
                 cierre = now_local.replace(hour=int(hf_parts[0]), minute=int(hf_parts[1]), second=0, microsecond=0)
                 apertura = now_local.replace(hour=int(hi_parts[0]), minute=int(hi_parts[1]), second=0, microsecond=0)
-                if now_local > cierre or now_local < apertura:
+                # Iter 73 — Gracia de 30 min post-cierre para que el guardia
+                # pueda cerrar sesión y vaciar cola. Coincide con el gate de
+                # `/gps/on` y con el auto-stop JS del cliente.
+                cierre_con_gracia = cierre + timedelta(minutes=30)
+                if now_local > cierre_con_gracia or now_local < apertura:
                     asign = None
                     turno = None
         except Exception:

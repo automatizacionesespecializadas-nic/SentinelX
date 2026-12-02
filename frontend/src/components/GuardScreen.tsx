@@ -845,8 +845,10 @@ export default function GuardScreen() {
         const [y, mo, d] = fechaOp.split("-").map((v: string) => parseInt(v, 10));
         const dt = new Date(y, mo - 1, d, hfH || 0, hfM || 0, 0, 0);
         if (hf <= hi) dt.setDate(dt.getDate() + 1);
-        // Margen de 60s para que el ping final alcance a mandarse.
-        const endMs = dt.getTime() + 60_000;
+        // Margen de 30 min para que el guardia pueda cerrar sesión,
+        // finalizar bitácora/incidencias y vaciar la cola antes de que el
+        // FGS corte. Coincide con el gate de `/gps/on` (hora_fin +30 min).
+        const endMs = dt.getTime() + 30 * 60_000;
         if (!Number.isFinite(endMs) || endMs <= 0) {
           await clearTurnoEndAt();
           return;
@@ -979,9 +981,10 @@ export default function GuardScreen() {
       const [y, mo, d] = String(fechaOp).split("-").map((v: string) => parseInt(v, 10));
       const dt = new Date(y, mo - 1, d, hfH || 0, hfM || 0, 0, 0);
       if (hf <= hi) dt.setDate(dt.getDate() + 1);
-      // +60s de gracia para que el último ping alcance a mandarse
-      // antes de apagar; coincide con el margen del bridge Kotlin.
-      endMs = dt.getTime() + 60_000;
+      // +30 min de gracia: coincide con el gate de /gps/on y con el
+      // auto-stop JS. Durante esa ventana, el guardia aún puede cerrar
+      // sesión, finalizar bitácora y que se vacíe la cola offline.
+      endMs = dt.getTime() + 30 * 60_000;
       if (!Number.isFinite(endMs) || endMs <= 0) return;
     } catch {
       return;
