@@ -386,6 +386,9 @@ class SentinelxLocationService : Service() {
         const val STATUS_TMP_FILE = "native_fgs_alive.tmp"
         const val PREFS_NAME = "sentinelx_alarm_prefs"
         const val KEY_NEEDS_REFRESH = "sentinelx_token_needs_refresh"
+        // Iter 76 — Trigger explícito del AlarmReceiver para drenar la cola
+        // offline cada 2 min aunque el fused provider esté dormido.
+        const val ACTION_FLUSH_QUEUE = "com.sentinelx.guard.ACTION_FLUSH_QUEUE"
 
         // Iter 60 (Lifeline) — Gating por intento explícito del guardia.
         // El servicio, la alarma de 2min y el BootReceiver verifican este flag.
@@ -517,6 +520,14 @@ class SentinelxLocationService : Service() {
     private var cachedBaseUrl: String? = null
     private var cachedRefreshToken: String? = null
 
+    // Iter 76 — NetworkCallback para drenar cola al recuperar red.
+    // Antes flushOfflineBatch solo disparaba DESPUÉS de un ping directo
+    // exitoso. En Doze/MIUI el fused provider se duerme → no llegan fixes
+    // nuevos → nunca se dispara flush → cola queda estancada aunque haya
+    // red. Esto reproduce el bug reportado: 140 pings encolados, red
+    // regresó 1h atrás, NUNCA se drenaron.
+    private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -537,6 +548,32 @@ class SentinelxLocationService : Service() {
             if (OemDetector.isHuaweiHonor(this)) {
                 Log.w(TAG, "⚠️ Dispositivo Huawei/Honor detectado. Se requiere configuración manual de batería.")
             }
+
+            // Iter 76 — Registrar NetworkCallback: cuando la red vuelva
+            // (por ejemplo después de 1 h offline), intentamos drenar la
+            // cola inmediatamente SIN esperar al próximo fix GPS.
+            try {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+                val req = android.net.NetworkRequest.Builder()
+                    .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+                networkCallback = object : android.net.ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: android.net.Network) {
+                        Log.d(TAG, "Red disponible → intentando drenar cola offline")
+                        try {
+                            val base = cachedBaseUrl
+                            val tok = cachedToken
+                            if (!base.isNullOrEmpty() && !tok.isNullOrEmpty()) {
+                                // En background — no bloquear el thread del callback.
+                                Thread { try { flushOfflineBatch(base, tok) } catch (_: Throwable) {} }.start()
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                }
+                cm.registerNetworkCallback(req, networkCallback!!)
+            } catch (e: Throwable) {
+                Log.w(TAG, "No se pudo registrar NetworkCallback: \${e.message}")
+            }
         } catch (e: Throwable) {
             try { stopSelf() } catch (_: Throwable) {}
         }
@@ -544,14 +581,32 @@ class SentinelxLocationService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
+            // Iter 76 — ContextCompat.startForegroundService requiere que
+            // llamemos a startForeground() en los primeros 5 s O recibimos
+            // un crash en API 26+. Reconfirmamos la notificación en cada
+            // onStartCommand aunque ya estemos iniciados, por seguridad.
+            ensureChannel(); promoteToForeground()
             if (!started) {
-                ensureChannel(); promoteToForeground()
                 if (fusedClient == null) {
                     fusedClient = LocationServices.getFusedLocationProviderClient(this)
                     registerLocationUpdates()
                 }
                 started = true; startedAt = System.currentTimeMillis()
                 writeStatusAtomic(alive = true, endedAt = null)
+            }
+            // Iter 76 — Trigger explícito de flush desde el AlarmReceiver.
+            // La alarma dispara cada 2 min (sobrevive a Doze) → si el FGS
+            // está vivo pero el fused provider no entregó fixes nuevos,
+            // igual intentamos drenar la cola cada 2 min como fallback.
+            if (intent?.action == ACTION_FLUSH_QUEUE) {
+                try {
+                    val base = cachedBaseUrl
+                    val tok = cachedToken
+                    if (!base.isNullOrEmpty() && !tok.isNullOrEmpty()) {
+                        Thread { try { flushOfflineBatch(base, tok) } catch (_: Throwable) {} }.start()
+                        Log.d(TAG, "Flush de cola disparado por AlarmReceiver")
+                    }
+                } catch (_: Throwable) {}
             }
         } catch (e: Throwable) {}
         return START_STICKY
@@ -562,6 +617,14 @@ class SentinelxLocationService : Service() {
             locationCallback?.let { fusedClient?.removeLocationUpdates(it) }
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Throwable) {}
+        // Iter 76 — Limpiar NetworkCallback para evitar leak.
+        try {
+            networkCallback?.let {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+                cm.unregisterNetworkCallback(it)
+            }
+        } catch (_: Throwable) {}
+        networkCallback = null
         fusedClient = null; locationCallback = null; started = false
         writeStatusAtomic(alive = false, endedAt = System.currentTimeMillis())
         super.onDestroy()
@@ -1069,50 +1132,64 @@ class SentinelxLocationService : Service() {
     // por batch — mismo cap que el JS y que /api/v1/gps/ping/batch.
     @Synchronized
     private fun flushOfflineBatch(baseUrl: String, token: String) {
-        try {
-            val file = File(filesDir, PING_QUEUE_FILE)
-            if (!file.exists() || file.length() == 0L) return
-            val lines = file.readLines().filter { it.isNotBlank() }
-            if (lines.isEmpty()) { try { file.delete() } catch (_: Throwable) {}; return }
-            val take = if (lines.size > 50) 50 else lines.size
-            val batch = lines.subList(0, take)
-            val pingsArr = org.json.JSONArray()
-            for (ln in batch) {
-                try { pingsArr.put(JSONObject(ln)) } catch (_: Throwable) {}
-            }
-            if (pingsArr.length() == 0) { try { file.delete() } catch (_: Throwable) {}; return }
-            val body = JSONObject().put("pings", pingsArr).toString()
-
-            var conn: HttpURLConnection? = null
+        // Iter 76 — Loop hasta drenar o fallar. Antes solo drenaba 50
+        // por llamada y requería un nuevo ping directo exitoso para la
+        // siguiente tanda → 140 pings necesitaban 3 pings nuevos
+        // sucesivos. En Doze eso puede tomar horas. Ahora en una sola
+        // ventana de red drena todo (máx 500 ciclos = 25 000 pings).
+        var safetyIter = 0
+        while (safetyIter < 500) {
+            safetyIter++
             try {
-                val url = URL("\$baseUrl/api/v1/gps/ping/batch")
-                conn = url.openConnection() as HttpURLConnection
-                conn.requestMethod = "POST"
-                conn.setRequestProperty("Content-Type", "application/json")
-                conn.setRequestProperty("Authorization", "Bearer \$token")
-                conn.doOutput = true
-                conn.connectTimeout = 15000
-                conn.readTimeout = 15000
-                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-                val code = conn.responseCode
-                if (code in 200..299) {
-                    // Recorto las líneas ya enviadas del archivo (mantengo el resto).
-                    val remaining = lines.subList(take, lines.size)
-                    if (remaining.isEmpty()) {
-                        try { file.delete() } catch (_: Throwable) {}
-                    } else {
-                        file.writeText(remaining.joinToString("\\n") + "\\n")
-                    }
-                    Log.d(TAG, "Batch nativo enviado (\$take pings)")
-                    incrementNativeStats("pings_sent_total")
-                } else {
-                    Log.w(TAG, "Batch nativo falló con código: \$code")
+                val file = File(filesDir, PING_QUEUE_FILE)
+                if (!file.exists() || file.length() == 0L) return
+                val lines = file.readLines().filter { it.isNotBlank() }
+                if (lines.isEmpty()) { try { file.delete() } catch (_: Throwable) {}; return }
+                val take = if (lines.size > 50) 50 else lines.size
+                val batch = lines.subList(0, take)
+                val pingsArr = org.json.JSONArray()
+                for (ln in batch) {
+                    try { pingsArr.put(JSONObject(ln)) } catch (_: Throwable) {}
                 }
-            } finally {
-                conn?.disconnect()
+                if (pingsArr.length() == 0) { try { file.delete() } catch (_: Throwable) {}; return }
+                val body = JSONObject().put("pings", pingsArr).toString()
+
+                var conn: HttpURLConnection? = null
+                try {
+                    val url = URL("\$baseUrl/api/v1/gps/ping/batch")
+                    conn = url.openConnection() as HttpURLConnection
+                    conn.requestMethod = "POST"
+                    conn.setRequestProperty("Content-Type", "application/json")
+                    conn.setRequestProperty("Authorization", "Bearer \$token")
+                    conn.doOutput = true
+                    conn.connectTimeout = 15000
+                    conn.readTimeout = 15000
+                    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    val code = conn.responseCode
+                    if (code in 200..299) {
+                        val remaining = lines.subList(take, lines.size)
+                        if (remaining.isEmpty()) {
+                            try { file.delete() } catch (_: Throwable) {}
+                            Log.d(TAG, "Batch nativo drenado completo (\$take pings), cola vacía")
+                            incrementNativeStats("pings_sent_total")
+                            return
+                        } else {
+                            file.writeText(remaining.joinToString("\\n") + "\\n")
+                            Log.d(TAG, "Batch nativo enviado (\$take pings), quedan \${remaining.size}")
+                            incrementNativeStats("pings_sent_total")
+                            // Continuar el loop para drenar el resto.
+                        }
+                    } else {
+                        Log.w(TAG, "Batch nativo falló con código: \$code → corto flush, reintento en próximo trigger")
+                        return
+                    }
+                } finally {
+                    conn?.disconnect()
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "flushOfflineBatch error: \${e.message}")
+                return
             }
-        } catch (e: Throwable) {
-            Log.w(TAG, "flushOfflineBatch error: \${e.message}")
         }
     }
 }`;
@@ -1199,7 +1276,17 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
             } catch (_: Throwable) { false }
 
             if (svcAlive) {
-                Log.d("SentinelXAlarm", "Servicio nativo vivo (<90s), skip restart")
+                // Iter 76 — FGS vivo: no reiniciar, pero SÍ pedirle que
+                // intente drenar la cola offline. El fused provider puede
+                // estar durmiendo en Doze → esta es la única garantía de
+                // flush periódico.
+                try {
+                    val flushIntent = Intent(context, SentinelxLocationService::class.java).apply {
+                        action = SentinelxLocationService.ACTION_FLUSH_QUEUE
+                    }
+                    ContextCompat.startForegroundService(context, flushIntent)
+                    Log.d("SentinelXAlarm", "FGS vivo → pidiendo flush de cola")
+                } catch (_: Throwable) {}
                 return
             }
 
