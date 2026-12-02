@@ -386,6 +386,10 @@ class SentinelxLocationService : Service() {
         const val STATUS_TMP_FILE = "native_fgs_alive.tmp"
         const val PREFS_NAME = "sentinelx_alarm_prefs"
         const val KEY_NEEDS_REFRESH = "sentinelx_token_needs_refresh"
+        // Iter 74 — Acción que envía SentinelXAlarmReceiver cuando el FGS
+        // está vivo y queremos forzar un ping de corazón (one-shot
+        // getCurrentLocation para bypass del batching del fused provider).
+        const val ACTION_HEARTBEAT_PING = "com.sentinelx.guard.ACTION_HEARTBEAT_PING"
 
         // Iter 60 (Lifeline) — Gating por intento explícito del guardia.
         // El servicio, la alarma de 2min y el BootReceiver verifican este flag.
@@ -552,6 +556,31 @@ class SentinelxLocationService : Service() {
                 }
                 started = true; startedAt = System.currentTimeMillis()
                 writeStatusAtomic(alive = true, endedAt = null)
+            }
+            // Iter 74 — Heartbeat forzado por AlarmManager.
+            // Cuando el AlarmReceiver detecta que el FGS está vivo pero quiere
+            // garantizar un ping (porque el fused provider callback puede
+            // batchear/pausar en static o Doze profundo en Xiaomi/Huawei),
+            // nos envía este intent. Hacemos un getCurrentLocation() one-shot
+            // con PRIORITY_HIGH_ACCURACY que SÍ fuerza un fix nuevo, y lo
+            // pasamos a persistPing → mismo pipeline HTTP + cola offline.
+            if (intent?.action == ACTION_HEARTBEAT_PING) {
+                try {
+                    if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+                        == PackageManager.PERMISSION_GRANTED) {
+                        val fc = fusedClient ?: run {
+                            fusedClient = LocationServices.getFusedLocationProviderClient(this)
+                            fusedClient
+                        }
+                        val cts = com.google.android.gms.tasks.CancellationTokenSource()
+                        fc?.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts.token)
+                            ?.addOnSuccessListener { loc ->
+                                try { if (loc != null) persistPing(loc) } catch (_: Throwable) {}
+                            }
+                            ?.addOnFailureListener { }
+                        Log.d(TAG, "Heartbeat forzado disparado")
+                    }
+                } catch (_: Throwable) {}
             }
         } catch (e: Throwable) {}
         return START_STICKY
@@ -1184,9 +1213,15 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
         } catch (e: Throwable) {}
 
         try {
-            // Iter 47 — ALIVE-CHECK: si el heartbeat es fresco (<90s), NO reiniciamos.
-            // Antes esta alarma disparaba startForegroundService ciegamente cada
-            // 5 min, causando WorkManager thrashing y duplicación de suscriptores.
+            // Iter 74 — HEARTBEAT FORZADO.
+            // ALIVE-CHECK: si el servicio escribió native_fgs_alive.txt
+            // en los últimos 90 s, está vivo → NO lo reiniciamos (eso causaba
+            // WorkManager thrashing + duplicación de suscriptores de GPS).
+            // PERO le enviamos un intent con ACTION_HEARTBEAT_PING para que
+            // dispare un getCurrentLocation() one-shot con PRIORITY_HIGH_ACCURACY
+            // → garantiza un ping fresco incluso si el callback batched del
+            // fused provider está pausado por Doze/MIUI/Huawei en static.
+            // Si está muerto, lo revivimos como siempre (startForegroundService).
             val svcAlive = try {
                 val statusFile = java.io.File(context.filesDir, "native_fgs_alive.txt")
                 if (statusFile.exists()) {
@@ -1198,12 +1233,14 @@ class SentinelXAlarmReceiver : BroadcastReceiver() {
                 } else false
             } catch (_: Throwable) { false }
 
-            if (svcAlive) {
-                Log.d("SentinelXAlarm", "Servicio nativo vivo (<90s), skip restart")
-                return
-            }
-
             val svcIntent = Intent(context, SentinelxLocationService::class.java)
+            if (svcAlive) {
+                // Forzar heartbeat sin reiniciar.
+                svcIntent.action = SentinelxLocationService.ACTION_HEARTBEAT_PING
+                Log.d("SentinelXAlarm", "FGS vivo → heartbeat forzado")
+            } else {
+                Log.d("SentinelXAlarm", "FGS no responde → reiniciando")
+            }
             ContextCompat.startForegroundService(context, svcIntent)
         } catch (e: Throwable) {}
     }
