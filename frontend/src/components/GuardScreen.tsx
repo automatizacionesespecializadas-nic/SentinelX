@@ -1585,12 +1585,14 @@ function HomeTab({
   };
 
   if (!turno?.asignacion) {
-    // Iter 73 — Variante "Turno finalizado" cuando el guardia TERMINÓ
-    // recién su turno (auto-stop JS o backend lo cerró por horario).
-    // Diferencia con el estado "Sin asignación" genérico: aquí sí tuvo
-    // un turno hoy, ya se completó, y queremos darle visibilidad del
-    // próximo turno programado.
-    if (turnoAcaboDeFinalizar) {
+    // Iter 73 — Variante "Turno finalizado" cuando el guardia terminó
+    // recién su turno. Mostramos la variante si:
+    //   • Detectamos la transición dentro de esta sesión (flag), o
+    //   • El backend nos manda `proximo_turno` (significa que hay siguiente
+    //     turno programado → el guardia está activo pero entre turnos,
+    //     no en estado "sin asignación").
+    const hasProxTurno = !!turno?.proximo_turno;
+    if (turnoAcaboDeFinalizar || hasProxTurno) {
       const px = turno?.proximo_turno;
       const pxFechaIso = px?.fecha ? formatIsoDate(px.fecha) : null;
       const pxTurnoLabel = px?.turno

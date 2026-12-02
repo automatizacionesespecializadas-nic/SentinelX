@@ -1218,59 +1218,79 @@ async def turno_actual(
                 {"_id": 0, "id": 1, "nombre": 1, "codigo_empleado": 1, "telefono": 1},
             )
     # Iter 73 — Próximo turno del guardia.
-    # Se devuelve siempre (independiente de si hay asignación hoy) para que
-    # la UI pueda mostrar "Turno finalizado — próximo turno: … el …" sin
-    # requerir una llamada adicional.
+    # Iteramos los próximos 60 días buscando el primer día laborable donde
+    # el guardia tenga una asignación vigente (fecha <= target <= fecha_fin)
+    # y respete el patrón 12h/24h. Cubre tanto:
+    #   • Misma asignación que continúa día a día (rango 1-nov → 31-dic).
+    #   • Asignación futura que empieza en otra fecha.
     proximo_turno = None
     try:
         from tz_utils import now_in_tenant, get_tenant_tz
+        from asignacion_patron import is_working_day
+        from datetime import timedelta as _td
         tz_p = await get_tenant_tz(db, user.empresa_id)
         now_local_p = now_in_tenant(tz_p)
         hhmm_now = now_local_p.strftime("%H:%M")
-        # Candidatos: asignaciones futuras (fecha > hoy) o la misma fecha
-        # con turno cuya hora_inicio aún no ha pasado.
+        today_str = now_local_p.strftime("%Y-%m-%d")
+
+        # Cargamos TODAS las asignaciones vigentes/futuras del guardia una
+        # sola vez — en memoria filtramos por día. Cap defensivo 50.
+        asigs: list[dict] = []
         async for a in db.asignaciones.find(
             {
                 "empresa_id": user.empresa_id,
                 "oficial_id": user.user_id,
                 "habilitado": True,
                 "deleted_at": None,
-                "$or": [
-                    {"fecha": {"$gt": fecha_op}},
-                    {"fecha": fecha_op},
-                ],
             },
             {"_id": 0},
             sort=[("fecha", 1)],
-            limit=10,
+            limit=50,
         ):
-            # Si es la asignación activa actual, ignoramos.
-            if asign and a.get("id") == asign.get("id"):
-                continue
-            t_prox = None
-            if a.get("turno_id"):
-                t_prox = await db.turnos.find_one(
-                    {"id": a["turno_id"], "deleted_at": None}, {"_id": 0}
-                )
-            # Para el mismo día, asegurarnos que la hora_inicio del turno
-            # todavía no ocurre.
-            if a.get("fecha") == fecha_op and t_prox:
-                hi = (t_prox.get("hora_inicio") or "00:00")[:5]
-                if hi <= hhmm_now:
+            asigs.append(a)
+
+        # Cache de turnos por id para evitar re-consultas dentro del loop.
+        turno_cache: dict[str, Optional[dict]] = {}
+        async def _get_turno(tid: Optional[str]) -> Optional[dict]:
+            if not tid:
+                return None
+            if tid in turno_cache:
+                return turno_cache[tid]
+            t = await db.turnos.find_one({"id": tid, "deleted_at": None}, {"_id": 0})
+            turno_cache[tid] = t
+            return t
+
+        # Loop días 0..60 (0 = hoy si queda turno más tarde).
+        for day_offset in range(0, 61):
+            target_date = (now_local_p + _td(days=day_offset)).date()
+            target_str = target_date.isoformat()
+            for a in asigs:
+                t_cand = await _get_turno(a.get("turno_id"))
+                if not is_working_day(a, t_cand, target_str):
                     continue
-            o_prox = await db.objetivos.find_one({"id": a.get("objetivo_id")}, {"_id": 0}) if a.get("objetivo_id") else None
-            c_prox = await db.clientes.find_one({"id": a.get("cliente_id")}, {"_id": 0}) if a.get("cliente_id") else None
-            proximo_turno = {
-                "fecha": a.get("fecha"),
-                "turno": t_prox and {
-                    "nombre": t_prox.get("nombre"),
-                    "hora_inicio": t_prox.get("hora_inicio"),
-                    "hora_fin": t_prox.get("hora_fin"),
-                },
-                "objetivo": o_prox and {"nombre": o_prox.get("nombre")},
-                "cliente": c_prox and {"nombre": c_prox.get("nombre")},
-            }
-            break
+                # Para hoy: el turno candidato debe tener hora_inicio > ahora
+                # y no ser la asignación/turno que ya está activa.
+                if day_offset == 0:
+                    if asign and a.get("id") == asign.get("id"):
+                        continue
+                    hi = (t_cand.get("hora_inicio") if t_cand else "00:00") or "00:00"
+                    if hi[:5] <= hhmm_now:
+                        continue
+                o_prox = await db.objetivos.find_one({"id": a.get("objetivo_id")}, {"_id": 0}) if a.get("objetivo_id") else None
+                c_prox = await db.clientes.find_one({"id": a.get("cliente_id")}, {"_id": 0}) if a.get("cliente_id") else None
+                proximo_turno = {
+                    "fecha": target_str,
+                    "turno": t_cand and {
+                        "nombre": t_cand.get("nombre"),
+                        "hora_inicio": t_cand.get("hora_inicio"),
+                        "hora_fin": t_cand.get("hora_fin"),
+                    },
+                    "objetivo": o_prox and {"nombre": o_prox.get("nombre")},
+                    "cliente": c_prox and {"nombre": c_prox.get("nombre")},
+                }
+                break
+            if proximo_turno:
+                break
     except Exception:
         logging.getLogger("sentinelx.guard").warning("proximo_turno lookup falló", exc_info=True)
 
