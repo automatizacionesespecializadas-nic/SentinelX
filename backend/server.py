@@ -494,6 +494,35 @@ async def field_logout(request: Request, current: CurrentUser = Depends(get_curr
         logging.getLogger("sentinelx.field_logout").exception(
             "mark_shift_end falló para user=%s", user.get("id"),
         )
+    # Iter 78 (follow-up) — Al finalizar turno (manual o por sistema) el
+    # marker debe desaparecer del mapa SÍ O SÍ. Replicamos aquí el mismo
+    # efecto de `/gps/off`: bajar `gps_sharing`, grabar `gps_off_at` y
+    # dejar un ping `off`. Es idempotente con el `/gps/off` que el cliente
+    # suele enviar en cierre manual, y cubre el caso del auto-logout del
+    # sistema cuando la app está minimizada / sin oportunidad de llamar
+    # a `/gps/off` desde JS.
+    try:
+        from datetime import datetime, timezone
+        import uuid as _uuid_mod
+        now_dt = datetime.now(timezone.utc)
+        await db.gps_pings.insert_one({
+            "id": str(_uuid_mod.uuid4()),
+            "empresa_id": current.empresa_id,
+            "user_id": current.user_id,
+            "role": current.role,
+            "off": True,
+            "timestamp": now_dt,
+            "origen_off": origen,  # debug / auditoría
+        })
+        await db.usuarios.update_one(
+            {"id": current.user_id, "empresa_id": current.empresa_id},
+            {"$set": {"gps_sharing": False, "gps_off_at": now_dt}},
+        )
+    except Exception:
+        import logging
+        logging.getLogger("sentinelx.field_logout").exception(
+            "gps_off en field_logout falló user=%s", current.user_id,
+        )
     return {"ok": True}
 
 

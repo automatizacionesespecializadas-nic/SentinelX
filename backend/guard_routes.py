@@ -1174,7 +1174,11 @@ async def turno_actual(
     relevo = None
     if asign:
         if asign.get("turno_id"):
-            turno = await db.turnos.find_one({"id": asign["turno_id"], "deleted_at": None}, {"_id": 0})
+            # Iter 78 (follow-up) — Scope defensivo por empresa_id.
+            turno = await db.turnos.find_one(
+                {"id": asign["turno_id"], "empresa_id": user.empresa_id, "deleted_at": None},
+                {"_id": 0},
+            )
         # GUARDA HORARIA — si el turno NO es extensible (no nocturno, no 24h) y
         # la hora local actual ya pasó su `hora_fin`, el turno está CERRADO,
         # aunque la fecha siga vigente. Esto cierra el bug donde un turno
@@ -1271,7 +1275,11 @@ async def turno_actual(
                 return None
             if tid in turno_cache:
                 return turno_cache[tid]
-            t = await db.turnos.find_one({"id": tid, "deleted_at": None}, {"_id": 0})
+            # Iter 78 (follow-up) — Scope defensivo por empresa_id.
+            t = await db.turnos.find_one(
+                {"id": tid, "empresa_id": user.empresa_id, "deleted_at": None},
+                {"_id": 0},
+            )
             turno_cache[tid] = t
             return t
 
@@ -1383,7 +1391,11 @@ async def offline_bundle(
     rondin_puntos: List[Dict[str, Any]] = []
     if asign:
         if asign.get("turno_id"):
-            turno = await db.turnos.find_one({"id": asign["turno_id"], "deleted_at": None}, {"_id": 0})
+            # Iter 78 (follow-up) — Scope defensivo por empresa_id.
+            turno = await db.turnos.find_one(
+                {"id": asign["turno_id"], "empresa_id": user.empresa_id, "deleted_at": None},
+                {"_id": 0},
+            )
         objetivo = await db.objetivos.find_one({"id": asign["objetivo_id"]}, {"_id": 0})
         cliente = await db.clientes.find_one({"id": asign["cliente_id"]}, {"_id": 0})
         if asign.get("puesto_id"):
