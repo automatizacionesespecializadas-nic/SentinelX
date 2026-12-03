@@ -146,6 +146,14 @@ class FieldPrecheckRequest(BaseModel):
 
 class FieldPrecheckResponse(BaseModel):
     nombre: str  # display name for the guard ("Hola, Juan")
+    # Iter 78 (follow-up) — El cliente usa este flag para decidir si pedir
+    # selfie en este login. Regla: se toma selfie en el PRIMER login del
+    # turno operativo actual. Si el guardia ya tiene bitácora "Inicia turno"
+    # para la fecha operativa de hoy → `needs_selfie=False` (es
+    # reactivación dentro del mismo turno). Si no → `needs_selfie=True`
+    # (nuevo turno). El cliente ya no debe decidir por su cuenta con una
+    # ventana de 18h en AsyncStorage: la autoridad es el backend.
+    needs_selfie: bool = True
 
 
 class TokenResponse(BaseModel):

@@ -570,63 +570,56 @@ function MobilePinForm({
 
     setGuardName(res.data.nombre || "");
 
-    // Native: capture identity selfie BEFORE PIN. Web: skip (no camera flow,
-    // web guard login is a dev/QA affordance only).
-    // ───────────────────────────────────────────────────────────────────
-    // SIX SIGMA Iter 29+ — Selfie DIARIA: se solicita en el PRIMER login
-    // del día calendario local del dispositivo. Persistimos la fecha
-    // (YYYY-MM-DD) de la última captura por (tenant, código). Si coincide
-    // con hoy → skip directo al PIN. Si es un día distinto (o primer
-    // login histórico) → mostrar selfie.
+    // Iter 78 (follow-up) — La decisión de pedir o no selfie es
+    // SERVER-SIDE. El backend responde `needs_selfie: boolean` en el
+    // precheck, calculado así:
+    //   • needs_selfie=true  → no hay bitácora "Inicia turno" para la
+    //     fecha operativa de hoy. Es el PRIMER login del turno. Pedimos
+    //     selfie (se adjunta a la bitácora "Inicia turno").
+    //   • needs_selfie=false → ya hay bitácora "Inicia turno" hoy. El
+    //     guardia ya tomó selfie al abrir su turno. Este es una
+    //     reactivación dentro del mismo turno. Saltamos directo al PIN.
     //
-    // Ventaja UX: en Samsung One UI con `canAskAgain=false`, el permiso
-    // solo se pide 1 vez por día (no en cada login) — reduce fricción
-    // sin comprometer la verificación de identidad diaria.
-    // ───────────────────────────────────────────────────────────────────
+    // Antes de este fix usábamos una ventana fija de 18h en AsyncStorage
+    // que fallaba en el caso: turno diurno cierra 18:00, guardia vuelve
+    // 05:30 del día siguiente (nuevo turno) → <18h → saltaba selfie y
+    // perdía la evidencia del nuevo turno.
+    const serverNeedsSelfie = (res.data as any)?.needs_selfie;
+
     if (Platform.OS !== "web") {
-      try {
-        const selfieKey = `sentinelx_selfie_done_${empresa.dominio_empresa}_${codigo.trim()}`;
-        const lastDate = await AsyncStorage.getItem(selfieKey);
-        // Iter 60 — Cambiado de "mismo día calendario" a "ventana de 18h".
-        // Así un turno que cruza medianoche NO re-pide selfie al guardia.
-        // 18h cubre turnos de 12h con margen holgado. Para un turno nuevo
-        // (típicamente >18h después del anterior), SÍ se pide selfie.
-        // Formato guardado: epoch_ms (nuevo) o YYYY-MM-DD (legacy, compatible).
-        if (lastDate) {
-          const now = Date.now();
-          let shouldSkip = false;
-          // Nuevo formato: epoch ms numérico
-          if (/^\d{10,}$/.test(lastDate)) {
+      if (serverNeedsSelfie === false) {
+        // Mismo turno → saltar. Reutilizamos la última selfie cacheada
+        // para que /field-login SIGA mandando el campo evidencia_base64
+        // (idempotente — mark_shift_start no sobreescribe si ya existe).
+        try {
+          const dataKey = `sentinelx_selfie_data_${empresa.dominio_empresa}_${codigo.trim()}`;
+          const cached = await AsyncStorage.getItem(dataKey);
+          if (cached && cached.length > 100) setSelfieBase64(cached);
+        } catch {}
+        setStep("pin");
+        return;
+      }
+      // Nuevo turno (o flag no vino por versión vieja de backend) →
+      // pedir selfie. Mantener la ventana de 18h como FALLBACK solo
+      // si el backend no envió el campo (compat retro). Si el campo
+      // viene true, siempre pedimos.
+      if (serverNeedsSelfie === undefined) {
+        try {
+          const selfieKey = `sentinelx_selfie_done_${empresa.dominio_empresa}_${codigo.trim()}`;
+          const lastDate = await AsyncStorage.getItem(selfieKey);
+          if (lastDate && /^\d{10,}$/.test(lastDate)) {
             const lastMs = parseInt(lastDate, 10);
-            if (!isNaN(lastMs) && (now - lastMs) < 18 * 60 * 60 * 1000) {
-              shouldSkip = true;
+            if (!isNaN(lastMs) && (Date.now() - lastMs) < 18 * 60 * 60 * 1000) {
+              try {
+                const dataKey = `sentinelx_selfie_data_${empresa.dominio_empresa}_${codigo.trim()}`;
+                const cached = await AsyncStorage.getItem(dataKey);
+                if (cached && cached.length > 100) setSelfieBase64(cached);
+              } catch {}
+              setStep("pin");
+              return;
             }
-          } else {
-            // Formato legacy YYYY-MM-DD: solo saltar si es HOY (preserva
-            // comportamiento viejo para selfies ya guardadas; la próxima
-            // captura usará el nuevo formato epoch).
-            const today = new Date();
-            const todayISO = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-            if (lastDate === todayISO) shouldSkip = true;
           }
-          if (shouldSkip) {
-            // Iter 78 — Al saltar el paso de selfie, recuperamos la última
-            // base64 guardada para que `/field-login` SIGA mandando selfie
-            // y `mark_shift_start` guarde la evidencia en la bitácora de
-            // "Inicia turno". Antes el skip rompía el campo evidencia.
-            try {
-              const dataKey = `sentinelx_selfie_data_${empresa.dominio_empresa}_${codigo.trim()}`;
-              const cached = await AsyncStorage.getItem(dataKey);
-              if (cached && cached.length > 100) {
-                setSelfieBase64(cached);
-              }
-            } catch {}
-            setStep("pin");
-            return;
-          }
-        }
-      } catch {
-        // Fail-open: si AsyncStorage falla, seguimos con el flow selfie normal.
+        } catch {}
       }
       setStep("selfie");
     } else {

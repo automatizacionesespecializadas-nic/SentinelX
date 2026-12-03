@@ -372,7 +372,7 @@ async def field_precheck(payload: FieldPrecheckRequest, request: Request):
             "codigo_empleado": codigo_input,
             "deleted_at": None,
         },
-        {"_id": 0, "nombre": 1, "is_active": 1, "role": 1, "pin_hash": 1},
+        {"_id": 0, "id": 1, "nombre": 1, "is_active": 1, "role": 1, "pin_hash": 1},
     )
     if not user:
         raise HTTPException(status_code=404, detail="Código de empleado no encontrado en este tenant")
@@ -383,7 +383,29 @@ async def field_precheck(payload: FieldPrecheckRequest, request: Request):
     if not user.get("pin_hash"):
         raise HTTPException(status_code=403, detail="PIN no configurado. Contacte al administrador.")
 
-    return FieldPrecheckResponse(nombre=user.get("nombre") or codigo_input)
+    # Iter 78 (follow-up) — Autoridad server-side sobre "¿necesito selfie?".
+    # Se toma selfie en el PRIMER login de cada turno operativo. Si ya hay
+    # bitácora "Inicia turno" en la fecha operativa de hoy → es reactivación
+    # dentro del mismo turno y NO pedimos selfie. Si no hay → es inicio de
+    # turno y SÍ pedimos. Fail-open: si algo falla, pedimos selfie (seguro).
+    needs_selfie = True
+    try:
+        from attendance import _today_fecha_op, _bitacora_exists
+        fecha_op = await _today_fecha_op(db, emp["id"])
+        if await _bitacora_exists(
+            db, emp["id"], user["id"], fecha_op, "Inicia turno"
+        ):
+            needs_selfie = False
+    except Exception:
+        import logging
+        logging.getLogger("sentinelx.field_precheck").exception(
+            "needs_selfie check falló — fail-open (pedimos selfie)"
+        )
+
+    return FieldPrecheckResponse(
+        nombre=user.get("nombre") or codigo_input,
+        needs_selfie=needs_selfie,
+    )
 
 
 # ---------------- Officer login (codigo + PIN) ----------------
