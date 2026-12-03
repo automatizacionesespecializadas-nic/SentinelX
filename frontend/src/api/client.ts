@@ -116,6 +116,15 @@ async function _performRefresh(): Promise<string | null> {
       const newToken = data?.access_token || data?.token;
       if (!newToken) return null;
       try { await storage.secureSet(TOKEN_KEY, newToken); } catch {}
+      // Iter 77 — Mantener el mirror del access_token en AsyncStorage
+      // sincronizado, para que el FGS Kotlin (que lee de RKStorage/
+      // AsyncStorage) use el token refrescado y no uno vencido.
+      try {
+        if (Platform.OS !== "web") {
+          const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
+          await AsyncStorage.setItem(TOKEN_KEY, newToken);
+        }
+      } catch {}
       return newToken;
     } finally {
       if (t) clearTimeout(t);

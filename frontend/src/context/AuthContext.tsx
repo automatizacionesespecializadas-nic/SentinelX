@@ -222,7 +222,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (refreshToken && typeof refreshToken === "string" && refreshToken.length > 20) {
       try {
         await storage.secureSet("sentinelx_refresh_token", refreshToken);
-        console.log("[AuthContext] ✅ refresh_token persistido (silent-refresh JS + Kotlin FGS)");
+        // Iter 77 — ADEMÁS de SecureStore, duplicar en AsyncStorage
+        // porque el Kotlin FGS lee de `catalystLocalStorage` (RKStorage/
+        // AsyncStorage), NO de Keystore. Sin esto, a los 60 min del JWT
+        // el refresh falla con cachedRefreshToken=null → los pings se
+        // apilan en cola nativa y el marker deja de actualizarse hasta
+        // que el user reabra la app. Es el bug que causó "pings se
+        // detienen a los exactos 60 min con ~250-320 pings".
+        // Tradeoff seguridad: el access_token ya vive en AsyncStorage,
+        // el refresh_token aquí es consistente con esa decisión.
+        if (Platform.OS !== "web") {
+          try {
+            await AsyncStorage.setItem("sentinelx_refresh_token", refreshToken);
+          } catch (e) {
+            console.warn("[AuthContext] ⚠️ Fallo mirror refresh_token a AsyncStorage:", e);
+          }
+        }
+        console.log("[AuthContext] ✅ refresh_token persistido (SecureStore + AsyncStorage para FGS)");
       } catch (e) {
         console.warn("[AuthContext] ⚠️ Fallo al persistir refresh_token:", e);
       }
@@ -289,6 +305,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // en web+native). El entry de AsyncStorage.multiRemove abajo queda como
     // belt-and-braces por si Platform native tenía mirror paralelo.
     try { await storage.secureRemove("sentinelx_refresh_token"); } catch {}
+    // Iter 77 — También limpiar el mirror de AsyncStorage (ver setSession).
+    try { await AsyncStorage.removeItem("sentinelx_refresh_token"); } catch {}
     try { await AsyncStorage.removeItem(TOKEN_KEY); } catch {}
     try { await storage.removeItem("sentinelx_me_cache"); } catch {}
 
