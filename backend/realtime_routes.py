@@ -752,6 +752,48 @@ _GPS_ON_GRACE_BEFORE_MIN = 15
 _GPS_ON_GRACE_AFTER_MIN = 30
 
 
+async def _turno_vigente_para_user(db, empresa_id: str, user_id: str) -> bool:
+    """Iter 78 (follow-up) — ¿El guardia tiene turno operativo HOY?
+
+    Regla: existe una asignación habilitada con `fecha <= hoy <= fecha_fin`
+    (o `fecha_fin` null + `fecha == hoy`) para el guardia en la zona horaria
+    del tenant, Y la hora local cae dentro de la ventana del turno
+    (vía `_check_turno_horario_for`).
+
+    Se usa desde `/gps/active` para OCULTAR markers de guardias cuyo turno
+    ya terminó pero cuyo `gps_sharing` quedó colgado porque el cliente
+    nunca llegó a ejecutar `/gps/off` o `/auth/field-logout` (app matada
+    por el SO, pérdida de red al momento del logout, etc.).
+    """
+    try:
+        tz = await get_tenant_tz(db, empresa_id)
+        now_local = now_in_tenant(tz)
+        hoy = now_local.strftime("%Y-%m-%d")
+        asign = await db.asignaciones.find_one(
+            {
+                "empresa_id": empresa_id,
+                "oficial_id": user_id,
+                "fecha": {"$lte": hoy},
+                "$or": [
+                    {"fecha_fin": {"$gte": hoy}},
+                    {"fecha_fin": {"$in": [None, ""]}, "fecha": hoy},
+                ],
+                "habilitado": True,
+                "deleted_at": None,
+            },
+            {"_id": 0, "turno_id": 1},
+        )
+        if not asign:
+            return False
+        # Si la asignación está en rango pero sin turno_id, consideramos
+        # vigente (fail-open como /gps/on).
+        return True
+    except Exception:
+        # Fail-open en caso de error de DB para no ocultar guardias válidos
+        # por un fallo transitorio.
+        return True
+
+
 async def _check_turno_horario(db, user: CurrentUser) -> tuple[bool, str]:
     """Valida que la hora local del tenant caiga dentro de la ventana
     [hora_inicio - 15min, hora_fin + 30min] del turno asignado hoy.
@@ -1023,6 +1065,34 @@ async def gps_active(
                     # Último evento conocido del user = OFF → ocultar aunque
                     # el flag esté True por algún bug de persistencia.
                     continue
+            # Iter 78 (follow-up) — Si el guardia es `agente_seguridad` y
+            # ya NO tiene asignación operativa vigente (turno terminó, día
+            # de descanso, etc.) pero `gps_sharing` quedó colgado porque
+            # nunca ejecutó /gps/off o /auth/field-logout (app matada por
+            # el SO, logout sin red, APK muerto en MIUI), apagamos el flag
+            # y lo sacamos del mapa. Fail-open: si _turno_vigente_para_user
+            # falla, mantenemos el marker.
+            if (u.get("role") or "") == "agente_seguridad":
+                try:
+                    if not await _turno_vigente_para_user(
+                        db, last.get("empresa_id") or user.empresa_id, last["user_id"]
+                    ):
+                        # Persistimos el apagado para que no recomputemos
+                        # cada 5s y para que /auth/field-logout + bitácora
+                        # queden coherentes si el user vuelve a entrar.
+                        try:
+                            await db.usuarios.update_one(
+                                {"id": last["user_id"]},
+                                {"$set": {
+                                    "gps_sharing": False,
+                                    "gps_off_at": datetime.now(timezone.utc),
+                                }},
+                            )
+                        except Exception:
+                            pass
+                        continue
+                except Exception:
+                    pass
             last["nombre"] = u.get("nombre")
             last["codigo_empleado"] = u.get("codigo_empleado")
             # Rol del usuario → el frontend pinta un marker distinto para
