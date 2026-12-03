@@ -24,8 +24,17 @@ from tz_utils import now_in_tenant, get_tenant_tz
 def _is_turno_extensible(turno: Optional[dict]) -> bool:
     if not turno:
         return False
-    if (turno.get("duracion_horas") or 0) >= 24:
-        return True
+    # Iter 77 — Fix defensivo: `duracion_horas` en docs legacy es string
+    # ("12"/"24") y la comparación con int lanzaba TypeError. Esto rompía
+    # mark_shift_start → no se creaba "Inicia turno" ni se guardaba la
+    # selfie del login. Ahora coerce a float de forma segura.
+    try:
+        dur_raw = turno.get("duracion_horas") or 0
+        dur = float(dur_raw) if not isinstance(dur_raw, (int, float)) else dur_raw
+        if dur >= 24:
+            return True
+    except (TypeError, ValueError):
+        pass
     return "nocturno" in (turno.get("nombre") or "").lower()
 
 

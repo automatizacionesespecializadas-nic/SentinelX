@@ -49,7 +49,14 @@ def _turno_requires_rest_next_day(turno: Optional[Dict[str, Any]]) -> bool:
     """True cuando duracion_horas >= 24 (descanso obligatorio al día sig)."""
     if not turno:
         return False
-    return (turno.get("duracion_horas") or 0) >= 24
+    # Iter 77 — Fix defensivo: duracion_horas puede venir como string
+    # en docs legacy. Coerce seguro.
+    try:
+        dur_raw = turno.get("duracion_horas") or 0
+        dur = float(dur_raw) if not isinstance(dur_raw, (int, float)) else dur_raw
+        return dur >= 24
+    except (TypeError, ValueError):
+        return False
 
 
 def is_working_day(
