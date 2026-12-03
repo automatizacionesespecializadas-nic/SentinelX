@@ -928,7 +928,23 @@ export default function GuardScreen() {
             (r) => r.status === "fulfilled" && (r.value as Response).ok
           );
           if (!anyOk) {
+            // Iter 77 — Antes solo se guardaba un flag estático que
+            // requería que la app volviera a foreground para reintentar.
+            // Si el usuario cerraba la app sin reabrirla, el /gps/off
+            // quedaba perdido indefinidamente (caso real: 2 markers
+            // persistieron 3h en producción). Ahora encolamos en el
+            // offlineQueue que reintenta automáticamente al recuperar
+            // red y al cambiar de AppState, sin requerir pantalla
+            // específica. Mantenemos también el flag como doble seguro.
             await AsyncStorage.setItem("sentinelx_pending_off", "1").catch(() => {});
+            try {
+              const { offlineQueue } = await import("@/src/utils/offlineQueue");
+              await offlineQueue.enqueue("/gps/off", {});
+              // Ping offline también por doble aviso.
+              await offlineQueue.enqueue("/gps/ping", {
+                regime: "offline", lat: 0, lng: 0, precision: 0, velocidad: 0,
+              });
+            } catch {}
           } else {
             await AsyncStorage.removeItem("sentinelx_pending_off").catch(() => {});
           }

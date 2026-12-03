@@ -900,9 +900,26 @@ async def gps_active(
             # /gps/on realmente falla, el usuario verá el botón gris y
             # puede tocar on/off de nuevo. Mejor fallar visible que
             # romper el apagado explícito.
+            # Iter 68/77 — Autoridad final: `gps_sharing` + comparación de
+            # timestamps como safety net. El guard histórico solo ocultaba
+            # si el flag era exactamente False. Caso visto en prod:
+            # /gps/off perdió la respuesta de red → flag quedó True pero
+            # el user SÍ tocó "Dejar de compartir" (gps_off_at se seteó
+            # en un intento anterior). También legacy users sin el flag.
+            # Fix: ocultar si alguna de estas evidencias de OFF existe:
+            #   a) gps_sharing es explícitamente False, o
+            #   b) gps_off_at es más reciente que gps_on_at
+            #      (el último evento registrado del user fue un OFF).
             gps_sharing = u.get("gps_sharing")
             if gps_sharing is False:
                 continue
+            gps_on_at = u.get("gps_on_at")
+            gps_off_at = u.get("gps_off_at")
+            if gps_off_at is not None:
+                if gps_on_at is None or gps_off_at > gps_on_at:
+                    # Último evento conocido del user = OFF → ocultar aunque
+                    # el flag esté True por algún bug de persistencia.
+                    continue
             last["nombre"] = u.get("nombre")
             last["codigo_empleado"] = u.get("codigo_empleado")
             # Rol del usuario → el frontend pinta un marker distinto para
