@@ -172,8 +172,17 @@ async def mark_shift_end(db, user_doc: Dict[str, Any], *, origen: str = "guardia
     """Called when the guard explicitly taps Cerrar sesión.
 
     Iter 78 — `origen` ahora diferencia:
-      - "guardia" (default) → toque manual del guardia en la UI.
-      - "sistema"           → auto-logout tras 5 min de gracia post-turno.
+      - "guardia"                      → toque manual del guardia en la UI.
+      - "sistema"                      → auto-logout tras 5 min de gracia
+                                         post-turno (el cliente lo dispara).
+      - "sistema_fuera_patron"         → auto-logout server-side cuando
+                                         `/gps/active` detecta que el guardia
+                                         está mandando pings pero su turno
+                                         ya no está vigente (día de descanso
+                                         en patrón 24h, fecha_fin pasada,
+                                         fuera de franja horaria). El cliente
+                                         nunca llegó a cerrar sesión (app
+                                         matada por el SO, sin red, etc.).
     El campo se refleja en la descripción de la bitácora para auditoría.
     """
     empresa_id = user_doc["empresa_id"]
@@ -183,7 +192,12 @@ async def mark_shift_end(db, user_doc: Dict[str, Any], *, origen: str = "guardia
         return
     nombre_guardia = user_doc.get("nombre") or user_doc.get("codigo_empleado") or "guardia"
     turno = await _turno_nombre(db, empresa_id, asign.get("turno_id"))
-    cerrado_por = "sistema" if origen == "sistema" else "guardia"
+    if origen == "sistema_fuera_patron":
+        cerrado_por = "sistema - fuera de patrón"
+    elif origen == "sistema":
+        cerrado_por = "sistema"
+    else:
+        cerrado_por = "guardia"
     desc = f"Finaliza turno {turno} - {nombre_guardia} (cierre por {cerrado_por})".strip().replace("  ", " ")
     if await _bitacora_exists(db, empresa_id, user_doc["id"], fecha_op, "Finaliza turno"):
         return

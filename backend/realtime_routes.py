@@ -753,19 +753,27 @@ _GPS_ON_GRACE_AFTER_MIN = 30
 
 
 async def _turno_vigente_para_user(db, empresa_id: str, user_id: str) -> bool:
-    """Iter 78 (follow-up) — ¿El guardia tiene turno operativo HOY?
+    """Iter 78 (follow-up) — ¿El guardia tiene turno operativo VIGENTE AHORA?
 
-    Regla: existe una asignación habilitada con `fecha <= hoy <= fecha_fin`
-    (o `fecha_fin` null + `fecha == hoy`) para el guardia en la zona horaria
-    del tenant, Y la hora local cae dentro de la ventana del turno
-    (vía `_check_turno_horario_for`).
+    Reglas:
+      1. Existe una asignación habilitada con `fecha <= hoy <= fecha_fin`.
+      2. HOY es día laborable según `is_working_day` (para turnos 24h
+         aplica día-por-medio; para turnos <24h todo el rango es laboral).
+      3. La hora LOCAL del tenant cae dentro de la ventana
+         [hora_inicio - 15min, hora_fin + 5min] del turno (si es 24h o
+         nocturno, considera que la ventana puede cruzar medianoche).
 
-    Se usa desde `/gps/active` para OCULTAR markers de guardias cuyo turno
-    ya terminó pero cuyo `gps_sharing` quedó colgado porque el cliente
+    Se usa desde `/gps/active` para OCULTAR markers de guardias cuyo
+    turno ya terminó (día de descanso, horas fuera de franja, asignación
+    vencida) pero cuyo `gps_sharing` quedó colgado porque el cliente
     nunca llegó a ejecutar `/gps/off` o `/auth/field-logout` (app matada
     por el SO, pérdida de red al momento del logout, etc.).
+
+    Fail-open: cualquier excepción deja el marker visible (no romper por
+    fallos transitorios de DB).
     """
     try:
+        from asignacion_patron import is_working_day
         tz = await get_tenant_tz(db, empresa_id)
         now_local = now_in_tenant(tz)
         hoy = now_local.strftime("%Y-%m-%d")
@@ -781,16 +789,70 @@ async def _turno_vigente_para_user(db, empresa_id: str, user_id: str) -> bool:
                 "habilitado": True,
                 "deleted_at": None,
             },
-            {"_id": 0, "turno_id": 1},
+            {"_id": 0, "turno_id": 1, "fecha": 1, "fecha_fin": 1},
         )
         if not asign:
             return False
-        # Si la asignación está en rango pero sin turno_id, consideramos
-        # vigente (fail-open como /gps/on).
-        return True
+        turno_id = asign.get("turno_id")
+        if not turno_id:
+            # Asignación legacy sin turno → fail-open (igual que /gps/on).
+            return True
+        turno = await db.turnos.find_one(
+            {"id": turno_id, "empresa_id": empresa_id, "deleted_at": None},
+            {"_id": 0, "hora_inicio": 1, "hora_fin": 1, "duracion_horas": 1,
+             "cruza_medianoche": 1, "nombre": 1},
+        )
+        if not turno:
+            return True  # fail-open
+        # Gate 1 — ¿Hoy es día laborable según el patrón?
+        # Turnos 24h: día-por-medio desde fecha_inicio de la asignación.
+        try:
+            if not is_working_day(asign, turno, hoy):
+                # Para turnos 24h en día de descanso, puede que la ventana
+                # del turno de AYER todavía esté cruzando medianoche hacia
+                # hoy (ej. turno 24h 06:00→06:00 iniciado ayer, aún corre
+                # hasta hoy 06:00 + 5min de gracia). Si AYER fue laborable
+                # y now_local está antes del fin+gracia de ese bloque,
+                # mantener visible.
+                try:
+                    from datetime import timedelta
+                    ayer = (now_local.date() - timedelta(days=1)).isoformat()
+                    if is_working_day(asign, turno, ayer):
+                        hf = turno.get("hora_fin") or ""
+                        hf_h, hf_m = [int(x) for x in hf.split(":")]
+                        fin_ayer = now_local.replace(hour=hf_h, minute=hf_m, second=0, microsecond=0)
+                        # Si el turno es 24h o nocturno, fin es HOY.
+                        # +5 min de gracia ya ejercida en field-logout.
+                        if now_local <= fin_ayer + timedelta(minutes=5):
+                            return True
+                except Exception:
+                    pass
+                return False
+        except Exception:
+            pass
+        # Gate 2 — ¿La hora local cae dentro de la franja del turno?
+        try:
+            from datetime import timedelta
+            hora_inicio = turno.get("hora_inicio") or ""
+            hora_fin = turno.get("hora_fin") or ""
+            hi_h, hi_m = [int(x) for x in hora_inicio.split(":")]
+            hf_h, hf_m = [int(x) for x in hora_fin.split(":")]
+            today0 = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+            start_dt = today0.replace(hour=hi_h, minute=hi_m)
+            end_dt = today0.replace(hour=hf_h, minute=hf_m)
+            cruza = bool(turno.get("cruza_medianoche")) or (end_dt <= start_dt)
+            if cruza:
+                # Turno cruza medianoche o es 24h: ventana HOY hi → MAÑANA hf.
+                w_start = start_dt - timedelta(minutes=15)
+                w_end = (end_dt + timedelta(days=1)) + timedelta(minutes=5)
+            else:
+                w_start = start_dt - timedelta(minutes=15)
+                w_end = end_dt + timedelta(minutes=5)
+            return w_start <= now_local <= w_end
+        except Exception:
+            # Si falla el parseo de horas → fail-open.
+            return True
     except Exception:
-        # Fail-open en caso de error de DB para no ocultar guardias válidos
-        # por un fallo transitorio.
         return True
 
 
@@ -1088,6 +1150,38 @@ async def gps_active(
                                     "gps_off_at": datetime.now(timezone.utc),
                                 }},
                             )
+                        except Exception:
+                            pass
+                        # Iter 78 (follow-up) — Dejar evidencia en bitácora
+                        # de que el cierre fue server-side "fuera de patrón"
+                        # (el guardia nunca tocó logout, la app se murió).
+                        # Idempotente — `mark_shift_end` ya chequea si hay
+                        # una "Finaliza turno" en el día. Sin bloquear si
+                        # falla.
+                        try:
+                            full_user = await db.usuarios.find_one(
+                                {"id": last["user_id"], "deleted_at": None},
+                                {"_id": 0},
+                            )
+                            if full_user:
+                                from attendance import mark_shift_end
+                                await mark_shift_end(
+                                    db, full_user, origen="sistema_fuera_patron"
+                                )
+                        except Exception:
+                            pass
+                        # Insertar ping "off" de auditoría.
+                        try:
+                            import uuid as _uuid_mod
+                            await db.gps_pings.insert_one({
+                                "id": str(_uuid_mod.uuid4()),
+                                "empresa_id": last.get("empresa_id") or user.empresa_id,
+                                "user_id": last["user_id"],
+                                "role": u.get("role"),
+                                "off": True,
+                                "origen_off": "sistema_fuera_patron",
+                                "timestamp": datetime.now(timezone.utc),
+                            })
                         except Exception:
                             pass
                         continue
