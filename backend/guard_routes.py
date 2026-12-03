@@ -1181,8 +1181,12 @@ async def turno_actual(
         # diurno 06:00–18:00 seguía apareciendo activo a las 20:00.
         # Los turnos nocturnos/24h se manejan en `fecha_operativa_efectiva`.
         try:
-            from asignacion_efectiva import _is_turno_extensible
-            if turno and not _is_turno_extensible(turno):
+            # Iter 78 (follow-up) — La gracia de 5 min aplica a TODOS los
+            # turnos (diurno, nocturno, 24h), no solo a los no-extensibles.
+            # Antes el if saltaba la validación para nocturno/24h → el
+            # auto-logout nunca se disparaba para esos guardias y quedaban
+            # en limbo tras cerrar su turno.
+            if turno:
                 from tz_utils import now_in_tenant, get_tenant_tz
                 tz = await get_tenant_tz(db, user.empresa_id)
                 now_local = now_in_tenant(tz)
@@ -1192,10 +1196,12 @@ async def turno_actual(
                 hi_parts = (hora_ini_str.split(":") + ["0"])[:2]
                 cierre = now_local.replace(hour=int(hf_parts[0]), minute=int(hf_parts[1]), second=0, microsecond=0)
                 apertura = now_local.replace(hour=int(hi_parts[0]), minute=int(hi_parts[1]), second=0, microsecond=0)
-                # Iter 73 — Gracia de 30 min post-cierre para que el guardia
-                # pueda cerrar sesión y vaciar cola. Coincide con el gate de
-                # `/gps/on` y con el auto-stop JS del cliente.
-                cierre_con_gracia = cierre + timedelta(minutes=30)
+                # Para turnos nocturnos/24h (cruzan medianoche) el "cierre"
+                # correspondiente al turno activo es al día siguiente de la
+                # apertura. Desfasamos +1 día si hora_fin <= hora_inicio.
+                if hora_fin_str <= hora_ini_str:
+                    cierre = cierre + timedelta(days=1)
+                cierre_con_gracia = cierre + timedelta(minutes=5)
                 if now_local > cierre_con_gracia or now_local < apertura:
                     asign = None
                     turno = None
@@ -1235,6 +1241,11 @@ async def turno_actual(
 
         # Cargamos TODAS las asignaciones vigentes/futuras del guardia una
         # sola vez — en memoria filtramos por día. Cap defensivo 50.
+        # Iter 78 (follow-up) — Filtramos por fecha_fin >= hoy para NO
+        # perder un próximo turno legítimo cuando el guardia tiene >50
+        # asignaciones históricas (que serían las más viejas por el sort
+        # asc y empujarían las futuras fuera de los 50). Asignaciones sin
+        # fecha_fin se incluyen por compatibilidad.
         asigs: list[dict] = []
         async for a in db.asignaciones.find(
             {
@@ -1242,6 +1253,10 @@ async def turno_actual(
                 "oficial_id": user.user_id,
                 "habilitado": True,
                 "deleted_at": None,
+                "$or": [
+                    {"fecha_fin": {"$gte": today_str}},
+                    {"fecha_fin": {"$in": [None, ""]}},
+                ],
             },
             {"_id": 0},
             sort=[("fecha", 1)],

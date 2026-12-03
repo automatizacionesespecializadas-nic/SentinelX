@@ -133,6 +133,29 @@ async def mark_shift_start(
     # Use a prefix that is the canonical first part of the line so admins
     # can still rename the rest without breaking idempotency the same day.
     if await _bitacora_exists(db, empresa_id, user_doc["id"], fecha_op, "Inicia turno"):
+        # Iter 78 (follow-up) — Backfill de selfie. Si la bitácora del día
+        # ya existe pero sin `evidencia_base64` (ej. porque el primer login
+        # ocurrió con el bug viejo o sin cámara), y ahora el guardia SÍ
+        # mandó una selfie, la grabamos en la entrada existente. No tocamos
+        # entradas que ya tienen foto para no pisar la original del turno.
+        if foto_login_base64:
+            try:
+                await db.bitacora.update_one(
+                    {
+                        "empresa_id": empresa_id,
+                        "oficial_id": user_doc["id"],
+                        "fecha_operativa": fecha_op,
+                        "descripcion": {"$regex": "^Inicia turno"},
+                        "$or": [
+                            {"evidencia_base64": None},
+                            {"evidencia_base64": ""},
+                            {"evidencia_base64": {"$exists": False}},
+                        ],
+                    },
+                    {"$set": {"evidencia_base64": foto_login_base64}},
+                )
+            except Exception:
+                pass
         return
     await _write_bitacora(
         db,
@@ -145,8 +168,14 @@ async def mark_shift_start(
     )
 
 
-async def mark_shift_end(db, user_doc: Dict[str, Any]) -> None:
-    """Called when the guard explicitly taps Cerrar sesión."""
+async def mark_shift_end(db, user_doc: Dict[str, Any], *, origen: str = "guardia") -> None:
+    """Called when the guard explicitly taps Cerrar sesión.
+
+    Iter 78 — `origen` ahora diferencia:
+      - "guardia" (default) → toque manual del guardia en la UI.
+      - "sistema"           → auto-logout tras 5 min de gracia post-turno.
+    El campo se refleja en la descripción de la bitácora para auditoría.
+    """
     empresa_id = user_doc["empresa_id"]
     fecha_op = await _today_fecha_op(db, empresa_id)
     asign = await _find_today_asignacion(db, empresa_id, user_doc["id"], fecha_op)
@@ -154,7 +183,8 @@ async def mark_shift_end(db, user_doc: Dict[str, Any]) -> None:
         return
     nombre_guardia = user_doc.get("nombre") or user_doc.get("codigo_empleado") or "guardia"
     turno = await _turno_nombre(db, empresa_id, asign.get("turno_id"))
-    desc = f"Finaliza turno {turno} - {nombre_guardia}".strip().replace("  ", " ")
+    cerrado_por = "sistema" if origen == "sistema" else "guardia"
+    desc = f"Finaliza turno {turno} - {nombre_guardia} (cierre por {cerrado_por})".strip().replace("  ", " ")
     if await _bitacora_exists(db, empresa_id, user_doc["id"], fecha_op, "Finaliza turno"):
         return
     await _write_bitacora(

@@ -479,11 +479,21 @@ async def field_logout(request: Request, current: CurrentUser = Depends(get_curr
     user = await db.usuarios.find_one({"id": current.user_id, "deleted_at": None}, {"_id": 0})
     if not user:
         return {"ok": True}
+    # Iter 78 — Permitir diferenciar cierre manual vs auto-logout del
+    # sistema (tras 5 min de gracia post-turno sin acción del guardia).
+    # El cliente manda `?origen=sistema` para auto-logout o nada (default
+    # "guardia") para cierre manual.
+    origen = request.query_params.get("origen") or "guardia"
+    if origen not in ("guardia", "sistema"):
+        origen = "guardia"
     try:
         from attendance import mark_shift_end
-        await mark_shift_end(db, user)
+        await mark_shift_end(db, user, origen=origen)
     except Exception:
-        pass
+        import logging
+        logging.getLogger("sentinelx.field_logout").exception(
+            "mark_shift_end falló para user=%s", user.get("id"),
+        )
     return {"ok": True}
 
 

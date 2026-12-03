@@ -1,0 +1,32 @@
+{
+  "summary": "Backend-only test of Iter 78 (selfie on 'Inicia turno', logout origen sistema/guardia, 5-min post-shift grace on /oficial/turno-actual, proximo_turno, and string duracion_horas coercion). 16/16 pytest tests pass against the public preview URL with the Railway Mongo (DB SentinelX). Seeded TEST_ guards/turnos/asignaciones in tenant 'ultraseguridad' and removed them by id afterwards (0 left over). No backend errors in logs from mark_shift_start/mark_shift_end/proximo_turno. Frontend not tested, as requested.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "GET /api/v1/oficial/turno-actual (proximo_turno)", "issue": "The asignaciones lookup sorts by fecha ascending with limit=50 and has no fecha_fin >= today filter. Once a guard has more than 50 enabled past assignments, future ones get cut off and proximo_turno comes back null by mistake, so the client would auto-logout a guard who does have a next shift. Not reproducible with current data (max 2 per guard), but it is a real risk. Ref: guard_routes.py:1240-1250"},
+      {"endpoint": "POST /api/v1/auth/field-login (mark_shift_start)", "issue": "Idempotency check returns early when an 'Inicia turno' row already exists today, even if that row has evidencia_base64=null. If the first login of the day went without a selfie (the old bug or a camera failure), later logins with a selfie never fill it in. Suggest $set evidencia_base64 on the existing row when it is null and a photo is provided. Ref: attendance.py:135-136"},
+      {"endpoint": "GET /api/v1/oficial/turno-actual (grace)", "issue": "The 5-min grace only applies to non-extensible turnos. For nocturno/24h turnos the hour guard is skipped, so the endpoint has no hora_fin+5min cutoff. When the assignment's last day ends, asignacion becomes None as soon as fecha_operativa rolls over, with no grace. Ref: guard_routes.py:1185"}
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": [], "react_native_issues": []},
+  "test_report_links": ["/app/backend/tests/test_iteration78_shift_attendance.py", "/app/test_reports/pytest/pytest_iter78.xml"],
+  "action_items": [
+    "Filter the proximo_turno asignaciones query by fecha_fin >= today, or fecha >= today when there is no fecha_fin (guard_routes.py:1240), so the limit of 50 can't hide future assignments.",
+    "In mark_shift_start, fill in evidencia_base64 on the existing 'Inicia turno' row when it is null and foto_login_base64 is provided.",
+    "PRODUCT NOTE: with multi-day range assignments, proximo_turno is almost always set to the next day. The auto-logout and the '(cierre por sistema)' row will then only happen on the last day of the range, so intermediate days have no 'Finaliza turno' unless the guard taps logout. Confirm this is intended.",
+    "Optional: apply the same 5-min grace logic to nocturno/24h turnos for consistency."
+  ],
+  "critical_code_review_comments": [
+    "guard_routes.py is 1413 lines (>700); consider splitting turno-actual/proximo_turno into its own module.",
+    "In turno_actual the turno lookup (guard_routes.py:1177) and _get_turno (1260) don't filter by empresa_id, while attendance.py does. Add the tenant scope for defense in depth.",
+    "field-logout validates origen against a whitelist (good). Invalid values fall back to 'guardia' (verified).",
+    "Real Railway data has duracion_horas as int 6 and strings '12'/'24', so the coercion fix is needed and works (verified)."
+  ],
+  "updated_files": ["/app/backend/tests/test_iteration78_shift_attendance.py"],
+  "success_rate": {"backend": "100% (16/16)", "frontend": "not tested"},
+  "seed_data_creation": "Created temporary TEST_* usuarios (agente_seguridad, PIN 4826), TEST_Turno_* turnos, asignaciones and the bitácora rows they generated in tenant ultraseguridad. All deleted by id in the module teardown. Audit 'login' entries for the test users were not removed.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Run: cd /app/backend && python -m pytest tests/test_iteration78_shift_attendance.py -v. The test seeds its own guards directly in Mongo (MONGO_PUBLIC_URL / RAILWAY_DB_NAME from the backend process env), so no guard PIN is needed. Grace tests use the tenant-local time (America/Managua) and skip near midnight.",
+  "rca_of_issue": ""
+}

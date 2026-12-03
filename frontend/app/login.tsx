@@ -610,6 +610,17 @@ function MobilePinForm({
             if (lastDate === todayISO) shouldSkip = true;
           }
           if (shouldSkip) {
+            // Iter 78 — Al saltar el paso de selfie, recuperamos la última
+            // base64 guardada para que `/field-login` SIGA mandando selfie
+            // y `mark_shift_start` guarde la evidencia en la bitácora de
+            // "Inicia turno". Antes el skip rompía el campo evidencia.
+            try {
+              const dataKey = `sentinelx_selfie_data_${empresa.dominio_empresa}_${codigo.trim()}`;
+              const cached = await AsyncStorage.getItem(dataKey);
+              if (cached && cached.length > 100) {
+                setSelfieBase64(cached);
+              }
+            } catch {}
             setStep("pin");
             return;
           }
@@ -629,10 +640,15 @@ function MobilePinForm({
     // Iter 60 — Persistir epoch_ms en vez de YYYY-MM-DD. La ventana de
     // 18h desde este timestamp permite reaperturas de app / reinicios
     // de celular durante el turno sin re-pedir selfie.
+    // Iter 78 — Además guardamos la base64 misma para re-enviarla cuando
+    // el skip de 18h se activa (así la bitácora de "Inicia turno" siempre
+    // tiene evidencia_base64).
     (async () => {
       try {
         const selfieKey = `sentinelx_selfie_done_${empresa.dominio_empresa}_${codigo.trim()}`;
         await AsyncStorage.setItem(selfieKey, String(Date.now()));
+        const dataKey = `sentinelx_selfie_data_${empresa.dominio_empresa}_${codigo.trim()}`;
+        await AsyncStorage.setItem(dataKey, base64);
       } catch { /* silent — no bloquea el login */ }
     })();
     setStep("pin");

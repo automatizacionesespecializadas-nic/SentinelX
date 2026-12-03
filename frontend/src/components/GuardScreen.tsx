@@ -207,6 +207,11 @@ export default function GuardScreen() {
   const [pending, setPending] = useState(0);
   const [online, setOnline] = useState(true);
   const [gpsActive, setGpsActive] = useState(false);
+  // Iter 78 — Logout de auth para auto-logout por sistema tras 5 min
+  // sin próximo turno.
+  const { logout: authLogout } = useAuth();
+  const logoutRef = useRef(authLogout);
+  useEffect(() => { logoutRef.current = authLogout; });
   // Iter 73 — Flag que indica que el turno recién terminó (auto-stop
   // del GPS por hora_fin o el backend ya retornó asignacion=None tras
   // haber tenido una activa). Al ponerse en true, la UI de home pasa
@@ -845,10 +850,10 @@ export default function GuardScreen() {
         const [y, mo, d] = fechaOp.split("-").map((v: string) => parseInt(v, 10));
         const dt = new Date(y, mo - 1, d, hfH || 0, hfM || 0, 0, 0);
         if (hf <= hi) dt.setDate(dt.getDate() + 1);
-        // Margen de 30 min para que el guardia pueda cerrar sesión,
+        // Margen de 5 min para que el guardia pueda cerrar sesión,
         // finalizar bitácora/incidencias y vaciar la cola antes de que el
-        // FGS corte. Coincide con el gate de `/gps/on` (hora_fin +30 min).
-        const endMs = dt.getTime() + 30 * 60_000;
+        // FGS corte. Coincide con el gate de `/gps/on` (hora_fin +5 min).
+        const endMs = dt.getTime() + 5 * 60_000;
         if (!Number.isFinite(endMs) || endMs <= 0) {
           await clearTurnoEndAt();
           return;
@@ -997,10 +1002,12 @@ export default function GuardScreen() {
       const [y, mo, d] = String(fechaOp).split("-").map((v: string) => parseInt(v, 10));
       const dt = new Date(y, mo - 1, d, hfH || 0, hfM || 0, 0, 0);
       if (hf <= hi) dt.setDate(dt.getDate() + 1);
-      // +30 min de gracia: coincide con el gate de /gps/on y con el
-      // auto-stop JS. Durante esa ventana, el guardia aún puede cerrar
-      // sesión, finalizar bitácora y que se vacíe la cola offline.
-      endMs = dt.getTime() + 30 * 60_000;
+        // Iter 78 — Gracia reducida de 30 → 5 min.
+        // Tras los 5 min, si no hay turno programado próximo, el sistema
+        // también auto-cierra sesión del guardia (bitácora "Cerrada por
+        // sistema"). Si hay próximo turno, solo apaga GPS y muestra la
+        // pantalla "Turno finalizado — próximo turno…".
+        endMs = dt.getTime() + 5 * 60_000;
       if (!Number.isFinite(endMs) || endMs <= 0) return;
     } catch {
       return;
@@ -1013,10 +1020,31 @@ export default function GuardScreen() {
       stopped = true;
       try {
         await executeStopGpsRef.current();
-        // En lugar de un Alert, marcamos el flag y refrescamos turno para
-        // que el backend confirme el cierre y nos envíe el `proximo_turno`.
+        // Iter 78 — Marcamos el flag y refrescamos turno.
         setTurnoAcaboDeFinalizar(true);
-        void loadTurno();
+        await loadTurno();
+        // Si el backend confirma que NO hay próximo turno programado,
+        // el sistema cierra sesión automáticamente (bitácora "cierre
+        // por sistema"). Si sí hay próximo turno, la sesión queda
+        // abierta para que el guardia pueda reactivar cuando arranque.
+        try {
+          // Pequeña pausa para que loadTurno() termine de persistir.
+          await new Promise((r) => setTimeout(r, 500));
+          const prox = (turno as any)?.proximo_turno;
+          if (!prox) {
+            console.log("[AUTO-LOGOUT] Sin próximo turno → cerrando sesión por sistema");
+            try {
+              await api.postOp("/auth/field-logout?origen=sistema", {});
+            } catch (e) {
+              console.warn("[AUTO-LOGOUT] field-logout falló:", e);
+            }
+            try { await logoutRef.current(); } catch {}
+          } else {
+            console.log("[AUTO-LOGOUT] Hay próximo turno — sesión queda abierta");
+          }
+        } catch (e: any) {
+          console.warn("[AUTO-LOGOUT] evaluación próximo turno falló:", e?.message);
+        }
       } catch (e: any) {
         console.warn("[GPS] auto-stop fin-de-turno falló:", e?.message);
       }
