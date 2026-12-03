@@ -51,8 +51,20 @@ rt_router = APIRouter(prefix="/api/v1")
 # forense ("qué dijo el chip realmente antes del snap").
 # ═══════════════════════════════════════════════════════════════════════
 _OSRM_NEAREST_URL = "https://router.project-osrm.org/nearest/v1/driving/{lng},{lat}?number=1"
+# Iter 78 — OSRM Match: encuentra la trayectoria más probable que un
+# conjunto de puntos GPS estaría recorriendo sobre la red vial real.
+# Es lo que usan Waze/Google internamente para "pegar" el marker a la
+# calle correcta en autopistas con calles paralelas o intersecciones.
+# Tolerancia (radiuses): cuánto puede desviarse cada punto antes de
+# considerarse outlier. 25m es razonable para GPS urbano.
+_OSRM_MATCH_URL = "https://router.project-osrm.org/match/v1/driving/{coords}?radiuses={radii}&geometries=geojson&overview=false&annotations=false"
 _SNAP_MAX_DIST_M = 25.0
 _SNAP_TIMEOUT_S = 1.5
+_MATCH_TIMEOUT_S = 2.5
+# Precisión máxima aceptable para que un ping entre al mapa (fix ① — filtro
+# precisión). Pings con `precision > 30m` son típicamente fallback a
+# triangulación WiFi/torres y son la causa principal de "saltos a casas".
+_MAX_ACCEPTABLE_PRECISION_M = 30.0
 
 async def _snap_to_road(lat: float, lng: float) -> Optional[tuple[float, float, float]]:
     """Devuelve (snapped_lat, snapped_lng, distance_m) o None si falla/muy lejos.
@@ -78,6 +90,65 @@ async def _snap_to_road(lat: float, lng: float) -> Optional[tuple[float, float, 
             if dist > _SNAP_MAX_DIST_M:
                 return None
             return (float(loc[1]), float(loc[0]), dist)
+    except Exception:
+        return None
+
+
+async def _match_last_point(
+    pings: List[Dict[str, Any]],
+) -> Optional[tuple[float, float]]:
+    """Fix ② — OSRM Map Matching sobre la trayectoria reciente del user.
+
+    Toma una lista de pings (del más viejo al más nuevo, cada uno con
+    `lat`, `lng` y opcionalmente `precision`) y devuelve la coord más
+    probable del ÚLTIMO punto proyectada sobre la red vial real.
+
+    A diferencia de `_snap_to_road` (que snapea 1 punto aislado y puede
+    oscilar entre calles paralelas), OSRM Match considera la trayectoria
+    completa y elige la ruta más coherente. Resultado: el marker ya no
+    salta entre calles paralelas en autopistas.
+
+    Devuelve None (caller usa fallback `_snap_to_road`) si:
+      - hay < 3 pings (OSRM Match necesita ≥ 2; menos de 3 no da coherencia).
+      - OSRM responde no-200 o timeout.
+      - OSRM no encontró ruta coherente para el último punto.
+    """
+    if len(pings) < 3:
+        return None
+    try:
+        # OSRM Match acepta máx ~100 puntos por request; tomamos los últimos 8.
+        pings = pings[-8:]
+        coords_str = ";".join(f"{p['lng']},{p['lat']}" for p in pings)
+        # Radio tolerante: si el ping tiene `precision`, lo usamos (acotado
+        # a [15, 50]); si no, usamos 25m default (igual que snap). OSRM
+        # exige ";" entre radios.
+        radii_list = []
+        for p in pings:
+            prec = p.get("precision")
+            try:
+                r_m = float(prec) if prec is not None else 25.0
+            except (TypeError, ValueError):
+                r_m = 25.0
+            r_m = max(15.0, min(50.0, r_m))
+            radii_list.append(str(round(r_m)))
+        radii_str = ";".join(radii_list)
+        url = _OSRM_MATCH_URL.format(coords=coords_str, radii=radii_str)
+        async with httpx.AsyncClient(timeout=_MATCH_TIMEOUT_S) as client:
+            r = await client.get(url)
+            if r.status_code != 200:
+                return None
+            data = r.json()
+            tracepoints = data.get("tracepoints") or []
+            if not tracepoints:
+                return None
+            # Buscar el último tracepoint NO-null (OSRM pone null si no pudo
+            # matchear ese punto específico).
+            for tp in reversed(tracepoints):
+                if tp and isinstance(tp, dict):
+                    loc = tp.get("location") or []
+                    if len(loc) == 2:
+                        return (float(loc[1]), float(loc[0]))
+            return None
     except Exception:
         return None
 
@@ -874,6 +945,38 @@ async def gps_active(
         # waiting for the inactivity window.
         if last.get("off") is True or last.get("regime") == "offline":
             continue
+        # Iter 78 — Fix ① Filtro de precisión.
+        # Si el ping más reciente tiene precisión > 30m (típicamente
+        # fallback a torres cuando el chip no tiene buen GPS ni WiFi
+        # reciente), es la causa principal de "saltos a casas/predios".
+        # Preferimos un ping anterior reciente con buena precisión y
+        # substituimos SOLO lat/lng/precision, dejando timestamp intacto
+        # para que el cálculo de stale/sin-señal siga siendo correcto.
+        try:
+            prec = last.get("precision")
+            if prec is not None and float(prec) > _MAX_ACCEPTABLE_PRECISION_M:
+                cur_ts = last.get("timestamp")
+                if cur_ts is not None:
+                    better = await db.gps_pings.find_one(
+                        {
+                            "user_id": last["user_id"],
+                            "timestamp": {
+                                "$gte": cur_ts - timedelta(minutes=5),
+                                "$lte": cur_ts,
+                            },
+                            "precision": {"$lte": _MAX_ACCEPTABLE_PRECISION_M, "$gt": 0},
+                        },
+                        {"_id": 0, "lat": 1, "lng": 1, "precision": 1},
+                        sort=[("timestamp", -1)],
+                    )
+                    if better and better.get("lat") is not None and better.get("lng") is not None:
+                        last["lat"] = better["lat"]
+                        last["lng"] = better["lng"]
+                        last["precision"] = better.get("precision")
+                        last["precision_filtered"] = True  # auditoría
+        except Exception:
+            # Filtro best-effort: si falla, usamos el ping original.
+            pass
         # Iter 68 — Autoridad final: user.gps_sharing.
         # Si el guardia hizo "off" explícito, SU FLAG queda en False
         # hasta un nuevo "on". Pings posteriores (heartbeats de Kotlin
@@ -1063,6 +1166,73 @@ async def gps_active(
         active_user_ids.append(last["user_id"])
 
     # ──────────────────────────────────────────────────────────────────
+    # Iter 78 — Fix ② OSRM Map Matching sobre trayectoria.
+    # Para markers EN MOVIMIENTO con suficiente historial reciente,
+    # usamos `/match` en lugar de `/nearest` → elimina saltos a calles
+    # paralelas en autopistas. Los pines que falló (<3 pings de contexto,
+    # OSRM timeout, ruta incoherente) caen al snap individual tradicional
+    # abajo. 100% retrocompatible.
+    # ──────────────────────────────────────────────────────────────────
+    matched_indices: set = set()
+    try:
+        import asyncio as _asyncio
+        match_targets_idx: List[int] = []
+        match_coros = []
+        now_ts_utc = datetime.now(timezone.utc)
+        for i, it in enumerate(items):
+            vel = it.get("velocidad")
+            if not (isinstance(vel, (int, float)) and vel > 1.0):
+                continue
+            ts_str = it.get("timestamp")
+            if ts_str:
+                try:
+                    ts_dt = datetime.fromisoformat(ts_str)
+                    if (now_ts_utc - ts_dt).total_seconds() > 120:
+                        continue
+                except Exception:
+                    pass
+            user_id = it.get("user_id")
+            if not user_id:
+                continue
+            # Traer últimos 8 pings con buena precisión (orden ASC)
+            try:
+                cur_ts_dt = ts_dt if 'ts_dt' in dir() else now_ts_utc
+            except Exception:
+                cur_ts_dt = now_ts_utc
+            try:
+                window_from = cur_ts_dt - timedelta(minutes=3)
+                traj_cursor = db.gps_pings.find(
+                    {
+                        "user_id": user_id,
+                        "timestamp": {"$gte": window_from, "$lte": cur_ts_dt},
+                        "precision": {"$gt": 0, "$lte": _MAX_ACCEPTABLE_PRECISION_M},
+                    },
+                    {"_id": 0, "lat": 1, "lng": 1, "precision": 1, "timestamp": 1},
+                ).sort("timestamp", 1).limit(8)
+                traj = [p async for p in traj_cursor]
+                if len(traj) < 3:
+                    continue
+                match_targets_idx.append(i)
+                match_coros.append(_match_last_point(traj))
+            except Exception:
+                continue
+        if match_coros:
+            results = await _asyncio.gather(*match_coros, return_exceptions=True)
+            for idx, res in zip(match_targets_idx, results):
+                if isinstance(res, Exception) or res is None:
+                    continue
+                mlat, mlng = res
+                it = items[idx]
+                it["lat_raw"] = it.get("lat_raw") or it["lat"]
+                it["lng_raw"] = it.get("lng_raw") or it["lng"]
+                it["lat"] = mlat
+                it["lng"] = mlng
+                it["matched"] = True  # auditoría
+                matched_indices.add(idx)
+    except Exception:
+        logging.exception("OSRM match /gps/active falló (non-fatal, fallback a snap)")
+
+    # ──────────────────────────────────────────────────────────────────
     # Iter 67 — Road snapping para markers EN MOVIMIENTO (Waze-like).
     # Snapeamos la coord a la calle más cercana si:
     #   - velocidad > 1 m/s (en movimiento — snap en quietud es engañoso)
@@ -1076,6 +1246,10 @@ async def gps_active(
         snap_coros = []
         now_ts_utc = datetime.now(timezone.utc)
         for i, it in enumerate(items):
+            # Iter 78 — Si OSRM Match ya procesó este marker arriba,
+            # saltamos el snap individual para no doble-procesar.
+            if i in matched_indices:
+                continue
             vel = it.get("velocidad")
             if not (isinstance(vel, (int, float)) and vel > 1.0):
                 continue
