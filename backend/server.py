@@ -388,14 +388,34 @@ async def field_precheck(payload: FieldPrecheckRequest, request: Request):
     # bitácora "Inicia turno" en la fecha operativa de hoy → es reactivación
     # dentro del mismo turno y NO pedimos selfie. Si no hay → es inicio de
     # turno y SÍ pedimos. Fail-open: si algo falla, pedimos selfie (seguro).
+    #
+    # CASO ADICIONAL: si la bitácora "Inicia turno" de hoy EXISTE pero
+    # viene sin `evidencia_base64` (quedó en blanco por algún bug previo
+    # del cliente — p.ej. login sin cámara o APK viejo), SÍ pedimos selfie
+    # otra vez para que `mark_shift_start` haga BACKFILL de la evidencia
+    # faltante. Sin esto, un guardia con bitácora huérfana nunca volvería
+    # a tener oportunidad de completar la selfie del turno.
     needs_selfie = True
     try:
-        from attendance import _today_fecha_op, _bitacora_exists
+        from attendance import _today_fecha_op
         fecha_op = await _today_fecha_op(db, emp["id"])
-        if await _bitacora_exists(
-            db, emp["id"], user["id"], fecha_op, "Inicia turno"
-        ):
-            needs_selfie = False
+        existing = await db.bitacora.find_one(
+            {
+                "empresa_id": emp["id"],
+                "oficial_id": user["id"],
+                "fecha_operativa": fecha_op,
+                "deleted_at": None,
+                "descripcion": {"$regex": "^Inicia turno", "$options": "i"},
+            },
+            {"_id": 0, "evidencia_base64": 1},
+        )
+        if existing:
+            # Hay bitácora. ¿Tiene selfie real?
+            ev = existing.get("evidencia_base64")
+            if ev and isinstance(ev, str) and len(ev) > 100:
+                needs_selfie = False  # mismo turno + evidencia OK
+            # else: la bitácora quedó sin selfie → seguimos pidiéndola
+            #       para que el backfill llene el campo.
     except Exception:
         import logging
         logging.getLogger("sentinelx.field_precheck").exception(
