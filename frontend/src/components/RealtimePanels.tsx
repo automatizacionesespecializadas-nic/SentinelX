@@ -595,6 +595,41 @@ html,body,#map{margin:0;padding:0;height:100%;background:#050505;}
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 const mapObj = L.map('map').setView([${center.lat}, ${center.lng}], ${zoom});
+// Iter 78 (follow-up) — Persistencia de zoom+pan del operador.
+// Antes, cada 15s el polling de /gps/active disparaba un remount del
+// iframe (su key depende de la lista de códigos de guardias). En cada
+// remount volvíamos a setView([center], zoom=13) → el mapa saltaba al
+// inicio. Ahora: guardamos lat/lng/zoom en localStorage cada vez que el
+// operador hace pan o zoom (con un debounce corto). Al remount, si hay
+// una vista guardada reciente (<24h), la restauramos y NO ejecutamos
+// fitBounds. Si no hay o es muy vieja, usamos el center/fitBounds como
+// comportamiento por defecto.
+let __restoredView = false;
+try {
+  const raw = localStorage.getItem('sx_gps_view_v1');
+  if (raw) {
+    const v = JSON.parse(raw);
+    if (v && typeof v.lat === 'number' && typeof v.lng === 'number' &&
+        typeof v.zoom === 'number' && typeof v.ts === 'number' &&
+        (Date.now() - v.ts) < 24 * 60 * 60 * 1000) {
+      mapObj.setView([v.lat, v.lng], v.zoom);
+      __restoredView = true;
+    }
+  }
+} catch(e){}
+let __saveViewT = null;
+const __saveView = function(){
+  if (__saveViewT) clearTimeout(__saveViewT);
+  __saveViewT = setTimeout(function(){
+    try {
+      const c = mapObj.getCenter();
+      localStorage.setItem('sx_gps_view_v1', JSON.stringify({
+        lat: c.lat, lng: c.lng, zoom: mapObj.getZoom(), ts: Date.now()
+      }));
+    } catch(e){}
+  }, 300);
+};
+mapObj.on('moveend zoomend', __saveView);
 // Iter 59 — Proveedor free sin API key. Carto exige key ahora; OSM estándar es libre
 // y aplicamos filtro CSS (invert+hue-rotate) solo a esta capa para lograr el look dark
 // original. La capa satélite (Esri) queda intacta porque no lleva la clase sx-dark-tile.
@@ -786,7 +821,7 @@ paintAll(Date.now());
   };
   legendCtl.addTo(mapObj);
 })();
-if (data.length > 1) {
+if (data.length > 1 && !__restoredView) {
   mapObj.fitBounds(data.map(function(p){ return [p.lat, p.lng]; }), { padding:[40,40] });
 }
 setInterval(function() { paintAll(Date.now()); }, 30000);
