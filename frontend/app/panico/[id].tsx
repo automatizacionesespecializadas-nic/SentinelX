@@ -23,6 +23,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { colors } from "@/src/theme";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
+import { PanicCloseModal } from "@/src/components/PanicCloseModal";
 
 type PanicAlert = {
   id: string;
@@ -37,6 +38,8 @@ type PanicAlert = {
   created_at: string;
   atendida_at?: string | null;
   cerrada_at?: string | null;
+  // Iter 78 (follow-up) — Comentario redactado al cerrar la alerta.
+  comentario_cierre?: string | null;
   atendida_por?: string | null;
   cerrada_por?: string | null;
 };
@@ -60,6 +63,8 @@ export default function PanicDetailScreen() {
   const [loading, setLoading] = useState(true);
   const [actionBusy, setActionBusy] = useState<"atender" | "cerrar" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Iter 78 (follow-up) — Modal de cierre con comentario obligatorio.
+  const [showCloseModal, setShowCloseModal] = useState(false);
 
   const load = useCallback(async () => {
     if (!id) return;
@@ -98,13 +103,27 @@ export default function PanicDetailScreen() {
     }
   };
 
-  const onCerrar = async () => {
+  const onCerrar = () => {
+    // Iter 78 (follow-up) — Abrir modal para que el operador redacte
+    // un comentario describiendo lo sucedido y cómo se evacuó. El
+    // cierre real se hace desde `handleConfirmClose`.
+    if (!alert) return;
+    setShowCloseModal(true);
+  };
+
+  const handleConfirmClose = async (comentario: string) => {
     if (!alert) return;
     setActionBusy("cerrar");
     try {
-      const res = await api.cerrarPanico(alert.id);
-      if (res.ok) await load();
-      else Alert.alert("Error", res.error || "No se pudo cerrar.");
+      const res = await api.cerrarPanico(alert.id, comentario);
+      if (res.ok) {
+        setShowCloseModal(false);
+        await load();
+      } else {
+        // Re-lanzamos para que el modal muestre el error server-side
+        // (p. ej. "comentario mínimo 10 caracteres").
+        throw new Error(res.error || "No se pudo cerrar.");
+      }
     } finally {
       setActionBusy(null);
     }
@@ -221,6 +240,18 @@ export default function PanicDetailScreen() {
           )}
         </View>
 
+        {/* Iter 78 (follow-up) — Comentario de cierre (lo redactado por
+            el operador al cerrar la alerta). Solo visible cuando la
+            alerta está cerrada y tiene texto. */}
+        {alert.estado === "cerrada" && (alert as any).comentario_cierre ? (
+          <View style={styles.section}>
+            <Text style={styles.sectionTitle}>Reporte de cierre</Text>
+            <Text style={styles.reportText}>
+              {(alert as any).comentario_cierre}
+            </Text>
+          </View>
+        ) : null}
+
         {canManage && alert.estado !== "cerrada" && (
           <View style={styles.actionsRow}>
             {alert.estado === "activa" && (
@@ -246,6 +277,12 @@ export default function PanicDetailScreen() {
           </View>
         )}
       </ScrollView>
+      <PanicCloseModal
+        visible={showCloseModal}
+        alertLabel={alert ? `Alerta #${alert.id.slice(0, 8)}` : undefined}
+        onCancel={() => setShowCloseModal(false)}
+        onConfirm={handleConfirmClose}
+      />
     </SafeAreaView>
   );
 }
@@ -315,6 +352,23 @@ function makeStyles(colors: any) {
     actionCerrar: { backgroundColor: "#10b981" },
     actionBtnBusy: { opacity: 0.6 },
     actionBtnText: { color: "#fff", fontSize: 15, fontWeight: "700" },
+    section: {
+      marginTop: 16,
+      padding: 14,
+      backgroundColor: colors.surface.card,
+      borderRadius: 10,
+      borderWidth: 1,
+      borderColor: colors.surface.border,
+    },
+    sectionTitle: {
+      fontSize: 12,
+      fontWeight: "700",
+      color: colors.text.secondary,
+      letterSpacing: 0.5,
+      textTransform: "uppercase",
+      marginBottom: 8,
+    },
+    reportText: { fontSize: 14, color: colors.text.primary, lineHeight: 20 },
     errorIcon: { fontSize: 48, marginBottom: 12 },
     errorTitle: { fontSize: 20, fontWeight: "700", color: colors.text.primary, marginBottom: 8 },
     errorMsg: { fontSize: 14, color: colors.text.secondary, textAlign: "center" },

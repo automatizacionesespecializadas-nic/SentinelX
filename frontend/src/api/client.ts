@@ -539,8 +539,8 @@ export const api = {
     request<any[]>("GET", `/panico${estado ? `?estado=${estado}` : ""}`, undefined, true),
   atenderPanico: (id: string) =>
     request<{ ok: boolean }>("PATCH", `/panico/${id}/atender`, undefined, true),
-  cerrarPanico: (id: string) =>
-    request<{ ok: boolean }>("PATCH", `/panico/${id}/cerrar`, undefined, true),
+  cerrarPanico: (id: string, comentario: string) =>
+    request<{ ok: boolean }>("PATCH", `/panico/${id}/cerrar`, { comentario }, true),
   pushRegister: (expo_token: string, platform: string) =>
     request<{ ok: boolean }>("POST", "/push/register", { expo_token, platform }, true),
 

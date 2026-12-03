@@ -1767,12 +1767,43 @@ async def cerrar_panic(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    """Cierre de alerta de pánico.
+
+    Iter 78 (follow-up) — Ahora EXIGE un `comentario` con el relato de lo
+    sucedido y cómo se evacuó/resolvió. Queda auditado junto al cierre.
+    Mínimo 10 caracteres (nada de "ok", "x"); máximo 2000 para evitar
+    abusos. También graba `cerrada_por` para saber qué operador cerró.
+    """
     await enforce_perm(request.app.state.db, user, "panico", "edit")
     db = request.app.state.db
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    comentario_raw = (body or {}).get("comentario")
+    if not isinstance(comentario_raw, str):
+        raise HTTPException(
+            status_code=400,
+            detail="Debes escribir un comentario de cierre describiendo lo sucedido y cómo se evacuó.",
+        )
+    comentario = comentario_raw.strip()
+    if len(comentario) < 10:
+        raise HTTPException(
+            status_code=400,
+            detail="El comentario de cierre debe tener al menos 10 caracteres.",
+        )
+    if len(comentario) > 2000:
+        comentario = comentario[:2000]
     q = _tenant_query(user, {"id": alert_id})
     q.pop("deleted_at", None)
     result = await db.alertas_panico.update_one(
-        q, {"$set": {"estado": "cerrada", "cerrada_at": _now()}}
+        q,
+        {"$set": {
+            "estado": "cerrada",
+            "cerrada_at": _now(),
+            "cerrada_por": user.user_id,
+            "comentario_cierre": comentario,
+        }},
     )
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Alerta no encontrada")

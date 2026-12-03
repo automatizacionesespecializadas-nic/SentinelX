@@ -44,6 +44,7 @@ import { formatDateTime, formatTime } from "@/src/utils/datetime";
 import { getMapCenter } from "@/src/utils/mapCenters";
 import { colors, spacing, radius, typography } from "@/src/theme";
 import { createThemedStyles } from "@/src/utils/themedStyles";
+import { PanicCloseModal } from "@/src/components/PanicCloseModal";
 
 const isWeb = Platform.OS === "web";
 
@@ -947,11 +948,17 @@ export function PanicAlertsPanel() {
     await load();
   };
 
-  const cerrar = async (id: string) => {
-    const r = await api.cerrarPanico(id);
-    if (!r.ok) return Alert.alert("Error", r.error);
+  const cerrar = async (id: string, comentario: string) => {
+    const r = await api.cerrarPanico(id, comentario);
+    if (!r.ok) throw new Error(r.error || "No se pudo cerrar la alerta");
     await load();
   };
+
+  // Iter 78 (follow-up) — Modal de cierre con comentario obligatorio.
+  // El `closingAlert` guarda la alerta que el operador tocó "Cerrar";
+  // cuando confirma, se llama a `cerrar(id, comentario)`; en éxito se
+  // limpia y se refresca.
+  const [closingAlert, setClosingAlert] = useState<any | null>(null);
 
   return (
     <View style={styles.container} testID="panic-alerts-panel">
@@ -1057,7 +1064,7 @@ export function PanicAlertsPanel() {
                     </TouchableOpacity>
                   )}
                   <TouchableOpacity
-                    onPress={() => cerrar(a.id)}
+                    onPress={() => setClosingAlert(a)}
                     style={styles.btnGhost}
                     testID={`cerrar-${a.id}`}
                   >
@@ -1119,6 +1126,21 @@ export function PanicAlertsPanel() {
           ))
         )}
       </ScrollView>
+
+      <PanicCloseModal
+        visible={!!closingAlert}
+        alertLabel={
+          closingAlert
+            ? `${closingAlert.oficial_nombre || closingAlert.oficial_id || "Guardia"} · ${formatDateTime(closingAlert.created_at, tz)}`
+            : undefined
+        }
+        onCancel={() => setClosingAlert(null)}
+        onConfirm={async (comentario) => {
+          if (!closingAlert) return;
+          await cerrar(closingAlert.id, comentario);
+          setClosingAlert(null);
+        }}
+      />
     </View>
   );
 }
