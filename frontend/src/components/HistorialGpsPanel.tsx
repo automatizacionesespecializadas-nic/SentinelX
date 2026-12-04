@@ -26,6 +26,13 @@ import { Search, MapPin, Download } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
 import { colors, spacing, radius, typography } from "@/src/theme";
+import {
+  cleanTrack,
+  buildDrawLines,
+  makeFetchJson,
+  isRealFix,
+  type DrawLine,
+} from "@/src/gps/historialTrack";
 
 const isWeb = Platform.OS === "web";
 
@@ -357,284 +364,37 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
   }));
   const [snappedSegs, setSnappedSegs] = React.useState<SnapSeg[] | null>(null);
   const [stops, setStops] = React.useState<{ lat: number; lng: number; mins: number; t0: string; t1: string }[]>([]);
+  // [soporte 2026-12-05] Trazado ORDENADO listo para dibujar (ver src/gps/historialTrack.ts).
+  const [drawLines, setDrawLines] = React.useState<DrawLine[] | null>(null);
+  // Índices de pings válidos (sin (0,0), sin mocked, sin picos): el playback salta los demás.
+  const [keptIdx, setKeptIdx] = React.useState<number[] | null>(null);
   React.useEffect(() => {
     let cancelled = false;
     (async () => {
+      // [soporte 2026-12-05] Nueva búsqueda: nunca mostrar el trazado de la anterior.
+      setDrawLines(null);
+      setSnappedSegs(null);
+      setKeptIdx(null);
+      setStops([]);
       if (points.length < 2) return;
-      // Pulido mínimo de la traza antes del map-matching:
-      //   (b) Stop collapse: cuando el guarda está parado (radio 20 m
-      //       y duración >2 min) conservamos solo el primer y último
-      //       punto del cluster y emitimos un marcador "Parada Xm"
-      //       (amarillo) en el mapa.
-      const R_EARTH = 6371000;
-      const toRad = (d: number) => (d * Math.PI) / 180;
-      const hav = (la1: number, lo1: number, la2: number, lo2: number) => {
-        const dLat = toRad(la2 - la1), dLon = toRad(lo2 - lo1);
-        const a = Math.sin(dLat / 2) ** 2 +
-          Math.cos(toRad(la1)) * Math.cos(toRad(la2)) * Math.sin(dLon / 2) ** 2;
-        return 2 * R_EARTH * Math.asin(Math.sqrt(a));
-      };
-      // ─────────────────────────────────────────────────────────────────
-      // Iter 66 — FILTRO DE OUTLIERS pre-stop-collapse (endurecido).
-      // Problema reportado: en Redmi/MIUI el Fused emite rachas de 4-10
-      // pings con precisión 50-200 m que arman "diagonales" cruzando
-      // manzanas fuera de la calle. El filtro de Iter 64 (accuracy≤100 m
-      // + spike una pasada) solo cazaba picos aislados, no cadenas.
-      //
-      // Fix:
-      //   1. Accuracy cap más estricto: 50 m (deriva real en GNSS abierto
-      //      está siempre <20 m; si viene 50-200 es triangulación cell/wifi
-      //      disfrazada de "fused").
-      //   2. Mocked descartado.
-      //   3. Spike geométrico multi-pass (hasta 3 iteraciones): cada pasada
-      //      quita los outliers "en la punta" de una cadena, exponiendo al
-      //      siguiente candidato. Converge en 1-3 vueltas y luego se corta.
-      //
-      // Siguen siendo límites seguros: un coche a 100 km/h durante 10 s
-      // avanza 278 m — no se filtra porque va recto, no es spike.
-      // ─────────────────────────────────────────────────────────────────
-      let arr = points.slice();
-      const ACC_MAX_M = 50;
-      const SPIKE_JUMP_MIN_M = 80;
-      const SPIKE_RATIO = 3;
-      // 1) accuracy / mocked
-      arr = arr.filter((p) => {
-        if ((p as any).mocked === true) return false;
-        if (typeof p.acc === "number" && p.acc > ACC_MAX_M) return false;
-        return true;
+      const { cleaned, stops: stopList, keptIdx: kept } = cleanTrack(points);
+      if (!cancelled) {
+        setStops(stopList);
+        setKeptIdx(kept);
+      }
+      const res = await buildDrawLines(cleaned, makeFetchJson((u) => fetch(u)), {
+        forensic: user?.role === "super_admin",
+        isCancelled: () => cancelled,
       });
-      // 2) spike geométrico multi-pass
-      for (let pass = 0; pass < 3 && arr.length >= 3; pass++) {
-        const before = arr.length;
-        const kept: typeof arr = [arr[0]];
-        for (let i = 1; i < arr.length - 1; i++) {
-          const prev = arr[i - 1];
-          const cur = arr[i];
-          const next = arr[i + 1];
-          const d1 = hav(prev.lat, prev.lng, cur.lat, cur.lng);
-          const d2 = hav(cur.lat, cur.lng, next.lat, next.lng);
-          const dSkip = hav(prev.lat, prev.lng, next.lat, next.lng);
-          const isSpike =
-            d1 + d2 > SPIKE_RATIO * Math.max(dSkip, 1) &&
-            Math.min(d1, d2) > SPIKE_JUMP_MIN_M;
-          if (!isSpike) kept.push(cur);
-        }
-        kept.push(arr[arr.length - 1]);
-        arr = kept;
-        if (arr.length === before) break; // converge, no más outliers
-      }
-      // (b) Stop collapse: paradas reales se reducen a 2 anclas.
-      const stopList: { lat: number; lng: number; mins: number; t0: string; t1: string }[] = [];
-      if (arr.length >= 2) {
-        const collapsed: typeof arr = [];
-        let i = 0;
-        while (i < arr.length) {
-          let j = i;
-          while (
-            j + 1 < arr.length &&
-            hav(arr[i].lat, arr[i].lng, arr[j + 1].lat, arr[j + 1].lng) < 20
-          ) j++;
-          const dur = (new Date(arr[j].t).getTime() - new Date(arr[i].t).getTime()) / 1000;
-          if (j > i && dur > 120) {
-            collapsed.push(arr[i]);
-            collapsed.push(arr[j]);
-            let cLat = 0, cLng = 0;
-            for (let k = i; k <= j; k++) { cLat += arr[k].lat; cLng += arr[k].lng; }
-            const n = j - i + 1;
-            stopList.push({
-              lat: cLat / n,
-              lng: cLng / n,
-              mins: Math.round(dur / 60),
-              t0: arr[i].t,
-              t1: arr[j].t,
-            });
-          } else {
-            for (let k = i; k <= j; k++) collapsed.push(arr[k]);
-          }
-          i = j + 1;
-        }
-        arr = collapsed;
-      }
-      if (!cancelled) setStops(stopList);
-      const cleaned = arr;
-      // Iter 27 — CONFIG SIX SIGMA (raíz confirmada empíricamente):
-      //
-      //  1) El servidor OSRM PÚBLICO (router.project-osrm.org) tiene
-      //     un límite duro de ~11 puntos por request /match/v1. Con
-      //     12+ devuelve HTTP 400 "Too many trace coordinates". Por eso
-      //     el 100% de batches del historial caían al fallback /route
-      //     (líneas rectas inventadas). Fix: BATCH = 10.
-      //
-      //  2) Puntos con regime=static / static_heartbeat / cell_heartbeat
-      //     / pedestrian generan confidence ≈ 0.000 en el matching
-      //     (OSRM no puede inferir carretera cuando el guardia está
-      //     parado o caminando por callejones). Puntos regime=vehicle
-      //     dan confidence 0.9+ consistentemente. Fix: sólo enviar a
-      //     OSRM los puntos vehicle, los demás se dibujan sólo como
-      //     línea cruda.
-      //
-      //  3) Con 160+ requests seriales el matching tardaba 3-4 min.
-      //     Fix: paralelismo controlado de 4 requests en vuelo.
-      const BATCH = 10;
-      const OSRM_CONCURRENCY = 8;
-      // Iter 78 (follow-up) — Ampliado de { "vehicle" } a incluir
-      // "walking" y "pedestrian". Datos reales Dic 3-4: el Redmi
-      // (MIUI) clasifica agresivamente como `walking` incluso cuando
-      // el guardia va en moto / vehículo a baja velocidad — 189 pings
-      // de 6 h quedaban fuera de OSRM match y solo visibles como
-      // línea plateada punteada apenas distinguible sobre satélite.
-      // OSRM igualmente aplica radios dinámicos, bearings y filtro
-      // confidence ≥ 0.5 → los puntos a pie reales (velocidad 0) no
-      // atraviesan el umbral, así que no hay invenciones.
-      const OSRM_REGIMES = new Set(["vehicle", "walking", "pedestrian"]);
-      const fetchMatch = async (slice: any[]) => {
-        const coords = slice.map((p) => p.lng + "," + p.lat).join(";");
-        const ts = slice.map((p) => Math.floor(new Date(p.t).getTime() / 1000)).join(";");
-        // RADIOS DINÁMICOS por punto: usa la `accuracy` real del GPS del
-        // dispositivo, clamped a [4, 20] m. Esto fuerza a OSRM a:
-        //   - pegarse a la calle del giro real cuando la señal es buena
-        //     (radio ≤ 6 m → no puede saltar a una avenida paralela)
-        //   - tolerar puntos imprecisos sin descartarlos cuando hay deriva.
-        const rad = slice.map((p: any) => {
-          const a = typeof p.acc === "number" ? p.acc : 8;
-          return String(Math.min(20, Math.max(4, Math.round(a))));
-        }).join(";");
-        // BEARINGS (Fase 1): rumbo + tolerancia por punto. Si el chip GNSS
-        // reportó heading lo usamos; si no, lo derivamos del segmento
-        // anterior (proxy). Esto evita que OSRM proyecte al carril opuesto
-        // o tome una calle perpendicular ⇒ elimina la mayoría de
-        // "líneas rectas inventadas" y "ida-y-vueltas falsas".
-        // Tolerancia 60° → permite curvas reales sin ser excesivamente
-        // estricto. El primer punto va sin restricción (sin contexto).
-        const bearingFromPrev = (i: number): number | null => {
-          if (i === 0) return null;
-          const a = slice[i - 1], b = slice[i];
-          const dLat = b.lat - a.lat, dLng = b.lng - a.lng;
-          if (Math.abs(dLat) < 1e-6 && Math.abs(dLng) < 1e-6) return null;
-          const φ1 = (a.lat * Math.PI) / 180;
-          const φ2 = (b.lat * Math.PI) / 180;
-          const Δλ = ((b.lng - a.lng) * Math.PI) / 180;
-          const y = Math.sin(Δλ) * Math.cos(φ2);
-          const x = Math.cos(φ1) * Math.sin(φ2) - Math.sin(φ1) * Math.cos(φ2) * Math.cos(Δλ);
-          return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
-        };
-        const bear = slice.map((p: any, i: number) => {
-          let h: number | null = typeof p.hdg === "number" ? p.hdg : null;
-          if (h == null) h = bearingFromPrev(i);
-          // Formato OSRM: "bearing,tolerance" o "" si no hay dato.
-          return h == null ? "" : `${Math.round(h)},60`;
-        }).join(";");
-        const url = `https://router.project-osrm.org/match/v1/driving/${coords}?geometries=geojson&overview=full&tidy=true&gaps=split&radiuses=${rad}&bearings=${bear}&timestamps=${ts}`;
-        try {
-          const r = await fetch(url);
-          if (!r.ok) return null;
-          const j = await r.json();
-          if (j.code !== "Ok" || !j.matchings?.length) return null;
-          const segs: SnapSeg[] = [];
-          const rawCoords: [number, number][] = slice.map((p: any) => [p.lat, p.lng]);
-          for (const m of j.matchings) {
-            const conf = typeof m.confidence === "number" ? m.confidence : 0;
-            if (m.geometry?.coordinates?.length) {
-              segs.push({
-                coords: m.geometry.coordinates.map((c: number[]) => [c[1], c[0]] as [number, number]),
-                conf,
-                rawCoords,
-              });
-            }
-          }
-          return segs.length ? segs : null;
-        } catch { return null; }
-      };
-      const fetchRoute = async (slice: any[]) => {
-        const sample: any[] = [];
-        const step = Math.max(1, Math.ceil(slice.length / 50));
-        for (let i = 0; i < slice.length; i += step) sample.push(slice[i]);
-        if (sample[sample.length - 1] !== slice[slice.length - 1]) sample.push(slice[slice.length - 1]);
-        const coords = sample.map((p: any) => p.lng + "," + p.lat).join(";");
-        const url = `https://router.project-osrm.org/route/v1/driving/${coords}?geometries=geojson&overview=full`;
-        try {
-          const r = await fetch(url);
-          if (!r.ok) return null;
-          const j = await r.json();
-          if (j.code !== "Ok" || !j.routes?.length) return null;
-          const coords = j.routes[0].geometry.coordinates.map((c: number[]) => [c[1], c[0]] as [number, number]);
-          // conf=-1 marca fallback (Route no expone confidence).
-          return [{ coords, conf: -1 }] as SnapSeg[];
-        } catch { return null; }
-      };
-      // Iter 27 — CONSTRUCCIÓN DE BATCHES INTELIGENTES:
-      //   - Puntos vehicle contiguos → van a /match/v1 en batches de 10.
-      //   - Puntos non-vehicle (static/pedestrian/heartbeat) → NO se
-      //     envían a OSRM (confidence garantizada ≈ 0). Se dibujan solo
-      //     como línea cruda con conf=-1 (fallback silencioso).
-      type Batch = { pts: any[]; goesToOsrm: boolean };
-      const batches: Batch[] = [];
-      let cur: any[] = [];
-      let curVehicle = false;
-      for (const p of cleaned) {
-        const isVeh = OSRM_REGIMES.has(p.r);
-        if (cur.length && curVehicle !== isVeh) {
-          batches.push({ pts: cur, goesToOsrm: curVehicle });
-          cur = [];
-        }
-        cur.push(p);
-        curVehicle = isVeh;
-        // Vehicle batches se cortan a BATCH puntos (límite OSRM público).
-        if (curVehicle && cur.length >= BATCH) {
-          batches.push({ pts: cur, goesToOsrm: true });
-          cur = [];
-        }
-      }
-      if (cur.length) batches.push({ pts: cur, goesToOsrm: curVehicle });
-
-      // Procesar en paralelo con concurrency controlada. Los índices se
-      // preservan (out[i] corresponde a batches[i]) para mantener el
-      // orden cronológico del recorrido.
-      const out: SnapSeg[] = new Array(batches.length);
-      let idx = 0;
-      const workers = Array.from({ length: OSRM_CONCURRENCY }, async () => {
-        while (true) {
-          const my = idx++;
-          if (my >= batches.length) break;
-          if (cancelled) break;
-          const b = batches[my];
-          const rawCoords: [number, number][] = b.pts.map((p: any) => [p.lat, p.lng] as [number, number]);
-          // Iter 32 (Fix D) — Micro-batches de 1 punto crashean OSRM
-          // (HTTP 400 "coordinates" con un solo lng,lat). Los tratamos
-          // como fallback directo — un solo punto no es una ruta.
-          if (b.pts.length < 2) {
-            out[my] = { coords: rawCoords, conf: -1, rawCoords };
-            continue;
-          }
-          if (!b.goesToOsrm) {
-            // Non-vehicle → sólo crudo, sin llamar a OSRM.
-            out[my] = { coords: rawCoords, conf: -1, rawCoords };
-            continue;
-          }
-          let segs = await fetchMatch(b.pts);
-          if (!segs || segs.length === 0) segs = await fetchRoute(b.pts);
-          if (segs && segs.length) {
-            // Aseguramos rawCoords para el ratio-check del hybrid.
-            segs[0].rawCoords = rawCoords;
-            out[my] = segs[0];
-            for (let k = 1; k < segs.length; k++) {
-              segs[k].rawCoords = rawCoords;
-              out.push(segs[k]);
-            }
-          } else {
-            out[my] = { coords: rawCoords, conf: -1, rawCoords };
-          }
-        }
-      });
-      await Promise.all(workers);
-      const finalOut = out.filter(Boolean);
-      if (!cancelled && finalOut.length) setSnappedSegs(finalOut);
+      if (cancelled) return;
+      setSnappedSegs(res.snapSegs);
+      setDrawLines(res.lines);
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [items]);
   if (!isWeb) return null;
-  const first = points[0];
+  const first = (keptIdx && keptIdx.length ? points[keptIdx[0]] : null) || points.find((p) => isRealFix(p)) || points[0];
 
   // ═══════════════════════════════════════════════════════════════════════
   // SIX SIGMA — UX por rol (Iter 25 / 26)
@@ -795,6 +555,7 @@ L.control.layers({'Mapa':street,'Satélite':sat}, null, {position:'topright',col
 // Persistir view en cada movimiento/zoom (throttle 300ms).
 let _viewSaveTimer = null;
 m.on('moveend zoomend', () => {
+  try { if (DRAW_LINES.length === 0) return; } catch (_) { return; } // [soporte 2026-12-05] no guardar la vista provisional
   if (_viewSaveTimer) clearTimeout(_viewSaveTimer);
   _viewSaveTimer = setTimeout(() => {
     try {
@@ -813,8 +574,16 @@ m.on('moveend zoomend', () => {
 const data = ${JSON.stringify(points)};
 const STOPS = ${JSON.stringify(stops || [])};
 const SNAP_SEGS = ${JSON.stringify(snappedSegs || [])};
+const DRAW_LINES = ${JSON.stringify(drawLines || [])};
+const KEPT = ${keptIdx ? "new Set(" + JSON.stringify(keptIdx) + ")" : "null"};
 const TENANT_TZ = ${JSON.stringify(tenantTz || null)};
 const latlngs = data.map(p => [p.lat, p.lng]);
+// [soporte 2026-12-05] Los pings "offline" se guardan en (0,0): no son posiciones.
+function isReal(p) { return p && isFinite(p.lat) && isFinite(p.lng) && !(Math.abs(p.lat) < 1e-6 && Math.abs(p.lng) < 1e-6) && p.mocked !== true; }
+const validIdx = KEPT ? Array.from(KEPT).sort((a, b) => a - b) : data.map((p, i) => isReal(p) ? i : -1).filter(i => i >= 0);
+const validLL = validIdx.length ? validIdx.map(i => latlngs[i]) : latlngs;
+const firstIdx = validIdx.length ? validIdx[0] : 0;
+const lastIdx = validIdx.length ? validIdx[validIdx.length - 1] : data.length - 1;
 
 // Formateador de fecha/hora EN ZONA HORARIA DEL TENANT (no del browser).
 // Si el tenant no tiene tz configurada, cae a la del navegador.
@@ -846,7 +615,7 @@ function colorForConf(c) {
 }
 
 // Capa cruda (siempre creada; visible por defecto).
-const rawLine = L.polyline(latlngs, {
+const rawLine = L.polyline(validLL, {
   color:'#9aa6b2', weight:2, opacity:0.85, dashArray:'4 4'
 }).addTo(m);
 
@@ -885,25 +654,14 @@ SNAP_SEGS.forEach(seg => {
 });
 snapLayer.addTo(m);
 
-// ═══ MODO HÍBRIDO SIX SIGMA v3 (Iter 28) — MEJOR-DE-DOS POR SEGMENTO ═══
-// El usuario pidió explícitamente: por cada tramo del recorrido
-// **elegir UNA sola línea** (la mejor). Nada de superponer crudo+OSRM.
-//
-// REGLAS (aplicadas segmento por segmento):
-//   ACEPTAR OSRM (pintar en cyan) si:
-//     - seg.conf >= HYBRID_MIN_CONF (0.5), Y
-//     - ratio L_osrm / L_raw ∈ [0.5, 1.7] (evita atajos/rodeos inventados).
-//   ACEPTAR CRUDO (pintar en plata) si:
-//     - conf === -1 (fallback route/v1 o non-vehicle), O
-//     - conf < HYBRID_MIN_CONF, O
-//     - ratio fuera de rango.
-//
-// El resultado es UN SOLO TRAZADO CONTINUO donde en cada tramo se ve
-// SOLO el que gana el duelo — sin duplicación, sin líneas fantasma.
-const HYBRID_MIN_CONF = 0.5;
-const HYBRID_MIN_RATIO = 0.5;
-const HYBRID_MAX_RATIO = 1.7;
-
+// ═══ TRAZADO PRINCIPAL [soporte 2026-12-05] ════════════════════════════════════════
+// DRAW_LINES llega YA ORDENADO en el tiempo desde src/gps/historialTrack.ts:
+//   matched  = ruta pegada a la calle (OSRM), cyan sólido
+//   raw      = puntos medidos sin calle confiable (o parado), cyan sólido
+//   inferred = tramo SIN pings rellenado por la calle más probable, cyan PUNTEADO
+//   nodata   = tramo sin pings sin ruta plausible, gris punteado
+// Se eliminaron: los "puentes" rectos de hasta 800 m, los segmentos fuera de
+// orden y el relleno de huecos calculado desde pings erróneos.
 const R_EARTH = 6371000;
 const _toRad = d => (d * Math.PI) / 180;
 function haversineM(la1, lo1, la2, lo2) {
@@ -912,201 +670,25 @@ function haversineM(la1, lo1, la2, lo2) {
     Math.cos(_toRad(la1)) * Math.cos(_toRad(la2)) * Math.sin(dLon / 2) ** 2;
   return 2 * R_EARTH * Math.asin(Math.sqrt(a));
 }
-function polylineLengthM(coords) {
-  let L = 0;
-  for (let i = 1; i < coords.length; i++) {
-    L += haversineM(coords[i-1][0], coords[i-1][1], coords[i][0], coords[i][1]);
-  }
-  return L;
-}
-
-const hybridLayer = L.layerGroup();
-const hybridStats = { total: SNAP_SEGS.length, useOsrm: 0, useRaw: 0, rejConf: 0, rejRatio: 0, rejFallback: 0 };
-let prevEnd = null;  // último punto pintado (para conectar segmentos)
-
-// Iter 32 (Fix bug D orden) — __pbCyanCoords se inicializa AQUÍ, antes
-// del forEach que puede empujar coords a él. Antes se inicializaba
-// después del hybridLayer.eachLayer y fallaba con "Cannot read
-// properties of undefined (reading 'push')".
-window.__pbCyanCoords = [];
-
-// Iter 30 — para non-super_admin, cuando dibujamos un rawCoords que
-// contiene saltos > GAP_HIDE_M (500 m), NO lo pintamos como línea recta:
-// el gap-fill lo va a rellenar con la ruta OSRM inferida. Sólo super_admin
-// ve la línea recta cruda (verdad forense sobre drops).
-const GAP_HIDE_M_HDR = 500;
 const _IS_SUPER_ADMIN_INIT = ${isSuperAdmin};
-
-function drawPolylineSkippingGaps(coords, opts, layer) {
-  // Chunkea coords en sub-polylines cortando cuando la distancia entre
-  // dos puntos consecutivos > GAP_HIDE_M_HDR. Devuelve el último punto
-  // realmente pintado para que el "puente" siga funcionando.
-  let chunk = [coords[0]];
-  let lastDrawn = null;
-  for (let i = 1; i < coords.length; i++) {
-    const d = haversineM(coords[i-1][0], coords[i-1][1], coords[i][0], coords[i][1]);
-    if (d > GAP_HIDE_M_HDR) {
-      if (chunk.length >= 2) {
-        L.polyline(chunk, opts).addTo(layer);
-        lastDrawn = chunk[chunk.length - 1];
-      }
-      chunk = [coords[i]];
-    } else {
-      chunk.push(coords[i]);
-    }
-  }
-  if (chunk.length >= 2) {
-    L.polyline(chunk, opts).addTo(layer);
-    lastDrawn = chunk[chunk.length - 1];
-  }
-  return lastDrawn || coords[coords.length - 1];
-}
-
-SNAP_SEGS.forEach(seg => {
-  if (!seg.coords || seg.coords.length < 2) return;
-
-  // ─── DECISIÓN: OSRM o crudo? (mejor-de-dos) ───
-  let useOsrm = false;
-  if (seg.conf >= HYBRID_MIN_CONF && seg.rawCoords && seg.rawCoords.length >= 2) {
-    const Lo = polylineLengthM(seg.coords);
-    const Lr = polylineLengthM(seg.rawCoords);
-    if (Lr > 0) {
-      const ratio = Lo / Lr;
-      if (ratio >= HYBRID_MIN_RATIO && ratio <= HYBRID_MAX_RATIO) {
-        useOsrm = true;
-      } else {
-        hybridStats.rejRatio++;
-      }
-    }
-  } else if (seg.conf === -1) {
-    hybridStats.rejFallback++;
-  } else if (seg.conf < HYBRID_MIN_CONF) {
-    hybridStats.rejConf++;
-  }
-
-  // ─── DIBUJAR SÓLO UNA CAPA (no ambas) ───
-  const coordsToDraw = useOsrm ? seg.coords : (seg.rawCoords || seg.coords);
-  const color = useOsrm ? '#00E5FF' : '#e6edf3';
-  const weight = useOsrm ? 4 : 3;
-
-  // Puente entre segmentos consecutivos.
-  const first = coordsToDraw[0];
-  if (prevEnd && (prevEnd[0] !== first[0] || prevEnd[1] !== first[1])) {
-    const gap = haversineM(prevEnd[0], prevEnd[1], first[0], first[1]);
-    // V3+C — puente ampliado a 800 m en cyan sólido uniforme (para
-    // el cliente todo se ve como un único trazado, sin distinciones).
-    if (gap < 800) {
-      L.polyline([prevEnd, first], { color: '#00E5FF', weight: 4, opacity: 0.95 }).addTo(hybridLayer);
-    }
-  }
-
-  // Dibujado: OSRM en una sola polyline; crudo chunkeado para no pintar
-  // saltos > 500 m en non-super_admin.
-  // Iter 31 — para non-super_admin, si el seg es un batch VEHICLE
-  // rechazado (conf>=0 significa que vino de match, no fallback ni
-  // non-vehicle), NO pintamos el rawCoords blanco — lo va a rellenar
-  // el rerouting async más abajo con route/v1.
-  let endPt;
-  const isRejectedVehicle = !useOsrm && seg.conf >= 0;
-  if (useOsrm || _IS_SUPER_ADMIN_INIT) {
-    const pl = L.polyline(coordsToDraw, { color, weight, opacity: 0.95 });
-    if (useOsrm) pl.bindTooltip('OSRM ' + (seg.conf*100).toFixed(0) + '% conf', { sticky:true, direction:'top' });
-    pl.addTo(hybridLayer);
-    endPt = coordsToDraw[coordsToDraw.length - 1];
-    // Iter 32 — agregar SOLO las coords que se ven en cyan al pool del playback
-    if (useOsrm) coordsToDraw.forEach(c => window.__pbCyanCoords.push(c));
-  } else if (isRejectedVehicle) {
-    // V3 — Sin rerouting: los batches vehicle rechazados por conf/ratio
-    // se pintan como rawCoords en el mismo cyan sólido que el resto del
-    // trayecto — el cliente NO debe ver distinción visual entre "OSRM
-    // confiable" y "batch rechazado". La auditoría está en super_admin.
-    const rejOpts = { color: '#00E5FF', weight: 4, opacity: 0.95 };
-    endPt = drawPolylineSkippingGaps(coordsToDraw, rejOpts, hybridLayer);
-    coordsToDraw.forEach(c => window.__pbCyanCoords.push(c));
-  } else {
-    // Iter 33 — Para non-super_admin, TODO el trazado va en cyan sólido
-    // uniforme. Los non-vehicle (pedestrian/static/heartbeat) también
-    // se pintan cyan sólido para coherencia visual del cliente.
-    const nonVehOpts = { color: '#00E5FF', weight: 4, opacity: 0.95 };
-    endPt = drawPolylineSkippingGaps(coordsToDraw, nonVehOpts, hybridLayer);
-    // Añadir estas coords al pool cyan para el playback (Fix 2 de Iter 31).
-    coordsToDraw.forEach(c => window.__pbCyanCoords.push(c));
-  }
-
-  if (useOsrm) hybridStats.useOsrm++; else hybridStats.useRaw++;
-  prevEnd = endPt;
+const hybridLayer = L.layerGroup();
+window.__pbCyanCoords = [];
+const drawStats = { matched: 0, raw: 0, inferred: 0, nodata: 0 };
+DRAW_LINES.forEach(l => {
+  if (!l.coords || l.coords.length < 2) return;
+  let opts;
+  if (l.kind === 'inferred') opts = { color: '#00E5FF', weight: 4, opacity: 0.9, dashArray: '8 8' };
+  else if (l.kind === 'nodata') opts = { color: '#9aa6b2', weight: 2, opacity: 0.9, dashArray: '4 6' };
+  else if (l.kind === 'raw' && _IS_SUPER_ADMIN_INIT) opts = { color: '#e6edf3', weight: 3, opacity: 0.95 };
+  else opts = { color: '#00E5FF', weight: 4, opacity: 0.95 };
+  const pl = L.polyline(l.coords, opts);
+  if (l.tip) pl.bindTooltip(l.tip, { sticky: true, direction: 'top' });
+  pl.addTo(hybridLayer);
+  drawStats[l.kind] = (drawStats[l.kind] || 0) + 1;
+  if (l.kind !== 'nodata') l.coords.forEach(c => window.__pbCyanCoords.push(c));
 });
-try { window.HYBRID_STATS = hybridStats; window.SNAP_SEGS = SNAP_SEGS; } catch(_){}
-console.log('[Modo Híbrido v3 — mejor-de-dos]', hybridStats);
-
-// ═══ GAP FILL (Opción A) — SÓLO PARA NON-SUPER_ADMIN ══════════════════
-// Iter 29 — El usuario reportó una línea recta larga en Ticuantepe.
-// Análisis empírico del CSV real: hay UN gap de 7.4 km / 13 min sin
-// pings entre dos puntos vehicle consecutivos — típico de un drop del
-// foreground service durante una llamada WhatsApp. Para audiencias
-// operativas (admin, gerente, supervisor) preferimos INFERIR la ruta
-// más probable con OSRM route/v1 punto-a-punto, así el mapa se ve
-// completo y no engaña con una línea recta imposible.
-//
-// Super_admin NO recibe esta corrección — mantiene la línea recta
-// cruda para poder detectar visualmente los gaps y auditar el drop.
-const IS_SUPER_ADMIN_HDR = ${isSuperAdmin};
-const GAP_THRESHOLD_M = 300;
-
-if (!IS_SUPER_ADMIN_HDR) {
-  // ─── (A) Gaps entre pings consecutivos con d > 300 m ───
-  const gaps = [];
-  for (let i = 1; i < latlngs.length; i++) {
-    const [la1, lo1] = latlngs[i-1];
-    const [la2, lo2] = latlngs[i];
-    const d = haversineM(la1, lo1, la2, lo2);
-    if (d > GAP_THRESHOLD_M) gaps.push({ from: latlngs[i-1], to: latlngs[i], gapM: d });
-  }
-  if (gaps.length) {
-    console.log('[GAP FILL] gaps detectados:', gaps.length);
-    // Fetches concurrentes (máx 4 en vuelo). Cada gap → OSRM route/v1
-    // con 2 endpoints → dibujar la ruta inferida en cyan encima del
-    // hybridLayer, con tooltip que aclara que es INFERIDA (no medida).
-    (async () => {
-      const CONC = 8;
-      let gIdx = 0;
-      const workers = Array.from({length: CONC}, async () => {
-        while (gIdx < gaps.length) {
-          const my = gIdx++;
-          const g = gaps[my];
-          const url = 'https://router.project-osrm.org/route/v1/driving/' +
-            g.from[1] + ',' + g.from[0] + ';' + g.to[1] + ',' + g.to[0] +
-            '?geometries=geojson&overview=full';
-          try {
-            const r = await fetch(url);
-            if (!r.ok) continue;
-            const j = await r.json();
-            const geo = j.routes && j.routes[0] && j.routes[0].geometry;
-            if (geo && geo.coordinates && geo.coordinates.length >= 2) {
-              const coords = geo.coordinates.map(c => [c[1], c[0]]);
-              const pl = L.polyline(coords, { color:'#00E5FF', weight:4, opacity:0.9 });
-              pl.bindTooltip(
-                'Ruta inferida — sin pings ~' + (g.gapM/1000).toFixed(1) + ' km',
-                { sticky:true, direction:'top' }
-              );
-              pl.addTo(hybridLayer);
-              // Añadir al pool cyan para que el marker del playback siga la ruta
-              coords.forEach(c => window.__pbCyanCoords.push(c));
-            }
-          } catch(_) {}
-        }
-      });
-      await Promise.all(workers);
-      console.log('[GAP FILL] completado');
-    })();
-  }
-
-  // V3 — Rerouting de batches vehicle rechazados DESACTIVADO.
-  // Motivo: agregaba 20-30 fetches OSRM extra (~10 s de latencia).
-  // En su lugar, esos batches se pintan como rawCoords en cyan tenue
-  // en el forEach principal, y el puente de 800 m elimina cortes.
-}
-
+try { window.DRAW_STATS = drawStats; window.SNAP_SEGS = SNAP_SEGS; } catch(_){}
+console.log('[Historial GPS] trazado', drawStats);
 // Resumen en consola para análisis offline.
 console.log('[Modo Auditoría] Confidence por segmento:', confSummary, 'segs:', SNAP_SEGS.length);
 
@@ -1173,6 +755,12 @@ if (IS_SUPER_ADMIN) {
 }
 // Aplicar el modo inicial.
 setMode(DEFAULT_MODE);
+// [soporte 2026-12-05] Mientras se calcula el trazado por calles (1-3 s), mostrar
+// los puntos medidos como línea fina punteada para que el mapa no quede vacío.
+if (DEFAULT_MODE === 'hybrid' && DRAW_LINES.length === 0) {
+  rawLine.setStyle({color:'#9aa6b2', weight:2, opacity:0.85, dashArray:'4 4'});
+  rawLine.addTo(m);
+}
 
 // Marcadores de paradas (clusters >2min en radio 20m) — popup con tz tenant.
 STOPS.forEach(s => {
@@ -1186,11 +774,11 @@ STOPS.forEach(s => {
 });
 
 // Marcadores Inicio + Fin (popups con hora en zona del tenant).
-L.circleMarker(latlngs[0], {radius:7, color:'#22C55E', fillColor:'#22C55E', fillOpacity:0.95, weight:2})
-  .addTo(m).bindPopup('<b>Inicio</b><br>' + fmtTime(data[0].t));
+L.circleMarker(latlngs[firstIdx], {radius:7, color:'#22C55E', fillColor:'#22C55E', fillOpacity:0.95, weight:2})
+  .addTo(m).bindPopup('<b>Inicio</b><br>' + fmtTime(data[firstIdx].t));
 if (data.length > 1) {
-  L.circleMarker(latlngs[data.length-1], {radius:7, color:'#EF4444', fillColor:'#EF4444', fillOpacity:0.95, weight:2})
-    .addTo(m).bindPopup('<b>Fin</b><br>' + fmtTime(data[data.length-1].t));
+  L.circleMarker(latlngs[lastIdx], {radius:7, color:'#EF4444', fillColor:'#EF4444', fillOpacity:0.95, weight:2})
+    .addTo(m).bindPopup('<b>Fin</b><br>' + fmtTime(data[lastIdx].t));
 }
 
 // ═══ Puntos OFFLINE (queued=true) ══════════════════════════════════════
@@ -1200,7 +788,7 @@ if (data.length > 1) {
 // añadimos al inicio/fin porque allí ya hay marcadores propios.
 let offlineCount = 0;
 data.forEach((p, idx) => {
-  if (!p.queued) return;
+  if (!p.queued || !isReal(p)) return;
   if (idx === 0 || idx === data.length - 1) return; // ya hay marker Inicio/Fin
   offlineCount++;
   L.circleMarker([p.lat, p.lng], {
@@ -1217,7 +805,7 @@ if (offlineCount > 0) {
 const nowIcon = L.divIcon({className:'',
   html:'<div style="width:18px;height:18px;border-radius:50%;background:#00E5FF;border:3px solid #050505;box-shadow:0 0 12px #00E5FF"></div>',
   iconSize:[18,18], iconAnchor:[9,9]});
-const nowMarker = L.marker(latlngs[0], {icon: nowIcon}).addTo(m);
+const nowMarker = L.marker(latlngs[firstIdx], {icon: nowIcon}).addTo(m);
 
 // F-E: sólo fitBounds si NO hay view restaurado desde sessionStorage.
 // Esto preserva el zoom del operador entre auto-refreshes/remounts.
@@ -1257,9 +845,17 @@ function render(i) {
   // fuera de carretera, ej. patrullando peatonal).
   //
   // super_admin: NO se proyecta — mantiene la verdad forense del raw.
-  let pos = latlngs[idx];
+  // [soporte 2026-12-05] Ping descartado (0,0 / pico): el marcador no salta, se queda en el último válido.
+  let posIdx = idx;
+  if (KEPT && !KEPT.has(posIdx)) {
+    let k = posIdx;
+    while (k > 0 && !KEPT.has(k)) k--;
+    if (!KEPT.has(k)) { k = posIdx; while (k < data.length - 1 && !KEPT.has(k)) k++; }
+    if (KEPT.has(k)) posIdx = k;
+  }
+  let pos = latlngs[posIdx];
   if (!_IS_SUPER_ADMIN_INIT && window.__pbCyanCoords && window.__pbCyanCoords.length) {
-    const raw = latlngs[idx];
+    const raw = latlngs[posIdx];
     let bestD = Infinity, best = null;
     const arr = window.__pbCyanCoords;
     for (let k = 0; k < arr.length; k++) {
