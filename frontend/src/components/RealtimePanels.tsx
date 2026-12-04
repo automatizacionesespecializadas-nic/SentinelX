@@ -653,7 +653,14 @@ mapObj.on('baselayerchange', function(e){
   try { localStorage.setItem('sx_gps_layer', e.name === 'Satélite' ? 'satellite' : 'street'); } catch(e){}
 });
 const STALE_MS = 3 * 60 * 1000; // Iter 70 — "Sin señal" tras 3 min sin ping
-const data = ${JSON.stringify(points)};
+// Iter 78 (follow-up) — Antes "data" era const y se congelaba en el HTML
+// inicial del iframe. Como el "key" del iframe solo cambia cuando entran
+// o salen guardias, los markers quedaban "pegados" en su posición
+// inicial y nunca se movían aunque llegaran pings nuevos. Ahora "data"
+// es mutable y se actualiza vía postMessage desde React cada vez que
+// cambia "points". El iframe queda estable (no se recrea) → zoom/pan
+// del operador se preserva Y los markers se mueven casi en tiempo real.
+let data = ${JSON.stringify(points)};
 const markerLayers = {};
 // Paleta por rol — operaciones distingue de un vistazo guardia vs supervisor vs
 // vendedor vs otros. Guardia conserva el cyan histórico; roles no-guardia usan
@@ -826,13 +833,49 @@ if (data.length > 1 && !__restoredView) {
   mapObj.fitBounds(data.map(function(p){ return [p.lat, p.lng]; }), { padding:[40,40] });
 }
 setInterval(function() { paintAll(Date.now()); }, 30000);
+
+// Iter 78 (follow-up) — Canal de actualización en vivo.
+// Cada vez que /gps/active trae un ping nuevo, el host hace
+// postMessage({type:'sx_gps_update', data:[...]}). Repinta los
+// markers (con animación de 1.5 s heredada) sin re-crear el iframe
+// → zoom/pan del operador se preserva y el movimiento parece "en vivo".
+window.addEventListener('message', function(evt) {
+  const msg = evt && evt.data;
+  if (!msg || msg.type !== 'sx_gps_update' || !Array.isArray(msg.data)) return;
+  data = msg.data;
+  try { paintAll(Date.now()); } catch(e){}
+});
 </script></body></html>`;
+
+  // Iter 78 (follow-up) — Ref al iframe para empujar actualizaciones
+  // de posiciones por postMessage sin re-crear el map. El html inicial
+  // se congela en el primer render (con `JSON.stringify(points)`); todas
+  // las actualizaciones siguientes viajan por el canal 'sx_gps_update'.
+  // Usamos un useMemo para que el html se compute UNA sola vez y el
+  // iframe no remonte; `points` posteriores solo disparan el effect de
+  // postMessage.
+  const iframeRef = React.useRef<any>(null);
+  const htmlInitial = React.useMemo(() => html, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  React.useEffect(() => {
+    try {
+      const w = iframeRef.current?.contentWindow;
+      if (w && typeof w.postMessage === "function") {
+        w.postMessage({ type: "sx_gps_update", data: points }, "*");
+      }
+    } catch {}
+  }, [points]);
 
   return (
     <iframe
-      key={points.map((p) => p.code).sort().join("|") || "empty"}
+      ref={iframeRef}
+      // Iter 78 (follow-up) — key estable: el iframe NO se recrea cuando
+      // cambian los pings. Las actualizaciones viajan por postMessage.
+      // Antes `key={points.map(...).sort().join("|")}` recreaba el iframe
+      // al entrar/salir guardias y provocaba parpadeo + pérdida del zoom.
+      key="sx-gps-map"
       // @ts-ignore
-      srcDoc={html}
+      srcDoc={htmlInitial}
       style={{
         width: "100%",
         height: 360,
