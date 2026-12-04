@@ -68,28 +68,18 @@ function paletteFor(role?: string | null) {
 // Retorna el número MÁXIMO de columnas para un ancho dado. El renderer
 // después combina esto con `items.length` para hacer que las cards llenen
 // el ancho disponible incluso cuando hay menos items que columnas máximas.
-// Iter 78 (follow-up) — Grid responsivo basado en ancho mínimo de card.
-// ANTES: breakpoints fijos (<480 = 1 col, <800 = 2, etc.) hacían que si
-// el panel quedaba en 460-479 px (porque se agregaron widgets arriba),
-// las cards cayeran en modo 1-columna aunque hubiera espacio físico
-// para 2. AHORA: calculamos cuántas cards de MIN_CARD_W caben en el
-// ancho disponible → el grid se mantiene estable aunque el layout de
-// arriba crezca o se achique.
-const MIN_CARD_W = 200; // ancho mínimo cómodo para ver nombre + telemetría.
-const MAX_COLS_HARD = 5; // ultra-wide / 4K.
-function getMaxColumnsForWidth(width: number, gap: number = 12): number {
-  if (width <= 0) return 1;
-  // Fórmula: cols = floor((width + gap) / (MIN_CARD_W + gap))
-  const cols = Math.floor((width + gap) / (MIN_CARD_W + gap));
-  return Math.max(1, Math.min(MAX_COLS_HARD, cols));
+// Iter 78 (follow-up) — Grid fijo 2 columnas × 3 filas = 6 cards por
+// página. Si hay más guardias, entra la paginación automática. Las
+// cards se estiran al ancho disponible: cardWidth = (availableW - gap) / 2
+// → el tamaño es dinámico según la pantalla / resolución, pero el
+// NÚMERO de columnas queda siempre en 2 para preservar la lectura.
+const MAX_ROWS_PER_PAGE = 3;
+const MAX_COLS_HARD = 2;
+function getMaxColumnsForWidth(_width: number, _gap: number = 12): number {
+  // Siempre 2 columnas (grid fijo). El ancho de cada card se calcula
+  // en el llamador con cardWidth = (availableW - GAP) / 2.
+  return MAX_COLS_HARD;
 }
-
-// Iter 78 (follow-up) — Grid 2 filas × N columnas. El usuario quiere ver
-// las tarjetas en una matriz compacta de 2 filas y la cantidad de
-// columnas que quepa según ancho disponible (ver getMaxColumnsForWidth).
-// Antes eran 3 filas → en pantallas con panel acotado la vista quedaba
-// alta de más. Si hay más cards que caben en 2 × cols, se pagina.
-const MAX_ROWS_PER_PAGE = 2;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SS4-2: Helper para detectar super_admin
