@@ -706,34 +706,34 @@ app.include_router(notif_router)
 app.include_router(push_router)
 
 # ═══════════════════════════════════════════════════════════════════════════
-# Iter 78 (follow-up) — Módulo Streamax (JT/T 808-2013) AISLADO
-# Vive en sus propios archivos (`jt808.py`, `streamax_server.py`) y usa
-# collections Mongo dedicadas (`telemetry`, `streamax_terminals`,
-# `streamax_alertas`). Nada del core de SentinelX depende de este módulo.
+# Iter 78 (follow-up) — Módulo AVS IA (JT/T 808-2013) AISLADO
+# Vive en sus propios archivos (`jt808.py`, `avs_ia_server.py`) y usa
+# collections Mongo dedicadas (`telemetry`, `avs_ia_terminals`,
+# `avs_ia_alertas`). Nada del core de SentinelX depende de este módulo.
 # El servidor TCP se arranca en startup y se detiene en shutdown.
 # ═══════════════════════════════════════════════════════════════════════════
-from streamax_server import (  # noqa: E402
-    streamax_router,
+from avs_ia_server import (  # noqa: E402
+    avs_ia_router,
     test_zlm_router,
-    start_streamax_server,
-    stop_streamax_server,
+    start_avs_ia_server,
+    stop_avs_ia_server,
 )
-app.include_router(streamax_router)
+app.include_router(avs_ia_router)
 app.include_router(test_zlm_router)
 
 
 @app.on_event("startup")
-async def _streamax_startup():
+async def _avs_ia_startup():
     try:
-        await start_streamax_server(app, app.state.db)
+        await start_avs_ia_server(app, app.state.db)
     except Exception as e:
-        print(f"[streamax] startup falló: {e}")
+        print(f"[avs-ia] startup falló: {e}")
 
 
 @app.on_event("shutdown")
-async def _streamax_shutdown():
+async def _avs_ia_shutdown():
     try:
-        await stop_streamax_server(app)
+        await stop_avs_ia_server(app)
     except Exception:
         pass
 

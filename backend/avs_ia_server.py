@@ -1,12 +1,12 @@
-"""Streamax / N9 — módulo aislado de SentinelX.
+"""AVS IA — módulo aislado de SentinelX.
 
-Servidor TCP asíncrono JT/T 808-2013 para cámaras Streamax AD Plus y
+Servidor TCP asíncrono JT/T 808-2013 para cámaras cámara IA y
 serie N9. NO toca nada del core de SentinelX; vive en su propia
-collection Mongo (`telemetry` y `streamax_alertas`) y su propio router
-FastAPI (`/api/streamax/*`).
+collection Mongo (`telemetry` y `avs_ia_alertas`) y su propio router
+FastAPI (`/api/avs-ia/*`).
 
 Arquitectura:
-  - `start_streamax_server(app, db)`: crea un asyncio.Server en 0.0.0.0:6015
+  - `start_avs_ia_server(app, db)`: crea un asyncio.Server en 0.0.0.0:6015
     dentro del lifespan de FastAPI. Devuelve el objeto Server para parar
     en shutdown.
   - `active_connections: dict[str, asyncio.StreamWriter]`: writer vivo por
@@ -15,8 +15,8 @@ Arquitectura:
   - router FastAPI con endpoints de monitoreo + control.
 
 Env vars soportadas (opcionales):
-  - STREAMAX_TCP_PORT       (default 6015)
-  - STREAMAX_TCP_HOST       (default 0.0.0.0)
+  - AVS_IA_TCP_PORT       (default 6015)
+  - AVS_IA_TCP_HOST       (default 0.0.0.0)
   - ZLM_INTERNAL_URL        (ZLMediaKit, ej. http://127.0.0.1:80)
   - ZLM_SECRET              (secret del ZLM)
   - ZLM_TCP_HOST            (host a dónde el terminal manda video)
@@ -41,7 +41,7 @@ from jt808 import (
     parse_packet,
 )
 
-logger = logging.getLogger("sentinelx.streamax")
+logger = logging.getLogger("sentinelx.avs_ia")
 logger.setLevel(logging.INFO)
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -89,7 +89,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
     # Registramos la conexión viva del terminal (primer frame o cualquiera)
     active_connections[terminal_id] = writer
     peer = writer.get_extra_info("peername")
-    print(f"[streamax] ← terminal={terminal_id} msg_id=0x{msg_id:04X} seq={client_seq} from {peer}")
+    print(f"[avs-ia] ← terminal={terminal_id} msg_id=0x{msg_id:04X} seq={client_seq} from {peer}")
 
     server_seq = _next_server_seq(terminal_id)
 
@@ -99,7 +99,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
         writer.write(resp)
         await writer.drain()
         try:
-            await db.streamax_terminals.update_one(
+            await db.avs_ia_terminals.update_one(
                 {"terminal_id": terminal_id},
                 {"$set": {
                     "terminal_id": terminal_id,
@@ -109,8 +109,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                 upsert=True,
             )
         except Exception:
-            logger.exception("Mongo upsert streamax_terminals falló")
-        print(f"[streamax] → terminal={terminal_id} 0x8100 Registro OK (auth=123456)")
+            logger.exception("Mongo upsert avs_ia_terminals falló")
+        print(f"[avs-ia] → terminal={terminal_id} 0x8100 Registro OK (auth=123456)")
         return
 
     # ── Autenticación / Heartbeat / Reporte GPS → ACK general ───────────
@@ -136,20 +136,20 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
             except Exception:
                 logger.exception("Mongo insert telemetry falló")
             print(
-                f"[streamax] 📍 terminal={terminal_id} "
+                f"[avs-ia] 📍 terminal={terminal_id} "
                 f"lat={gps['lat']:.6f} lon={gps['lon']:.6f} "
                 f"v={gps['speed_kmh']:.1f} km/h alarm=0x{gps['alarm_flag']:08X}"
             )
 
             # ── Alerta IA / ADAS / DMS / FR ─────────────────────────────
-            # Streamax y N9 reportan eventos de IA en additional_items
+            # Las cámaras reportan eventos de IA en additional_items
             # dentro del body de 0x0200 (bytes 28+). Para una primera
             # integración simplificamos: cualquier alarm_flag != 0
-            # genera una entrada en `streamax_alertas` que el frontend
+            # genera una entrada en `avs_ia_alertas` que el frontend
             # puede escuchar y escalar al Centro de Monitoreo.
             if gps["alarm_flag"] != 0:
                 try:
-                    await db.streamax_alertas.insert_one({
+                    await db.avs_ia_alertas.insert_one({
                         "terminal_id": terminal_id,
                         "alarm_flag": gps["alarm_flag"],
                         "lat": gps["lat"],
@@ -160,9 +160,9 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                         "estado": "activa",
                         "source": "jt808_0x0200",
                     })
-                    print(f"[streamax] 🚨 alerta activa terminal={terminal_id} flag=0x{gps['alarm_flag']:08X}")
+                    print(f"[avs-ia] 🚨 alerta activa terminal={terminal_id} flag=0x{gps['alarm_flag']:08X}")
                 except Exception:
-                    logger.exception("Mongo insert streamax_alertas falló")
+                    logger.exception("Mongo insert avs_ia_alertas falló")
         return
 
     # ── Otros ids: por ahora ACK general para no colgar la sesión ───────
@@ -177,7 +177,7 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
     despacha a `_handle_frame`.
     """
     peer = writer.get_extra_info("peername")
-    print(f"[streamax] ✓ conexión de {peer}")
+    print(f"[avs-ia] ✓ conexión de {peer}")
     buf = bytearray()
     terminal_id_for_cleanup: Optional[str] = None
     try:
@@ -219,7 +219,7 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
     except Exception:
         logger.exception(f"Error en conexión {peer}")
     finally:
-        print(f"[streamax] ✗ desconexión {peer}")
+        print(f"[avs-ia] ✗ desconexión {peer}")
         # Limpiar active_connections si el writer sigue siendo el nuestro
         if terminal_id_for_cleanup and active_connections.get(terminal_id_for_cleanup) is writer:
             active_connections.pop(terminal_id_for_cleanup, None)
@@ -230,15 +230,15 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
             pass
 
 
-async def start_streamax_server(app, db) -> None:
-    """Lanza el asyncio.Server TCP en 0.0.0.0:STREAMAX_TCP_PORT.
+async def start_avs_ia_server(app, db) -> None:
+    """Lanza el asyncio.Server TCP en 0.0.0.0:AVS_IA_TCP_PORT.
     Idempotente: si ya está corriendo, no hace nada.
     """
     global _tcp_server
     if _tcp_server is not None:
         return
-    host = os.environ.get("STREAMAX_TCP_HOST", "0.0.0.0")
-    port = int(os.environ.get("STREAMAX_TCP_PORT", "6015"))
+    host = os.environ.get("AVS_IA_TCP_HOST", "0.0.0.0")
+    port = int(os.environ.get("AVS_IA_TCP_PORT", "6015"))
 
     async def _conn_cb(reader, writer):
         await _handle_client(db, reader, writer)
@@ -246,14 +246,14 @@ async def start_streamax_server(app, db) -> None:
     try:
         _tcp_server = await asyncio.start_server(_conn_cb, host=host, port=port)
         # Guardamos en app.state para poder consultarlo y parar en shutdown.
-        app.state.streamax_server = _tcp_server
-        print(f"[streamax] 🚀 TCP JT808 escuchando en {host}:{port}")
+        app.state.avs_ia_server = _tcp_server
+        print(f"[avs-ia] 🚀 TCP JT808 escuchando en {host}:{port}")
     except OSError as e:
-        logger.exception(f"[streamax] No se pudo abrir puerto {host}:{port}: {e}")
+        logger.exception(f"[avs-ia] No se pudo abrir puerto {host}:{port}: {e}")
         _tcp_server = None
 
 
-async def stop_streamax_server(app) -> None:
+async def stop_avs_ia_server(app) -> None:
     """Cierra el TCP server en shutdown. Idempotente."""
     global _tcp_server
     srv = _tcp_server
@@ -262,9 +262,9 @@ async def stop_streamax_server(app) -> None:
     try:
         srv.close()
         await srv.wait_closed()
-        print("[streamax] TCP JT808 detenido")
+        print("[avs-ia] TCP JT808 detenido")
     except Exception:
-        logger.exception("[streamax] Error cerrando TCP server")
+        logger.exception("[avs-ia] Error cerrando TCP server")
     finally:
         _tcp_server = None
         for tid, w in list(active_connections.items()):
@@ -276,14 +276,14 @@ async def stop_streamax_server(app) -> None:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# REST API — namespace propio /api/streamax/*
+# REST API — namespace propio /api/avs-ia/*
 # ═══════════════════════════════════════════════════════════════════════════
 
-streamax_router = APIRouter(prefix="/api/streamax", tags=["streamax"])
+avs_ia_router = APIRouter(prefix="/api/avs-ia", tags=["avs_ia"])
 
 
-@streamax_router.get("/status")
-async def streamax_status():
+@avs_ia_router.get("/status")
+async def avs_ia_status():
     """Estado del servidor TCP y conexiones vivas."""
     return {
         "tcp_server_up": _tcp_server is not None,
@@ -292,20 +292,20 @@ async def streamax_status():
     }
 
 
-@streamax_router.get("/terminals")
-async def streamax_terminals(request: Request):
+@avs_ia_router.get("/terminals")
+async def avs_ia_terminals(request: Request):
     """Lista de terminales registrados (histórico desde Mongo)."""
     db = request.app.state.db
     rows = [
-        r async for r in db.streamax_terminals.find({}, {"_id": 0}).sort("last_register_at", -1)
+        r async for r in db.avs_ia_terminals.find({}, {"_id": 0}).sort("last_register_at", -1)
     ]
     for r in rows:
         r["online"] = r.get("terminal_id") in active_connections
     return {"terminals": rows}
 
 
-@streamax_router.get("/telemetry/{terminal_id}")
-async def streamax_telemetry(terminal_id: str, request: Request, limit: int = 50):
+@avs_ia_router.get("/telemetry/{terminal_id}")
+async def avs_ia_telemetry(terminal_id: str, request: Request, limit: int = 50):
     """Últimos N puntos de telemetría de un terminal."""
     db = request.app.state.db
     rows = [
@@ -316,25 +316,25 @@ async def streamax_telemetry(terminal_id: str, request: Request, limit: int = 50
     return {"terminal_id": terminal_id, "points": rows}
 
 
-@streamax_router.get("/alerts")
-async def streamax_alerts(request: Request, estado: Optional[str] = None, limit: int = 50):
+@avs_ia_router.get("/alerts")
+async def avs_ia_alerts(request: Request, estado: Optional[str] = None, limit: int = 50):
     """Alertas de IA / ADAS / DMS / FR generadas por las cámaras."""
     db = request.app.state.db
     q: Dict[str, Any] = {}
     if estado:
         q["estado"] = estado
     rows = [
-        r async for r in db.streamax_alertas.find(q, {"_id": 0})
+        r async for r in db.avs_ia_alertas.find(q, {"_id": 0})
         .sort("received_at", -1)
         .limit(min(max(limit, 1), 500))
     ]
     return {"alertas": rows}
 
 
-@streamax_router.patch("/alerts/{alert_id}/cerrar")
-async def streamax_close_alert(alert_id: str, request: Request):
+@avs_ia_router.patch("/alerts/{alert_id}/cerrar")
+async def avs_ia_close_alert(alert_id: str, request: Request):
     db = request.app.state.db
-    r = await db.streamax_alertas.update_one(
+    r = await db.avs_ia_alertas.update_one(
         {"terminal_id": alert_id} if len(alert_id) == 12 else {"_id": alert_id},
         {"$set": {"estado": "cerrada", "cerrada_at": datetime.now(timezone.utc)}},
     )
@@ -351,8 +351,8 @@ class StreamStartReq(BaseModel):
     udp_port: int = 0
 
 
-@streamax_router.post("/stream/start")
-async def streamax_stream_start(req: StreamStartReq):
+@avs_ia_router.post("/stream/start")
+async def avs_ia_stream_start(req: StreamStartReq):
     """Envía 0x9101 (iniciar streaming real) a un terminal conectado.
 
     Pide que el terminal transmita RTP a ZLMediaKit. El host/puerto se
@@ -396,7 +396,7 @@ async def streamax_stream_start(req: StreamStartReq):
         writer.write(packet)
         await writer.drain()
     except Exception:
-        logger.exception("[streamax] Error enviando 0x9101")
+        logger.exception("[avs-ia] Error enviando 0x9101")
         raise HTTPException(status_code=500, detail="Error enviando al terminal")
 
     return {
@@ -410,10 +410,10 @@ async def streamax_stream_start(req: StreamStartReq):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# Endpoint global de test de ZLM (FUERA del router streamax, en /api/)
+# Endpoint global de test de ZLM (FUERA del router avs_ia, en /api/)
 # ═══════════════════════════════════════════════════════════════════════════
 
-test_zlm_router = APIRouter(prefix="/api", tags=["streamax-infra"])
+test_zlm_router = APIRouter(prefix="/api", tags=["avs-ia-infra"])
 
 
 @test_zlm_router.get("/test-zlm")
@@ -429,6 +429,13 @@ async def test_zlm():
         raise HTTPException(status_code=400, detail="ZLM_INTERNAL_URL no configurado")
     if not zlm_secret:
         raise HTTPException(status_code=400, detail="ZLM_SECRET no configurado")
+
+    # Iter 78 (follow-up) — Normalización defensiva. Si el operador guardó
+    # el valor sin esquema (p. ej. "127.0.0.1:80", "zlm.mired.com") lo
+    # anteponemos automáticamente. httpx exige http:// o https:// explícito.
+    zlm_url = zlm_url.strip()
+    if not (zlm_url.startswith("http://") or zlm_url.startswith("https://")):
+        zlm_url = "http://" + zlm_url
 
     url = f"{zlm_url.rstrip('/')}/index/api/getServerConfig"
     try:

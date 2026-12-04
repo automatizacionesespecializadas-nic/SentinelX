@@ -1,5 +1,5 @@
 /**
- * Iter 78 (follow-up) — Streamax / N9 panel (JT/T 808-2013).
+ * Iter 78 (follow-up) — AVS IA panel (JT/T 808-2013).
  *
  * Panel aislado del core de SentinelX. Muestra:
  *   • Estado del servidor TCP (puerto 6015) y cuántos terminales están
@@ -14,8 +14,8 @@
  *     0x9101 al terminal con host/puerto de ZLM.
  *
  * NO modifica ningún endpoint, panel ni estado del core. Toda la data
- * vive en collections dedicadas: `telemetry`, `streamax_terminals`,
- * `streamax_alertas`.
+ * vive en collections dedicadas: `telemetry`, `avs_ia_terminals`,
+ * `avs_ia_alertas`.
  */
 import React, { useCallback, useEffect, useState } from "react";
 import {
@@ -43,7 +43,7 @@ interface Terminal {
   online: boolean;
 }
 
-interface StreamaxAlert {
+interface AvsIaAlert {
   terminal_id: string;
   alarm_flag: number;
   lat: number;
@@ -94,10 +94,10 @@ async function getToken(): Promise<string | null> {
   }
 }
 
-export function StreamaxPanel() {
+export function AvsIaPanel() {
   const [status, setStatus] = useState<StatusRes | null>(null);
   const [terminals, setTerminals] = useState<Terminal[]>([]);
-  const [alerts, setAlerts] = useState<StreamaxAlert[]>([]);
+  const [alerts, setAlerts] = useState<AvsIaAlert[]>([]);
   const [loading, setLoading] = useState(false);
   const [zlmResult, setZlmResult] = useState<string | null>(null);
 
@@ -106,9 +106,9 @@ export function StreamaxPanel() {
     try {
       const token = await getToken();
       const [s, t, a] = await Promise.all([
-        apiGet<StatusRes>("/api/streamax/status", token),
-        apiGet<{ terminals: Terminal[] }>("/api/streamax/terminals", token),
-        apiGet<{ alertas: StreamaxAlert[] }>("/api/streamax/alerts?estado=activa", token),
+        apiGet<StatusRes>("/api/avs-ia/status", token),
+        apiGet<{ terminals: Terminal[] }>("/api/avs-ia/terminals", token),
+        apiGet<{ alertas: AvsIaAlert[] }>("/api/avs-ia/alerts?estado=activa", token),
       ]);
       setStatus(s);
       setTerminals(t.terminals || []);
@@ -142,7 +142,7 @@ export function StreamaxPanel() {
   const startStream = async (terminal_id: string) => {
     try {
       const token = await getToken();
-      const r: any = await apiPost("/api/streamax/stream/start", token, {
+      const r: any = await apiPost("/api/avs-ia/stream/start", token, {
         terminal_id,
         channel: 1,
         data_type: 0,
@@ -162,8 +162,8 @@ export function StreamaxPanel() {
       {/* Header */}
       <View style={styles.header}>
         <Camera size={24} color={colors.tactical.telemetry} />
-        <Text style={styles.title}>Streamax / N9 — JT808 (IA · ADAS · DMS · FR)</Text>
-        <TouchableOpacity onPress={load} style={styles.iconBtn} testID="streamax-refresh">
+        <Text style={styles.title}>AVS IA — JT808 (ADAS · DMS · FR)</Text>
+        <TouchableOpacity onPress={load} style={styles.iconBtn} testID="avs-ia-refresh">
           <RefreshCw size={18} color={colors.text.secondary} />
         </TouchableOpacity>
       </View>
@@ -197,7 +197,7 @@ export function StreamaxPanel() {
         </View>
 
         <View style={[styles.rowBetween, { marginTop: spacing.sm }]}>
-          <TouchableOpacity onPress={testZlm} style={styles.btnGhost} testID="streamax-test-zlm">
+          <TouchableOpacity onPress={testZlm} style={styles.btnGhost} testID="avs-ia-test-zlm">
             <Text style={styles.btnGhostText}>Probar ZLMediaKit</Text>
           </TouchableOpacity>
           {zlmResult && (
@@ -282,7 +282,7 @@ export function StreamaxPanel() {
                 <TouchableOpacity
                   onPress={() => startStream(t.terminal_id)}
                   style={styles.btnPrimary}
-                  testID={`streamax-stream-${t.terminal_id}`}
+                  testID={`avs-ia-stream-${t.terminal_id}`}
                 >
                   <Play size={12} color="#fff" />
                   <Text style={styles.btnPrimaryText}>Iniciar video</Text>

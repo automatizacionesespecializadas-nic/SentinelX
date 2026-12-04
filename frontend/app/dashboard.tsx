@@ -73,7 +73,7 @@ import CrudPanel from "@/src/components/CrudPanel";
 import TenantScopeSelector from "@/src/components/TenantScopeSelector";
 import { NotificationBell } from "@/src/components/NotificationBell";
 import { NotificationSettingsPanel } from "@/src/components/NotificationSettings";
-import { StreamaxPanel } from "@/src/components/StreamaxPanel";
+import { AvsIaPanel } from "@/src/components/AvsIaPanel";
 import { RESOURCES } from "@/src/resources";
 import GuardScreen from "@/src/components/GuardScreen";
 import { GpsMapPanel, PanicAlertsPanel } from "@/src/components/RealtimePanels";
@@ -437,9 +437,9 @@ const ADMIN_TABS: TabDef[] = [
   { key: "nylon", label: "Nylon", icon: Package, group: "activos", roles: _FULL_ADMIN },
   { key: "traslados", label: "Traslados", icon: Truck, group: "activos", roles: _ADMIN_WRITE },
   { key: "camaras", label: "Cámaras", icon: Camera, group: "activos", roles: _ADMIN_WRITE },
-  // Iter 78 (follow-up) — Módulo Streamax JT808 aislado. Lista de
+  // Iter 78 (follow-up) — Módulo AVS IA JT808 aislado. Lista de
   // terminales conectados + alertas IA/ADAS/DMS/FR + telemetry.
-  { key: "streamax", label: "Streamax (IA)", icon: Camera, group: "activos", roles: ["super_admin", "admin_empresa"] },
+  { key: "avs_ia", label: "AVS IA", icon: Camera, group: "activos", roles: ["super_admin", "admin_empresa"] },
   // Reportes (analytics / read-only). Cliente can see (scoped to cliente_id).
   { key: "ejecutivo", label: "Ejecutivo", icon: BarChart3, group: "reportes", roles: _REPORTS_VIEW },
   { key: "horas-trabajadas", label: "Horas Trabajadas", icon: Clock, group: "reportes", roles: _REPORTS_VIEW },
@@ -691,8 +691,8 @@ function AdminTabsView({ role }: { role: string }) {
           <DbAdminPanel />
         ) : tab === "notif-config" ? (
           <NotificationSettingsPanel />
-        ) : tab === "streamax" ? (
-          <StreamaxPanel />
+        ) : tab === "avs_ia" ? (
+          <AvsIaPanel />
         ) : RESOURCES[tab] ? (
           <CrudPanel resource={RESOURCES[tab]} presetFilter={presetFilter} />
         ) : (

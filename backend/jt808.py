@@ -1,6 +1,6 @@
 """JT/T 808-2013 protocol helpers.
 
-Módulo aislado del core de SentinelX para integración de cámaras Streamax
+Módulo aislado del core de SentinelX para integración de cámaras AVS IA
 AD Plus y serie N9 (JT808-2013 / 2016). Nada acá importa de otros módulos
 del backend (atención: NO tocar las funciones existentes del core).
 """
