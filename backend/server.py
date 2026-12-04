@@ -705,6 +705,38 @@ from push_service import push_router  # noqa: E402
 app.include_router(notif_router)
 app.include_router(push_router)
 
+# ═══════════════════════════════════════════════════════════════════════════
+# Iter 78 (follow-up) — Módulo Streamax (JT/T 808-2013) AISLADO
+# Vive en sus propios archivos (`jt808.py`, `streamax_server.py`) y usa
+# collections Mongo dedicadas (`telemetry`, `streamax_terminals`,
+# `streamax_alertas`). Nada del core de SentinelX depende de este módulo.
+# El servidor TCP se arranca en startup y se detiene en shutdown.
+# ═══════════════════════════════════════════════════════════════════════════
+from streamax_server import (  # noqa: E402
+    streamax_router,
+    test_zlm_router,
+    start_streamax_server,
+    stop_streamax_server,
+)
+app.include_router(streamax_router)
+app.include_router(test_zlm_router)
+
+
+@app.on_event("startup")
+async def _streamax_startup():
+    try:
+        await start_streamax_server(app, app.state.db)
+    except Exception as e:
+        print(f"[streamax] startup falló: {e}")
+
+
+@app.on_event("shutdown")
+async def _streamax_shutdown():
+    try:
+        await stop_streamax_server(app)
+    except Exception:
+        pass
+
 # Iter 58.6 — CORS configurable via env var `ALLOW_ORIGINS` (comma-separated).
 # Si no está definida, cae en `["*"]` como antes (dev / preview).
 # Ejemplo: ALLOW_ORIGINS="https://app.sentinelx.com,https://admin.sentinelx.com"

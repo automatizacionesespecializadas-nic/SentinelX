@@ -1,0 +1,423 @@
+/**
+ * Iter 78 (follow-up) — Streamax / N9 panel (JT/T 808-2013).
+ *
+ * Panel aislado del core de SentinelX. Muestra:
+ *   • Estado del servidor TCP (puerto 6015) y cuántos terminales están
+ *     online en este momento.
+ *   • Lista de terminales registrados (histórico desde Mongo) con
+ *     indicador de ONLINE / OFFLINE según si el writer TCP sigue activo.
+ *   • Alertas IA/ADAS/DMS/FR generadas por los eventos 0x0200 con
+ *     `alarm_flag != 0` → visibles aquí y escalables al Centro de
+ *     Monitoreo (igual flujo que pánico).
+ *   • Botón para pedir ping de ZLMediaKit (`/api/test-zlm`).
+ *   • Por cada terminal online: botón "Iniciar streaming" que envía
+ *     0x9101 al terminal con host/puerto de ZLM.
+ *
+ * NO modifica ningún endpoint, panel ni estado del core. Toda la data
+ * vive en collections dedicadas: `telemetry`, `streamax_terminals`,
+ * `streamax_alertas`.
+ */
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  View,
+  Text,
+  ScrollView,
+  TouchableOpacity,
+  ActivityIndicator,
+  StyleSheet,
+  Alert,
+} from "react-native";
+import { Camera, Wifi, WifiOff, Play, AlertTriangle, RefreshCw, CheckCircle2, XCircle } from "lucide-react-native";
+import { colors, spacing, radius, typography } from "@/src/theme";
+import Constants from "expo-constants";
+
+const BACKEND_URL =
+  (Constants.expoConfig?.extra as any)?.EXPO_BACKEND_URL ||
+  (process.env as any).EXPO_BACKEND_URL ||
+  "";
+
+interface Terminal {
+  terminal_id: string;
+  last_register_at?: string | null;
+  last_peer?: string | null;
+  online: boolean;
+}
+
+interface StreamaxAlert {
+  terminal_id: string;
+  alarm_flag: number;
+  lat: number;
+  lon: number;
+  speed_kmh: number;
+  device_time: string;
+  received_at: string;
+  estado: string;
+}
+
+interface StatusRes {
+  tcp_server_up: boolean;
+  active_terminals: string[];
+  count: number;
+}
+
+async function apiGet<T>(path: string, token: string | null): Promise<T> {
+  const url = `${BACKEND_URL}${path}`;
+  const r = await fetch(url, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
+  return r.json();
+}
+
+async function apiPost<T>(path: string, token: string | null, body: any): Promise<T> {
+  const r = await fetch(`${BACKEND_URL}${path}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) {
+    const txt = await r.text();
+    throw new Error(`${r.status}: ${txt}`);
+  }
+  return r.json();
+}
+
+async function getToken(): Promise<string | null> {
+  try {
+    const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
+    return (await AsyncStorage.getItem("sentinelx_access_token")) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function StreamaxPanel() {
+  const [status, setStatus] = useState<StatusRes | null>(null);
+  const [terminals, setTerminals] = useState<Terminal[]>([]);
+  const [alerts, setAlerts] = useState<StreamaxAlert[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [zlmResult, setZlmResult] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const token = await getToken();
+      const [s, t, a] = await Promise.all([
+        apiGet<StatusRes>("/api/streamax/status", token),
+        apiGet<{ terminals: Terminal[] }>("/api/streamax/terminals", token),
+        apiGet<{ alertas: StreamaxAlert[] }>("/api/streamax/alerts?estado=activa", token),
+      ]);
+      setStatus(s);
+      setTerminals(t.terminals || []);
+      setAlerts(a.alertas || []);
+    } catch (e: any) {
+      Alert.alert("Error", e?.message || String(e));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+    const id = setInterval(load, 8000);
+    return () => clearInterval(id);
+  }, [load]);
+
+  const testZlm = async () => {
+    setZlmResult("…");
+    try {
+      const token = await getToken();
+      const r: any = await apiGet("/api/test-zlm", token);
+      setZlmResult(
+        r.ok ? `✓ ZLM OK (${r.status_code})` : `✗ ZLM status=${r.status_code}`,
+      );
+    } catch (e: any) {
+      setZlmResult(`✗ ${e?.message || String(e)}`);
+    }
+  };
+
+  const startStream = async (terminal_id: string) => {
+    try {
+      const token = await getToken();
+      const r: any = await apiPost("/api/streamax/stream/start", token, {
+        terminal_id,
+        channel: 1,
+        data_type: 0,
+        stream_type: 0,
+      });
+      Alert.alert(
+        "Streaming iniciado",
+        `Comando 0x9101 enviado.\nServer: ${r.server_ip}:${r.tcp_port}\nSeq: ${r.seq}`,
+      );
+    } catch (e: any) {
+      Alert.alert("Error", e?.message || String(e));
+    }
+  };
+
+  return (
+    <ScrollView style={styles.container} contentContainerStyle={{ paddingBottom: 60 }}>
+      {/* Header */}
+      <View style={styles.header}>
+        <Camera size={24} color={colors.tactical.telemetry} />
+        <Text style={styles.title}>Streamax / N9 — JT808 (IA · ADAS · DMS · FR)</Text>
+        <TouchableOpacity onPress={load} style={styles.iconBtn} testID="streamax-refresh">
+          <RefreshCw size={18} color={colors.text.secondary} />
+        </TouchableOpacity>
+      </View>
+
+      {/* Status card */}
+      <View style={styles.card}>
+        <View style={styles.rowBetween}>
+          <View style={styles.rowAlign}>
+            {status?.tcp_server_up ? (
+              <Wifi size={18} color={colors.tactical.safe} />
+            ) : (
+              <WifiOff size={18} color={colors.tactical.panic} />
+            )}
+            <Text style={styles.statusTxt}>
+              Servidor TCP (puerto 6015):{" "}
+              <Text
+                style={{
+                  color: status?.tcp_server_up
+                    ? colors.tactical.safe
+                    : colors.tactical.panic,
+                  fontWeight: "700",
+                }}
+              >
+                {status?.tcp_server_up ? "ONLINE" : "OFFLINE"}
+              </Text>
+            </Text>
+          </View>
+          <Text style={styles.metaTxt}>
+            Terminales conectados: <Text style={styles.strong}>{status?.count ?? 0}</Text>
+          </Text>
+        </View>
+
+        <View style={[styles.rowBetween, { marginTop: spacing.sm }]}>
+          <TouchableOpacity onPress={testZlm} style={styles.btnGhost} testID="streamax-test-zlm">
+            <Text style={styles.btnGhostText}>Probar ZLMediaKit</Text>
+          </TouchableOpacity>
+          {zlmResult && (
+            <Text
+              style={{
+                color: zlmResult.startsWith("✓")
+                  ? colors.tactical.safe
+                  : colors.tactical.panic,
+                fontSize: 12,
+              }}
+            >
+              {zlmResult}
+            </Text>
+          )}
+        </View>
+      </View>
+
+      {/* Alertas IA (activas) */}
+      <View style={styles.sectionHdr}>
+        <AlertTriangle size={16} color={colors.tactical.panic} />
+        <Text style={styles.sectionTitle}>Alertas IA activas</Text>
+        <Text style={styles.sectionBadge}>{alerts.length}</Text>
+      </View>
+      {alerts.length === 0 ? (
+        <Text style={styles.empty}>Sin alertas activas</Text>
+      ) : (
+        alerts.map((a, i) => (
+          <View key={`${a.terminal_id}_${a.received_at}_${i}`} style={styles.alertCard}>
+            <View style={styles.rowBetween}>
+              <Text style={styles.alertTitle}>
+                Terminal {a.terminal_id} · alarm 0x
+                {a.alarm_flag.toString(16).padStart(8, "0").toUpperCase()}
+              </Text>
+              <Text style={styles.metaTxt}>
+                {new Date(a.received_at).toLocaleString()}
+              </Text>
+            </View>
+            <Text style={styles.alertMeta}>
+              {a.lat.toFixed(6)}, {a.lon.toFixed(6)} · {a.speed_kmh.toFixed(1)} km/h
+            </Text>
+          </View>
+        ))
+      )}
+
+      {/* Terminales */}
+      <View style={styles.sectionHdr}>
+        <Camera size={16} color={colors.text.secondary} />
+        <Text style={styles.sectionTitle}>Terminales registrados</Text>
+        <Text style={styles.sectionBadge}>{terminals.length}</Text>
+      </View>
+      {loading && terminals.length === 0 ? (
+        <ActivityIndicator color={colors.tactical.telemetry} style={{ marginTop: spacing.md }} />
+      ) : terminals.length === 0 ? (
+        <Text style={styles.empty}>
+          Aún no se ha registrado ninguna cámara. Configurá la cámara con host=
+          <Text style={styles.strong}>este servidor</Text> y puerto{" "}
+          <Text style={styles.strong}>6015</Text> (JT808-2013).
+        </Text>
+      ) : (
+        terminals.map((t) => (
+          <View key={t.terminal_id} style={styles.termCard}>
+            <View style={styles.rowBetween}>
+              <View style={styles.rowAlign}>
+                {t.online ? (
+                  <CheckCircle2 size={16} color={colors.tactical.safe} />
+                ) : (
+                  <XCircle size={16} color={colors.text.muted} />
+                )}
+                <Text style={styles.termId}>{t.terminal_id}</Text>
+                <Text
+                  style={{
+                    color: t.online ? colors.tactical.safe : colors.text.muted,
+                    fontSize: 11,
+                    fontWeight: "700",
+                    marginLeft: spacing.xs,
+                  }}
+                >
+                  {t.online ? "ONLINE" : "OFFLINE"}
+                </Text>
+              </View>
+              {t.online && (
+                <TouchableOpacity
+                  onPress={() => startStream(t.terminal_id)}
+                  style={styles.btnPrimary}
+                  testID={`streamax-stream-${t.terminal_id}`}
+                >
+                  <Play size={12} color="#fff" />
+                  <Text style={styles.btnPrimaryText}>Iniciar video</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+            <Text style={styles.termMeta}>
+              {t.last_register_at
+                ? `Último registro: ${new Date(t.last_register_at).toLocaleString()}`
+                : "Sin registros"}
+              {t.last_peer ? ` · ${t.last_peer}` : ""}
+            </Text>
+          </View>
+        ))
+      )}
+    </ScrollView>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1, padding: spacing.md },
+  header: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    marginBottom: spacing.md,
+  },
+  title: {
+    ...(typography.h3 as object),
+    color: colors.text.primary,
+    flex: 1,
+  },
+  iconBtn: { padding: spacing.xs },
+  card: {
+    backgroundColor: colors.surface.card,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    marginBottom: spacing.md,
+  },
+  rowBetween: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: spacing.sm,
+  },
+  rowAlign: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.xs,
+  },
+  statusTxt: {
+    color: colors.text.secondary,
+    fontSize: 13,
+  },
+  metaTxt: {
+    color: colors.text.muted,
+    fontSize: 12,
+  },
+  strong: { color: colors.text.primary, fontWeight: "700" },
+  sectionHdr: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.xs,
+    marginTop: spacing.md,
+    marginBottom: spacing.sm,
+  },
+  sectionTitle: {
+    color: colors.text.secondary,
+    fontWeight: "700",
+    fontSize: 13,
+    textTransform: "uppercase",
+    letterSpacing: 0.5,
+  },
+  sectionBadge: {
+    color: colors.text.muted,
+    fontSize: 12,
+    backgroundColor: colors.surface.elevated,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 10,
+  },
+  empty: {
+    color: colors.text.muted,
+    fontSize: 12,
+    fontStyle: "italic",
+    textAlign: "center",
+    paddingVertical: spacing.md,
+  },
+  alertCard: {
+    backgroundColor: colors.surface.elevated,
+    borderRadius: radius.sm,
+    padding: spacing.sm,
+    borderLeftWidth: 3,
+    borderLeftColor: colors.tactical.panic,
+    marginBottom: spacing.xs,
+  },
+  alertTitle: { color: colors.text.primary, fontWeight: "600", fontSize: 13 },
+  alertMeta: { color: colors.text.muted, fontSize: 11, marginTop: 2 },
+  termCard: {
+    backgroundColor: colors.surface.card,
+    borderRadius: radius.sm,
+    padding: spacing.sm,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    marginBottom: spacing.xs,
+  },
+  termId: {
+    color: colors.text.primary,
+    fontSize: 14,
+    fontWeight: "700",
+    fontFamily: "monospace",
+  },
+  termMeta: {
+    color: colors.text.muted,
+    fontSize: 11,
+    marginTop: 4,
+  },
+  btnGhost: {
+    paddingVertical: 6,
+    paddingHorizontal: spacing.sm,
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+  },
+  btnGhostText: { color: colors.text.secondary, fontSize: 12, fontWeight: "600" },
+  btnPrimary: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    borderRadius: radius.sm,
+    backgroundColor: colors.tactical.telemetry,
+  },
+  btnPrimaryText: { color: "#fff", fontSize: 12, fontWeight: "700" },
+});
