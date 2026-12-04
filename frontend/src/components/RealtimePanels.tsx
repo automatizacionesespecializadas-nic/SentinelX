@@ -932,7 +932,18 @@ paintAll(Date.now());
 })();
 if (data.length > 1 && !__restoredView) {
   mapObj.fitBounds(data.map(function(p){ return [p.lat, p.lng]; }), { padding:[40,40] });
+} else if (data.length === 1 && !__restoredView) {
+  // Iter 78 (follow-up) — Si arranca con 1 solo marker, centramos en él
+  // con un zoom "útil" (14 es un buen compromiso para cuadra/vecindario).
+  mapObj.setView([data[0].lat, data[0].lng], 14);
 }
+// Iter 78 (follow-up) — Conteo previo de markers para decidir cuándo
+// auto-centrar en siguientes updates. Reglas:
+//   - prev=0 y nuevo>=1          → centrar (fitBounds o setView).
+//   - prev>1 y nuevo===1         → centrar en el único sin cambiar zoom
+//                                   (operador lo decide después si se aleja).
+//   - cualquier otro cambio      → NO tocar vista (respetar operador).
+let __prevCount = data.length;
 setInterval(function() { paintAll(Date.now()); }, 30000);
 
 // Iter 78 (follow-up) — Canal de actualización en vivo.
@@ -943,12 +954,35 @@ setInterval(function() { paintAll(Date.now()); }, 30000);
 window.addEventListener('message', function(evt) {
   const msg = evt && evt.data;
   if (!msg || msg.type !== 'sx_gps_update') return;
-  if (Array.isArray(msg.data)) data = msg.data;
-  // Iter 78 (follow-up) — modo follow.
-  // El host nos manda "focus" (código del guardia a seguir, o null).
-  // Guardamos en variable del iframe para que paintAll filtre markers
-  // y recentre el mapa.
+  const prevCount = __prevCount;
+  if (Array.isArray(msg.data)) {
+    data = msg.data;
+    __prevCount = msg.data.length;
+  }
   if (msg.focus !== undefined) window.__sx_focus = msg.focus;
+
+  // Iter 78 (follow-up) — Auto-centrado al llegar un update.
+  // Solo recentrar si el operador NO está manipulando manualmente el
+  // mapa (follow_paused es false por default; se setea a true al drag
+  // o zoom del operador).
+  try {
+    if (!window.__sx_focus && !window.__sx_follow_paused) {
+      const n = data.length;
+      // Si llega el PRIMER marker (prevCount 0 → n>=1) → centrar.
+      if (prevCount === 0 && n >= 1) {
+        if (n === 1) {
+          mapObj.setView([data[0].lat, data[0].lng], Math.max(mapObj.getZoom(), 14));
+        } else {
+          mapObj.fitBounds(data.map(function(p){ return [p.lat,p.lng]; }), { padding:[40,40] });
+        }
+      }
+      // Si pasó de varios a UNO → centrar en ese sin cambiar zoom.
+      else if (prevCount > 1 && n === 1) {
+        mapObj.panTo([data[0].lat, data[0].lng], { animate: true, duration: 0.6 });
+      }
+    }
+  } catch(e){}
+
   try { paintAll(Date.now()); } catch(e){}
 });
 // Iter 78 (follow-up) — Si el operador mueve o zoomea el mapa, suspendemos

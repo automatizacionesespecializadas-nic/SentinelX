@@ -299,7 +299,7 @@ function makeStyles(colors: any) {
       paddingHorizontal: 16,
       paddingVertical: 12,
       borderBottomWidth: 1,
-      borderBottomColor: colors.border.subtle,
+      borderBottomColor: colors.surface.border,
     },
     backBtn: { padding: 8 },
     backText: { color: colors.accent.primary, fontSize: 15, fontWeight: "600" },
@@ -315,7 +315,7 @@ function makeStyles(colors: any) {
       padding: 16,
       marginBottom: 12,
       borderWidth: 1,
-      borderColor: colors.border.subtle,
+      borderColor: colors.surface.border,
     },
     cardLabel: {
       fontSize: 11,

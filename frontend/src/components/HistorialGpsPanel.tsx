@@ -745,13 +745,22 @@ const TILE_OPTS_LABELS = {attribution:'Labels © Esri', maxNativeZoom:19, maxZoo
 // operador. Ahora: guardamos [lat, lng, zoom] en sessionStorage por
 // oficial y lo restauramos si existe. Fallback: fitBounds sobre trace.
 const VIEW_STATE_KEY = 'sentinelx_hist_view';
+// Iter 78 (follow-up) — "routeKey" liga la vista guardada a la búsqueda
+// específica. Si el operador hace una NUEVA búsqueda (otra fecha, otro
+// oficial, rango distinto), la vista anterior YA NO es aplicable → el
+// mapa debe centrarse con fitBounds en la nueva ruta. Antes el sessionStorage
+// sobrevivía al remount y restauraba un center que caía fuera de la nueva
+// ruta → el operador tenía que buscar manualmente dónde estaba la nueva
+// polyline en el mapa.
+const routeKey = '${points[0].t}|${points[points.length - 1].t}|${points.length}';
 let restoredView = null;
 try {
   const raw = sessionStorage.getItem(VIEW_STATE_KEY);
   if (raw) {
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed.lat === 'number' && typeof parsed.lng === 'number'
-        && typeof parsed.zoom === 'number' && parsed.zoom >= 1 && parsed.zoom <= 22) {
+        && typeof parsed.zoom === 'number' && parsed.zoom >= 1 && parsed.zoom <= 22
+        && parsed.routeKey === routeKey) {  // ← SOLO si la búsqueda es la misma
       restoredView = parsed;
     }
   }
@@ -783,6 +792,10 @@ m.on('moveend zoomend', () => {
       const c = m.getCenter();
       sessionStorage.setItem(VIEW_STATE_KEY, JSON.stringify({
         lat: c.lat, lng: c.lng, zoom: m.getZoom(),
+        // Iter 78 (follow-up) — Guardamos la clave de la búsqueda junto
+        // con la vista. Al abrir una búsqueda distinta, el restore
+        // detecta que routeKey no coincide y hace fitBounds limpio.
+        routeKey: routeKey,
       }));
     } catch (_) { /* quota/private mode */ }
   }, 300);
