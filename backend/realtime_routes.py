@@ -59,12 +59,23 @@ _OSRM_NEAREST_URL = "https://router.project-osrm.org/nearest/v1/driving/{lng},{l
 # considerarse outlier. 25m es razonable para GPS urbano.
 _OSRM_MATCH_URL = "https://router.project-osrm.org/match/v1/driving/{coords}?radiuses={radii}&geometries=geojson&overview=false&annotations=false"
 _SNAP_MAX_DIST_M = 25.0
-_SNAP_TIMEOUT_S = 1.5
-_MATCH_TIMEOUT_S = 2.5
+# Iter 78 (follow-up) — Timeouts reducidos para que OSRM no bloquee el
+# panel live. El público (router.project-osrm.org) puede tardar 2-5 s en
+# horas pico. Si pasa de este umbral, usamos la coord raw del guardia.
+# Frescura > snap perfecto.
+_SNAP_TIMEOUT_S = 0.8
+_MATCH_TIMEOUT_S = 1.2
 # Precisión máxima aceptable para que un ping entre al mapa (fix ① — filtro
-# precisión). Pings con `precision > 30m` son típicamente fallback a
-# triangulación WiFi/torres y son la causa principal de "saltos a casas".
-_MAX_ACCEPTABLE_PRECISION_M = 30.0
+# Iter 78 (follow-up) — Umbral subido de 30 → 50 m. 30 m era muy
+# conservador para GPS urbano normal (Fused reporta 10-50 m con
+# frecuencia). Pings de 30-50 m son perfectamente usables y rechazarlos
+# forzaba el fallback a un ping anterior, dejando el marker desfasado
+# ~30-60 s visible en el panel live.
+_MAX_ACCEPTABLE_PRECISION_M = 50.0
+# Si el fallback a un ping anterior queda más viejo que este margen,
+# preferimos el ping actual aunque su precisión sea regular. Frescura
+# > precisión para el panel live.
+_MAX_PRECISION_FALLBACK_AGE_S = 15.0
 
 async def _snap_to_road(lat: float, lng: float) -> Optional[tuple[float, float, float]]:
     """Devuelve (snapped_lat, snapped_lng, distance_m) o None si falla/muy lejos.
@@ -1065,7 +1076,7 @@ async def gps_active(
                         {
                             "user_id": last["user_id"],
                             "timestamp": {
-                                "$gte": cur_ts - timedelta(minutes=5),
+                                "$gte": cur_ts - timedelta(seconds=_MAX_PRECISION_FALLBACK_AGE_S),
                                 "$lte": cur_ts,
                             },
                             "precision": {"$lte": _MAX_ACCEPTABLE_PRECISION_M, "$gt": 0},
@@ -1073,6 +1084,11 @@ async def gps_active(
                         {"_id": 0, "lat": 1, "lng": 1, "precision": 1},
                         sort=[("timestamp", -1)],
                     )
+                    # Iter 78 (follow-up) — Si NO hay fallback reciente
+                    # dentro de los últimos 15 s, NO sustituimos: preferimos
+                    # mostrar la coord fresca con precisión regular antes
+                    # que una coord vieja. El marker debe seguir al vehículo
+                    # en vivo, no quedarse atrás.
                     if better and better.get("lat") is not None and better.get("lng") is not None:
                         last["lat"] = better["lat"]
                         last["lng"] = better["lng"]
