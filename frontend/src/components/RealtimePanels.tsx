@@ -68,12 +68,20 @@ function paletteFor(role?: string | null) {
 // Retorna el número MÁXIMO de columnas para un ancho dado. El renderer
 // después combina esto con `items.length` para hacer que las cards llenen
 // el ancho disponible incluso cuando hay menos items que columnas máximas.
-function getMaxColumnsForWidth(width: number): number {
-  if (width < 480) return 1;         // Mobile
-  if (width < 800) return 2;         // Tablet
-  if (width < 1200) return 3;        // Desktop
-  if (width < 1600) return 4;        // Wide
-  return 5;                          // Ultra-wide / 4K
+// Iter 78 (follow-up) — Grid responsivo basado en ancho mínimo de card.
+// ANTES: breakpoints fijos (<480 = 1 col, <800 = 2, etc.) hacían que si
+// el panel quedaba en 460-479 px (porque se agregaron widgets arriba),
+// las cards cayeran en modo 1-columna aunque hubiera espacio físico
+// para 2. AHORA: calculamos cuántas cards de MIN_CARD_W caben en el
+// ancho disponible → el grid se mantiene estable aunque el layout de
+// arriba crezca o se achique.
+const MIN_CARD_W = 200; // ancho mínimo cómodo para ver nombre + telemetría.
+const MAX_COLS_HARD = 5; // ultra-wide / 4K.
+function getMaxColumnsForWidth(width: number, gap: number = 12): number {
+  if (width <= 0) return 1;
+  // Fórmula: cols = floor((width + gap) / (MIN_CARD_W + gap))
+  const cols = Math.floor((width + gap) / (MIN_CARD_W + gap));
+  return Math.max(1, Math.min(MAX_COLS_HARD, cols));
 }
 
 // Máximo de filas visibles antes de paginar (spec: 5 cols × 3 filas = 15 cards)
@@ -164,12 +172,16 @@ export function GpsMapPanel() {
   useEffect(() => {
     load();
     if (!autoRefresh) return;
-    // Iter 78 (follow-up) — Polling bajado 15 s → 7 s para reducir desfase
-    // perceptual. Con OSRM match desactivado y snap con timeout 350 ms,
-    // el round-trip se mantiene bajo ~500 ms incluso con varios guardias.
-    const id = setInterval(load, 7_000);
+    // Iter 78 (follow-up) — Polling adaptativo:
+    //   • 4 s cuando el operador está siguiendo a UN guardia específico
+    //     (follow mode) → queremos que el marker se mueva lo antes posible.
+    //   • 7 s cuando muestra a todos → carga normal.
+    // Ir más bajo (3 s) no agrega valor porque el FGS Kotlin manda ping
+    // cada 15 s; verías la misma coord repetida varias veces sin cambio.
+    const intervalMs = focusedCode ? 4_000 : 7_000;
+    const id = setInterval(load, intervalMs);
     return () => clearInterval(id);
-  }, [load, autoRefresh]);
+  }, [load, autoRefresh, focusedCode]);
 
   const tenantCenter = getMapCenter(tz);
   const center =
@@ -251,7 +263,7 @@ export function GpsMapPanel() {
   // Reserva scrollbar SOLO en web y SOLO si hay overflow real.
   const scrollbarWidth = Platform.OS === "web" && hasVerticalScroll ? 14 : 0;
   const availableW = Math.max(0, containerW - (GRID_PAD * 2) - scrollbarWidth);
-  const maxCols = containerW > 0 ? getMaxColumnsForWidth(availableW) : 5;
+  const maxCols = containerW > 0 ? getMaxColumnsForWidth(availableW, GRID_GAP) : 5;
 
   // ═══════════════════════════════════════════════════════════════
   // Paginación: MAX_ROWS_PER_PAGE (3) × maxCols → cards por página.
@@ -291,7 +303,11 @@ export function GpsMapPanel() {
               fontSize: 12,
             }}
           >
-            {autoRefresh ? "● Auto-actualizar 7s" : "○ Manual"}
+            {autoRefresh
+              ? focusedCode
+                ? "● Siguiendo 4s"
+                : "● Auto-actualizar 7s"
+              : "○ Manual"}
           </Text>
         </TouchableOpacity>
         <TouchableOpacity onPress={load} style={styles.smallBtn} testID="gps-refresh">
