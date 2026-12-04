@@ -395,7 +395,13 @@ export function GpsMapPanel() {
           </Text>
         ) : (
           <>
-            <View style={[styles.grid, { gap: GRID_GAP, padding: GRID_PAD }]}>
+            {/* Iter 78 (follow-up) — Quitamos el `padding: GRID_PAD`
+                inline. Ese padding YA se restaba en `availableW`
+                (línea ~249), así que aplicarlo acá también era doble y
+                hacía que las 2 cards no cupieran en la misma fila por
+                ~32 px → wrap a 1 columna. El margen externo queda ahora
+                a cargo del `container` superior. */}
+            <View style={[styles.grid, { gap: GRID_GAP }]}>
               {pagedItems.map((it) => {
                 const ageMs = it.timestamp
                   ? Date.now() - Date.parse(it.timestamp)
