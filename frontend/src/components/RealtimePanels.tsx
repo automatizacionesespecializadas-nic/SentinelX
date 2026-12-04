@@ -132,6 +132,12 @@ export function GpsMapPanel() {
   // se recompacta por debajo del total de la página actual.
   const [page, setPage] = useState<number>(0);
 
+  // Iter 78 (follow-up) — Filtro + follow estilo Waze.
+  // Cuando `focusedCode !== null`, el mapa muestra SOLO ese guardia y
+  // sigue su posición centrándola en cada actualización (manteniendo el
+  // zoom actual del operador). Si es null, se muestran todos.
+  const [focusedCode, setFocusedCode] = useState<string | null>(null);
+
   // SS4-2: Detectar si el usuario es super_admin
   const superAdmin = useMemo(() => isSuperAdmin(user, empresa), [user, empresa]);
 
@@ -158,7 +164,10 @@ export function GpsMapPanel() {
   useEffect(() => {
     load();
     if (!autoRefresh) return;
-    const id = setInterval(load, 15_000);
+    // Iter 78 (follow-up) — Polling bajado 15 s → 7 s para reducir desfase
+    // perceptual. Con OSRM match desactivado y snap con timeout 350 ms,
+    // el round-trip se mantiene bajo ~500 ms incluso con varios guardias.
+    const id = setInterval(load, 7_000);
     return () => clearInterval(id);
   }, [load, autoRefresh]);
 
@@ -282,7 +291,7 @@ export function GpsMapPanel() {
               fontSize: 12,
             }}
           >
-            {autoRefresh ? "● Auto-actualizar 15s" : "○ Manual"}
+            {autoRefresh ? "● Auto-actualizar 7s" : "○ Manual"}
           </Text>
         </TouchableOpacity>
         <TouchableOpacity onPress={load} style={styles.smallBtn} testID="gps-refresh">
@@ -290,9 +299,65 @@ export function GpsMapPanel() {
         </TouchableOpacity>
       </View>
 
+      {/* Iter 78 (follow-up) — Selector de "seguir guardia". Dropdown con
+          la lista de guardias activos. Al elegir uno, el mapa oculta los
+          demás y centra automáticamente ese marker (estilo Waze). Sólo
+          se muestra en web y cuando hay al menos 1 guardia. */}
+      {isWeb && items.length > 0 && (
+        <View style={styles.followRow}>
+          <Text style={styles.followLabel}>Seguir:</Text>
+          <View style={styles.followSelectWrap}>
+            {/* @ts-ignore react-native-web acepta <select> nativo */}
+            <select
+              value={focusedCode ?? ""}
+              onChange={(e: any) => setFocusedCode(e.target.value || null)}
+              style={{
+                background: colors.surface.elevated,
+                color: colors.text.primary,
+                border: "1px solid " + colors.surface.border,
+                borderRadius: 6,
+                padding: "6px 10px",
+                fontSize: 13,
+                cursor: "pointer",
+                width: "100%",
+              }}
+            >
+              <option value="">— Todos los guardias —</option>
+              {items
+                .filter((it) => it.lat && it.lng)
+                .map((it) => (
+                  <option
+                    key={it.codigo_empleado || it.id}
+                    value={it.codigo_empleado || ""}
+                  >
+                    {(it.nombre || "Sin nombre") +
+                      (it.codigo_empleado ? " · " + it.codigo_empleado : "")}
+                  </option>
+                ))}
+            </select>
+          </View>
+          {focusedCode && (
+            <TouchableOpacity
+              onPress={() => setFocusedCode(null)}
+              style={styles.smallBtn}
+              testID="gps-follow-clear"
+            >
+              <Text style={{ color: colors.text.secondary, fontSize: 12 }}>
+                Ver todos
+              </Text>
+            </TouchableOpacity>
+          )}
+        </View>
+      )}
+
       {isWeb && (
         <View style={styles.mapWrap}>
-          <LeafletMap center={center} markers={items} tz={tz} />
+          <LeafletMap
+            center={center}
+            markers={items}
+            tz={tz}
+            focusCode={focusedCode}
+          />
         </View>
       )}
 
@@ -534,10 +599,15 @@ function LeafletMap({
   center,
   markers,
   tz,
+  focusCode,
 }: {
   center: { lat: number; lng: number; zoom?: number };
   markers: any[];
   tz: string | null;
+  // Iter 78 (follow-up) — Si está seteado, el mapa oculta los demás
+  // markers y recentra en cada actualización del guardia con ese código
+  // (modo "follow" estilo Waze).
+  focusCode?: string | null;
 }) {
   if (!isWeb) return null;
 
@@ -753,7 +823,13 @@ function buildPopup(p, state, nowMs) {
 }
 function paintAll(nowMs) {
   const currentCodes = {};
-  data.forEach(function(p) {
+  // Iter 78 (follow-up) — Si hay focus, filtramos la data a solo ese
+  // guardia. El resto de markers se eliminan debajo por el loop de
+  // currentCodes. Al mismo tiempo recentramos el mapa en su posición
+  // si el operador NO está pausando el follow (ver window.__sx_follow_paused).
+  const focusCode = window.__sx_focus || null;
+  const paintData = focusCode ? data.filter(function(p){ return p.code === focusCode; }) : data;
+  paintData.forEach(function(p) {
     currentCodes[p.code] = true;
     const state = stateOf(p, nowMs);
     const stale = state === 'sin_senal';
@@ -800,6 +876,15 @@ function paintAll(nowMs) {
       delete markerLayers[code];
     }
   });
+  // Iter 78 (follow-up) — Auto-recentrar al guardia en modo follow.
+  // Solo si hay un focus activo, el guardia existe en el pintado, y
+  // el operador NO ha arrastrado/zoomeado (pausa manual).
+  if (focusCode && !window.__sx_follow_paused) {
+    const target = paintData.find(function(p){ return p.code === focusCode; });
+    if (target) {
+      try { mapObj.panTo([target.lat, target.lng], { animate: true, duration: 0.6 }); } catch(e){}
+    }
+  }
 }
 paintAll(Date.now());
 // Leyenda compacta — solo se renderiza si hay al menos un rol distinto a guardia
@@ -841,9 +926,23 @@ setInterval(function() { paintAll(Date.now()); }, 30000);
 // → zoom/pan del operador se preserva y el movimiento parece "en vivo".
 window.addEventListener('message', function(evt) {
   const msg = evt && evt.data;
-  if (!msg || msg.type !== 'sx_gps_update' || !Array.isArray(msg.data)) return;
-  data = msg.data;
+  if (!msg || msg.type !== 'sx_gps_update') return;
+  if (Array.isArray(msg.data)) data = msg.data;
+  // Iter 78 (follow-up) — modo follow.
+  // El host nos manda "focus" (código del guardia a seguir, o null).
+  // Guardamos en variable del iframe para que paintAll filtre markers
+  // y recentre el mapa.
+  if (msg.focus !== undefined) window.__sx_focus = msg.focus;
   try { paintAll(Date.now()); } catch(e){}
+});
+// Iter 78 (follow-up) — Si el operador mueve o zoomea el mapa, suspendemos
+// el auto-centrado hasta que lo reactive (toca "Centrar" o selecciona
+// de nuevo al guardia). Evita pelear con el gesto del operador.
+window.__sx_follow_paused = false;
+mapObj.on('dragstart zoomstart', function(){ window.__sx_follow_paused = true; });
+window.addEventListener('message', function(evt) {
+  const msg = evt && evt.data;
+  if (msg && msg.type === 'sx_gps_recenter') window.__sx_follow_paused = false;
 });
 </script></body></html>`;
 
@@ -861,10 +960,26 @@ window.addEventListener('message', function(evt) {
     try {
       const w = iframeRef.current?.contentWindow;
       if (w && typeof w.postMessage === "function") {
-        w.postMessage({ type: "sx_gps_update", data: points }, "*");
+        w.postMessage(
+          { type: "sx_gps_update", data: points, focus: focusCode ?? null },
+          "*",
+        );
       }
     } catch {}
-  }, [points]);
+  }, [points, focusCode]);
+
+  // Iter 78 (follow-up) — Al cambiar el guardia a seguir, levantamos la
+  // pausa del follow (por si el operador había arrastrado antes) y
+  // forzamos un recentrado inmediato con el próximo paintAll.
+  React.useEffect(() => {
+    if (!focusCode) return;
+    try {
+      const w = iframeRef.current?.contentWindow;
+      if (w && typeof w.postMessage === "function") {
+        w.postMessage({ type: "sx_gps_recenter" }, "*");
+      }
+    } catch {}
+  }, [focusCode]);
 
   return (
     <iframe
@@ -1202,6 +1317,18 @@ const styles: any = createThemedStyles(() =>
     smallBtn: { padding: spacing.xs, borderRadius: radius.sm },
     empty: { color: colors.text.muted, textAlign: "center", marginTop: 40 },
     mapWrap: { marginBottom: spacing.md },
+    followRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: spacing.sm,
+      marginBottom: spacing.sm,
+    },
+    followLabel: {
+      color: colors.text.secondary,
+      fontSize: 12,
+      fontWeight: "600",
+    },
+    followSelectWrap: { flex: 1, maxWidth: 360 },
     gridScroll: { paddingBottom: spacing.lg },
     grid: {
       flexDirection: "row",
