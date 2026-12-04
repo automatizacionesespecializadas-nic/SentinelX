@@ -393,21 +393,8 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
       // Siguen siendo límites seguros: un coche a 100 km/h durante 10 s
       // avanza 278 m — no se filtra porque va recto, no es spike.
       // ─────────────────────────────────────────────────────────────────
-      // Iter 78 (follow-up) — Comparación con versión anterior:
-      // 1) ACC_MAX_M subido 50 → 80. Datos reales (6 h Dic 3-4): 95 %
-      //    de los pings del Redmi tienen precision ≤ 50 m; otro 3 %
-      //    cae en 50-80 m. Rechazarlos era contribuir a los "cortes"
-      //    reportados en zonas con cobertura intermitente. 80 m sigue
-      //    siendo seguro: triangulación cell/wifi suele devolver
-      //    100-500 m, no 50-80.
-      // 2) stop collapse: antes colapsaba a 2 anclas cualquier parada
-      //    > 120 s. Subido a 300 s. Con 120 s, un semáforo largo o
-      //    tráfico detenido 2-3 min quedaba convertido en línea
-      //    recta — perdíamos el detalle de la ruta en el tramo
-      //    anterior y posterior. 5 min ya es una PARADA real (puesto
-      //    de control, visita, rotación).
       let arr = points.slice();
-      const ACC_MAX_M = 80;
+      const ACC_MAX_M = 50;
       const SPIKE_JUMP_MIN_M = 80;
       const SPIKE_RATIO = 3;
       // 1) accuracy / mocked
@@ -448,11 +435,7 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
             hav(arr[i].lat, arr[i].lng, arr[j + 1].lat, arr[j + 1].lng) < 20
           ) j++;
           const dur = (new Date(arr[j].t).getTime() - new Date(arr[i].t).getTime()) / 1000;
-          // Iter 78 (follow-up) — Subido de 120 s a 300 s. Solo paradas
-          // reales (≥ 5 min: puesto, visita, rotación) se colapsan a 2
-          // anclas. Semáforos largos y tráfico detenido de 2-3 min
-          // quedan íntegros en la polyline → menos "cortes" visibles.
-          if (j > i && dur > 300) {
+          if (j > i && dur > 120) {
             collapsed.push(arr[i]);
             collapsed.push(arr[j]);
             let cLat = 0, cLng = 0;
@@ -494,7 +477,16 @@ function HistorialMap({ items, tenantTz }: { items: Punto[]; tenantTz: string | 
       //     Fix: paralelismo controlado de 4 requests en vuelo.
       const BATCH = 10;
       const OSRM_CONCURRENCY = 8;
-      const OSRM_REGIMES = new Set(["vehicle"]); // sólo estos van a OSRM
+      // Iter 78 (follow-up) — Ampliado de { "vehicle" } a incluir
+      // "walking" y "pedestrian". Datos reales Dic 3-4: el Redmi
+      // (MIUI) clasifica agresivamente como `walking` incluso cuando
+      // el guardia va en moto / vehículo a baja velocidad — 189 pings
+      // de 6 h quedaban fuera de OSRM match y solo visibles como
+      // línea plateada punteada apenas distinguible sobre satélite.
+      // OSRM igualmente aplica radios dinámicos, bearings y filtro
+      // confidence ≥ 0.5 → los puntos a pie reales (velocidad 0) no
+      // atraviesan el umbral, así que no hay invenciones.
+      const OSRM_REGIMES = new Set(["vehicle", "walking", "pedestrian"]);
       const fetchMatch = async (slice: any[]) => {
         const coords = slice.map((p) => p.lng + "," + p.lat).join(";");
         const ts = slice.map((p) => Math.floor(new Date(p.t).getTime() / 1000)).join(";");
