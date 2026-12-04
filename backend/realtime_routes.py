@@ -59,12 +59,10 @@ _OSRM_NEAREST_URL = "https://router.project-osrm.org/nearest/v1/driving/{lng},{l
 # considerarse outlier. 25m es razonable para GPS urbano.
 _OSRM_MATCH_URL = "https://router.project-osrm.org/match/v1/driving/{coords}?radiuses={radii}&geometries=geojson&overview=false&annotations=false"
 _SNAP_MAX_DIST_M = 25.0
-# Iter 78 (follow-up) — Timeouts reducidos para que OSRM no bloquee el
-# panel live. El público (router.project-osrm.org) puede tardar 2-5 s en
-# horas pico. Si pasa de este umbral, usamos la coord raw del guardia.
-# Frescura > snap perfecto.
-_SNAP_TIMEOUT_S = 0.8
-_MATCH_TIMEOUT_S = 1.2
+# Iter 78 (follow-up URGENTE) — Timeout agresivo del snap. Si OSRM no
+# responde en 350 ms usamos la coord raw del guardia. Frescura > pulido.
+_SNAP_TIMEOUT_S = 0.35
+_MATCH_TIMEOUT_S = 1.2  # ya no se usa en live (desactivado) — queda para historial.
 # Precisión máxima aceptable para que un ping entre al mapa (fix ① — filtro
 # Iter 78 (follow-up) — Umbral subido de 30 → 50 m. 30 m era muy
 # conservador para GPS urbano normal (Fused reporta 10-50 m con
@@ -1346,71 +1344,26 @@ async def gps_active(
         active_user_ids.append(last["user_id"])
 
     # ──────────────────────────────────────────────────────────────────
-    # Iter 78 — Fix ② OSRM Map Matching sobre trayectoria.
-    # Para markers EN MOVIMIENTO con suficiente historial reciente,
-    # usamos `/match` en lugar de `/nearest` → elimina saltos a calles
-    # paralelas en autopistas. Los pines que falló (<3 pings de contexto,
-    # OSRM timeout, ruta incoherente) caen al snap individual tradicional
-    # abajo. 100% retrocompatible.
+    # Iter 78 (follow-up URGENTE) — OSRM Map Matching DESACTIVADO para
+    # el panel live.
+    #
+    # Bug reportado: markers con desfase de hasta 1 km entre dos teléfonos
+    # físicamente juntos. El Samsung (que manda más pings con buena
+    # precisión) terminaba más desfasado que el Redmi — porque el match
+    # ajustaba la trayectoria entera a una ruta distinta de la real cuando
+    # la secuencia tenía outliers. En móvil + GPS urbano, map matching
+    # introduce más error del que corrige para el live.
+    #
+    # Se mantiene el snap individual (abajo) con timeout muy agresivo
+    # (0.8 s) como pulido: si OSRM responde rápido, snapeamos a la calle
+    # más cercana; si no, usamos la coord raw del guardia. El historial
+    # (HistorialGpsPanel) SÍ sigue usando map matching porque allí la
+    # latencia no afecta.
     # ──────────────────────────────────────────────────────────────────
     matched_indices: set = set()
-    try:
-        import asyncio as _asyncio
-        match_targets_idx: List[int] = []
-        match_coros = []
-        now_ts_utc = datetime.now(timezone.utc)
-        for i, it in enumerate(items):
-            vel = it.get("velocidad")
-            if not (isinstance(vel, (int, float)) and vel > 1.0):
-                continue
-            ts_str = it.get("timestamp")
-            if ts_str:
-                try:
-                    ts_dt = datetime.fromisoformat(ts_str)
-                    if (now_ts_utc - ts_dt).total_seconds() > 120:
-                        continue
-                except Exception:
-                    pass
-            user_id = it.get("user_id")
-            if not user_id:
-                continue
-            # Traer últimos 8 pings con buena precisión (orden ASC)
-            try:
-                cur_ts_dt = ts_dt if 'ts_dt' in dir() else now_ts_utc
-            except Exception:
-                cur_ts_dt = now_ts_utc
-            try:
-                window_from = cur_ts_dt - timedelta(minutes=3)
-                traj_cursor = db.gps_pings.find(
-                    {
-                        "user_id": user_id,
-                        "timestamp": {"$gte": window_from, "$lte": cur_ts_dt},
-                        "precision": {"$gt": 0, "$lte": _MAX_ACCEPTABLE_PRECISION_M},
-                    },
-                    {"_id": 0, "lat": 1, "lng": 1, "precision": 1, "timestamp": 1},
-                ).sort("timestamp", 1).limit(8)
-                traj = [p async for p in traj_cursor]
-                if len(traj) < 3:
-                    continue
-                match_targets_idx.append(i)
-                match_coros.append(_match_last_point(traj))
-            except Exception:
-                continue
-        if match_coros:
-            results = await _asyncio.gather(*match_coros, return_exceptions=True)
-            for idx, res in zip(match_targets_idx, results):
-                if isinstance(res, Exception) or res is None:
-                    continue
-                mlat, mlng = res
-                it = items[idx]
-                it["lat_raw"] = it.get("lat_raw") or it["lat"]
-                it["lng_raw"] = it.get("lng_raw") or it["lng"]
-                it["lat"] = mlat
-                it["lng"] = mlng
-                it["matched"] = True  # auditoría
-                matched_indices.add(idx)
-    except Exception:
-        logging.exception("OSRM match /gps/active falló (non-fatal, fallback a snap)")
+    # DESACTIVADO - ver comentario arriba. Bloque conservado en el git
+    # history. El panel live ahora pasa directo al snap individual rápido.
+    pass
 
     # ──────────────────────────────────────────────────────────────────
     # Iter 67 — Road snapping para markers EN MOVIMIENTO (Waze-like).
