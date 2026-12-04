@@ -84,8 +84,12 @@ function getMaxColumnsForWidth(width: number, gap: number = 12): number {
   return Math.max(1, Math.min(MAX_COLS_HARD, cols));
 }
 
-// Máximo de filas visibles antes de paginar (spec: 5 cols × 3 filas = 15 cards)
-const MAX_ROWS_PER_PAGE = 3;
+// Iter 78 (follow-up) — Grid 2 filas × N columnas. El usuario quiere ver
+// las tarjetas en una matriz compacta de 2 filas y la cantidad de
+// columnas que quepa según ancho disponible (ver getMaxColumnsForWidth).
+// Antes eran 3 filas → en pantallas con panel acotado la vista quedaba
+// alta de más. Si hay más cards que caben en 2 × cols, se pagina.
+const MAX_ROWS_PER_PAGE = 2;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SS4-2: Helper para detectar super_admin
