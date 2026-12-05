@@ -1025,6 +1025,9 @@ async def avs_ia_debug_mongo_wiring(
             else "⚠️ NO hay heartbeat fresco del standalone — revisar MONGO_URL/DB_NAME o que el standalone esté vivo"
         ),
     }
+
+
+@avs_ia_router.get("/alerts")
 async def avs_ia_alerts(
     request: Request,
     estado: Optional[str] = None,

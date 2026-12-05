@@ -67,44 +67,63 @@ interface StatusRes {
 
 async function apiGet<T>(path: string, token: string | null): Promise<T> {
   const url = `${BACKEND_URL}${path}`;
-  const r = await fetch(url, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-  });
+  let r: Response;
+  try {
+    r = await fetch(url, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+  } catch (netErr: any) {
+    throw new Error(`NET_FAIL: ${netErr?.message || String(netErr)}`);
+  }
   const text = await r.text();
+  const ctype = r.headers.get("content-type") || "?";
   if (!r.ok) {
-    // Si vino HTML (ej. 502 de Railway ingress), no mostrar el markup
     const snippet = text.trim().startsWith("<")
-      ? `HTTP ${r.status} (${r.statusText || "error de servidor"})`
-      : text.slice(0, 200);
+      ? `HTTP ${r.status} ${r.statusText || ""} (${ctype})`.trim()
+      : `HTTP ${r.status}: ${text.slice(0, 200)}`;
     throw new Error(snippet);
   }
   try {
     return JSON.parse(text) as T;
   } catch {
-    throw new Error("Respuesta no-JSON del servidor");
+    // Si llegamos acá, status=2xx pero body no es JSON. Reportamos los
+    // primeros bytes para poder diagnosticar: HTML del ingress? vacío?
+    const preview = (text || "").slice(0, 160).replace(/\s+/g, " ");
+    throw new Error(
+      `HTTP ${r.status} no-JSON ctype=${ctype} body[${(text || "").length}b]="${preview}"`,
+    );
   }
 }
 
 async function apiPost<T>(path: string, token: string | null, body: any): Promise<T> {
-  const r = await fetch(`${BACKEND_URL}${path}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify(body),
-  });
+  let r: Response;
+  try {
+    r = await fetch(`${BACKEND_URL}${path}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+  } catch (netErr: any) {
+    throw new Error(`NET_FAIL: ${netErr?.message || String(netErr)}`);
+  }
   const text = await r.text();
+  const ctype = r.headers.get("content-type") || "?";
   if (!r.ok) {
     const snippet = text.trim().startsWith("<")
-      ? `HTTP ${r.status} (${r.statusText || "error de servidor"})`
-      : text.slice(0, 300);
+      ? `HTTP ${r.status} ${r.statusText || ""} (${ctype})`.trim()
+      : `HTTP ${r.status}: ${text.slice(0, 200)}`;
     throw new Error(snippet);
   }
   try {
     return JSON.parse(text) as T;
   } catch {
-    throw new Error("Respuesta no-JSON del servidor");
+    const preview = (text || "").slice(0, 160).replace(/\s+/g, " ");
+    throw new Error(
+      `HTTP ${r.status} no-JSON ctype=${ctype} body[${(text || "").length}b]="${preview}"`,
+    );
   }
 }
 
