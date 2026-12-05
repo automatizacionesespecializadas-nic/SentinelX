@@ -90,6 +90,11 @@ for _name in ("asyncio", "uvicorn.error"):
 # terminal_id (12 dígitos BCD en hex str) → StreamWriter
 active_connections: Dict[str, asyncio.StreamWriter] = {}
 
+# peer_ip → último terminal_id canónico visto desde esa IP. Se usa
+# para re-vincular rápido cuando la cámara abre TCP corto y envía una
+# alerta 0x0B12 sin pasar antes por 0x0100.
+_peer_ip_to_canonical: Dict[str, str] = {}
+
 # terminal_id → next server sequence number
 _server_seq_by_terminal: Dict[str, int] = {}
 
@@ -250,6 +255,10 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
         # 20 dígitos no podemos convertirlo a 6 bytes BCD.
         writer._avs_ia_header_bcd = term_bcd  # type: ignore[attr-defined]
         active_connections[resolved_id] = writer
+        # Cache peer_ip → canonical: imprescindible para que reconexiones
+        # cortas con 0x0B12 (sin pasar por 0x0100) se asocien al mismo id.
+        if peer and peer[0] and not resolved_id.startswith("unknown-"):
+            _peer_ip_to_canonical[peer[0]] = resolved_id
 
         # 3) Upsert del modelo canónico — NUNCA pisar con nulos/ceros
         set_fields: Dict[str, Any] = {
@@ -341,6 +350,15 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
             writer._avs_ia_resolved_id = new_id  # type: ignore[attr-defined]
             active_connections[new_id] = writer
 
+            # Alimentamos el cache peer_ip → canonical para re-usar en
+            # TCPs cortos (0x0B12) futuros desde la misma IP sin esperar
+            # otro ciclo de register/0x8107.
+            try:
+                if peer and peer[0]:
+                    _peer_ip_to_canonical[peer[0]] = new_id
+            except Exception:
+                pass
+
             # Migración de documentos: si había un doc "unknown-..." en
             # Mongo, lo marcamos como obsoleto y arrancamos uno nuevo
             # con la identidad real. NUNCA pisamos docs con identidad.
@@ -421,6 +439,21 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
     if not resolved_id:
         resolved_id = header_terminal_id  # puede ser "000000000000"
 
+    # Si todavía no hay id útil (header en ceros y nunca pasó por 0x0100),
+    # intentamos re-vincular por peer_ip a una identidad conocida reciente
+    # — esto resuelve el caso en que la cámara abre TCP corto para enviar
+    # una alerta y cierra, sin reenviar 0x0100. Si no, caemos a un marcador
+    # "unknown-<peer>" para tener AL MENOS una referencia en
+    # active_connections y que el panel vea la cámara.
+    if resolved_id == "000000000000" or not resolved_id:
+        # Cache en módulo: peer_ip → último ICCID visto.
+        peer_ip = peer[0] if peer else None
+        cached = _peer_ip_to_canonical.get(peer_ip) if peer_ip else None
+        if cached:
+            resolved_id = cached
+        else:
+            resolved_id = f"unknown-{peer[0]}-{peer[1]}" if peer else "unknown"
+
     # Asegurar binding de la conexión también cuando la cámara saltea 0x0100
     # (reconexiones con auth guardada). Pero NUNCA pisar un resolved_id válido
     # con "000000000000".
@@ -433,6 +466,21 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
         if not hasattr(writer, "_avs_ia_header_bcd"):
             writer._avs_ia_header_bcd = term_bcd  # type: ignore[attr-defined]
         active_connections[resolved_id] = writer
+        # Si todavía es "unknown-*", lanzamos 0x8107 UNA vez para intentar
+        # resolver la identidad real (ICCID/firmware) sin esperar a que
+        # el DVR vuelva a pasar por 0x0100 o 0x0102.
+        if (
+            resolved_id.startswith("unknown-")
+            and not getattr(writer, "_avs_ia_queried_prop", False)
+        ):
+            try:
+                writer._avs_ia_queried_prop = True  # type: ignore[attr-defined]
+                q_seq = _next_server_seq(resolved_id)
+                writer.write(build_query_property(term_bcd, q_seq))
+                await writer.drain()
+                logger.info(f"[avs-ia] → 0x8107 (oportunista) a {resolved_id}")
+            except Exception:
+                logger.exception("Error enviando 0x8107 oportunista")
 
     terminal_id = resolved_id  # alias interno para el resto del handler
     print(f"[avs-ia] ← terminal={terminal_id} msg_id=0x{msg_id:04X} seq={client_seq} from {peer}")
@@ -625,6 +673,54 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
             0x64: "DMS extendido",
             0x65: "ADAS extendido",
         }
+        # ── Mapas semánticos de Streamax ────────────────────────────────
+        # Códigos vistos en firmware V3.5.8.x (AD Plus). El mismo payload
+        # puede llegar como "ET" (event type), "type" o "AT" (alarm type).
+        # Lista basada en la referencia pública Streamax JT1078 extension:
+        # https://www.streamax.com/support/doc/JT1078-alarm-codes
+        # — es best-effort. Si llega un código que no está acá, se muestra
+        # el código original y el label "evento desconocido" para no
+        # inventar diagnósticos falsos al operador.
+        streamax_dms_labels = {
+            1: "Fatiga",
+            2: "Hablando por celular",
+            3: "Fumando",
+            4: "Distracción",
+            5: "Cámara obstruida",
+            6: "Conductor ausente",
+            7: "Conducción anómala",
+            8: "Bostezo",
+            9: "Mirando hacia abajo",
+            10: "Mirando a los lados",
+            11: "Ojos cerrados",
+            12: "Sin cinturón de seguridad",
+            13: "Identificación de conductor",
+            14: "Sin casco (motos)",
+            15: "Manos fuera del volante",
+            16: "Riesgo de colisión",
+        }
+        streamax_adas_labels = {
+            1: "Colisión frontal (FCW)",
+            2: "Salida de carril (LDW)",
+            3: "Distancia insuficiente (HMW)",
+            4: "Riesgo a peatón (PCW)",
+            5: "Exceso de velocidad",
+            6: "Cambio de carril inseguro",
+            7: "Señal de stop ignorada",
+            8: "Semáforo en rojo ignorado",
+        }
+        streamax_bsd_labels = {
+            1: "Objeto en punto ciego derecho",
+            2: "Objeto en punto ciego izquierdo",
+        }
+        # Mapa maestro: dado un AT (alarm type) seleccionamos el sub-mapa
+        at_to_submap = {
+            1: ("DMS", streamax_dms_labels),
+            2: ("ADAS", streamax_adas_labels),
+            3: ("Reconocimiento facial", {}),
+            4: ("BSD", streamax_bsd_labels),
+            5: ("Panel", {}),
+        }
         try:
             # DETECCIÓN DE FORMATO: Streamax usa dos variantes para 0x0B12:
             #   A) Binario JT/T 1078 (como el estándar): [alarm_id(4)][state(1)]
@@ -640,44 +736,97 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                     j = _json.loads(txt)
                     if isinstance(j, dict):
                         alarm_doc["raw_json"] = j
-                        # Mapeamos nombres comunes de Streamax JSON a nuestro modelo
-                        if "id" in j or "ID" in j or "alarm_id" in j:
-                            alarm_doc["alarm_id"] = int(j.get("id") or j.get("ID") or j.get("alarm_id") or 0)
-                        # ES = Event State (0=inicio, 1=en curso, 2=fin)
-                        if "ES" in j or "state" in j:
-                            alarm_doc["alarm_state"] = int(j.get("ES", j.get("state", 0)))
-                        # Tipo: puede venir como "type" string o número
-                        tv = j.get("type") or j.get("TP") or j.get("alarm_type")
-                        if isinstance(tv, int):
-                            alarm_doc["alarm_type"] = tv
-                            alarm_doc["alarm_type_label"] = alarm_type_label_map.get(tv, f"tipo_0x{tv:02X}")
-                        elif isinstance(tv, str):
-                            alarm_doc["alarm_type_label"] = tv
-                        # Nivel
-                        if "level" in j or "LV" in j or "L" in j:
-                            try:
-                                alarm_doc["alarm_level"] = int(j.get("level", j.get("LV", j.get("L"))))
-                            except Exception:
-                                pass
+                        # ── Normalización de claves Streamax ──
+                        # ID del evento
+                        for k in ("id", "ID", "alarm_id", "AI"):
+                            if k in j:
+                                try: alarm_doc["alarm_id"] = int(j[k]); break
+                                except Exception: pass
+                        # Estado (0=inicio, 1=en curso, 2=fin)
+                        for k in ("ES", "state", "status"):
+                            if k in j:
+                                try: alarm_doc["alarm_state"] = int(j[k]); break
+                                except Exception: pass
+                        # Alarm Type (categoría: 1=DMS 2=ADAS 3=FR 4=BSD 5=Panel)
+                        at_val = None
+                        for k in ("AT", "alarm_type", "category"):
+                            if k in j:
+                                try: at_val = int(j[k]); break
+                                except Exception: pass
+                        # Event Type (sub-evento dentro de la categoría)
+                        et_val = None
+                        for k in ("ET", "event_type", "type", "TP"):
+                            v = j.get(k)
+                            if isinstance(v, int):
+                                et_val = v; break
+                            elif isinstance(v, str):
+                                try: et_val = int(v); break
+                                except Exception:
+                                    # viene como "fatigue" etc → uso como label
+                                    alarm_doc["event_text"] = v
+                                    break
+                        # Nivel / severidad
+                        for k in ("level", "LV", "L", "severity"):
+                            if k in j:
+                                try: alarm_doc["alarm_level"] = int(j[k]); break
+                                except Exception: pass
                         # GPS
                         if "lat" in j or "lon" in j:
                             try:
                                 alarm_doc["lat"] = float(j.get("lat")) if j.get("lat") is not None else None
                                 alarm_doc["lon"] = float(j.get("lon")) if j.get("lon") is not None else None
-                            except Exception:
-                                pass
-                        if "speed" in j or "SP" in j:
-                            try:
-                                alarm_doc["speed_kmh"] = float(j.get("speed", j.get("SP")))
-                            except Exception:
-                                pass
-                        # Si no pudimos extraer un tipo claro, usamos las
-                        # claves del JSON como etiqueta diagnóstica.
-                        if alarm_doc.get("alarm_type_label") == "desconocida":
-                            alarm_doc["alarm_type_label"] = f"streamax_json({','.join(sorted(j.keys()))})"
+                            except Exception: pass
+                        for k in ("speed", "SP", "spd"):
+                            if k in j:
+                                try: alarm_doc["speed_kmh"] = float(j[k]); break
+                                except Exception: pass
+
+                        # ── Construir label legible ──
+                        # Si AT+ET → buscar en sub-mapa correspondiente
+                        at_category = None
+                        label_event = None
+                        if at_val is not None:
+                            alarm_doc["alarm_type"] = at_val
+                            cat_tuple = at_to_submap.get(at_val)
+                            if cat_tuple:
+                                at_category = cat_tuple[0]
+                                if et_val is not None:
+                                    label_event = cat_tuple[1].get(et_val)
+                        # Si no vino AT pero vino ET, intentar matchear en los
+                        # tres sub-mapas principales (muchos firmwares omiten AT)
+                        elif et_val is not None:
+                            for submap_name, submap in (
+                                ("DMS", streamax_dms_labels),
+                                ("ADAS", streamax_adas_labels),
+                                ("BSD", streamax_bsd_labels),
+                            ):
+                                if et_val in submap:
+                                    at_category = submap_name
+                                    label_event = submap[et_val]
+                                    break
+                        # Si el DVR mandó un texto directo ("fatigue","yawning")
+                        if not label_event and alarm_doc.get("event_text"):
+                            label_event = alarm_doc["event_text"].strip().capitalize()
+                        # Label final: "DMS · Bostezo" o "Fatiga" o fallback.
+                        if label_event and at_category:
+                            alarm_doc["alarm_type_label"] = f"{at_category} · {label_event}"
+                        elif label_event:
+                            alarm_doc["alarm_type_label"] = label_event
+                        elif at_category:
+                            alarm_doc["alarm_type_label"] = f"{at_category} (evento {et_val if et_val is not None else '?'})"
+                        else:
+                            # Fallback: código crudo con hint de keys
+                            # para que el operador no vea "streamax_json(ES)".
+                            alarm_doc["alarm_type_label"] = (
+                                f"Evento sin clasificar (AT={at_val} ET={et_val})"
+                                if (at_val is not None or et_val is not None)
+                                else f"Evento sin clasificar — keys={','.join(sorted(j.keys()))}"
+                            )
+                        if et_val is not None:
+                            alarm_doc["event_type"] = et_val
                 except Exception as _e:
                     logger.warning(f"0x0B12 JSON parse falló: {_e} body={body!r}")
-                    alarm_doc["alarm_type_label"] = f"streamax_json_raw"
+                    alarm_doc["alarm_type_label"] = "Evento Streamax (payload inválido)"
             elif len(body) >= 7:
                 # Variante binaria estándar (JT/T 1078)
                 alarm_doc["alarm_id"] = struct.unpack(">I", body[0:4])[0]
@@ -1068,6 +1217,12 @@ async def avs_ia_terminals(request: Request, user: CurrentUser = Depends(get_cur
     viven en el proceso standalone, así que leemos la lista de terminales
     activos del heartbeat `avs_ia_server_health`. En modo monolítico
     caemos a `active_connections` local.
+
+    Además clasificamos como ``recently_active`` cualquier terminal que
+    mandó una trama en los últimos 120 s, aunque el socket actual esté
+    cerrado — muchas cámaras JT/T 808 abren TCP, envían 0x0B12 y cierran,
+    así que un panel estricto de "ONLINE" sólo mostraría 0 la mayor
+    parte del tiempo.
     """
     db = request.app.state.db
 
@@ -1095,10 +1250,24 @@ async def avs_ia_terminals(request: Request, user: CurrentUser = Depends(get_cur
         r async for r in db.avs_ia_terminals.find(
             {"superseded_by": {"$exists": False}},
             {"_id": 0},
-        ).sort("last_register_at", -1)
+        ).sort("last_seen_at", -1)
     ]
+    now = datetime.now(timezone.utc)
     for r in rows:
-        r["online"] = r.get("terminal_id") in online_set
+        tid = r.get("terminal_id")
+        r["online"] = tid in online_set
+        # recently_active: trama en los últimos 2 min aunque el socket
+        # ya esté cerrado. Útil para cámaras que abren TCP corto.
+        ls = r.get("last_seen_at")
+        if isinstance(ls, datetime):
+            if ls.tzinfo is None:
+                ls = ls.replace(tzinfo=timezone.utc)
+            age = (now - ls).total_seconds()
+            r["seconds_since_last_frame"] = int(age)
+            r["recently_active"] = (age < 120) and not r["online"]
+        else:
+            r["seconds_since_last_frame"] = None
+            r["recently_active"] = False
     return {"terminals": rows}
 
 

@@ -664,7 +664,7 @@ export function AvsIaPanel() {
           testID="avs-ia-dbg-panel"
         >
           <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
-            AVS IA Panel · build v3.5 · tz={tenantTz || "browser"} · BACKEND_URL={BACKEND_URL || "(vacío!)"}
+            AVS IA Panel · build v3.6 · tz={tenantTz || "browser"} · BACKEND_URL={BACKEND_URL || "(vacío!)"}
           </Text>
           {dbgLines.length === 0 ? (
             <Text style={[styles.empty, { fontSize: 11 }]}>
@@ -766,25 +766,44 @@ export function AvsIaPanel() {
         terminals.map((t) => {
           const display = t.alias || shortId(t.terminal_id);
           const isRenaming = renameFor === t.terminal_id;
+          const recentlyActive = (t as any).recently_active === true;
+          const secsAgo = (t as any).seconds_since_last_frame;
+          const statusLabel = t.online
+            ? "ONLINE"
+            : recentlyActive
+            ? `ACTIVA (hace ${secsAgo}s)`
+            : "OFFLINE";
+          const statusColor = t.online
+            ? colors.tactical.safe
+            : recentlyActive
+            ? colors.tactical.telemetry
+            : colors.text.muted;
+          // Mostramos Iniciar video también para recently_active: el
+          // standalone encolará el 0x9101 y lo mandará cuando la cámara
+          // abra el próximo TCP (suele ser cada pocos segundos para DVRs
+          // que envían alertas en ráfaga).
+          const canStartStream = t.online || recentlyActive;
           return (
             <View key={t.terminal_id} style={styles.termCard}>
               <View style={styles.rowBetween}>
                 <View style={[styles.rowAlign, { flex: 1, flexWrap: "wrap" }]}>
                   {t.online ? (
                     <CheckCircle2 size={16} color={colors.tactical.safe} />
+                  ) : recentlyActive ? (
+                    <Wifi size={16} color={colors.tactical.telemetry} />
                   ) : (
                     <XCircle size={16} color={colors.text.muted} />
                   )}
                   <Text style={styles.termId}>{display}</Text>
                   <Text
                     style={{
-                      color: t.online ? colors.tactical.safe : colors.text.muted,
+                      color: statusColor,
                       fontSize: 11,
                       fontWeight: "700",
                       marginLeft: spacing.xs,
                     }}
                   >
-                    {t.online ? "ONLINE" : "OFFLINE"}
+                    {statusLabel}
                   </Text>
                   {t.alias && (
                     <Text style={[styles.metaTxt, { marginLeft: spacing.xs, fontSize: 10 }]}>
@@ -803,7 +822,7 @@ export function AvsIaPanel() {
                   >
                     <Text style={styles.btnGhostText}>{isRenaming ? "Cancelar" : "✏️ Nombre"}</Text>
                   </TouchableOpacity>
-                  {t.online && (
+                  {canStartStream && (
                     <TouchableOpacity
                       onPress={() => startStream(t.terminal_id)}
                       style={styles.btnPrimary}
