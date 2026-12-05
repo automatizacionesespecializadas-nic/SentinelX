@@ -51,6 +51,33 @@ from jt808 import (
 logger = logging.getLogger("sentinelx.avs_ia")
 logger.setLevel(logging.INFO)
 
+# Iter 78 (follow-up) — Filtro defensivo sobre el logger de asyncio
+# para que el mensaje "error while attempting to bind on address
+# ('0.0.0.0', 6015): [errno 98] address already in use" NO aparezca
+# como ERROR en los logs cuando un worker secundario intenta abrir el
+# mismo puerto. Pasa a nivel DEBUG (invisible por defecto).
+#
+# Nuestro fix principal (socket.bind manual con detección temprana en
+# start_avs_ia_server) evita que se llegue a asyncio.start_server en
+# los workers que perdieron la carrera, pero este filtro es un
+# cinturón de seguridad por si cualquier otro camino llamara a
+# asyncio.start_server/create_server directo con el puerto ocupado.
+class _SuppressBindInUse(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+            if "address already in use" in msg.lower() and "6015" in msg:
+                return False  # suprimir completamente
+        except Exception:
+            pass
+        return True
+
+for _name in ("asyncio", "uvicorn.error"):
+    _lg = logging.getLogger(_name)
+    # Evitar agregar el mismo filtro dos veces en reloads
+    if not any(isinstance(f, _SuppressBindInUse) for f in _lg.filters):
+        _lg.addFilter(_SuppressBindInUse())
+
 # ───────────────────────────────────────────────────────────────────────────
 # Estado global del módulo. Scope: proceso. Intencionalmente in-memory
 # (no comparte entre workers): si se escala a más de un worker, montar
