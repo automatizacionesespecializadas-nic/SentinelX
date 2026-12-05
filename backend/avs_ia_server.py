@@ -405,12 +405,59 @@ avs_ia_router = APIRouter(prefix="/api/avs-ia", tags=["avs_ia"])
 
 
 @avs_ia_router.get("/status")
-async def avs_ia_status(user: CurrentUser = Depends(get_current_user)):
-    """Estado del servidor TCP y conexiones vivas."""
+async def avs_ia_status(request: Request, user: CurrentUser = Depends(get_current_user)):
+    """Estado del servidor TCP y conexiones vivas.
+
+    MODO MONOLÍTICO: lee `_tcp_server` local.
+    MODO DISTRIBUIDO: lee el heartbeat que el servicio standalone
+    escribe en la colección `avs_ia_server_health` cada 15 s. Si el
+    heartbeat es fresco (< 30 s), reportamos el TCP como arriba.
+    """
+    local_up = _tcp_server is not None
+    local_terminals = list(active_connections.keys())
+    local_count = len(active_connections)
+
+    # Si el TCP local está arriba y tenemos terminales acá, es modo
+    # monolítico — reportar eso directamente.
+    if local_up:
+        return {
+            "tcp_server_up": True,
+            "mode": "monolithic",
+            "active_terminals": local_terminals,
+            "count": local_count,
+        }
+
+    # Modo distribuido: leer heartbeat del servicio standalone.
+    try:
+        db = request.app.state.db
+        hb = await db["avs_ia_server_health"].find_one(
+            {"service": "avs_ia_tcp"},
+            sort=[("last_seen_at", -1)],
+        )
+    except Exception:
+        hb = None
+
+    if hb and hb.get("last_seen_at"):
+        last_seen = hb["last_seen_at"]
+        # Normalizar tz
+        if last_seen.tzinfo is None:
+            last_seen = last_seen.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - last_seen).total_seconds()
+        if age < 30:
+            return {
+                "tcp_server_up": True,
+                "mode": "distributed",
+                "standalone_last_seen_sec_ago": int(age),
+                "active_terminals": hb.get("active_terminals", []),
+                "count": int(hb.get("count", 0)),
+            }
+
+    # Ni local ni distribuido saludable → TCP OFFLINE.
     return {
-        "tcp_server_up": _tcp_server is not None,
-        "active_terminals": list(active_connections.keys()),
-        "count": len(active_connections),
+        "tcp_server_up": False,
+        "mode": "monolithic" if local_up else "distributed",
+        "active_terminals": [],
+        "count": 0,
     }
 
 

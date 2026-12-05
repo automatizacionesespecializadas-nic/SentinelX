@@ -146,6 +146,33 @@ async def _dispatch_pending_commands(db) -> None:
         await asyncio.sleep(poll_sec)
 
 
+async def _heartbeat_loop(db) -> None:
+    """Escribe un heartbeat en Mongo cada 15 s. El backend principal
+    lo lee en `/api/avs-ia/status` para saber si este servicio TCP
+    está vivo (modo distribuido).
+    """
+    coll = db["avs_ia_server_health"]
+    import os as _os
+    pid = _os.getpid()
+    log.info("💓 Heartbeat loop iniciado (cada 15s)")
+    while True:
+        try:
+            await coll.update_one(
+                {"service": "avs_ia_tcp"},
+                {"$set": {
+                    "service": "avs_ia_tcp",
+                    "last_seen_at": _utcnow(),
+                    "pid": pid,
+                    "count": len(active_connections),
+                    "active_terminals": list(active_connections.keys()),
+                }},
+                upsert=True,
+            )
+        except Exception:
+            log.exception("Error escribiendo heartbeat")
+        await asyncio.sleep(15)
+
+
 async def main() -> int:
     mongo_url = os.environ.get("MONGO_URL")
     if not mongo_url:
@@ -170,6 +197,7 @@ async def main() -> int:
     log.info("🚀 AVS IA Standalone arriba — cámaras JT808 pueden conectarse.")
 
     dispatcher_task = asyncio.create_task(_dispatch_pending_commands(db))
+    heartbeat_task = asyncio.create_task(_heartbeat_loop(db))
 
     stop_event = asyncio.Event()
 
@@ -188,8 +216,13 @@ async def main() -> int:
 
     log.info("Cerrando dispatcher y TCP server…")
     dispatcher_task.cancel()
+    heartbeat_task.cancel()
     try:
         await dispatcher_task
+    except asyncio.CancelledError:
+        pass
+    try:
+        await heartbeat_task
     except asyncio.CancelledError:
         pass
     try:

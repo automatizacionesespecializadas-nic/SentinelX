@@ -60,6 +60,8 @@ interface StatusRes {
   tcp_server_up: boolean;
   active_terminals: string[];
   count: number;
+  mode?: "monolithic" | "distributed";
+  standalone_last_seen_sec_ago?: number;
 }
 
 async function apiGet<T>(path: string, token: string | null): Promise<T> {
@@ -67,8 +69,19 @@ async function apiGet<T>(path: string, token: string | null): Promise<T> {
   const r = await fetch(url, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
-  if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
-  return r.json();
+  const text = await r.text();
+  if (!r.ok) {
+    // Si vino HTML (ej. 502 de Railway ingress), no mostrar el markup
+    const snippet = text.trim().startsWith("<")
+      ? `HTTP ${r.status} (${r.statusText || "error de servidor"})`
+      : text.slice(0, 200);
+    throw new Error(snippet);
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error("Respuesta no-JSON del servidor");
+  }
 }
 
 async function apiPost<T>(path: string, token: string | null, body: any): Promise<T> {
@@ -80,11 +93,18 @@ async function apiPost<T>(path: string, token: string | null, body: any): Promis
     },
     body: JSON.stringify(body),
   });
+  const text = await r.text();
   if (!r.ok) {
-    const txt = await r.text();
-    throw new Error(`${r.status}: ${txt}`);
+    const snippet = text.trim().startsWith("<")
+      ? `HTTP ${r.status} (${r.statusText || "error de servidor"})`
+      : text.slice(0, 300);
+    throw new Error(snippet);
   }
-  return r.json();
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error("Respuesta no-JSON del servidor");
+  }
 }
 
 async function getToken(): Promise<string | null> {
@@ -191,6 +211,11 @@ export function AvsIaPanel() {
               >
                 {status?.tcp_server_up ? "ONLINE" : "OFFLINE"}
               </Text>
+              {status?.mode === "distributed" && status.tcp_server_up && (
+                <Text style={styles.metaTxt}>
+                  {"  "}· servicio AVS IA (visto hace {status.standalone_last_seen_sec_ago ?? 0}s)
+                </Text>
+              )}
             </Text>
           </View>
           <Text style={styles.metaTxt}>
