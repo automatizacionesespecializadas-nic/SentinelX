@@ -757,6 +757,11 @@ app.include_router(push_router)
 #   un problema en producción viene de AVS IA o es otra cosa.
 # ═══════════════════════════════════════════════════════════════════════════
 _avs_ia_enabled = os.environ.get("AVS_IA_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
+# Flag separado para el TCP server JT808. Permite tener los endpoints
+# /api/avs-ia/* activos (panel funcionando) SIN abrir el puerto 6015.
+# Útil para aislar en producción si el TCP 6015 colisiona con algo de
+# Railway (Target Port, healthcheck, watchdog, etc.).
+_avs_ia_tcp_enabled = os.environ.get("AVS_IA_TCP_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
 if _avs_ia_enabled:
     from avs_ia_server import (  # noqa: E402
         avs_ia_router,
@@ -767,20 +772,23 @@ if _avs_ia_enabled:
     app.include_router(avs_ia_router)
     app.include_router(test_zlm_router)
 
-    @app.on_event("startup")
-    async def _avs_ia_startup():
-        try:
-            await start_avs_ia_server(app, app.state.db)
-        except Exception as e:
-            print(f"[avs-ia] startup falló: {e}")
+    if _avs_ia_tcp_enabled:
+        @app.on_event("startup")
+        async def _avs_ia_startup():
+            try:
+                await start_avs_ia_server(app, app.state.db)
+            except Exception as e:
+                print(f"[avs-ia] startup falló: {e}")
 
 
-    @app.on_event("shutdown")
-    async def _avs_ia_shutdown():
-        try:
-            await stop_avs_ia_server(app)
-        except Exception:
-            pass
+        @app.on_event("shutdown")
+        async def _avs_ia_shutdown():
+            try:
+                await stop_avs_ia_server(app)
+            except Exception:
+                pass
+    else:
+        print("[avs-ia] ⏸ TCP server DESHABILITADO vía AVS_IA_TCP_ENABLED=false — endpoints /api/avs-ia/* siguen activos, pero NO se abre 0.0.0.0:6015")
 else:
     print("[avs-ia] ⏸ Módulo DESHABILITADO vía AVS_IA_ENABLED=false — backend corre sin TCP 6015 ni endpoints /api/avs-ia/*")
 
