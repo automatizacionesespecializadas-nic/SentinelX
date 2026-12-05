@@ -983,36 +983,60 @@ async def avs_ia_debug_mongo_wiring(
         host, port = "?", None
 
     # Documento de heartbeat del standalone
-    hb = await db["avs_ia_server_health"].find_one({"service": "avs_ia_tcp"})
-    hb_info: Dict[str, Any] = {"present": bool(hb)}
+    hb_info: Dict[str, Any] = {"present": False}
+    try:
+        hb = await db["avs_ia_server_health"].find_one({"service": "avs_ia_tcp"})
+    except Exception as e:
+        hb = None
+        hb_info["read_error"] = f"{type(e).__name__}: {e}"
     if hb:
+        hb_info["present"] = True
         hb.pop("_id", None)
         last = hb.get("last_seen_at")
         if isinstance(last, datetime):
-            delta = (datetime.now(timezone.utc) - last).total_seconds()
-            hb_info["last_seen_at_iso"] = last.isoformat()
-            hb_info["seconds_ago"] = int(delta)
-            hb_info["fresh_lt_60s"] = delta < 60
+            # Motor puede devolver datetimes sin tzinfo según bson options.
+            # Normalizamos a UTC antes de restar.
+            if last.tzinfo is None:
+                last = last.replace(tzinfo=timezone.utc)
+            try:
+                delta = (datetime.now(timezone.utc) - last).total_seconds()
+                hb_info["last_seen_at_iso"] = last.isoformat()
+                hb_info["seconds_ago"] = int(delta)
+                hb_info["fresh_lt_60s"] = delta < 60
+            except Exception as e:
+                hb_info["delta_error"] = f"{type(e).__name__}: {e}"
         hb_info["pid"] = hb.get("pid")
         hb_info["count"] = hb.get("count")
         hb_info["active_terminals"] = hb.get("active_terminals")
 
     # Comandos pendientes
-    pend_total = await db["avs_ia_commands_pending"].count_documents({})
-    pend_pending = await db["avs_ia_commands_pending"].count_documents({"status": "pending"})
+    pend_total = 0
+    pend_pending = 0
     last_cmd = None
-    cursor = db["avs_ia_commands_pending"].find({}).sort("created_at", -1).limit(1)
-    async for d in cursor:
-        d["_id"] = str(d["_id"])
-        if isinstance(d.get("created_at"), datetime):
-            d["created_at"] = d["created_at"].isoformat()
-        if isinstance(d.get("sent_at"), datetime):
-            d["sent_at"] = d["sent_at"].isoformat()
-        last_cmd = d
+    try:
+        pend_total = await db["avs_ia_commands_pending"].count_documents({})
+        pend_pending = await db["avs_ia_commands_pending"].count_documents({"status": "pending"})
+        cursor = db["avs_ia_commands_pending"].find({}).sort("created_at", -1).limit(1)
+        async for d in cursor:
+            d["_id"] = str(d["_id"])
+            for k in ("created_at", "sent_at", "errored_at"):
+                if isinstance(d.get(k), datetime):
+                    v = d[k]
+                    if v.tzinfo is None:
+                        v = v.replace(tzinfo=timezone.utc)
+                    d[k] = v.isoformat()
+            last_cmd = d
+    except Exception as e:
+        last_cmd = {"read_error": f"{type(e).__name__}: {e}"}
 
     # Trazas forenses
-    trace_total = await db["avs_ia_frame_trace"].count_documents({})
-    trace_0100 = await db["avs_ia_frame_trace"].count_documents({"msg_id": "0x0100"})
+    trace_total = 0
+    trace_0100 = 0
+    try:
+        trace_total = await db["avs_ia_frame_trace"].count_documents({})
+        trace_0100 = await db["avs_ia_frame_trace"].count_documents({"msg_id": "0x0100"})
+    except Exception:
+        pass
 
     return {
         "ok": True,
