@@ -60,6 +60,29 @@ api = APIRouter(prefix="/api/v1")
 
 @app.on_event("startup")
 async def startup_event():
+    # Iter 78 (follow-up) — Signal diagnostic via loop.add_signal_handler.
+    # Esto se instala DESPUÉS de que uvicorn arrancó el event loop, así
+    # que no lo pisa como pasaría con signal.signal(). Nos permite ver
+    # en los logs exactamente qué señal mata el proceso cuando Railway
+    # dispara "Waiting for application shutdown" sin razón visible.
+    try:
+        import signal as _sig, asyncio as _aio, os as _os
+        loop = _aio.get_running_loop()
+        for _s, _name in ((_sig.SIGTERM, "SIGTERM"), (_sig.SIGINT, "SIGINT")):
+            def _h(name=_name, s=_s):
+                print(
+                    f"[signal-diag] 📡 Recibida {name} — "
+                    f"pid={_os.getpid()} ppid={_os.getppid()}. "
+                    f"Esto va a disparar shutdown de uvicorn.",
+                    flush=True,
+                )
+                # Re-disparar la señal con handler default para shutdown normal
+                loop.remove_signal_handler(s)
+                _os.kill(_os.getpid(), s)
+            loop.add_signal_handler(_s, _h)
+    except Exception as _e:
+        print(f"[signal-diag] no se pudo instalar handler: {_e}")
+
     # Iter 56 — resolve_mongo_client intenta primary, luego fallback.
     # En Railway: primary=internal, fallback=public.
     # En Emergent: primary=public (vía MONGO_PUBLIC_URL), sin fallback.
@@ -222,7 +245,22 @@ async def shutdown_event():
 
 
 # ---------------- Lightweight health probes ----------------
+# Iter 78 (follow-up) — Railway healthcheck fix.
+# Railway permite configurar un "Healthcheck Path" en el dashboard.
+# Si el path configurado responde != 2xx, Railway mata el container
+# con SIGTERM tras unos segundos → "Waiting for application shutdown"
+# aparece casi inmediatamente después de "Application startup
+# complete" en los logs → el deploy se marca como Crashed.
+#
+# Para cubrir TODOS los paths que la gente suele configurar y que
+# Railway usa como defaults, respondemos 200 en: "/", "/health",
+# "/healthz", "/api/health", "/api/v1/health". Todos devuelven el
+# mismo payload. Si tu dashboard tiene otro path (p.ej. "/ready"),
+# agrégalo aquí o déjalo vacío en Railway → por defecto Railway no
+# hace healthcheck HTTP y basta el TCP probe sobre $PORT.
+@app.get("/")
 @app.get("/health")
+@app.get("/healthz")
 @app.get("/api/health")
 async def health_probe():
     return {"status": "ok", "service": "sentinel-x"}
