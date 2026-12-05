@@ -529,7 +529,7 @@ export function AvsIaPanel() {
           testID="avs-ia-dbg-panel"
         >
           <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
-            AVS IA Panel · build v2.9 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
+            AVS IA Panel · build v3.0 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
           </Text>
           {dbgLines.length === 0 ? (
             <Text style={[styles.empty, { fontSize: 11 }]}>
@@ -679,20 +679,29 @@ export function AvsIaPanel() {
 // ─────────────────────────────────────────────────────────────────────────
 function AlertDetailModal({ alert, onClose }: { alert: AvsIaAlert; onClose: () => void }) {
   const info = _alarmTypeInfo(alert);
-  const rows: [string, string][] = [
-    ["Tipo", `${info.icon} ${info.label}`],
-    ["Terminal", alert.terminal_id || "?"],
-    ["Recibida", alert.received_at ? new Date(alert.received_at).toLocaleString() : "?"],
-    ["Hora del dispositivo", alert.device_time ? new Date(alert.device_time).toLocaleString() : "?"],
-    ["Estado alarma (0/1/2)", alert.alarm_state !== null && alert.alarm_state !== undefined ? String(alert.alarm_state) : "—"],
-    ["Nivel (1=baja..3=alta)", alert.alarm_level !== null && alert.alarm_level !== undefined ? String(alert.alarm_level) : "—"],
-    ["Alarm ID", alert.alarm_id !== null && alert.alarm_id !== undefined ? String(alert.alarm_id) : "—"],
-    ["Latitud", typeof alert.lat === "number" ? alert.lat.toFixed(6) : "—"],
-    ["Longitud", typeof alert.lon === "number" ? alert.lon.toFixed(6) : "—"],
-    ["Velocidad", typeof alert.speed_kmh === "number" ? `${alert.speed_kmh.toFixed(1)} km/h` : "—"],
-    ["Hits", String(alert.hits ?? 1)],
-    ["Fuente", alert.source || "jt808_0x0200"],
-  ];
+  // Mostramos solo los campos que tienen VALOR real — un detalle más compacto
+  // que lista 12 filas vacías no aporta nada.
+  const rows: [string, string][] = [];
+  const addRow = (k: string, v: string | number | null | undefined) => {
+    if (v !== null && v !== undefined && v !== "" && v !== "?") rows.push([k, String(v)]);
+  };
+  addRow("Terminal", alert.terminal_id);
+  addRow("Recibida", alert.received_at ? new Date(alert.received_at).toLocaleString() : null);
+  addRow("Hora dispositivo", alert.device_time ? new Date(alert.device_time).toLocaleString() : null);
+  if (typeof alert.alarm_state === "number") {
+    addRow("Estado", alert.alarm_state === 0 ? "inicio" : alert.alarm_state === 1 ? "en curso" : alert.alarm_state === 2 ? "fin" : String(alert.alarm_state));
+  }
+  if (typeof alert.alarm_level === "number") {
+    addRow("Nivel", alert.alarm_level === 1 ? "baja" : alert.alarm_level === 2 ? "media" : alert.alarm_level === 3 ? "alta" : String(alert.alarm_level));
+  }
+  addRow("Alarm ID", alert.alarm_id);
+  if (typeof alert.lat === "number" && typeof alert.lon === "number") {
+    addRow("Ubicación", `${alert.lat.toFixed(6)}, ${alert.lon.toFixed(6)}`);
+  }
+  if (typeof alert.speed_kmh === "number") addRow("Velocidad", `${alert.speed_kmh.toFixed(1)} km/h`);
+  if ((alert.hits ?? 1) > 1) addRow("Repeticiones", alert.hits);
+  addRow("Fuente", alert.source);
+
   return (
     <View
       style={{
@@ -701,66 +710,79 @@ function AlertDetailModal({ alert, onClose }: { alert: AvsIaAlert; onClose: () =
         right: 0,
         top: 0,
         bottom: 0,
-        backgroundColor: "rgba(0,0,0,0.6)",
+        backgroundColor: "rgba(0,0,0,0.65)",
         justifyContent: "center",
-        padding: spacing.md,
+        alignItems: "center",
+        padding: spacing.lg,
       }}
     >
       <View
         style={{
           backgroundColor: colors.surface.card,
-          borderRadius: 8,
-          padding: spacing.md,
+          borderRadius: 10,
           borderWidth: 1,
           borderColor: info.color,
-          maxHeight: "90%",
+          borderLeftWidth: 4,
+          width: "100%",
+          maxWidth: 420,
+          maxHeight: "80%",
+          overflow: "hidden",
         }}
       >
-        <ScrollView>
-          <Text style={{ ...(typography.h3 as object), color: info.color, marginBottom: spacing.sm }}>
+        <View
+          style={{
+            paddingHorizontal: spacing.md,
+            paddingVertical: spacing.sm,
+            borderBottomWidth: 1,
+            borderBottomColor: colors.surface.border,
+          }}
+        >
+          <Text style={{ color: info.color, fontSize: 14, fontWeight: "700" }}>
             {info.icon} {info.label}
           </Text>
+        </View>
+        <ScrollView style={{ padding: spacing.md }}>
           {rows.map(([k, v]) => (
-            <View key={k} style={{ flexDirection: "row", marginBottom: 4 }}>
-              <Text style={{ color: colors.text.muted, fontSize: 12, width: 160 }}>{k}</Text>
+            <View key={k} style={{ flexDirection: "row", marginBottom: 6 }}>
+              <Text style={{ color: colors.text.muted, fontSize: 11, width: 110 }}>{k}</Text>
               <Text style={{ color: colors.text.primary, fontSize: 12, flex: 1 }} selectable>
                 {v}
               </Text>
             </View>
           ))}
           {alert.raw_hex && (
-            <View style={{ marginTop: spacing.sm }}>
-              <Text style={{ color: colors.text.muted, fontSize: 11, marginBottom: 4 }}>
-                Payload binario (hex)
+            <>
+              <Text style={{ color: colors.text.muted, fontSize: 10, marginTop: spacing.xs, marginBottom: 2 }}>
+                Payload (hex)
               </Text>
               <Text
                 selectable
                 style={{
                   fontFamily: Platform.select({ ios: "Menlo", android: "monospace", default: "monospace" }) as any,
-                  fontSize: 10,
+                  fontSize: 9,
                   color: colors.text.secondary,
                   backgroundColor: colors.surface.elevated,
-                  padding: spacing.xs,
+                  padding: 6,
                   borderRadius: 4,
                 }}
               >
                 {alert.raw_hex}
               </Text>
-            </View>
+            </>
           )}
-          <TouchableOpacity
-            onPress={onClose}
-            style={{
-              marginTop: spacing.md,
-              padding: spacing.sm,
-              backgroundColor: colors.tactical.telemetry,
-              borderRadius: 6,
-              alignItems: "center",
-            }}
-          >
-            <Text style={{ color: "#fff", fontWeight: "700" }}>Cerrar</Text>
-          </TouchableOpacity>
         </ScrollView>
+        <TouchableOpacity
+          onPress={onClose}
+          style={{
+            paddingVertical: spacing.sm,
+            backgroundColor: colors.surface.elevated,
+            borderTopWidth: 1,
+            borderTopColor: colors.surface.border,
+            alignItems: "center",
+          }}
+        >
+          <Text style={{ color: colors.text.primary, fontSize: 13, fontWeight: "600" }}>Cerrar</Text>
+        </TouchableOpacity>
       </View>
     </View>
   );

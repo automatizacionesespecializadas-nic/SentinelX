@@ -478,7 +478,60 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
             0x65: "ADAS extendido",
         }
         try:
-            if len(body) >= 7:
+            # DETECCIÓN DE FORMATO: Streamax usa dos variantes para 0x0B12:
+            #   A) Binario JT/T 1078 (como el estándar): [alarm_id(4)][state(1)]
+            #      [type(1)][level(1)][speed(4)][time(4)][lat(4)][lon(4)]…
+            #   B) JSON custom (descubierto en producción 2026-12): body
+            #      arranca con 0x7B ('{') y contiene algo como
+            #      {"ES":1}, {"type":"DMS","level":2,"id":12345,"lat":...}.
+            #      Esto es lo que mandan las AD Plus con firmware nuevo.
+            if body and body[0:1] == b"{":
+                import json as _json
+                try:
+                    txt = body.decode("utf-8", errors="replace").rstrip("\r\n\0")
+                    j = _json.loads(txt)
+                    if isinstance(j, dict):
+                        alarm_doc["raw_json"] = j
+                        # Mapeamos nombres comunes de Streamax JSON a nuestro modelo
+                        if "id" in j or "ID" in j or "alarm_id" in j:
+                            alarm_doc["alarm_id"] = int(j.get("id") or j.get("ID") or j.get("alarm_id") or 0)
+                        # ES = Event State (0=inicio, 1=en curso, 2=fin)
+                        if "ES" in j or "state" in j:
+                            alarm_doc["alarm_state"] = int(j.get("ES", j.get("state", 0)))
+                        # Tipo: puede venir como "type" string o número
+                        tv = j.get("type") or j.get("TP") or j.get("alarm_type")
+                        if isinstance(tv, int):
+                            alarm_doc["alarm_type"] = tv
+                            alarm_doc["alarm_type_label"] = alarm_type_label_map.get(tv, f"tipo_0x{tv:02X}")
+                        elif isinstance(tv, str):
+                            alarm_doc["alarm_type_label"] = tv
+                        # Nivel
+                        if "level" in j or "LV" in j or "L" in j:
+                            try:
+                                alarm_doc["alarm_level"] = int(j.get("level", j.get("LV", j.get("L"))))
+                            except Exception:
+                                pass
+                        # GPS
+                        if "lat" in j or "lon" in j:
+                            try:
+                                alarm_doc["lat"] = float(j.get("lat")) if j.get("lat") is not None else None
+                                alarm_doc["lon"] = float(j.get("lon")) if j.get("lon") is not None else None
+                            except Exception:
+                                pass
+                        if "speed" in j or "SP" in j:
+                            try:
+                                alarm_doc["speed_kmh"] = float(j.get("speed", j.get("SP")))
+                            except Exception:
+                                pass
+                        # Si no pudimos extraer un tipo claro, usamos las
+                        # claves del JSON como etiqueta diagnóstica.
+                        if alarm_doc.get("alarm_type_label") == "desconocida":
+                            alarm_doc["alarm_type_label"] = f"streamax_json({','.join(sorted(j.keys()))})"
+                except Exception as _e:
+                    logger.warning(f"0x0B12 JSON parse falló: {_e} body={body!r}")
+                    alarm_doc["alarm_type_label"] = f"streamax_json_raw"
+            elif len(body) >= 7:
+                # Variante binaria estándar (JT/T 1078)
                 alarm_doc["alarm_id"] = struct.unpack(">I", body[0:4])[0]
                 alarm_doc["alarm_state"] = body[4]
                 alarm_doc["alarm_type"] = body[5]
@@ -486,23 +539,22 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                 alarm_doc["alarm_type_label"] = alarm_type_label_map.get(
                     body[5], f"tipo_0x{body[5]:02X}"
                 )
-            if len(body) >= 23:
-                alarm_doc["speed_kmh"] = struct.unpack(">I", body[7:11])[0]
-                lat_raw = struct.unpack(">I", body[15:19])[0]
-                lon_raw = struct.unpack(">I", body[19:23])[0]
-                alarm_doc["lat"] = lat_raw / 1_000_000.0
-                alarm_doc["lon"] = lon_raw / 1_000_000.0
-            if len(body) >= 29:
-                # BCD YYMMDDHHMMSS
-                bcd = body[23:29]
-                try:
-                    bcd_str = "".join(f"{b:02X}" for b in bcd)
-                    alarm_doc["device_time"] = (
-                        f"20{bcd_str[0:2]}-{bcd_str[2:4]}-{bcd_str[4:6]}T"
-                        f"{bcd_str[6:8]}:{bcd_str[8:10]}:{bcd_str[10:12]}Z"
-                    )
-                except Exception:
-                    pass
+                if len(body) >= 23:
+                    alarm_doc["speed_kmh"] = struct.unpack(">I", body[7:11])[0]
+                    lat_raw = struct.unpack(">I", body[15:19])[0]
+                    lon_raw = struct.unpack(">I", body[19:23])[0]
+                    alarm_doc["lat"] = lat_raw / 1_000_000.0
+                    alarm_doc["lon"] = lon_raw / 1_000_000.0
+                if len(body) >= 29:
+                    bcd = body[23:29]
+                    try:
+                        bcd_str = "".join(f"{b:02X}" for b in bcd)
+                        alarm_doc["device_time"] = (
+                            f"20{bcd_str[0:2]}-{bcd_str[2:4]}-{bcd_str[4:6]}T"
+                            f"{bcd_str[6:8]}:{bcd_str[8:10]}:{bcd_str[10:12]}Z"
+                        )
+                    except Exception:
+                        pass
         except Exception:
             logger.exception("Error parseando body 0x0B12")
 
