@@ -1461,6 +1461,7 @@ async def avs_ia_stream_start(
             "queued": True,
             "command_id": str(res.inserted_id),
             "note": "Comando encolado — será despachado por el servicio AVS IA standalone.",
+            **_build_hls_urls(req.terminal_id, req.channel),
         }
 
     # MODO MONOLÍTICO → despacho directo
@@ -1482,7 +1483,36 @@ async def avs_ia_stream_start(
         logger.exception("[avs-ia] Error enviando 0x9101")
         raise HTTPException(status_code=500, detail="Error enviando al terminal")
 
-    return result
+    return {**result, **_build_hls_urls(req.terminal_id, req.channel)}
+
+
+def _build_hls_urls(terminal_id: str, channel: int) -> Dict[str, Any]:
+    """Construye las URLs públicas del stream HLS/FLV para que el frontend
+    pueda reproducir el video una vez que ZLMediaKit reciba el push JT1078.
+
+    ZLM tiene una app específica para JT1078 — ver docs:
+    https://github.com/ZLMediaKit/ZLMediaKit/wiki/JT1078
+    El stream_id tipicamente es `<sim_no>_<channel>` donde sim_no = terminal_id.
+
+    Devuelve varias URLs por conveniencia del player (HLS, FLV, RTSP).
+    Si `ZLM_PUBLIC_URL` no está configurada, devuelve None en las URLs.
+    """
+    base = (os.environ.get("ZLM_PUBLIC_URL") or "").rstrip("/")
+    if not base:
+        return {"hls_url": None, "flv_url": None, "rtsp_url": None, "stream_id": None}
+    stream_id = f"{terminal_id}_{channel}"
+    # ZLM app por defecto = "live". Si está la env var ZLM_APP la usamos.
+    app = os.environ.get("ZLM_APP", "live")
+    # Si ZLM_PUBLIC_URL ya trae esquema http(s)
+    http_base = base if base.startswith(("http://", "https://")) else f"https://{base}"
+    # RTSP requiere scheme distinto
+    rtsp_host = base.replace("http://", "").replace("https://", "")
+    return {
+        "stream_id": stream_id,
+        "hls_url": f"{http_base}/{app}/{stream_id}/hls.m3u8",
+        "flv_url": f"{http_base}/{app}/{stream_id}.live.flv",
+        "rtsp_url": f"rtsp://{rtsp_host}/{app}/{stream_id}",
+    }
 
 
 # ─────────────────────────────────────────────────────────────────────────
