@@ -509,60 +509,130 @@ class StreamStartReq(BaseModel):
 @avs_ia_router.post("/stream/start")
 async def avs_ia_stream_start(
     req: StreamStartReq,
+    request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
     """Envía 0x9101 (iniciar streaming real) a un terminal conectado.
 
-    Pide que el terminal transmita RTP a ZLMediaKit. El host/puerto se
-    toma del body o de ZLM_TCP_HOST / ZLM_TCP_PORT del entorno.
+    Dos modos de operación:
+      1) MONOLÍTICO (default): el TCP server corre en este mismo proceso
+         y la cámara está conectada acá → mandamos 0x9101 directo.
+      2) DISTRIBUIDO (`AVS_IA_USE_PENDING_QUEUE=true` o `AVS_IA_TCP_ENABLED=false`):
+         el TCP corre en otro servicio (p.ej. `avs_ia_standalone.py` en
+         un segundo contenedor de Railway) → encolamos el comando en
+         `avs_ia_commands_pending` y el standalone lo despacha.
     """
-    writer = active_connections.get(req.terminal_id)
-    if not writer:
-        raise HTTPException(status_code=404, detail="Terminal no conectado")
+    # Detectar modo
+    use_queue = os.environ.get("AVS_IA_USE_PENDING_QUEUE", "").strip().lower() in ("true", "1", "yes", "on")
+    tcp_enabled = os.environ.get("AVS_IA_TCP_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
+    distributed_mode = use_queue or not tcp_enabled
 
-    # Resolver host y puerto RTP destino
-    ip = req.server_ip or os.environ.get("ZLM_TCP_HOST")
-    port = req.tcp_port or int(os.environ.get("ZLM_TCP_PORT", "1935"))
-    if not ip:
-        raise HTTPException(
-            status_code=400,
-            detail="server_ip (o ZLM_TCP_HOST env) requerido",
+    if distributed_mode:
+        # MODO DISTRIBUIDO → encolar en Mongo
+        db = request.app.state.db
+        doc = {
+            "terminal_id": req.terminal_id,
+            "cmd": "start_stream",
+            "params": {
+                "server_ip": req.server_ip,
+                "tcp_port": req.tcp_port,
+                "udp_port": req.udp_port,
+                "channel": req.channel,
+                "data_type": req.data_type,
+                "stream_type": req.stream_type,
+            },
+            "status": "pending",
+            "created_at": datetime.now(timezone.utc),
+            "created_by": getattr(user, "user_id", None),
+        }
+        res = await db["avs_ia_commands_pending"].insert_one(doc)
+        return {
+            "ok": True,
+            "queued": True,
+            "command_id": str(res.inserted_id),
+            "note": "Comando encolado — será despachado por el servicio AVS IA standalone.",
+        }
+
+    # MODO MONOLÍTICO → despacho directo
+    try:
+        result = await send_stream_start_cmd(
+            terminal_id=req.terminal_id,
+            server_ip=req.server_ip,
+            tcp_port=req.tcp_port,
+            udp_port=req.udp_port,
+            channel=req.channel,
+            data_type=req.data_type,
+            stream_type=req.stream_type,
         )
-
-    # Cuerpo 0x9101 (JT808-2013): STRING(1 + N) + 2(tcp) + 2(udp) + 1(ch) + 1(dataType) + 1(streamType)
-    ip_bytes = ip.encode("ascii")
-    if len(ip_bytes) > 255:
-        raise HTTPException(status_code=400, detail="server_ip demasiado largo")
-    body = (
-        bytes([len(ip_bytes)])
-        + ip_bytes
-        + struct.pack(">HH", port, req.udp_port)
-        + bytes([req.channel, req.data_type, req.stream_type])
-    )
-
-    # Reconstruir terminal_bcd del hex str
-    try:
-        term_bcd = bytes.fromhex(req.terminal_id)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="terminal_id inválido")
-    if len(term_bcd) != 6:
-        raise HTTPException(status_code=400, detail="terminal_id debe ser 12 hex dígitos")
-
-    server_seq = _next_server_seq(req.terminal_id)
-    packet = build_packet(0x9101, term_bcd, server_seq, body)
-    try:
-        writer.write(packet)
-        await writer.drain()
+    except TerminalNotConnectedError:
+        raise HTTPException(status_code=404, detail="Terminal no conectado")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception:
         logger.exception("[avs-ia] Error enviando 0x9101")
         raise HTTPException(status_code=500, detail="Error enviando al terminal")
 
+    return result
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Helper reusable (lo usan el endpoint HTTP arriba y el dispatcher del
+# servicio standalone en `avs_ia_standalone.py`). Mantiene el 0x9101
+# en un único lugar.
+# ─────────────────────────────────────────────────────────────────────────
+class TerminalNotConnectedError(Exception):
+    pass
+
+
+async def send_stream_start_cmd(
+    *,
+    terminal_id: str,
+    server_ip: Optional[str] = None,
+    tcp_port: Optional[int] = None,
+    udp_port: int = 0,
+    channel: int = 1,
+    data_type: int = 0,
+    stream_type: int = 0,
+) -> dict:
+    """Envía 0x9101 al terminal conectado localmente. Levanta
+    TerminalNotConnectedError si la cámara no está conectada a ESTE
+    proceso (recordar que active_connections es memoria por proceso)."""
+    writer = active_connections.get(terminal_id)
+    if not writer:
+        raise TerminalNotConnectedError(terminal_id)
+
+    ip = server_ip or os.environ.get("ZLM_TCP_HOST")
+    port = tcp_port or int(os.environ.get("ZLM_TCP_PORT", "1935"))
+    if not ip:
+        raise ValueError("server_ip (o ZLM_TCP_HOST env) requerido")
+
+    ip_bytes = ip.encode("ascii")
+    if len(ip_bytes) > 255:
+        raise ValueError("server_ip demasiado largo")
+    body = (
+        bytes([len(ip_bytes)])
+        + ip_bytes
+        + struct.pack(">HH", port, udp_port)
+        + bytes([channel, data_type, stream_type])
+    )
+
+    try:
+        term_bcd = bytes.fromhex(terminal_id)
+    except ValueError:
+        raise ValueError("terminal_id inválido")
+    if len(term_bcd) != 6:
+        raise ValueError("terminal_id debe ser 12 hex dígitos")
+
+    server_seq = _next_server_seq(terminal_id)
+    packet = build_packet(0x9101, term_bcd, server_seq, body)
+    writer.write(packet)
+    await writer.drain()
     return {
         "ok": True,
-        "sent_to": req.terminal_id,
+        "sent_to": terminal_id,
         "server_ip": ip,
         "tcp_port": port,
-        "channel": req.channel,
+        "channel": channel,
         "seq": server_seq,
     }
 

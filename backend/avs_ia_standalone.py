@@ -1,0 +1,208 @@
+"""
+AVS IA Standalone — servicio dedicado al protocolo JT/T 808-2013.
+
+Pensado para correr como SERVICIO SEPARADO en Railway (segundo contenedor,
+mismo repo). SOLO expone el puerto TCP 6015 para que las cámaras JT808
+(DMS/ADAS/FR) se conecten y envíen telemetría + alertas. NO expone HTTP
+ni endpoints REST → Railway no hace healthcheck HTTP que podría matar
+el proceso.
+
+Comparte MongoDB con el backend principal (misma `MONGO_URL`, misma
+db `SentinelX`, mismas collections `telemetry` / `avs_ia_terminals` /
+`avs_ia_alertas` / `avs_ia_commands_pending`).
+
+El backend principal lee esos datos para el panel y escribe comandos
+pendientes (p.ej. iniciar stream 0x9101) en `avs_ia_commands_pending`;
+este standalone hace polling corto y despacha los comandos a las cámaras
+que tenga conectadas.
+
+Variables de entorno:
+  - MONGO_URL              (REQUERIDA)  Compartida con backend principal.
+  - MONGO_DB_NAME          (opc.)       Default "SentinelX".
+  - AVS_IA_TCP_PORT        (opc.)       Default 6015.
+  - AVS_IA_TCP_HOST        (opc.)       Default "0.0.0.0".
+  - AVS_IA_CMD_POLL_SEC    (opc.)       Default 3 (polling de comandos).
+
+Uso en Railway:
+  - Custom Start Command: `python backend/avs_ia_standalone.py`
+  - Networking → TCP Proxy → Puerto: 6015
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import signal
+import sys
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+from dotenv import load_dotenv
+from motor.motor_asyncio import AsyncIOMotorClient
+
+load_dotenv()
+
+from avs_ia_server import (  # noqa: E402
+    active_connections,
+    send_stream_start_cmd,
+    start_avs_ia_server,
+    stop_avs_ia_server,
+    TerminalNotConnectedError,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+)
+log = logging.getLogger("avs-ia-standalone")
+
+
+def _utcnow():
+    return datetime.now(timezone.utc)
+
+
+async def _dispatch_pending_commands(db) -> None:
+    """Polling loop: lee `avs_ia_commands_pending` y despacha a cámaras
+    conectadas localmente. El backend principal inserta documentos tipo:
+
+        {
+            "terminal_id": "123456789012",
+            "cmd": "start_stream",
+            "params": {"server_ip": "...", "tcp_port": 1935,
+                       "udp_port": 0, "channel": 1, "data_type": 0,
+                       "stream_type": 0},
+            "status": "pending",
+            "created_at": <datetime>,
+        }
+
+    Marca "sent"/"error"/"no_connection" según resultado.
+    """
+    poll_sec = int(os.environ.get("AVS_IA_CMD_POLL_SEC", "3"))
+    coll = db["avs_ia_commands_pending"]
+    log.info(f"🔄 Dispatcher de comandos iniciado (poll={poll_sec}s)")
+
+    while True:
+        try:
+            cursor = coll.find({"status": "pending"}).limit(32)
+            async for doc in cursor:
+                tid = str(doc.get("terminal_id", ""))
+                cmd = str(doc.get("cmd", ""))
+                if cmd != "start_stream":
+                    await coll.update_one(
+                        {"_id": doc["_id"]},
+                        {"$set": {"status": "unknown_cmd", "errored_at": _utcnow()}},
+                    )
+                    log.warning(f"Comando desconocido '{cmd}' en doc {doc['_id']}")
+                    continue
+
+                params = doc.get("params", {}) or {}
+                try:
+                    res = await send_stream_start_cmd(
+                        terminal_id=tid,
+                        server_ip=params.get("server_ip"),
+                        tcp_port=params.get("tcp_port"),
+                        udp_port=int(params.get("udp_port", 0)),
+                        channel=int(params.get("channel", 1)),
+                        data_type=int(params.get("data_type", 0)),
+                        stream_type=int(params.get("stream_type", 0)),
+                    )
+                    await coll.update_one(
+                        {"_id": doc["_id"]},
+                        {"$set": {
+                            "status": "sent",
+                            "sent_at": _utcnow(),
+                            "result": res,
+                        }},
+                    )
+                    log.info(f"→ 0x9101 enviado a terminal {tid}")
+                except TerminalNotConnectedError:
+                    await coll.update_one(
+                        {"_id": doc["_id"]},
+                        {"$set": {"last_try_no_conn_at": _utcnow()}},
+                    )
+                except ValueError as e:
+                    await coll.update_one(
+                        {"_id": doc["_id"]},
+                        {"$set": {
+                            "status": "error",
+                            "error": str(e),
+                            "errored_at": _utcnow(),
+                        }},
+                    )
+                    log.warning(f"Comando inválido para {tid}: {e}")
+                except Exception as e:
+                    await coll.update_one(
+                        {"_id": doc["_id"]},
+                        {"$set": {
+                            "status": "error",
+                            "error": str(e),
+                            "errored_at": _utcnow(),
+                        }},
+                    )
+                    log.exception(f"Error enviando 0x9101 a {tid}")
+        except Exception:
+            log.exception("Error en dispatcher loop, sigo iterando")
+
+        await asyncio.sleep(poll_sec)
+
+
+async def main() -> int:
+    mongo_url = os.environ.get("MONGO_URL")
+    if not mongo_url:
+        log.error("❌ MONGO_URL no está configurada. Saliendo.")
+        return 1
+
+    db_name = os.environ.get("MONGO_DB_NAME", "SentinelX")
+    client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=10000)
+    db = client[db_name]
+    try:
+        await db.command("ping")
+        log.info(f"✅ MongoDB conectado → db='{db_name}'")
+    except Exception as e:
+        log.exception(f"❌ No se pudo conectar a MongoDB: {e}")
+        return 2
+
+    fake_app = SimpleNamespace()
+    fake_app.state = SimpleNamespace()
+    fake_app.state.db = db
+
+    await start_avs_ia_server(fake_app, db)
+    log.info("🚀 AVS IA Standalone arriba — cámaras JT808 pueden conectarse.")
+
+    dispatcher_task = asyncio.create_task(_dispatch_pending_commands(db))
+
+    stop_event = asyncio.Event()
+
+    def _on_signal(sig_name: str):
+        log.info(f"📡 Recibida {sig_name} — iniciando shutdown…")
+        stop_event.set()
+
+    loop = asyncio.get_running_loop()
+    for sig, name in ((signal.SIGTERM, "SIGTERM"), (signal.SIGINT, "SIGINT")):
+        try:
+            loop.add_signal_handler(sig, _on_signal, name)
+        except (NotImplementedError, RuntimeError):
+            pass
+
+    await stop_event.wait()
+
+    log.info("Cerrando dispatcher y TCP server…")
+    dispatcher_task.cancel()
+    try:
+        await dispatcher_task
+    except asyncio.CancelledError:
+        pass
+    try:
+        await stop_avs_ia_server(fake_app)
+    except Exception:
+        log.exception("Error cerrando TCP server")
+    client.close()
+    log.info("👋 Adiós.")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(asyncio.run(main()))
+    except KeyboardInterrupt:
+        sys.exit(0)
