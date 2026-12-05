@@ -158,6 +158,10 @@ export function AvsIaPanel() {
       );
     } catch (e: any) {
       setZlmResult(`✗ ${e?.message || String(e)}`);
+    } finally {
+      // Auto-ocultar el resultado después de 8s para no dejar un error
+      // visual permanente en el panel.
+      setTimeout(() => setZlmResult(null), 8000);
     }
   };
 

@@ -153,6 +153,32 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
         writer.write(resp)
         await writer.drain()
 
+        # Auto-registro: muchas cámaras se "recuerdan" autenticadas y NO
+        # vuelven a mandar 0x0100 al reconectar. Para que aparezcan en
+        # el panel igualmente, hacemos upsert en `avs_ia_terminals` en
+        # cada mensaje válido. Si ya existía (porque hizo 0x0100 antes),
+        # solo actualizamos last_seen_at + last_peer; si no, se crea con
+        # un marcador `auto_registered=true` para distinguir en el panel.
+        try:
+            await db.avs_ia_terminals.update_one(
+                {"terminal_id": terminal_id},
+                {
+                    "$set": {
+                        "terminal_id": terminal_id,
+                        "last_seen_at": datetime.now(timezone.utc),
+                        "last_peer": f"{peer[0]}:{peer[1]}" if peer else None,
+                        "last_msg_id": f"0x{msg_id:04X}",
+                    },
+                    "$setOnInsert": {
+                        "first_seen_at": datetime.now(timezone.utc),
+                        "auto_registered": True,
+                    },
+                },
+                upsert=True,
+            )
+        except Exception:
+            logger.exception("Mongo upsert avs_ia_terminals (auto) falló")
+
         if msg_id == 0x0200 and "gps" in parsed:
             gps = parsed["gps"]
             doc = {
