@@ -30,12 +30,20 @@ import {
 } from "react-native";
 import { Camera, Wifi, WifiOff, Play, AlertTriangle, RefreshCw, CheckCircle2, XCircle } from "lucide-react-native";
 import { colors, spacing, radius, typography } from "@/src/theme";
-import Constants from "expo-constants";
+import { getBaseUrl } from "@/src/api/client";
 
-const BACKEND_URL =
-  (Constants.expoConfig?.extra as any)?.EXPO_BACKEND_URL ||
-  (process.env as any).EXPO_BACKEND_URL ||
-  "";
+// CRÍTICO: reutilizamos el resolver centralizado del api/client.ts.
+// Antes esto usaba `Constants.expoConfig.extra.EXPO_BACKEND_URL` o
+// `process.env.EXPO_BACKEND_URL` — ambas variables NO EXISTEN (la real
+// es `EXPO_PUBLIC_BACKEND_URL`), lo que dejaba BACKEND_URL vacío y los
+// `fetch("/api/avs-ia/...")` se resolvían contra el dominio actual del
+// frontend. Railway (static web) devolvía el index.html con status 200
+// + content-type text/html, y por eso los botones daban "no-JSON".
+const BACKEND_URL = getBaseUrl() || "";
+
+// Log temprano: si BACKEND_URL está vacío, los botones no funcionarán
+// porque fetch("/api/...") resolverá contra el propio frontend.
+console.log("[AvsIaPanel] BACKEND_URL =", BACKEND_URL || "(EMPTY → fetch será relativo!)");
 
 interface Terminal {
   terminal_id: string;
@@ -416,7 +424,7 @@ export function AvsIaPanel() {
           testID="avs-ia-dbg-panel"
         >
           <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
-            AVS IA Panel · build v2.3 · debug output ↓
+            AVS IA Panel · build v2.4 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
           </Text>
           {dbgLines.length === 0 ? (
             <Text style={[styles.empty, { fontSize: 11 }]}>
