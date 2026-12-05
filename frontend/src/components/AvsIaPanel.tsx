@@ -148,6 +148,42 @@ export function AvsIaPanel() {
     return () => clearInterval(id);
   }, [load]);
 
+  const debugLastRegister = async () => {
+    try {
+      const token = await getToken();
+      const r: any = await apiGet("/api/avs-ia/frame-trace?msg_id=0x0100&limit=1", token);
+      const frame = (r?.items && r.items[0]) || null;
+      if (!frame) {
+        Alert.alert("Sin tramas", "No hay ningún 0x0100 capturado todavía en avs_ia_frame_trace.");
+        return;
+      }
+      const reg = frame.register_body_parsed || {};
+      const summary = [
+        `peer: ${frame.peer ?? "?"}`,
+        `received_at: ${frame.received_at ?? "?"}`,
+        `length_total: ${frame.length_total}`,
+        `msg_props_hex: ${frame.msg_props_hex}`,
+        `body_len: ${(frame.body_hex || "").length / 2}`,
+        "",
+        "— register_body_parsed —",
+        `layout: ${reg.layout ?? "null"}`,
+        `resolved_terminal_id: ${reg.resolved_terminal_id ?? "null"}`,
+        `manufacturer: ${reg.manufacturer ?? "null"}`,
+        `model: ${reg.model ?? "null"}`,
+        `vehicle_plate: ${reg.vehicle_plate ?? "null"}`,
+        `cand_2013_id: ${reg.cand_2013_id ?? "null"}`,
+        `cand_2011_id: ${reg.cand_2011_id ?? "null"}`,
+        "",
+        "— body_hex (copia esto) —",
+        frame.body_hex || "(vacío)",
+      ].join("\n");
+      Alert.alert("Último 0x0100", summary);
+      console.log("[AVS IA] 0x0100 full dump:", JSON.stringify(frame, null, 2));
+    } catch (e: any) {
+      Alert.alert("Error", e?.message || String(e));
+    }
+  };
+
   const testZlm = async () => {
     setZlmResult("…");
     try {
@@ -230,6 +266,9 @@ export function AvsIaPanel() {
         <View style={[styles.rowBetween, { marginTop: spacing.sm }]}>
           <TouchableOpacity onPress={testZlm} style={styles.btnGhost} testID="avs-ia-test-zlm">
             <Text style={styles.btnGhostText}>Probar ZLMediaKit</Text>
+          </TouchableOpacity>
+          <TouchableOpacity onPress={debugLastRegister} style={styles.btnGhost} testID="avs-ia-debug-0100">
+            <Text style={styles.btnGhostText}>🔍 Último 0x0100</Text>
           </TouchableOpacity>
           {zlmResult && (
             <Text
