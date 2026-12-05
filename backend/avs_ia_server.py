@@ -1127,6 +1127,112 @@ async def avs_ia_debug_mongo_wiring(
     }
 
 
+@avs_ia_router.post("/generate-config-xml")
+async def avs_ia_generate_config_xml(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Genera un ``config.xml`` listo para subir a un Streamax AD Plus
+    (o cualquier MDVR Streamax compatible) por USB FAT32.
+
+    Al insertar el USB en el DVR, éste auto-importa la configuración y
+    quedan seteados: IP/puerto del servidor JT/T 808, protocolo 808,
+    device number, terminal phone number y matrícula.
+
+    Referencia oficial Streamax: mdvrfaq.com/zh/docs/118/ (VariCfgSec
+    Action="DEVICE_SET" → st808CMS1 + stCarInfo).
+
+    Body JSON esperado:
+      - terminal_phone_number (str, requerido, 6-20 dígitos)
+      - device_id (str, requerido)
+      - vehicle_plate (str, opcional)
+      - server_ip (str, requerido)
+      - server_port (int, requerido)
+      - plate_color (int, opcional, default 1=yellow)
+      - province_id (str, opcional)
+      - city_id (str, opcional)
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    phone = str(body.get("terminal_phone_number", "")).strip()
+    device_id = str(body.get("device_id", "")).strip()
+    plate = str(body.get("vehicle_plate", "")).strip()
+    server_ip = str(body.get("server_ip", "")).strip()
+    plate_color = int(body.get("plate_color", 1))
+    province_id = str(body.get("province_id", "")).strip()
+    city_id = str(body.get("city_id", "")).strip()
+    try:
+        server_port = int(body.get("server_port", 0))
+    except Exception:
+        server_port = 0
+
+    # Validaciones mínimas
+    if not phone or not phone.isdigit() or not (6 <= len(phone) <= 20):
+        raise HTTPException(
+            status_code=400,
+            detail="terminal_phone_number debe ser 6-20 dígitos numéricos",
+        )
+    if not device_id:
+        raise HTTPException(status_code=400, detail="device_id es requerido")
+    if not server_ip:
+        raise HTTPException(status_code=400, detail="server_ip es requerido")
+    if not (1 <= server_port <= 65535):
+        raise HTTPException(status_code=400, detail="server_port inválido")
+
+    # Si el server_ip es un hostname (contiene letras), usamos modo domain=1
+    # porque el DVR distingue IP numérica (ucFD_AddressType=0) de dominio (=1).
+    is_ip = all(part.isdigit() for part in server_ip.split(".")) and server_ip.count(".") == 3
+    addr_type = 0 if is_ip else 1
+    ip_field = server_ip if is_ip else ""
+    domain_field = "" if is_ip else server_ip
+
+    # Escapes XML básicos (los valores pueden tener comillas/<>)
+    def esc(s: str) -> str:
+        return (
+            s.replace("&", "&amp;")
+            .replace('"', "&quot;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+        )
+
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<VariCfgSec Action="DEVICE_SET">\n'
+        f'  <st808CMS1 ucFD_AddressType="{addr_type}" '
+        f'uiFD_IP="{esc(ip_field)}" strFD_Domain="{esc(domain_field)}" '
+        f'usFD_Port="{server_port}" />\n'
+        f'  <stCarInfo '
+        f'strFD_DeviceNum="{esc(device_id)}" '
+        f'strFD_Phonenumber="{esc(phone)}" '
+        f'strFD_ProvincialId="{esc(province_id)}" '
+        f'strFD_CityDomainId="{esc(city_id)}" '
+        f'strFD_CarColors="{plate_color}" '
+        f'strFD_TerminalType="" '
+        f'strFD_TerminalID="" '
+        f'strFD_FacturerID="SMX" '
+        f'strFD_CarVIN="" '
+        f'strFD_CarType="" '
+        f'strFD_CarNum="{esc(plate)}" />\n'
+        '</VariCfgSec>\n'
+    )
+
+    return {
+        "ok": True,
+        "xml": xml,
+        "filename": "config.xml",
+        "instructions": [
+            "1. Copiá el XML a un archivo config.xml (raíz de un USB FAT32).",
+            "2. Insertá el USB en el DVR encendido.",
+            "3. Esperá ~30s hasta que el DVR auto-importe la config y reinicie.",
+            "4. Sacá el USB. En el panel SentinelX tocá '🔌 Kick cámaras' para forzar el 0x0100 nuevo.",
+            "5. Verificá en '🔍 Último 0x0100' que el terminal_id ya no sea cero.",
+        ],
+    }
+
+
 @avs_ia_router.get("/alerts")
 async def avs_ia_alerts(
     request: Request,

@@ -23,6 +23,7 @@ import {
   Text,
   ScrollView,
   TouchableOpacity,
+  TextInput,
   ActivityIndicator,
   StyleSheet,
   Alert,
@@ -201,7 +202,8 @@ export function AvsIaPanel() {
   // Panel de debug visible IN-SITU — en lugar de depender de Alert.alert
   // (que en React Native Web dentro de iframe puede estar bloqueado).
   const [dbgLines, setDbgLines] = useState<string[]>([]);
-  const [alertDetail, setAlertDetail] = useState<AvsIaAlert | null>(null);
+  const [expandedAlertIdx, setExpandedAlertIdx] = useState<number | null>(null);
+  const [cfgGenOpen, setCfgGenOpen] = useState(false);
   const pushDbg = useCallback((line: string) => {
     const ts = new Date().toLocaleTimeString();
     setDbgLines((prev) => [`[${ts}] ${line}`, ...prev].slice(0, 30));
@@ -500,6 +502,13 @@ export function AvsIaPanel() {
           <TouchableOpacity onPress={mongoWiring} style={styles.btnGhost} testID="avs-ia-mongo-wiring">
             <Text style={styles.btnGhostText}>🧪 Diagnóstico Mongo</Text>
           </TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => setCfgGenOpen((v) => !v)}
+            style={styles.btnGhost}
+            testID="avs-ia-config-xml"
+          >
+            <Text style={styles.btnGhostText}>🛠 Generar config.xml</Text>
+          </TouchableOpacity>
           {zlmResult && (
             <Text
               style={{
@@ -529,7 +538,7 @@ export function AvsIaPanel() {
           testID="avs-ia-dbg-panel"
         >
           <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
-            AVS IA Panel · build v3.0 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
+            AVS IA Panel · build v3.1 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
           </Text>
           {dbgLines.length === 0 ? (
             <Text style={[styles.empty, { fontSize: 11 }]}>
@@ -564,7 +573,6 @@ export function AvsIaPanel() {
         <Text style={styles.empty}>Sin alertas activas</Text>
       ) : (
         alerts.map((a, i) => {
-          // Elegimos icono + color según tipo de alerta
           const typeInfo = _alarmTypeInfo(a);
           const lat = typeof a?.lat === "number" ? a.lat.toFixed(6) : null;
           const lon = typeof a?.lon === "number" ? a.lon.toFixed(6) : null;
@@ -575,33 +583,39 @@ export function AvsIaPanel() {
           } catch {
             whenStr = String(a?.received_at ?? "");
           }
-          // Mostramos un identificador LEGIBLE para la cámara
           const termLabel = a?.terminal_id?.startsWith("unknown-")
             ? "cámara anónima"
             : a?.terminal_id ?? "?";
+          const isOpen = expandedAlertIdx === i;
           return (
-            <TouchableOpacity
-              key={`${a?.terminal_id ?? "?"}_${a?.received_at ?? i}_${i}`}
-              onPress={() => setAlertDetail(a)}
-              style={[styles.alertCard, { borderLeftColor: typeInfo.color }]}
-              testID={`avs-ia-alert-${i}`}
-            >
-              <View style={styles.rowBetween}>
-                <Text style={styles.alertTitle}>
-                  {typeInfo.icon} {typeInfo.label}
+            <View key={`${a?.terminal_id ?? "?"}_${a?.received_at ?? i}_${i}`}>
+              <TouchableOpacity
+                onPress={() => setExpandedAlertIdx(isOpen ? null : i)}
+                style={[
+                  styles.alertCard,
+                  { borderLeftColor: typeInfo.color },
+                  isOpen && { borderBottomLeftRadius: 0, borderBottomRightRadius: 0, marginBottom: 0 },
+                ]}
+                testID={`avs-ia-alert-${i}`}
+              >
+                <View style={styles.rowBetween}>
+                  <Text style={styles.alertTitle}>
+                    {typeInfo.icon} {typeInfo.label}
+                  </Text>
+                  <Text style={styles.metaTxt}>{whenStr}</Text>
+                </View>
+                <Text style={styles.alertMeta}>
+                  {termLabel}
+                  {typeof a?.alarm_level === "number" ? ` · nivel ${a.alarm_level}` : ""}
+                  {lat && lon ? ` · ${lat}, ${lon}` : ""}
+                  {spd !== null ? ` · ${spd} km/h` : ""}
                 </Text>
-                <Text style={styles.metaTxt}>{whenStr}</Text>
-              </View>
-              <Text style={styles.alertMeta}>
-                {termLabel}
-                {typeof a?.alarm_level === "number" ? ` · nivel ${a.alarm_level}` : ""}
-                {lat && lon ? ` · ${lat}, ${lon}` : ""}
-                {spd !== null ? ` · ${spd} km/h` : ""}
-              </Text>
-              <Text style={[styles.metaTxt, { fontSize: 10, marginTop: 2 }]}>
-                Toca para ver detalle completo
-              </Text>
-            </TouchableOpacity>
+                <Text style={[styles.metaTxt, { fontSize: 10, marginTop: 2 }]}>
+                  {isOpen ? "▼ Ocultar detalle" : "▶ Ver detalle"}
+                </Text>
+              </TouchableOpacity>
+              {isOpen && <AlertInlineDetail alert={a} color={typeInfo.color} />}
+            </View>
           );
         })
       )}
@@ -663,24 +677,18 @@ export function AvsIaPanel() {
         ))
       )}
 
-      {/* Modal de detalle de alerta */}
-      {alertDetail && (
-        <AlertDetailModal
-          alert={alertDetail}
-          onClose={() => setAlertDetail(null)}
-        />
+      {/* Formulario de generación de config.xml */}
+      {cfgGenOpen && (
+        <ConfigXmlGenerator onClose={() => setCfgGenOpen(false)} />
       )}
     </ScrollView>
   );
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// Modal de detalle de alerta — muestra todo lo que sabemos del evento IA
+// Detalle inline de alerta — se expande dentro del card tocado, sin overlay
 // ─────────────────────────────────────────────────────────────────────────
-function AlertDetailModal({ alert, onClose }: { alert: AvsIaAlert; onClose: () => void }) {
-  const info = _alarmTypeInfo(alert);
-  // Mostramos solo los campos que tienen VALOR real — un detalle más compacto
-  // que lista 12 filas vacías no aporta nada.
+function AlertInlineDetail({ alert, color }: { alert: AvsIaAlert; color: string }) {
   const rows: [string, string][] = [];
   const addRow = (k: string, v: string | number | null | undefined) => {
     if (v !== null && v !== undefined && v !== "" && v !== "?") rows.push([k, String(v)]);
@@ -689,10 +697,16 @@ function AlertDetailModal({ alert, onClose }: { alert: AvsIaAlert; onClose: () =
   addRow("Recibida", alert.received_at ? new Date(alert.received_at).toLocaleString() : null);
   addRow("Hora dispositivo", alert.device_time ? new Date(alert.device_time).toLocaleString() : null);
   if (typeof alert.alarm_state === "number") {
-    addRow("Estado", alert.alarm_state === 0 ? "inicio" : alert.alarm_state === 1 ? "en curso" : alert.alarm_state === 2 ? "fin" : String(alert.alarm_state));
+    addRow(
+      "Estado",
+      alert.alarm_state === 0 ? "inicio" : alert.alarm_state === 1 ? "en curso" : alert.alarm_state === 2 ? "fin" : String(alert.alarm_state),
+    );
   }
   if (typeof alert.alarm_level === "number") {
-    addRow("Nivel", alert.alarm_level === 1 ? "baja" : alert.alarm_level === 2 ? "media" : alert.alarm_level === 3 ? "alta" : String(alert.alarm_level));
+    addRow(
+      "Nivel",
+      alert.alarm_level === 1 ? "baja" : alert.alarm_level === 2 ? "media" : alert.alarm_level === 3 ? "alta" : String(alert.alarm_level),
+    );
   }
   addRow("Alarm ID", alert.alarm_id);
   if (typeof alert.lat === "number" && typeof alert.lon === "number") {
@@ -701,89 +715,191 @@ function AlertDetailModal({ alert, onClose }: { alert: AvsIaAlert; onClose: () =
   if (typeof alert.speed_kmh === "number") addRow("Velocidad", `${alert.speed_kmh.toFixed(1)} km/h`);
   if ((alert.hits ?? 1) > 1) addRow("Repeticiones", alert.hits);
   addRow("Fuente", alert.source);
+  return (
+    <View
+      style={{
+        backgroundColor: colors.surface.elevated,
+        borderLeftWidth: 4,
+        borderLeftColor: color,
+        borderBottomLeftRadius: 6,
+        borderBottomRightRadius: 6,
+        padding: spacing.sm,
+        marginBottom: spacing.sm,
+      }}
+    >
+      {rows.map(([k, v]) => (
+        <View key={k} style={{ flexDirection: "row", marginBottom: 3 }}>
+          <Text style={{ color: colors.text.muted, fontSize: 11, width: 110 }}>{k}</Text>
+          <Text style={{ color: colors.text.primary, fontSize: 12, flex: 1 }} selectable>
+            {v}
+          </Text>
+        </View>
+      ))}
+      {alert.raw_hex && (
+        <>
+          <Text style={{ color: colors.text.muted, fontSize: 10, marginTop: 6, marginBottom: 2 }}>
+            Payload (hex)
+          </Text>
+          <Text
+            selectable
+            style={{
+              fontFamily: Platform.select({ ios: "Menlo", android: "monospace", default: "monospace" }) as any,
+              fontSize: 9,
+              color: colors.text.secondary,
+              backgroundColor: colors.surface.card,
+              padding: 6,
+              borderRadius: 4,
+            }}
+          >
+            {alert.raw_hex}
+          </Text>
+        </>
+      )}
+    </View>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Generador de config.xml para Streamax AD Plus — Fase 2H
+// El user llena 4 campos, confirmamos, y descargamos XML listo para subir
+// al DVR por USB (FAT32). Al insertarlo, el DVR auto-importa y reinicia.
+// ─────────────────────────────────────────────────────────────────────────
+function ConfigXmlGenerator({ onClose }: { onClose: () => void }) {
+  const [phone, setPhone] = useState("010001");
+  const [deviceId, setDeviceId] = useState("AD001");
+  const [plate, setPlate] = useState("");
+  const [serverIp, setServerIp] = useState("iriguchi.proxy.rlwy.net");
+  const [serverPort, setServerPort] = useState("20541");
+  const [xml, setXml] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  const generate = async () => {
+    setErr(null);
+    setXml(null);
+    try {
+      const token = await getToken();
+      const r: any = await apiPost("/api/avs-ia/generate-config-xml", token, {
+        terminal_phone_number: phone.trim(),
+        device_id: deviceId.trim(),
+        vehicle_plate: plate.trim(),
+        server_ip: serverIp.trim(),
+        server_port: parseInt(serverPort, 10),
+      });
+      setXml(r?.xml || "");
+    } catch (e: any) {
+      setErr(e?.message || String(e));
+    }
+  };
+
+  const download = () => {
+    if (!xml) return;
+    try {
+      // Web: crea un Blob y dispara descarga programática. En RN nativo este
+      // helper no corre, pero el XML queda visible para copy-paste.
+      const w = window as unknown as { Blob: any; URL: any; document: any };
+      const blob = new w.Blob([xml], { type: "application/xml" });
+      const url = w.URL.createObjectURL(blob);
+      const a = w.document.createElement("a");
+      a.href = url;
+      a.download = "config.xml";
+      a.click();
+      w.URL.revokeObjectURL(url);
+    } catch (e: any) {
+      setErr(`No pude descargar: ${e?.message}`);
+    }
+  };
 
   return (
     <View
       style={{
-        position: "absolute",
-        left: 0,
-        right: 0,
-        top: 0,
-        bottom: 0,
-        backgroundColor: "rgba(0,0,0,0.65)",
-        justifyContent: "center",
-        alignItems: "center",
-        padding: spacing.lg,
+        marginTop: spacing.md,
+        padding: spacing.md,
+        backgroundColor: colors.surface.card,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: colors.tactical.telemetry,
       }}
     >
-      <View
-        style={{
-          backgroundColor: colors.surface.card,
-          borderRadius: 10,
-          borderWidth: 1,
-          borderColor: info.color,
-          borderLeftWidth: 4,
-          width: "100%",
-          maxWidth: 420,
-          maxHeight: "80%",
-          overflow: "hidden",
-        }}
-      >
-        <View
-          style={{
-            paddingHorizontal: spacing.md,
-            paddingVertical: spacing.sm,
-            borderBottomWidth: 1,
-            borderBottomColor: colors.surface.border,
-          }}
-        >
-          <Text style={{ color: info.color, fontSize: 14, fontWeight: "700" }}>
-            {info.icon} {info.label}
-          </Text>
-        </View>
-        <ScrollView style={{ padding: spacing.md }}>
-          {rows.map(([k, v]) => (
-            <View key={k} style={{ flexDirection: "row", marginBottom: 6 }}>
-              <Text style={{ color: colors.text.muted, fontSize: 11, width: 110 }}>{k}</Text>
-              <Text style={{ color: colors.text.primary, fontSize: 12, flex: 1 }} selectable>
-                {v}
-              </Text>
-            </View>
-          ))}
-          {alert.raw_hex && (
-            <>
-              <Text style={{ color: colors.text.muted, fontSize: 10, marginTop: spacing.xs, marginBottom: 2 }}>
-                Payload (hex)
-              </Text>
-              <Text
-                selectable
-                style={{
-                  fontFamily: Platform.select({ ios: "Menlo", android: "monospace", default: "monospace" }) as any,
-                  fontSize: 9,
-                  color: colors.text.secondary,
-                  backgroundColor: colors.surface.elevated,
-                  padding: 6,
-                  borderRadius: 4,
-                }}
-              >
-                {alert.raw_hex}
-              </Text>
-            </>
-          )}
-        </ScrollView>
-        <TouchableOpacity
-          onPress={onClose}
-          style={{
-            paddingVertical: spacing.sm,
-            backgroundColor: colors.surface.elevated,
-            borderTopWidth: 1,
-            borderTopColor: colors.surface.border,
-            alignItems: "center",
-          }}
-        >
-          <Text style={{ color: colors.text.primary, fontSize: 13, fontWeight: "600" }}>Cerrar</Text>
+      <View style={styles.rowBetween}>
+        <Text style={{ ...(typography.h3 as object), color: colors.tactical.telemetry }}>
+          🛠 Generar config.xml para Streamax AD Plus
+        </Text>
+        <TouchableOpacity onPress={onClose}>
+          <Text style={{ color: colors.text.muted, fontSize: 18 }}>✕</Text>
         </TouchableOpacity>
       </View>
+      <Text style={[styles.metaTxt, { marginBottom: spacing.sm }]}>
+        Pegalo en la raíz de un USB FAT32 e insertalo en el DVR. En 30s se auto-importa y reinicia.
+      </Text>
+
+      {[
+        { label: "Terminal Phone Number (BCD, 6-20 dígitos)", value: phone, set: setPhone, hint: "ej. 010001" },
+        { label: "Device ID (alfanum)", value: deviceId, set: setDeviceId, hint: "ej. AD001" },
+        { label: "Vehicle Plate", value: plate, set: setPlate, hint: "ej. ABC123" },
+        { label: "Server IP (host JT808)", value: serverIp, set: setServerIp, hint: "iriguchi.proxy.rlwy.net" },
+        { label: "Server Port", value: serverPort, set: setServerPort, hint: "20541" },
+      ].map((f) => (
+        <View key={f.label} style={{ marginBottom: 6 }}>
+          <Text style={{ color: colors.text.muted, fontSize: 11 }}>{f.label}</Text>
+          <TextInput
+            value={f.value}
+            onChangeText={f.set}
+            placeholder={f.hint}
+            placeholderTextColor={colors.text.tertiary}
+            style={{
+              borderWidth: 1,
+              borderColor: colors.surface.border,
+              borderRadius: 4,
+              padding: 6,
+              color: colors.text.primary,
+              fontSize: 13,
+              marginTop: 2,
+            }}
+          />
+        </View>
+      ))}
+
+      <TouchableOpacity
+        onPress={generate}
+        style={[styles.btnPrimary, { marginTop: spacing.sm, alignSelf: "flex-start" }]}
+      >
+        <Text style={styles.btnPrimaryText}>Generar XML</Text>
+      </TouchableOpacity>
+
+      {err && (
+        <Text style={{ color: colors.tactical.panic, fontSize: 12, marginTop: spacing.sm }}>
+          ✗ {err}
+        </Text>
+      )}
+
+      {xml && (
+        <>
+          <Text style={{ color: colors.tactical.safe, fontSize: 12, marginTop: spacing.sm }}>
+            ✓ XML generado
+          </Text>
+          <Text
+            selectable
+            style={{
+              fontFamily: Platform.select({ ios: "Menlo", android: "monospace", default: "monospace" }) as any,
+              fontSize: 10,
+              color: colors.text.secondary,
+              backgroundColor: colors.surface.elevated,
+              padding: spacing.sm,
+              borderRadius: 4,
+              marginTop: 6,
+              maxHeight: 220,
+            }}
+          >
+            {xml}
+          </Text>
+          <TouchableOpacity
+            onPress={download}
+            style={[styles.btnPrimary, { marginTop: spacing.sm, alignSelf: "flex-start" }]}
+          >
+            <Text style={styles.btnPrimaryText}>⬇ Descargar config.xml</Text>
+          </TouchableOpacity>
+        </>
+      )}
     </View>
   );
 }
