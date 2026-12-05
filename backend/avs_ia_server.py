@@ -251,6 +251,138 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                     logger.exception("Mongo upsert avs_ia_alertas falló")
         return
 
+    # ── 0x0B12 — Alerta de IA activa (DMS/ADAS/FR/BSD) ──────────────────
+    # Mensaje de extensión usado por cámaras AVS/Streamax/HowenTech/N9
+    # para reportar eventos de IA (fatiga, distracción, colisión frontal,
+    # cambio de carril, reconocimiento facial, etc.). El body varía por
+    # vendor; parseamos el prefijo común (tipo de alarma, nivel, GPS
+    # opcional) y guardamos el body raw en Mongo para análisis forense.
+    #
+    # Formato típico del body (JT/T 1078 y 808-2019 extendido):
+    #   bytes[0:4]    alarm_id (uint32 BE)         ← incidente único
+    #   bytes[4]      alarm_state                  ← 0=inicio 1=fin
+    #   bytes[5]      alarm_type                   ← 1=DMS 2=ADAS 3=FR ...
+    #   bytes[6]      alarm_level                  ← 1=warning 2=danger
+    #   bytes[7:11]   speed (uint32 BE, km/h)
+    #   bytes[11:15]  altitude (uint32 BE, m)
+    #   bytes[15:19]  lat (uint32 BE, deg*1e6)
+    #   bytes[19:23]  lon (uint32 BE, deg*1e6)
+    #   bytes[23:29]  BCD timestamp YYMMDDHHMMSS
+    #   ...          attachments info (archivos de evidencia)
+    # Como el formato tiene variaciones, decodificamos best-effort.
+    if msg_id == 0x0B12:
+        resp = build_general_ack(term_bcd, server_seq, client_seq, msg_id)
+        writer.write(resp)
+        await writer.drain()
+
+        # Auto-registrar terminal
+        try:
+            await db.avs_ia_terminals.update_one(
+                {"terminal_id": terminal_id},
+                {
+                    "$set": {
+                        "terminal_id": terminal_id,
+                        "last_seen_at": datetime.now(timezone.utc),
+                        "last_peer": f"{peer[0]}:{peer[1]}" if peer else None,
+                        "last_msg_id": "0x0B12",
+                    },
+                    "$setOnInsert": {
+                        "first_seen_at": datetime.now(timezone.utc),
+                        "auto_registered": True,
+                    },
+                },
+                upsert=True,
+            )
+        except Exception:
+            logger.exception("Mongo upsert avs_ia_terminals desde 0x0B12 falló")
+
+        # Parsear body best-effort
+        body = parsed.get("body", b"") if parsed else b""
+        alarm_doc: Dict[str, Any] = {
+            "terminal_id": terminal_id,
+            "source": "jt808_0x0B12",
+            "raw_hex": body.hex(),
+            "device_time": None,
+            "lat": None,
+            "lon": None,
+            "speed_kmh": None,
+            "alarm_id": None,
+            "alarm_state": None,
+            "alarm_type": None,
+            "alarm_type_label": "desconocida",
+            "alarm_level": None,
+        }
+        alarm_type_label_map = {
+            0x01: "DMS (fatiga/distracción)",
+            0x02: "ADAS (colisión/cambio carril)",
+            0x03: "Reconocimiento facial",
+            0x04: "BSD (punto ciego)",
+            0x05: "Panel ocupación",
+            0x64: "DMS extendido",
+            0x65: "ADAS extendido",
+        }
+        try:
+            if len(body) >= 7:
+                alarm_doc["alarm_id"] = struct.unpack(">I", body[0:4])[0]
+                alarm_doc["alarm_state"] = body[4]
+                alarm_doc["alarm_type"] = body[5]
+                alarm_doc["alarm_level"] = body[6]
+                alarm_doc["alarm_type_label"] = alarm_type_label_map.get(
+                    body[5], f"tipo_0x{body[5]:02X}"
+                )
+            if len(body) >= 23:
+                alarm_doc["speed_kmh"] = struct.unpack(">I", body[7:11])[0]
+                lat_raw = struct.unpack(">I", body[15:19])[0]
+                lon_raw = struct.unpack(">I", body[19:23])[0]
+                alarm_doc["lat"] = lat_raw / 1_000_000.0
+                alarm_doc["lon"] = lon_raw / 1_000_000.0
+            if len(body) >= 29:
+                # BCD YYMMDDHHMMSS
+                bcd = body[23:29]
+                try:
+                    bcd_str = "".join(f"{b:02X}" for b in bcd)
+                    alarm_doc["device_time"] = (
+                        f"20{bcd_str[0:2]}-{bcd_str[2:4]}-{bcd_str[4:6]}T"
+                        f"{bcd_str[6:8]}:{bcd_str[8:10]}:{bcd_str[10:12]}Z"
+                    )
+                except Exception:
+                    pass
+        except Exception:
+            logger.exception("Error parseando body 0x0B12")
+
+        # Dedupe por (terminal_id, alarm_id, estado=activa). Si alarm_id
+        # viene vacío, caemos a dedupe por alarm_type_label.
+        dedupe_key = (
+            {"terminal_id": terminal_id, "alarm_id": alarm_doc["alarm_id"], "estado": "activa"}
+            if alarm_doc["alarm_id"] is not None
+            else {"terminal_id": terminal_id, "alarm_type_label": alarm_doc["alarm_type_label"], "estado": "activa"}
+        )
+        try:
+            await db.avs_ia_alertas.update_one(
+                dedupe_key,
+                {
+                    "$set": {
+                        **{k: v for k, v in alarm_doc.items() if v is not None},
+                        "last_seen_at": datetime.now(timezone.utc),
+                    },
+                    "$setOnInsert": {
+                        "received_at": datetime.now(timezone.utc),
+                        "estado": "activa",
+                    },
+                    "$inc": {"hits": 1},
+                },
+                upsert=True,
+            )
+            print(
+                f"[avs-ia] 🚨 AI ALERT terminal={terminal_id} "
+                f"tipo={alarm_doc['alarm_type_label']} "
+                f"alarm_id={alarm_doc['alarm_id']} "
+                f"nivel={alarm_doc['alarm_level']}"
+            )
+        except Exception:
+            logger.exception("Mongo upsert avs_ia_alertas (0x0B12) falló")
+        return
+
     # ── Otros ids: por ahora ACK general para no colgar la sesión ───────
     resp = build_general_ack(term_bcd, server_seq, client_seq, msg_id)
     writer.write(resp)
