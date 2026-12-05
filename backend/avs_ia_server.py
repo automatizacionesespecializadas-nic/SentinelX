@@ -879,7 +879,16 @@ async def avs_ia_frame_trace(
     db = request.app.state.db
     q: Dict[str, Any] = {}
     if msg_id:
-        q["msg_id"] = msg_id.upper() if msg_id.startswith("0x") else f"0x{msg_id.upper()}"
+        # inspect_frame guarda msg_id con "0x" minúscula y los hex en mayúscula
+        # (ej. "0x0100"). Normalizamos la entrada para matchearlo exacto sin
+        # importar cómo el cliente lo escriba ("0x0100", "0X0100", "100").
+        m = msg_id.strip()
+        if m.lower().startswith("0x"):
+            m = m[2:]
+        try:
+            q["msg_id"] = f"0x{int(m, 16):04X}"
+        except Exception:
+            q["msg_id"] = msg_id  # fallback, best effort
     limit = max(1, min(int(limit), 100))
     cursor = db.avs_ia_frame_trace.find(q).sort("received_at", -1).limit(limit)
     rows = []
