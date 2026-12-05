@@ -235,6 +235,42 @@ async def _ensure_indexes(db) -> None:
         )
         from diagnostics_routes import ensure_diagnostics_indexes
         await ensure_diagnostics_indexes(db)
+        # Índices AVS IA — críticos para que `/debug/mongo-wiring` y
+        # `/frame-trace?msg_id=…` no hagan scan completo de la colección.
+        try:
+            await db.avs_ia_frame_trace.create_index(
+                [("msg_id", 1), ("received_at", -1)], name="ix_avs_ia_frame_trace_msgid_time"
+            )
+            await db.avs_ia_frame_trace.create_index(
+                [("received_at", -1)], name="ix_avs_ia_frame_trace_time"
+            )
+            # TTL: borra tramas forenses después de 7 días. Evita que la
+            # colección crezca sin límite por heartbeats y 0x0200. Si ya
+            # existe con otro TTL, Mongo lanza "options conflict" — lo
+            # capturamos para no romper el startup.
+            try:
+                await db.avs_ia_frame_trace.create_index(
+                    [("received_at", 1)],
+                    name="ttl_avs_ia_frame_trace",
+                    expireAfterSeconds=7 * 24 * 3600,
+                )
+            except Exception:
+                pass
+            await db.avs_ia_commands_pending.create_index(
+                [("status", 1), ("created_at", -1)], name="ix_avs_ia_cmd_status_time"
+            )
+            await db.avs_ia_server_health.create_index(
+                [("service", 1)], name="ix_avs_ia_health_service", unique=True
+            )
+            await db.avs_ia_alertas.create_index(
+                [("terminal_id", 1), ("received_at", -1)],
+                name="ix_avs_ia_alertas_terminal_time",
+            )
+            await db.avs_ia_terminals.create_index(
+                [("terminal_id", 1)], name="ix_avs_ia_terminals_id", unique=True
+            )
+        except Exception as ex2:
+            logging.warning("ensure_indexes avs_ia: %s", ex2)
     except Exception as ex:
         logging.warning("ensure_indexes: %s", ex)
 

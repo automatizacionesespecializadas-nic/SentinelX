@@ -1014,8 +1014,14 @@ async def avs_ia_debug_mongo_wiring(
     pend_pending = 0
     last_cmd = None
     try:
-        pend_total = await db["avs_ia_commands_pending"].count_documents({})
-        pend_pending = await db["avs_ia_commands_pending"].count_documents({"status": "pending"})
+        # estimated_document_count() es O(1) — usa metadatos de Mongo.
+        # count_documents({}) hace scan completo y puede tardar
+        # minutos en colecciones grandes → el proxy mata el request
+        # con "Failed to fetch".
+        pend_total = await db["avs_ia_commands_pending"].estimated_document_count()
+        pend_pending = await db["avs_ia_commands_pending"].count_documents(
+            {"status": "pending"}, maxTimeMS=2000,
+        )
         cursor = db["avs_ia_commands_pending"].find({}).sort("created_at", -1).limit(1)
         async for d in cursor:
             d["_id"] = str(d["_id"])
@@ -1033,10 +1039,15 @@ async def avs_ia_debug_mongo_wiring(
     trace_total = 0
     trace_0100 = 0
     try:
-        trace_total = await db["avs_ia_frame_trace"].count_documents({})
-        trace_0100 = await db["avs_ia_frame_trace"].count_documents({"msg_id": "0x0100"})
-    except Exception:
-        pass
+        trace_total = await db["avs_ia_frame_trace"].estimated_document_count()
+        # Con maxTimeMS cortamos el query si no hay índice
+        trace_0100 = await db["avs_ia_frame_trace"].count_documents(
+            {"msg_id": "0x0100"}, maxTimeMS=2000,
+        )
+    except Exception as e:
+        # Degradamos elegantemente — no queremos trabar el diagnóstico
+        trace_0100 = -1  # marker "no se pudo contar"
+        logger.warning(f"count_documents(frame_trace) falló: {e}")
 
     return {
         "ok": True,
@@ -1272,12 +1283,32 @@ async def test_zlm(user: CurrentUser = Depends(get_current_user)):
     """
     import httpx
 
-    zlm_url = os.environ.get("ZLM_INTERNAL_URL")
-    zlm_secret = os.environ.get("ZLM_SECRET")
+    # Tolerante a typos frecuentes: aceptamos ZLM_SECRET (correcto),
+    # ZML_SECRET (typo) y ZLMEDIAKIT_SECRET (nombre largo).
+    zlm_url = (
+        os.environ.get("ZLM_INTERNAL_URL")
+        or os.environ.get("ZML_INTERNAL_URL")
+        or os.environ.get("ZLMEDIAKIT_INTERNAL_URL")
+    )
+    zlm_secret = (
+        os.environ.get("ZLM_SECRET")
+        or os.environ.get("ZML_SECRET")
+        or os.environ.get("ZLMEDIAKIT_SECRET")
+    )
     if not zlm_url:
-        raise HTTPException(status_code=400, detail="ZLM_INTERNAL_URL no configurado")
+        # Mostramos qué env vars SÍ existen que empiecen con Z — ayuda a
+        # debuggear typos sin exponer valores.
+        seen = sorted(k for k in os.environ.keys() if k.upper().startswith("Z"))
+        raise HTTPException(
+            status_code=400,
+            detail=f"ZLM_INTERNAL_URL no configurado. Vars Z* visibles al backend: {seen}",
+        )
     if not zlm_secret:
-        raise HTTPException(status_code=400, detail="ZLM_SECRET no configurado")
+        seen = sorted(k for k in os.environ.keys() if k.upper().startswith("Z"))
+        raise HTTPException(
+            status_code=400,
+            detail=f"ZLM_SECRET no configurado. Vars Z* visibles al backend: {seen}",
+        )
 
     # Iter 78 (follow-up) — Normalización defensiva. Si el operador guardó
     # el valor sin esquema (p. ej. "127.0.0.1:80", "zlm.mired.com") lo
