@@ -597,11 +597,14 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
                             "peer": f"{peer[0]}:{peer[1]}" if peer else None,
                             "received_at": datetime.now(timezone.utc),
                         }
+                        reg_parsed = insp.get("register_body_parsed") or {}
                         logger.info(
                             "[forensic] msg_id=%s ver14=%s props=%s "
                             "2013_term=%s 2013_seq=%s 2019_proto=%s "
                             "2019_term=%s 2019_term_ascii=%r "
-                            "2019_seq=%s cs_match=%s len=%s",
+                            "2019_seq=%s cs_match=%s len=%s "
+                            "body_hex=%s reg_layout=%s reg_id=%r reg_manuf=%r "
+                            "reg_model=%r reg_plate=%r reg_cands=%s",
                             insp.get("msg_id"),
                             insp.get("version_bit_14"),
                             insp.get("msg_props_hex"),
@@ -613,6 +616,18 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
                             (insp.get("if_2019") or {}).get("seq_num"),
                             insp.get("cs_match"),
                             insp.get("length_total"),
+                            insp.get("body_hex"),
+                            reg_parsed.get("layout"),
+                            reg_parsed.get("resolved_terminal_id"),
+                            reg_parsed.get("manufacturer"),
+                            reg_parsed.get("model"),
+                            reg_parsed.get("vehicle_plate"),
+                            {
+                                "c2013_id": reg_parsed.get("cand_2013_id"),
+                                "c2013_model": reg_parsed.get("cand_2013_model"),
+                                "c2011_id": reg_parsed.get("cand_2011_id"),
+                                "c2011_model": reg_parsed.get("cand_2011_model"),
+                            } if _mid_str == "0x0100" else None,
                         )
                         try:
                             await db.avs_ia_frame_trace.insert_one(trace_doc)
