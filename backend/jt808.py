@@ -85,3 +85,104 @@ def build_general_ack(term_bcd: bytes, server_seq: int, client_seq: int, client_
     """Respuesta 0x8001 general para 0x0102, 0x0002 y 0x0200."""
     body = struct.pack('>HHB', client_seq, client_msg_id, 0)
     return build_packet(0x8001, term_bcd, server_seq, body)
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Inspección forense de trama (solo diagnóstico — NO modifica el parser).
+#
+# Usada para detectar incompatibilidades de versión 808 (2013 vs 2019)
+# cuando un dispositivo se identifica como `000000000000`. Devuelve
+# TODAS las variantes de interpretación posibles para que el operador
+# vea exactamente cómo está codificada la trama.
+# ─────────────────────────────────────────────────────────────────────────
+def inspect_frame(frame_escaped: bytes) -> dict:
+    """Decodifica un frame SIN los 0x7e de delimitador y devuelve una
+    vista cruda de los primeros bytes del header con interpretación dual
+    (2013 vs 2019). Nunca lanza excepción.
+
+    Args:
+        frame_escaped: bytes entre los 0x7e (aún escapados).
+
+    Returns:
+        dict con campos: raw_hex, unescaped_hex, length_total,
+          msg_id, msg_props, body_length_declared, is_fragmented,
+          is_encrypted, version_bit_14, if_2013{terminal_bcd_hex,
+          seq_num, body_offset}, if_2019{proto_version, terminal_id_hex,
+          seq_num, body_offset}, cs_received, cs_calc_payload,
+          cs_match_full, cs_match_short.
+    """
+    out: dict = {
+        "raw_hex": frame_escaped.hex(),
+    }
+    try:
+        unescaped = unescape(frame_escaped)
+        out["unescaped_hex"] = unescaped.hex()
+        out["length_total"] = len(unescaped)
+    except Exception as e:
+        out["error_unescape"] = str(e)
+        return out
+
+    if len(unescaped) < 5:
+        out["error"] = "trama demasiado corta"
+        return out
+
+    try:
+        msg_id, msg_props = struct.unpack(">HH", unescaped[:4])
+        out["msg_id"] = f"0x{msg_id:04X}"
+        out["msg_props_hex"] = f"0x{msg_props:04X}"
+        out["body_length_declared"] = msg_props & 0x03FF  # bits 0..9
+        out["is_fragmented"] = bool(msg_props & 0x2000)   # bit 13
+        out["is_encrypted"] = bool(msg_props & 0x1C00)    # bits 10..12
+        out["version_bit_14"] = bool(msg_props & 0x4000)  # bit 14 = 2019
+    except Exception as e:
+        out["error_header_basic"] = str(e)
+        return out
+
+    # Interpretación como 2013 (header 12 bytes totales)
+    if_2013 = {}
+    if len(unescaped) >= 12:
+        try:
+            term_bcd_6 = unescaped[4:10]
+            seq_2013 = struct.unpack(">H", unescaped[10:12])[0]
+            if_2013["terminal_bcd_hex"] = term_bcd_6.hex()
+            if_2013["seq_num"] = seq_2013
+            if_2013["body_offset"] = 12
+            if_2013["body_length_actual"] = max(0, len(unescaped) - 12 - 1)
+        except Exception as e:
+            if_2013["error"] = str(e)
+    out["if_2013"] = if_2013
+
+    # Interpretación como 2019 (header 17 bytes: +1 version +4 bytes ID)
+    if_2019 = {}
+    if len(unescaped) >= 17:
+        try:
+            proto_ver = unescaped[4]
+            term_id_10 = unescaped[5:15]
+            seq_2019 = struct.unpack(">H", unescaped[15:17])[0]
+            if_2019["proto_version"] = proto_ver
+            if_2019["terminal_id_hex"] = term_id_10.hex()
+            # Intentar interpretación como ASCII (algunos fabricantes
+            # usan los 10 bytes como string ASCII con relleno 0x00)
+            try:
+                ascii_try = term_id_10.rstrip(b"\x00").decode("ascii")
+                if ascii_try.isprintable():
+                    if_2019["terminal_id_ascii_tentative"] = ascii_try
+            except Exception:
+                pass
+            if_2019["seq_num"] = seq_2019
+            if_2019["body_offset"] = 17
+            if_2019["body_length_actual"] = max(0, len(unescaped) - 17 - 1)
+        except Exception as e:
+            if_2019["error"] = str(e)
+    out["if_2019"] = if_2019
+
+    # Checksum (XOR de todo el payload sin el último byte)
+    try:
+        payload, received_cs = unescaped[:-1], unescaped[-1]
+        out["cs_received"] = f"0x{received_cs:02X}"
+        out["cs_calc_payload"] = f"0x{calc_checksum(payload):02X}"
+        out["cs_match"] = calc_checksum(payload) == received_cs
+    except Exception as e:
+        out["error_cs"] = str(e)
+
+    return out

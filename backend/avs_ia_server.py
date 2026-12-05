@@ -45,6 +45,7 @@ from jt808 import (
     build_general_ack,
     build_register_ack,
     build_packet,
+    inspect_frame,
     parse_packet,
 )
 
@@ -425,6 +426,46 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
                 del buf[: end + 1]
                 if not frame:
                     continue
+
+                # ── Trazabilidad forense (Fase 1 diagnóstico 2013 vs 2019) ──
+                # Loggea la estructura EXACTA del header de ciertos msg_ids
+                # críticos. NO modifica la lógica del parser; es solo
+                # observabilidad. Se persiste en Mongo `avs_ia_frame_trace`
+                # (capped-like por índice TTL) para análisis posterior sin
+                # tener que capturar logs en vivo.
+                try:
+                    insp = inspect_frame(frame)
+                    _mid_str = insp.get("msg_id", "")
+                    if _mid_str in ("0x0100", "0x0102", "0x0200", "0x0B12"):
+                        trace_doc = {
+                            **insp,
+                            "peer": f"{peer[0]}:{peer[1]}" if peer else None,
+                            "received_at": datetime.now(timezone.utc),
+                        }
+                        logger.info(
+                            "[forensic] msg_id=%s ver14=%s props=%s "
+                            "2013_term=%s 2013_seq=%s 2019_proto=%s "
+                            "2019_term=%s 2019_term_ascii=%r "
+                            "2019_seq=%s cs_match=%s len=%s",
+                            insp.get("msg_id"),
+                            insp.get("version_bit_14"),
+                            insp.get("msg_props_hex"),
+                            (insp.get("if_2013") or {}).get("terminal_bcd_hex"),
+                            (insp.get("if_2013") or {}).get("seq_num"),
+                            (insp.get("if_2019") or {}).get("proto_version"),
+                            (insp.get("if_2019") or {}).get("terminal_id_hex"),
+                            (insp.get("if_2019") or {}).get("terminal_id_ascii_tentative"),
+                            (insp.get("if_2019") or {}).get("seq_num"),
+                            insp.get("cs_match"),
+                            insp.get("length_total"),
+                        )
+                        try:
+                            await db.avs_ia_frame_trace.insert_one(trace_doc)
+                        except Exception:
+                            logger.exception("Mongo insert avs_ia_frame_trace falló")
+                except Exception:
+                    logger.exception("Error en inspect_frame (forensic)")
+
                 try:
                     parsed = parse_packet(frame)
                     if parsed and terminal_id_for_cleanup is None:
@@ -646,6 +687,38 @@ async def avs_ia_telemetry(
         .limit(min(max(limit, 1), 500))
     ]
     return {"terminal_id": terminal_id, "points": rows}
+
+
+@avs_ia_router.get("/frame-trace")
+async def avs_ia_frame_trace(
+    request: Request,
+    msg_id: Optional[str] = None,
+    limit: int = 20,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Devuelve las últimas trazas forenses capturadas por `inspect_frame`.
+
+    Diagnóstico de compatibilidad JT808 2013 vs 2019. Útil para ver
+    exactamente qué bytes llegan en el header de la cámara Streamax
+    AD Plus y determinar por qué el `terminal_id` lega como ceros.
+
+    Query params:
+      - msg_id: filtra por tipo (ej. "0x0100", "0x0B12"). Opcional.
+      - limit: máximo 100.
+    """
+    db = request.app.state.db
+    q: Dict[str, Any] = {}
+    if msg_id:
+        q["msg_id"] = msg_id.upper() if msg_id.startswith("0x") else f"0x{msg_id.upper()}"
+    limit = max(1, min(int(limit), 100))
+    cursor = db.avs_ia_frame_trace.find(q).sort("received_at", -1).limit(limit)
+    rows = []
+    async for d in cursor:
+        d["_id"] = str(d["_id"])
+        if "received_at" in d and isinstance(d["received_at"], datetime):
+            d["received_at"] = d["received_at"].isoformat()
+        rows.append(d)
+    return {"count": len(rows), "items": rows}
 
 
 @avs_ia_router.get("/alerts")
