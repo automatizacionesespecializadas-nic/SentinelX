@@ -1,0 +1,47 @@
+{
+  "summary": "Backend-only test of the AVS IA (JT/T 808-2013) module and its multi-worker bind fix. 13/13 pytest pass against the public URL and the real Railway DB (resolved via MONGO_PUBLIC_URL/mongo_config, the same way server.py does it). Multi-worker fix works: a second process calling start_avs_ia_server() while the backend holds port 6015 prints the INFO line 'ℹ Puerto 6015 ya en uso por otro worker', returns None and leaves _tcp_server=None. There is no traceback and no errno 98 or 'attempting to bind' text. In a separate check, 4 processes raced for the same port (6016): exactly 1 bound and the other 3 exited cleanly, with no listener left afterwards. The full JT808 flow works: 0x0100 gets 0x8100 with auth 123456; 0x0102, 0x0200 and 0x0002 get 0x8001 with the correct client seq and msg_id; escaping works (seq 0x7E7D); a frame with a bad checksum is ignored and the connection stays open. Telemetry and avs_ia_terminals documents are persisted (last_register_at, last_peer), and alarm_flag!=0 creates an avs_ia_alertas document. /status shows the terminal online while it is connected and drops it after disconnect. /api/test-zlm returns 502 (DNS failure for the ZLM host), not 500. Core regression checks pass: /api/v1/health 200, /api/v1/auth/field-precheck {} gives 422, /api/v1/gps/active gives 401 without a token and 200 with the admin token.",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "/api/avs-ia/* (status, terminals, telemetry/{id}, alerts, alerts/{id}/cerrar, stream/start)", "issue": "No authentication on any AVS IA endpoint. Anyone on the internet can list terminals and GPS telemetry, close alerts, and send 0x9101 stream commands to cameras. The frontend already sends a Bearer token, but the backend ignores it. Add Depends(get_current_user) plus a role check.", "priority": "HIGH"}
+    ],
+    "minor": [
+      {"endpoint": "PATCH /api/avs-ia/alerts/{alert_id}/cerrar", "issue": "A non-12-char id is matched as {'_id': alert_id} (a string), which never matches an ObjectId. Alerts are returned with _id projected out, so the client has no id to use anyway. A 12-char terminal_id goes through update_one with no estado:'activa' filter, so it closes one arbitrary alert (possibly one already closed) instead of the active one(s)."},
+      {"endpoint": "TCP 0x0200 handler", "issue": "One avs_ia_alertas document is inserted for every 0x0200 report while alarm_flag!=0. Cameras report every few seconds, so a held alarm floods the collection and the panel. Dedupe per (terminal_id, alarm_flag) while an active alert exists."},
+      {"endpoint": "GET /api/avs-ia/status (multi-worker prod)", "issue": "This is the known limitation, but it is user-visible. With uvicorn --workers N, only 1 worker has _tcp_server and active_connections. The panel polls every 8s and lands on random workers, so tcp_server_up and online will flap between true and false, and stream/start returns 404 on N-1 workers. Options: run 1 worker, move the TCP server to a dedicated process, or put state in Mongo/Redis."},
+      {"endpoint": "GET /api/test-zlm", "issue": "The 502 JSON detail is replaced by an HTML page at the ingress (seen over the public URL), so the frontend cannot show the reason. r.json() runs without a try block, so a ZLM response with content-type JSON and an invalid body would raise a 500. Consider returning 200 {ok:false, error}."},
+      {"endpoint": "TCP _handle_client", "issue": "The frame buffer has no size cap. A client sending a 0x7e and never closing the frame makes buf grow without limit (memory DoS). Cap it at about 64KB and drop the connection."},
+      {"endpoint": "collections telemetry / avs_ia_alertas", "issue": "No indexes on (terminal_id, received_at), and no TTL or retention, on collections that grow without limit."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [
+      {"flow": "AvsIaPanel polling", "issue": "load() runs every 8s and calls Alert.alert on any error. A backend or network blip pops a native alert every 8s (alert spam). Not tested in the UI; found in code review (src/components/AvsIaPanel.tsx:116-118).", "affected_testIDs": ["avs-ia-refresh"]}
+    ],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": ["/app/backend/tests/test_iteration79_avs_ia_jt808.py", "/app/test_reports/pytest/pytest_iter79.xml"],
+  "action_items": [
+    "HIGH: add JWT auth plus a role check to every /api/avs-ia/* route and /api/test-zlm.",
+    "Fix PATCH alerts/{id}/cerrar: expose a stable alert id (str(ObjectId) or uuid) and filter by estado:'activa'; use update_many when closing by terminal_id.",
+    "Dedupe alerts when alarm_flag stays set across consecutive 0x0200 reports.",
+    "Decide how to run multi-worker in prod. The status and online flags will flap across workers, and stream/start will return 404 on workers that do not own the terminal connection.",
+    "Cap the TCP frame buffer size; add indexes and TTL on telemetry and avs_ia_alertas.",
+    "/api/test-zlm: wrap r.json() in try; consider returning 200 {ok:false, error}, because the ingress replaces the 502 JSON body with HTML.",
+    "AvsIaPanel: avoid Alert.alert on every failed 8s poll."
+  ],
+  "critical_code_review_comments": [
+    "The multi-worker fix is correct: a manual socket.bind with errno 98/48 detection runs before asyncio.start_server(sock=...), so asyncio's own bind ERROR is never logged. A non-98 OSError is logged with logger.exception and the function returns.",
+    "Hot reload caveat: while uvicorn --reload restarts, port 6015 is briefly free (one run showed the test subprocess winning the bind during a reload). This is expected and harmless.",
+    "server.py startup wraps start_avs_ia_server in try/except, so the module cannot break the core lifespan.",
+    "The docstring says 'Default 1935 RTMP' for ZLM_TCP_PORT, but JT1078 RTP-over-TCP normally targets the ZLM RTP server port (e.g. 10000), not RTMP. Verify with the user's ZLM config."
+  ],
+  "updated_files": ["/app/backend/tests/test_iteration79_avs_ia_jt808.py (new)"],
+  "success_rate": {"backend": "100% (13/13)", "frontend": "not tested (backend only)"},
+  "seed_data_creation": "Only fake terminal 999999999999 was used. Its telemetry, avs_ia_alertas and avs_ia_terminals documents were deleted by _id at teardown. The pre-existing Railway documents were not touched (telemetry count stayed at 1). No core collections were modified.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "The backend DB is Railway, resolved via MONGO_PUBLIC_URL in mongo_config.get_primary_mongo_url(), NOT MONGO_URL from .env. Tests must import mongo_config after load_dotenv. The frontend env key is EXPO_PUBLIC_BACKEND_URL. The admin login route is /api/v1/auth/admin-login. Core health is /api/v1/health (/api/health does not exist). Editing files under /app/backend triggers a uvicorn reload, so wait about 5s before running the port-6015 tests. The TCP test hits 127.0.0.1:6015 directly.",
+  "rca_of_issue": "Root cause of the original prod error: each uvicorn worker process ran the startup hook and called asyncio.start_server on 0.0.0.0:6015. asyncio logged 'error while attempting to bind' at ERROR level before raising. Fix: pre-bind with a raw socket and treat EADDRINUSE as INFO with a clean return. Verified by the second-process test and the 4-process race test."
+}

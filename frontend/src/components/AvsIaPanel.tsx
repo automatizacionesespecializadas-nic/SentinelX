@@ -44,6 +44,7 @@ interface Terminal {
 }
 
 interface AvsIaAlert {
+  id?: string;  // Iter 78 (follow-up) — id string del ObjectId para cerrar.
   terminal_id: string;
   alarm_flag: number;
   lat: number;
@@ -52,6 +53,7 @@ interface AvsIaAlert {
   device_time: string;
   received_at: string;
   estado: string;
+  hits?: number;
 }
 
 interface StatusRes {

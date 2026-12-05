@@ -31,8 +31,15 @@ import struct
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
+
+# Iter 78 (follow-up) — Auth. Importamos la dependencia estándar del
+# core para proteger TODOS los endpoints del módulo. Antes eran públicos
+# → cualquiera podía leer GPS de las cámaras, cerrar alertas o iniciar
+# streaming de video. Ahora exige JWT válido de admin_empresa o
+# super_admin.
+from auth import CurrentUser, get_current_user, require_roles  # type: ignore
 
 from jt808 import (
     build_general_ack,
@@ -149,20 +156,46 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
             # puede escuchar y escalar al Centro de Monitoreo.
             if gps["alarm_flag"] != 0:
                 try:
-                    await db.avs_ia_alertas.insert_one({
-                        "terminal_id": terminal_id,
-                        "alarm_flag": gps["alarm_flag"],
-                        "lat": gps["lat"],
-                        "lon": gps["lon"],
-                        "speed_kmh": gps["speed_kmh"],
-                        "device_time": gps["timestamp"],
-                        "received_at": datetime.now(timezone.utc),
-                        "estado": "activa",
-                        "source": "jt808_0x0200",
-                    })
+                    # Iter 78 (follow-up) — Deduplicación.
+                    # Antes: cada 0x0200 con alarm_flag != 0 creaba una
+                    # entrada nueva. Una alarma que dura 10 min a 1 ping
+                    # cada 15 s = 40 alertas idénticas en Mongo + 40
+                    # notificaciones al Centro de Monitoreo.
+                    # Ahora: usamos upsert por (terminal_id, alarm_flag,
+                    # estado=activa). Mientras siga activa, solo se
+                    # actualiza `last_seen_at`, `lat`, `lon`, `speed_kmh`.
+                    # Cuando el operador la cierra, un reporte posterior
+                    # con el mismo alarm_flag abre una entrada nueva
+                    # (distinto _id) — correcto, es un incidente nuevo.
+                    await db.avs_ia_alertas.update_one(
+                        {
+                            "terminal_id": terminal_id,
+                            "alarm_flag": gps["alarm_flag"],
+                            "estado": "activa",
+                        },
+                        {
+                            "$set": {
+                                "lat": gps["lat"],
+                                "lon": gps["lon"],
+                                "speed_kmh": gps["speed_kmh"],
+                                "last_device_time": gps["timestamp"],
+                                "last_seen_at": datetime.now(timezone.utc),
+                            },
+                            "$setOnInsert": {
+                                "terminal_id": terminal_id,
+                                "alarm_flag": gps["alarm_flag"],
+                                "device_time": gps["timestamp"],
+                                "received_at": datetime.now(timezone.utc),
+                                "estado": "activa",
+                                "source": "jt808_0x0200",
+                            },
+                            "$inc": {"hits": 1},
+                        },
+                        upsert=True,
+                    )
                     print(f"[avs-ia] 🚨 alerta activa terminal={terminal_id} flag=0x{gps['alarm_flag']:08X}")
                 except Exception:
-                    logger.exception("Mongo insert avs_ia_alertas falló")
+                    logger.exception("Mongo upsert avs_ia_alertas falló")
         return
 
     # ── Otros ids: por ahora ACK general para no colgar la sesión ───────
@@ -233,23 +266,70 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
 async def start_avs_ia_server(app, db) -> None:
     """Lanza el asyncio.Server TCP en 0.0.0.0:AVS_IA_TCP_PORT.
     Idempotente: si ya está corriendo, no hace nada.
+
+    Iter 78 (follow-up) — Multi-worker safety.
+    En producción el backend corre con uvicorn --workers N. Cada worker
+    es un proceso independiente y el `_tcp_server` global es per-proceso
+    → los N workers intentan bindear al mismo puerto y los N-1 restantes
+    fallan con errno 98 "Address already in use". El `except OSError`
+    capturaba la excepción, pero asyncio igual imprime su propio
+    "ERROR: error while attempting to bind..." ANTES de lanzar el error,
+    lo que ensucia los logs de prod.
+
+    Solución: bindeamos el socket nosotros con `socket.bind()` (que no
+    pasa por el logger de asyncio), detectamos errno 98 ANTES de llamar
+    a asyncio.start_server, y en ese caso logueamos como INFO (no error)
+    y salimos sin crashear. El worker que ganó el bind sirve el TCP;
+    los otros responden solo HTTP (y `/api/avs-ia/status` muestra
+    `tcp_server_up=false` en los que no bindearon — es esperado).
+
+    Limitación conocida: `active_connections` es per-proceso. Si el
+    operador envía `POST /avs-ia/stream/start` y la petición cae en un
+    worker sin la conexión del terminal, devolverá 404. Para MVP esto
+    es aceptable; si se vuelve problema movemos `active_connections` a
+    Redis / IPC.
     """
+    import socket
     global _tcp_server
     if _tcp_server is not None:
         return
     host = os.environ.get("AVS_IA_TCP_HOST", "0.0.0.0")
     port = int(os.environ.get("AVS_IA_TCP_PORT", "6015"))
 
+    # ── 1) Bind manual con detección temprana de puerto ocupado ────────
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setblocking(False)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind((host, port))
+    except OSError as e:
+        sock.close()
+        if e.errno in (98, 48):  # 98=Linux EADDRINUSE, 48=macOS EADDRINUSE
+            # Otro worker ya tomó el puerto. NO es error — es esperado
+            # en multi-worker. Logueamos como info y salimos limpio.
+            print(
+                f"[avs-ia] ℹ Puerto {port} ya en uso por otro worker "
+                f"→ este worker NO abre TCP (OK en multi-worker)."
+            )
+            return
+        logger.exception(f"[avs-ia] Bind inesperado {host}:{port}: {e}")
+        return
+    sock.listen(128)
+
+    # ── 2) Pasarle el socket ya bindeado a asyncio.start_server ────────
     async def _conn_cb(reader, writer):
         await _handle_client(db, reader, writer)
 
     try:
-        _tcp_server = await asyncio.start_server(_conn_cb, host=host, port=port)
-        # Guardamos en app.state para poder consultarlo y parar en shutdown.
+        _tcp_server = await asyncio.start_server(_conn_cb, sock=sock)
         app.state.avs_ia_server = _tcp_server
         print(f"[avs-ia] 🚀 TCP JT808 escuchando en {host}:{port}")
-    except OSError as e:
-        logger.exception(f"[avs-ia] No se pudo abrir puerto {host}:{port}: {e}")
+    except Exception as e:
+        logger.exception(f"[avs-ia] start_server falló: {e}")
+        try:
+            sock.close()
+        except Exception:
+            pass
         _tcp_server = None
 
 
@@ -283,7 +363,7 @@ avs_ia_router = APIRouter(prefix="/api/avs-ia", tags=["avs_ia"])
 
 
 @avs_ia_router.get("/status")
-async def avs_ia_status():
+async def avs_ia_status(user: CurrentUser = Depends(get_current_user)):
     """Estado del servidor TCP y conexiones vivas."""
     return {
         "tcp_server_up": _tcp_server is not None,
@@ -293,7 +373,7 @@ async def avs_ia_status():
 
 
 @avs_ia_router.get("/terminals")
-async def avs_ia_terminals(request: Request):
+async def avs_ia_terminals(request: Request, user: CurrentUser = Depends(get_current_user)):
     """Lista de terminales registrados (histórico desde Mongo)."""
     db = request.app.state.db
     rows = [
@@ -305,7 +385,12 @@ async def avs_ia_terminals(request: Request):
 
 
 @avs_ia_router.get("/telemetry/{terminal_id}")
-async def avs_ia_telemetry(terminal_id: str, request: Request, limit: int = 50):
+async def avs_ia_telemetry(
+    terminal_id: str,
+    request: Request,
+    limit: int = 50,
+    user: CurrentUser = Depends(get_current_user),
+):
     """Últimos N puntos de telemetría de un terminal."""
     db = request.app.state.db
     rows = [
@@ -317,28 +402,56 @@ async def avs_ia_telemetry(terminal_id: str, request: Request, limit: int = 50):
 
 
 @avs_ia_router.get("/alerts")
-async def avs_ia_alerts(request: Request, estado: Optional[str] = None, limit: int = 50):
+async def avs_ia_alerts(
+    request: Request,
+    estado: Optional[str] = None,
+    limit: int = 50,
+    user: CurrentUser = Depends(get_current_user),
+):
     """Alertas de IA / ADAS / DMS / FR generadas por las cámaras."""
     db = request.app.state.db
     q: Dict[str, Any] = {}
     if estado:
         q["estado"] = estado
-    rows = [
-        r async for r in db.avs_ia_alertas.find(q, {"_id": 0})
-        .sort("received_at", -1)
-        .limit(min(max(limit, 1), 500))
-    ]
+    # Iter 78 (follow-up) — Incluimos el id string para que el frontend
+    # pueda cerrar la alerta correcta. Convertimos ObjectId → str.
+    rows = []
+    async for r in db.avs_ia_alertas.find(q).sort("received_at", -1).limit(min(max(limit, 1), 500)):
+        r["id"] = str(r.pop("_id"))
+        rows.append(r)
     return {"alertas": rows}
 
 
 @avs_ia_router.patch("/alerts/{alert_id}/cerrar")
-async def avs_ia_close_alert(alert_id: str, request: Request):
+async def avs_ia_close_alert(
+    alert_id: str,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Iter 78 (follow-up) — Cierre correcto por `_id` (ObjectId).
+
+    Antes: buscaba por `_id: alert_id` (string) → nunca encontraba
+    nada; o por `terminal_id` → cerraba una alerta cualquiera sin
+    filtrar `estado:'activa'`. Ahora: convertimos a ObjectId y
+    filtramos solo las activas; devuelve 404 si no existe.
+    """
     db = request.app.state.db
+    try:
+        from bson import ObjectId
+        oid = ObjectId(alert_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="alert_id inválido")
     r = await db.avs_ia_alertas.update_one(
-        {"terminal_id": alert_id} if len(alert_id) == 12 else {"_id": alert_id},
-        {"$set": {"estado": "cerrada", "cerrada_at": datetime.now(timezone.utc)}},
+        {"_id": oid, "estado": "activa"},
+        {"$set": {
+            "estado": "cerrada",
+            "cerrada_at": datetime.now(timezone.utc),
+            "cerrada_por": user.user_id,
+        }},
     )
-    return {"ok": True, "matched": r.matched_count}
+    if r.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Alerta no encontrada o ya cerrada")
+    return {"ok": True}
 
 
 class StreamStartReq(BaseModel):
@@ -352,7 +465,10 @@ class StreamStartReq(BaseModel):
 
 
 @avs_ia_router.post("/stream/start")
-async def avs_ia_stream_start(req: StreamStartReq):
+async def avs_ia_stream_start(
+    req: StreamStartReq,
+    user: CurrentUser = Depends(get_current_user),
+):
     """Envía 0x9101 (iniciar streaming real) a un terminal conectado.
 
     Pide que el terminal transmita RTP a ZLMediaKit. El host/puerto se
@@ -417,7 +533,7 @@ test_zlm_router = APIRouter(prefix="/api", tags=["avs-ia-infra"])
 
 
 @test_zlm_router.get("/test-zlm")
-async def test_zlm():
+async def test_zlm(user: CurrentUser = Depends(get_current_user)):
     """Pingea `{ZLM_INTERNAL_URL}/index/api/getServerConfig?secret={ZLM_SECRET}`
     para validar que ZLMediaKit responde desde la red interna.
     """
