@@ -32,6 +32,9 @@ export function AvsIaStreamView({
     flv_url: string | null;
     stream_id: string | null;
     queued?: boolean;
+    effective_terminal_id?: string | null;
+    id_resolution?: string | null;
+    command_id?: string | null;
   } | null>(null);
   const [starting, setStarting] = useState(false);
   const [status, setStatus] = useState("");
@@ -82,9 +85,16 @@ export function AvsIaStreamView({
         flv_url: r?.flv_url ?? null,
         stream_id: r?.stream_id ?? null,
         queued: r?.queued === true,
+        effective_terminal_id: r?.effective_terminal_id ?? null,
+        id_resolution: r?.id_resolution ?? null,
+        command_id: r?.command_id ?? null,
       });
       if (r?.queued) {
-        setStatus("Comando encolado — se enviará cuando la cámara abra el próximo TCP (<5s)");
+        setStatus(
+          `Comando encolado (cmd=${r?.command_id?.slice(-6) ?? "?"}). ` +
+          `Se envía como terminal="${r?.effective_terminal_id ?? terminalId}" ` +
+          `(resolución=${r?.id_resolution ?? "?"}). El DVR debe empezar a pushear en <5s.`,
+        );
       } else {
         setStatus("Comando enviado. Esperando que el DVR empiece a pushear video (~3-5s)…");
       }
@@ -181,10 +191,13 @@ export function AvsIaStreamView({
         terminal_id: terminalId,
         channel: 1,
       });
-      const whipUrl: string | null = r?.talkback_whip_url || null;
-      if (!whipUrl) {
+      // ZLMediaKit expone WHIP en distintos paths según la build. El
+      // backend nos devuelve una lista de candidatos; probamos uno a uno.
+      const candidates: string[] = r?.talkback_whip_candidates
+        || (r?.talkback_whip_url ? [r.talkback_whip_url] : []);
+      if (candidates.length === 0) {
         setTalkback("error");
-        setTalkbackErr("Backend no devolvió talkback_whip_url (¿ZLM_PUBLIC_URL configurada?)");
+        setTalkbackErr("Backend no devolvió URLs WHIP (¿ZLM_PUBLIC_URL configurada?)");
         return;
       }
       const w = window as any;
@@ -195,16 +208,32 @@ export function AvsIaStreamView({
       stream.getAudioTracks().forEach((t: any) => pc.addTrack(t, stream));
       const offer = await pc.createOffer({ offerToReceiveAudio: false, offerToReceiveVideo: false });
       await pc.setLocalDescription(offer);
-      const resp = await fetch(whipUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/sdp" },
-        body: offer.sdp,
-      });
-      if (!resp.ok) {
-        const t = await resp.text();
-        throw new Error(`WHIP ingest HTTP ${resp.status}: ${t.slice(0, 120)}`);
+      // Probar candidatos secuencialmente
+      let lastErr: string | null = null;
+      let answerSdp: string | null = null;
+      for (const url of candidates) {
+        try {
+          const resp = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/sdp" },
+            body: offer.sdp,
+          });
+          if (resp.ok) {
+            answerSdp = await resp.text();
+            break;
+          }
+          const t = await resp.text();
+          lastErr = `HTTP ${resp.status} en ${url.split("?")[0]} — ${t.slice(0, 80)}`;
+        } catch (e: any) {
+          lastErr = `${e?.message} en ${url.split("?")[0]}`;
+        }
       }
-      const answerSdp = await resp.text();
+      if (!answerSdp) {
+        throw new Error(
+          lastErr ||
+          "Ningún endpoint WHIP de ZLM aceptó el push. Revisá que ZLM tenga WebRTC habilitado.",
+        );
+      }
       await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
       setTalkback("live");
     } catch (e: any) {

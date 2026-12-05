@@ -755,7 +755,7 @@ export function AvsIaPanel() {
           testID="avs-ia-dbg-panel"
         >
           <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
-            AVS IA Panel · build v4.0 · tz={tenantTz || "browser"} · auto-healer activo · BACKEND_URL={BACKEND_URL || "(vacío!)"}
+            AVS IA Panel · build v4.1 · tz={tenantTz || "browser"} · auto-healer activo · ID bridge · BACKEND_URL={BACKEND_URL || "(vacío!)"}
           </Text>
           {dbgLines.length === 0 ? (
             <Text style={[styles.empty, { fontSize: 11 }]}>

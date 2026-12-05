@@ -1804,6 +1804,49 @@ async def avs_ia_debug_identity_resolve_open(
     }
 
 
+async def _resolve_active_terminal_id(db, requested_id: str) -> tuple[str, str]:
+    """Resuelve qué terminal_id usar realmente para encolar comandos.
+
+    Problema: el panel conoce la cámara por su ICCID canónico (p.ej.
+    89505039106061652316), pero el servicio TCP standalone registra la
+    conexión live con el id que haya resuelto (p.ej. "unknown-100.64.0.1-49014").
+    Si encolamos con el ICCID, el dispatcher del standalone no encuentra
+    el writer en active_connections y el comando se queda pending
+    indefinidamente.
+
+    Estrategia: miramos active_terminals del heartbeat. Si el requested_id
+    está ahí, lo usamos. Si no, y hay EXACTAMENTE un unknown-* activo,
+    usamos ese (asumiendo que es la misma cámara — el healer lo migrará
+    después). Devolvemos (effective_id, reason).
+    """
+    try:
+        hb = await db["avs_ia_server_health"].find_one(
+            {"service": "avs_ia_tcp"},
+            sort=[("last_seen_at", -1)],
+        )
+        if not hb:
+            return (requested_id, "no_heartbeat")
+        ls = hb.get("last_seen_at")
+        if ls and ls.tzinfo is None:
+            ls = ls.replace(tzinfo=timezone.utc)
+        if ls and (datetime.now(timezone.utc) - ls).total_seconds() > 60:
+            return (requested_id, "heartbeat_stale")
+        active = hb.get("active_terminals") or []
+        if requested_id in active:
+            return (requested_id, "direct_match")
+        # Buscar un unknown-* como fallback (standalone viejo no resuelve
+        # ICCID). Si hay uno solo, lo usamos.
+        unknowns = [a for a in active if isinstance(a, str) and a.startswith("unknown-")]
+        if len(unknowns) == 1:
+            return (unknowns[0], "unknown_proxy")
+        if len(unknowns) > 1:
+            return (requested_id, f"multiple_unknowns_{len(unknowns)}")
+        return (requested_id, "no_active_match")
+    except Exception:
+        logger.exception("_resolve_active_terminal_id falló")
+        return (requested_id, "error")
+
+
 @avs_ia_router.post("/terminals/{keep_id}/merge-from/{obsolete_id}")
 async def avs_ia_terminal_merge(
     keep_id: str,
@@ -2277,8 +2320,14 @@ async def avs_ia_stream_start(
     if distributed_mode:
         # MODO DISTRIBUIDO → encolar en Mongo
         db = request.app.state.db
+        # CRÍTICO: traducimos el terminal_id al que el standalone realmente
+        # tiene activo (puede ser "unknown-*" si corre código viejo).
+        effective_id, reason = await _resolve_active_terminal_id(db, req.terminal_id)
+        logger.info(
+            f"[avs-ia] stream/start: requested={req.terminal_id} effective={effective_id} reason={reason}"
+        )
         doc = {
-            "terminal_id": req.terminal_id,
+            "terminal_id": effective_id,
             "cmd": "start_stream",
             "params": {
                 "server_ip": req.server_ip,
@@ -2291,13 +2340,20 @@ async def avs_ia_stream_start(
             "status": "pending",
             "created_at": datetime.now(timezone.utc),
             "created_by": getattr(user, "user_id", None),
+            "requested_terminal_id": req.terminal_id,
+            "id_resolution": reason,
         }
         res = await db["avs_ia_commands_pending"].insert_one(doc)
         return {
             "ok": True,
             "queued": True,
             "command_id": str(res.inserted_id),
+            "effective_terminal_id": effective_id,
+            "id_resolution": reason,
             "note": "Comando encolado — será despachado por el servicio AVS IA standalone.",
+            # URLs HLS basadas en el ID solicitado (lo que el DVR pushea a ZLM
+            # depende de cómo ZLM arme el stream_id, pero el cliente/panel
+            # siempre pide por ICCID canónico).
             **_build_hls_urls(req.terminal_id, req.channel),
         }
 
@@ -2395,8 +2451,12 @@ async def avs_ia_talkback_start(
 
     if distributed_mode:
         db = request.app.state.db
+        effective_id, reason = await _resolve_active_terminal_id(db, req.terminal_id)
+        logger.info(
+            f"[avs-ia] talkback/start: requested={req.terminal_id} effective={effective_id} reason={reason}"
+        )
         doc = {
-            "terminal_id": req.terminal_id,
+            "terminal_id": effective_id,
             "cmd": "start_stream",
             "params": {
                 "server_ip": req.server_ip,
@@ -2410,12 +2470,16 @@ async def avs_ia_talkback_start(
             "created_at": datetime.now(timezone.utc),
             "created_by": getattr(user, "user_id", None),
             "is_talkback": True,
+            "requested_terminal_id": req.terminal_id,
+            "id_resolution": reason,
         }
         res = await db["avs_ia_commands_pending"].insert_one(doc)
         return {
             "ok": True,
             "queued": True,
             "command_id": str(res.inserted_id),
+            "effective_terminal_id": effective_id,
+            "id_resolution": reason,
             **_build_talkback_ingest_url(req.terminal_id, req.channel),
         }
 
@@ -2516,20 +2580,44 @@ async def avs_ia_talkback_stop(
 
 
 def _build_talkback_ingest_url(terminal_id: str, channel: int) -> Dict[str, Any]:
-    """Construye la URL WebRTC-publish donde el frontend sube el audio
-    del micrófono a ZLM. ZLM re-publica como JT/T 1078 RTP hacia el DVR
-    (requiere que el módulo JT1078 Talkback esté habilitado en ZLM).
+    """Construye las URLs de ingest WHIP para el audio del micrófono.
+
+    ZLMediaKit expone WebRTC/WHIP en varias formas según la build.
+    Devolvemos TODAS las candidatas y el frontend prueba una por una
+    hasta encontrar la que acepta el SDP. Formato preferido es el
+    nativo ZLM: /index/api/webrtc?... porque es el documentado
+    oficialmente.
     """
     base = (os.environ.get("ZLM_PUBLIC_URL") or "").rstrip("/")
     if not base:
-        return {"talkback_ingest_url": None, "talkback_stream_id": None}
+        return {
+            "talkback_ingest_url": None,
+            "talkback_stream_id": None,
+            "talkback_whip_candidates": [],
+        }
     http_base = base if base.startswith(("http://", "https://")) else f"https://{base}"
     stream_id = f"{terminal_id}_tb{channel}"
     app = os.environ.get("ZLM_APP", "live")
+    secret = os.environ.get("ZLM_API_SECRET") or os.environ.get("ZLM_SECRET") or ""
+
+    # Lista ordenada de endpoints WHIP soportados por versiones distintas
+    # de ZLMediaKit (de más probable a menos probable).
+    candidates = [
+        # 1) WHIP nativo con secret como query (ZLM 2023+)
+        f"{http_base}/index/api/whip?app={app}&stream={stream_id}" + (f"&secret={secret}" if secret else ""),
+        # 2) WebRTC endpoint tipo push (API clásica de ZLM)
+        f"{http_base}/index/api/webrtc?app={app}&stream={stream_id}&type=push" + (f"&secret={secret}" if secret else ""),
+        # 3) WHIP path-style /rtc/{app}/{stream} (algunas builds)
+        f"{http_base}/rtc/{app}/{stream_id}",
+        # 4) WHIP flat /{app}/{stream}.whip (MediaMTX-style — por si alguien reemplazó ZLM)
+        f"{http_base}/{app}/{stream_id}.whip",
+    ]
     return {
         "talkback_stream_id": stream_id,
-        "talkback_ingest_url": f"{http_base}/index/api/webrtc?app={app}&stream={stream_id}&type=push",
-        "talkback_whip_url": f"{http_base}/{app}/{stream_id}.whip",
+        # Mantenemos la primera para compatibilidad con clientes viejos
+        "talkback_whip_url": candidates[0],
+        "talkback_ingest_url": candidates[1],
+        "talkback_whip_candidates": candidates,
     }
 
 
