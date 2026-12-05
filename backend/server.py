@@ -749,31 +749,40 @@ app.include_router(push_router)
 # collections Mongo dedicadas (`telemetry`, `avs_ia_terminals`,
 # `avs_ia_alertas`). Nada del core de SentinelX depende de este módulo.
 # El servidor TCP se arranca en startup y se detiene en shutdown.
+#
+# FEATURE FLAG `AVS_IA_ENABLED` (env var, default "true"):
+#   Si se setea a "false"/"0", el módulo NO se importa, NO se incluye
+#   el router, NO se abre el TCP 6015. El backend corre exactamente
+#   como antes de agregar AVS IA. Esto permite aislar rápidamente si
+#   un problema en producción viene de AVS IA o es otra cosa.
 # ═══════════════════════════════════════════════════════════════════════════
-from avs_ia_server import (  # noqa: E402
-    avs_ia_router,
-    test_zlm_router,
-    start_avs_ia_server,
-    stop_avs_ia_server,
-)
-app.include_router(avs_ia_router)
-app.include_router(test_zlm_router)
+_avs_ia_enabled = os.environ.get("AVS_IA_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
+if _avs_ia_enabled:
+    from avs_ia_server import (  # noqa: E402
+        avs_ia_router,
+        test_zlm_router,
+        start_avs_ia_server,
+        stop_avs_ia_server,
+    )
+    app.include_router(avs_ia_router)
+    app.include_router(test_zlm_router)
+
+    @app.on_event("startup")
+    async def _avs_ia_startup():
+        try:
+            await start_avs_ia_server(app, app.state.db)
+        except Exception as e:
+            print(f"[avs-ia] startup falló: {e}")
 
 
-@app.on_event("startup")
-async def _avs_ia_startup():
-    try:
-        await start_avs_ia_server(app, app.state.db)
-    except Exception as e:
-        print(f"[avs-ia] startup falló: {e}")
-
-
-@app.on_event("shutdown")
-async def _avs_ia_shutdown():
-    try:
-        await stop_avs_ia_server(app)
-    except Exception:
-        pass
+    @app.on_event("shutdown")
+    async def _avs_ia_shutdown():
+        try:
+            await stop_avs_ia_server(app)
+        except Exception:
+            pass
+else:
+    print("[avs-ia] ⏸ Módulo DESHABILITADO vía AVS_IA_ENABLED=false — backend corre sin TCP 6015 ni endpoints /api/avs-ia/*")
 
 # Iter 58.6 — CORS configurable via env var `ALLOW_ORIGINS` (comma-separated).
 # Si no está definida, cae en `["*"]` como antes (dev / preview).
