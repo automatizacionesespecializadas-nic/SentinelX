@@ -389,10 +389,10 @@ export function AvsIaPanel() {
           style={{
             marginTop: spacing.sm,
             padding: spacing.sm,
-            backgroundColor: colors.background.secondary,
+            backgroundColor: colors.surface.card,
             borderRadius: 6,
             borderWidth: 1,
-            borderColor: colors.border.subtle,
+            borderColor: colors.surface.border,
           }}
           testID="avs-ia-dbg-panel"
         >
