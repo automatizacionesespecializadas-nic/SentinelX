@@ -1100,9 +1100,152 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
             pass
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# AUTO-HEALER de identidad — corre en el backend HTTP (que SÍ se redeploya
+# automáticamente). Cada N segundos barre Mongo y re-asocia docs huérfanos
+# "unknown-*" a la única cámara canónica con ICCID válido. Esta función es
+# IDEMPOTENTE y no requiere que el servicio TCP standalone esté con código
+# nuevo — opera 100% sobre Mongo. Si en el futuro hay múltiples cámaras
+# canónicas, la heurística es: unknown-<ip>-<port> matchea la cámara real
+# cuya peer_ip coincide.
+# ═══════════════════════════════════════════════════════════════════════════
+
+_auto_healer_task: Optional[asyncio.Task] = None
+
+
+async def _identity_auto_healer_loop(db) -> None:
+    """Loop infinito: cada 8s re-mapea huérfanos a la cámara real.
+
+    Políticas de seguridad:
+      1) Nunca merge entre cámaras canónicas (no toca docs con ICCID
+         válido en origen).
+      2) Si hay más de una cámara canónica, usa peer_ip para elegir.
+      3) Si no hay ninguna cámara canónica, no hace nada (no existe
+         destino válido donde mover datos).
+    """
+    import re as _re
+    logger.info("[avs-ia] 🩺 auto-healer de identidad arrancando (intervalo 8s)")
+    while True:
+        try:
+            await asyncio.sleep(8)
+            # 1) Buscar cámaras canónicas (ICCID válido, no superseded,
+            #    no 000000...)
+            canonicals = [
+                c async for c in db.avs_ia_terminals.find(
+                    {
+                        "superseded_by": {"$exists": False},
+                        "terminal_id": {"$not": {"$regex": "^(unknown-|000000)"}},
+                    },
+                    {"terminal_id": 1, "peer_ip": 1, "last_peer": 1, "_id": 0},
+                )
+            ]
+            canonicals = [
+                c for c in canonicals
+                if c.get("terminal_id") and len(c["terminal_id"]) >= 10
+            ]
+            if not canonicals:
+                continue
+
+            # 2) Encontrar unknowns activos (no superseded)
+            unknowns = [
+                u async for u in db.avs_ia_terminals.find(
+                    {
+                        "terminal_id": {"$regex": "^(unknown-|000000)"},
+                        "superseded_by": {"$exists": False},
+                    },
+                    {"terminal_id": 1, "last_peer": 1, "peer_ip": 1, "_id": 0},
+                )
+            ]
+            if not unknowns:
+                continue
+
+            # 3) Para cada unknown, decidir a qué canonical mapear
+            for u in unknowns:
+                u_id = u["terminal_id"]
+                u_peer_ip = u.get("peer_ip")
+                if not u_peer_ip:
+                    # Intentar extraer de "unknown-<ip>-<port>" o de last_peer
+                    m = _re.match(r"^unknown-([^-]+)-\d+$", u_id)
+                    if m:
+                        u_peer_ip = m.group(1)
+                    elif u.get("last_peer"):
+                        u_peer_ip = u["last_peer"].split(":")[0]
+                # Seleccionar canonical destino
+                target = None
+                if len(canonicals) == 1:
+                    target = canonicals[0]["terminal_id"]
+                else:
+                    # Multi-cam: por peer_ip
+                    for c in canonicals:
+                        c_ip = c.get("peer_ip") or (c.get("last_peer") or "").split(":")[0]
+                        if c_ip and c_ip == u_peer_ip:
+                            target = c["terminal_id"]
+                            break
+                if not target:
+                    continue
+                # 4) Migrar: alertas, telemetría, y marcar unknown como obsoleto
+                try:
+                    res_al = await db.avs_ia_alertas.update_many(
+                        {"terminal_id": u_id},
+                        {"$set": {"terminal_id": target, "auto_healed": True}},
+                    )
+                    res_tm = await db.telemetry.update_many(
+                        {"terminal_id": u_id},
+                        {"$set": {"terminal_id": target, "auto_healed": True}},
+                    )
+                    await db.avs_ia_terminals.update_one(
+                        {"terminal_id": u_id},
+                        {"$set": {"superseded_by": target, "connection_status": "offline"}},
+                    )
+                    # Además propagamos el peer_ip real a la cámara target para
+                    # ayudar a futuras resoluciones por peer_ip (si el standalone
+                    # llega a tener el código bueno en el futuro).
+                    if u_peer_ip:
+                        await db.avs_ia_terminals.update_one(
+                            {"terminal_id": target},
+                            {
+                                "$set": {
+                                    "peer_ip": u_peer_ip,
+                                    "last_peer": u.get("last_peer") or f"{u_peer_ip}:0",
+                                    "last_seen_at": datetime.now(timezone.utc),
+                                }
+                            },
+                        )
+                    if res_al.modified_count or res_tm.modified_count:
+                        logger.info(
+                            f"[avs-ia] 🩺 auto-healed {u_id} → {target} "
+                            f"(alertas={res_al.modified_count} tele={res_tm.modified_count})"
+                        )
+                except Exception:
+                    logger.exception(f"[avs-ia] auto-healer fallo mergeando {u_id} → {target}")
+        except asyncio.CancelledError:
+            logger.info("[avs-ia] 🩺 auto-healer cancelado")
+            raise
+        except Exception:
+            logger.exception("[avs-ia] auto-healer loop crash (continuando)")
+
+
+async def start_identity_auto_healer(db) -> None:
+    """Idempotente: arranca el loop del auto-healer si aún no corre."""
+    global _auto_healer_task
+    if _auto_healer_task and not _auto_healer_task.done():
+        return
+    _auto_healer_task = asyncio.create_task(_identity_auto_healer_loop(db))
+
+
+async def stop_identity_auto_healer() -> None:
+    global _auto_healer_task
+    if _auto_healer_task and not _auto_healer_task.done():
+        _auto_healer_task.cancel()
+        try:
+            await _auto_healer_task
+        except Exception:
+            pass
+    _auto_healer_task = None
+
+
 async def start_avs_ia_server(app, db) -> None:
     """Lanza el asyncio.Server TCP en 0.0.0.0:AVS_IA_TCP_PORT.
-    Idempotente: si ya está corriendo, no hace nada.
 
     Iter 78 (follow-up) — Multi-worker safety.
     En producción el backend corre con uvicorn --workers N. Cada worker

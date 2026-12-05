@@ -804,9 +804,30 @@ if _avs_ia_enabled:
         test_zlm_router,
         start_avs_ia_server,
         stop_avs_ia_server,
+        start_identity_auto_healer,
+        stop_identity_auto_healer,
     )
     app.include_router(avs_ia_router)
     app.include_router(test_zlm_router)
+
+    # Auto-healer de identidad: corre SIEMPRE en el backend HTTP, incluso
+    # cuando el TCP standalone está en otro servicio Railway. Barre Mongo
+    # cada 8s y re-mapea cualquier huérfano "unknown-*" a la cámara real
+    # con ICCID. Esto garantiza que el panel y los datos queden correctos
+    # aunque el standalone esté corriendo código viejo.
+    @app.on_event("startup")
+    async def _avs_ia_healer_startup():
+        try:
+            await start_identity_auto_healer(app.state.db)
+        except Exception as e:
+            print(f"[avs-ia] auto-healer startup falló: {e}")
+
+    @app.on_event("shutdown")
+    async def _avs_ia_healer_shutdown():
+        try:
+            await stop_identity_auto_healer()
+        except Exception:
+            pass
 
     if _avs_ia_tcp_enabled:
         @app.on_event("startup")
