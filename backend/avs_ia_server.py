@@ -323,19 +323,34 @@ async def start_avs_ia_server(app, db) -> None:
     host = os.environ.get("AVS_IA_TCP_HOST", "0.0.0.0")
     port = int(os.environ.get("AVS_IA_TCP_PORT", "6015"))
 
-    # ── 1) Bind manual con detección temprana de puerto ocupado ────────
+    # ── 1) Bind manual con SO_REUSEPORT (multi-worker real) ──────────
+    # SO_REUSEPORT (Linux ≥ 3.9) permite que N workers bindeen el MISMO
+    # puerto simultáneamente; el kernel distribuye las conexiones
+    # entrantes entre ellos. Así TODOS los workers quedan sanos y
+    # ninguno falla con errno 98.
+    #
+    # Si por kernel viejo/OS raro no está disponible SO_REUSEPORT,
+    # caemos al fallback anterior: uno gana, los demás salen limpios.
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setblocking(False)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    reuseport_ok = False
+    if hasattr(socket, "SO_REUSEPORT"):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            reuseport_ok = True
+        except (AttributeError, OSError):
+            reuseport_ok = False
     try:
         sock.bind((host, port))
     except OSError as e:
         sock.close()
         if e.errno in (98, 48):  # 98=Linux EADDRINUSE, 48=macOS EADDRINUSE
-            # Otro worker ya tomó el puerto. NO es error — es esperado
-            # en multi-worker. Logueamos como info y salimos limpio.
+            # Otro worker ya tomó el puerto SIN SO_REUSEPORT (kernel
+            # viejo / OS sin soporte). NO es error — es esperado en
+            # multi-worker. Logueamos como info y salimos limpio.
             print(
-                f"[avs-ia] ℹ Puerto {port} ya en uso por otro worker "
+                f"[avs-ia] ℹ Puerto {port} ya en uso (sin SO_REUSEPORT) "
                 f"→ este worker NO abre TCP (OK en multi-worker)."
             )
             return
@@ -350,7 +365,7 @@ async def start_avs_ia_server(app, db) -> None:
     try:
         _tcp_server = await asyncio.start_server(_conn_cb, sock=sock)
         app.state.avs_ia_server = _tcp_server
-        print(f"[avs-ia] 🚀 TCP JT808 escuchando en {host}:{port}")
+        print(f"[avs-ia] 🚀 TCP JT808 escuchando en {host}:{port} (reuseport={reuseport_ok})")
     except Exception as e:
         logger.exception(f"[avs-ia] start_server falló: {e}")
         try:
