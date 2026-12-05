@@ -26,6 +26,7 @@ import {
   ActivityIndicator,
   StyleSheet,
   Alert,
+  Platform,
 } from "react-native";
 import { Camera, Wifi, WifiOff, Play, AlertTriangle, RefreshCw, CheckCircle2, XCircle } from "lucide-react-native";
 import { colors, spacing, radius, typography } from "@/src/theme";
@@ -110,7 +111,19 @@ async function apiPost<T>(path: string, token: string | null, body: any): Promis
 async function getToken(): Promise<string | null> {
   try {
     const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
-    return (await AsyncStorage.getItem("sentinelx_access_token")) || null;
+    // La clave correcta usada por AuthContext es "sentinelx_token" (ver
+    // /app/frontend/src/api/client.ts → TOKEN_KEY). La versión anterior
+    // buscaba "sentinelx_access_token" que no existe y devolvía null →
+    // todas las llamadas salían sin Authorization y recibían 401.
+    const t = await AsyncStorage.getItem("sentinelx_token");
+    if (t) return t;
+    // Fallbacks defensivos por si alguna versión histórica guardó con
+    // otra clave. Nunca deben hacer falta en producción actual.
+    const alt =
+      (await AsyncStorage.getItem("sentinelx_access_token")) ||
+      (await AsyncStorage.getItem("access_token")) ||
+      null;
+    return alt;
   } catch {
     return null;
   }
@@ -122,6 +135,13 @@ export function AvsIaPanel() {
   const [alerts, setAlerts] = useState<AvsIaAlert[]>([]);
   const [loading, setLoading] = useState(false);
   const [zlmResult, setZlmResult] = useState<string | null>(null);
+  // Panel de debug visible IN-SITU — en lugar de depender de Alert.alert
+  // (que en React Native Web dentro de iframe puede estar bloqueado).
+  const [dbgLines, setDbgLines] = useState<string[]>([]);
+  const pushDbg = useCallback((line: string) => {
+    const ts = new Date().toLocaleTimeString();
+    setDbgLines((prev) => [`[${ts}] ${line}`, ...prev].slice(0, 12));
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -149,19 +169,24 @@ export function AvsIaPanel() {
   }, [load]);
 
   const kickAll = async () => {
+    pushDbg("🔌 Kick → POST /api/avs-ia/debug/kick-all …");
     try {
       const token = await getToken();
       const r: any = await apiPost("/api/avs-ia/debug/kick-all", token, {});
+      pushDbg(`✓ Kick OK — command_id=${r?.command_id ?? "?"} queued=${r?.queued}`);
       Alert.alert(
         "Kick enviado",
         `Comando encolado. En <3s el standalone cerrará los sockets y las cámaras reconectarán enviando un nuevo 0x0100.\n\ncommand_id: ${r?.command_id ?? "?"}`,
       );
     } catch (e: any) {
-      Alert.alert("Error", e?.message || String(e));
+      const msg = e?.message || String(e);
+      pushDbg(`✗ Kick ERROR — ${msg}`);
+      Alert.alert("Error", msg);
     }
   };
 
   const mongoWiring = async () => {
+    pushDbg("🧪 Diagnóstico → GET /api/avs-ia/debug/mongo-wiring …");
     try {
       const token = await getToken();
       const r: any = await apiGet("/api/avs-ia/debug/mongo-wiring", token);
@@ -169,6 +194,12 @@ export function AvsIaPanel() {
       const hb = r?.standalone_heartbeat || {};
       const cp = r?.commands_pending || {};
       const ft = r?.frame_trace || {};
+      pushDbg(
+        `✓ Mongo: host=${b.host}:${b.port ?? "?"} db=${b.db_name} | hb=${hb.present}` +
+        ` age=${hb.seconds_ago}s fresh=${hb.fresh_lt_60s} | pend=${cp.pending}/${cp.total}` +
+        ` | 0x0100 count=${ft.count_0x0100}`,
+      );
+      pushDbg(`   VERDICT: ${r?.verdict ?? "?"}`);
       const msg = [
         `VERDICT: ${r?.verdict ?? "?"}`,
         "",
@@ -194,20 +225,29 @@ export function AvsIaPanel() {
       Alert.alert("Diagnóstico Mongo", msg);
       console.log("[AVS IA] mongo-wiring:", JSON.stringify(r, null, 2));
     } catch (e: any) {
-      Alert.alert("Error", e?.message || String(e));
+      const msg = e?.message || String(e);
+      pushDbg(`✗ Diagnóstico ERROR — ${msg}`);
+      Alert.alert("Error", msg);
     }
   };
 
   const debugLastRegister = async () => {
+    pushDbg("🔍 0x0100 → GET /api/avs-ia/frame-trace?msg_id=0x0100 …");
     try {
       const token = await getToken();
       const r: any = await apiGet("/api/avs-ia/frame-trace?msg_id=0x0100&limit=1", token);
       const frame = (r?.items && r.items[0]) || null;
       if (!frame) {
-        Alert.alert("Sin tramas", "No hay ningún 0x0100 capturado todavía en avs_ia_frame_trace.");
+        pushDbg("⚠ 0x0100: no hay tramas aún en avs_ia_frame_trace (haz Kick primero)");
+        Alert.alert("Sin tramas", "No hay ningún 0x0100 capturado todavía en avs_ia_frame_trace. Usá Kick cámaras primero.");
         return;
       }
       const reg = frame.register_body_parsed || {};
+      pushDbg(
+        `✓ 0x0100 body_len=${(frame.body_hex || "").length / 2} ` +
+        `layout=${reg.layout ?? "null"} id=${reg.resolved_terminal_id ?? "null"}`,
+      );
+      pushDbg(`   body_hex=${(frame.body_hex || "").slice(0, 80)}…`);
       const summary = [
         `peer: ${frame.peer ?? "?"}`,
         `received_at: ${frame.received_at ?? "?"}`,
@@ -230,7 +270,9 @@ export function AvsIaPanel() {
       Alert.alert("Último 0x0100", summary);
       console.log("[AVS IA] 0x0100 full dump:", JSON.stringify(frame, null, 2));
     } catch (e: any) {
-      Alert.alert("Error", e?.message || String(e));
+      const msg = e?.message || String(e);
+      pushDbg(`✗ 0x0100 ERROR — ${msg}`);
+      Alert.alert("Error", msg);
     }
   };
 
@@ -313,7 +355,7 @@ export function AvsIaPanel() {
           </Text>
         </View>
 
-        <View style={[styles.rowBetween, { marginTop: spacing.sm }]}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.xs, marginTop: spacing.sm }}>
           <TouchableOpacity onPress={testZlm} style={styles.btnGhost} testID="avs-ia-test-zlm">
             <Text style={styles.btnGhostText}>Probar ZLMediaKit</Text>
           </TouchableOpacity>
@@ -333,10 +375,49 @@ export function AvsIaPanel() {
                   ? colors.tactical.safe
                   : colors.tactical.panic,
                 fontSize: 12,
+                alignSelf: "center",
               }}
             >
               {zlmResult}
             </Text>
+          )}
+        </View>
+
+        {/* Marker visible de deploy + panel in-situ de debug. No depende
+            de Alert.alert (que puede no renderizar en RN Web iframe). */}
+        <View
+          style={{
+            marginTop: spacing.sm,
+            padding: spacing.sm,
+            backgroundColor: colors.background.secondary,
+            borderRadius: 6,
+            borderWidth: 1,
+            borderColor: colors.border.subtle,
+          }}
+          testID="avs-ia-dbg-panel"
+        >
+          <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
+            AVS IA Panel · build v2.3 · debug output ↓
+          </Text>
+          {dbgLines.length === 0 ? (
+            <Text style={[styles.empty, { fontSize: 11 }]}>
+              (vacío — tocá cualquier botón de arriba para ver el resultado acá)
+            </Text>
+          ) : (
+            dbgLines.map((l, i) => (
+              <Text
+                key={i}
+                style={{
+                  fontFamily: Platform.select({ ios: "Menlo", android: "monospace", default: "monospace" }) as any,
+                  fontSize: 10,
+                  color: l.includes("✗") ? colors.tactical.panic : colors.text.secondary,
+                  marginBottom: 2,
+                }}
+                selectable
+              >
+                {l}
+              </Text>
+            ))
           )}
         </View>
       </View>
