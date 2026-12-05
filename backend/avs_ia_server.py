@@ -350,6 +350,26 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                         {"terminal_id": old_id},
                         {"$set": {"superseded_by": new_id, "connection_status": "offline"}},
                     )
+                    # Backfill: re-etiquetar alertas y telemetría que
+                    # quedaron bajo el id provisional "unknown-..." para
+                    # que aparezcan asociadas a la cámara real en el
+                    # panel. Solo tocamos docs del mismo unknown-id, así
+                    # nunca mezclamos entre cámaras distintas.
+                    try:
+                        res_al = await db.avs_ia_alertas.update_many(
+                            {"terminal_id": old_id},
+                            {"$set": {"terminal_id": new_id, "migrated_from": old_id}},
+                        )
+                        res_tm = await db.telemetry.update_many(
+                            {"terminal_id": old_id},
+                            {"$set": {"terminal_id": new_id, "migrated_from": old_id}},
+                        )
+                        logger.info(
+                            f"[avs-ia] backfill unknown→{new_id}: "
+                            f"alertas={res_al.modified_count} telemetría={res_tm.modified_count}"
+                        )
+                    except Exception:
+                        logger.exception("Backfill de unknown→canonical falló")
             except Exception:
                 logger.exception("Error marcando unknown doc superseded")
 
@@ -1042,13 +1062,43 @@ async def avs_ia_status(request: Request, user: CurrentUser = Depends(get_curren
 
 @avs_ia_router.get("/terminals")
 async def avs_ia_terminals(request: Request, user: CurrentUser = Depends(get_current_user)):
-    """Lista de terminales registrados (histórico desde Mongo)."""
+    """Lista de terminales registrados (histórico desde Mongo).
+
+    online = terminal_id ∈ writers vivos. En modo distribuido los writers
+    viven en el proceso standalone, así que leemos la lista de terminales
+    activos del heartbeat `avs_ia_server_health`. En modo monolítico
+    caemos a `active_connections` local.
+    """
     db = request.app.state.db
+
+    # Set de terminales ONLINE según el servicio TCP real.
+    online_set = set(active_connections.keys())  # modo monolítico
+    try:
+        hb = await db["avs_ia_server_health"].find_one(
+            {"service": "avs_ia_tcp"},
+            sort=[("last_seen_at", -1)],
+        )
+        if hb and hb.get("last_seen_at"):
+            last_seen = hb["last_seen_at"]
+            if last_seen.tzinfo is None:
+                last_seen = last_seen.replace(tzinfo=timezone.utc)
+            age = (datetime.now(timezone.utc) - last_seen).total_seconds()
+            # Heartbeat fresco → distribuido autoritativo.
+            if age < 30:
+                online_set = set(hb.get("active_terminals", []) or [])
+    except Exception:
+        logger.exception("No pude leer avs_ia_server_health para /terminals")
+
+    # Filtramos terminales "superseded" (unknown-* reemplazados por ICCID
+    # real) para que el panel no muestre duplicados fantasma.
     rows = [
-        r async for r in db.avs_ia_terminals.find({}, {"_id": 0}).sort("last_register_at", -1)
+        r async for r in db.avs_ia_terminals.find(
+            {"superseded_by": {"$exists": False}},
+            {"_id": 0},
+        ).sort("last_register_at", -1)
     ]
     for r in rows:
-        r["online"] = r.get("terminal_id") in active_connections
+        r["online"] = r.get("terminal_id") in online_set
     return {"terminals": rows}
 
 
@@ -1137,6 +1187,88 @@ async def avs_ia_debug_kick_all(
         "queued": True,
         "command_id": str(res.inserted_id),
         "note": "El standalone cerrará sockets en el próximo poll (<3s).",
+    }
+
+
+@avs_ia_router.post("/terminals/{terminal_id}/rename")
+async def avs_ia_terminal_rename(
+    terminal_id: str,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Asigna/actualiza el nombre humano (alias) de una cámara para que
+    el panel deje de mostrar el ICCID crudo.
+
+    Body JSON: {"alias": "Cámara 42 - camión Toyota"}
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    alias = (body or {}).get("alias", "")
+    if not isinstance(alias, str):
+        return {"ok": False, "error": "alias_must_be_string"}
+    alias = alias.strip()[:80]
+    db = request.app.state.db
+    res = await db.avs_ia_terminals.update_one(
+        {"terminal_id": terminal_id, "superseded_by": {"$exists": False}},
+        {"$set": {"alias": alias, "alias_updated_at": datetime.now(timezone.utc)}},
+    )
+    return {"ok": True, "matched": res.matched_count, "modified": res.modified_count, "alias": alias}
+
+
+@avs_ia_router.post("/debug/backfill-unknown")
+async def avs_ia_debug_backfill_unknown(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Re-etiqueta todas las alertas y telemetría que quedaron con
+    ``terminal_id`` provisional ``unknown-*`` apuntando a la única cámara
+    real registrada con ICCID — SOLO se ejecuta si hay exactamente UNA
+    cámara real identificada, para no mezclar entre vehículos distintos.
+
+    Pensado para el caso 'cámara anónima en todas las alertas' después de
+    recuperar la identidad por 0x0107.
+    """
+    db = request.app.state.db
+    # Terminales canónicos vivos (con ICCID resuelto, sin superseded).
+    real_terminals = [
+        r async for r in db.avs_ia_terminals.find(
+            {
+                "superseded_by": {"$exists": False},
+                "terminal_id": {"$not": {"$regex": "^unknown-"}},
+            },
+            {"terminal_id": 1, "_id": 0},
+        )
+    ]
+    if len(real_terminals) != 1:
+        return {
+            "ok": False,
+            "error": "need_exactly_one_canonical_terminal",
+            "found": [t["terminal_id"] for t in real_terminals],
+            "hint": "si hay más de una cámara real, renombrá cada alerta manualmente o fijá alias",
+        }
+    canonical = real_terminals[0]["terminal_id"]
+    res_al = await db.avs_ia_alertas.update_many(
+        {"terminal_id": {"$regex": "^unknown-"}},
+        {"$set": {"terminal_id": canonical, "migrated_from_backfill": True}},
+    )
+    res_tm = await db.telemetry.update_many(
+        {"terminal_id": {"$regex": "^unknown-"}},
+        {"$set": {"terminal_id": canonical, "migrated_from_backfill": True}},
+    )
+    # También marcamos como superseded cualquier avs_ia_terminals
+    # "unknown-*" para que deje de aparecer en el panel.
+    res_sup = await db.avs_ia_terminals.update_many(
+        {"terminal_id": {"$regex": "^unknown-"}, "superseded_by": {"$exists": False}},
+        {"$set": {"superseded_by": canonical, "connection_status": "offline"}},
+    )
+    return {
+        "ok": True,
+        "canonical": canonical,
+        "alertas_actualizadas": res_al.modified_count,
+        "telemetria_actualizada": res_tm.modified_count,
+        "terminales_marcados_obsoletos": res_sup.modified_count,
     }
 
 

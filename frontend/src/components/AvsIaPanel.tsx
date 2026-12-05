@@ -33,6 +33,7 @@ import { Camera, Wifi, WifiOff, Play, AlertTriangle, RefreshCw, CheckCircle2, XC
 import { colors, spacing, radius, typography } from "@/src/theme";
 import { getBaseUrl, TOKEN_KEY } from "@/src/api/client";
 import { storage } from "@/src/utils/storage";
+import { useAuth } from "@/src/context/AuthContext";
 
 // CRÍTICO: reutilizamos el resolver centralizado del api/client.ts.
 // Antes esto usaba `Constants.expoConfig.extra.EXPO_BACKEND_URL` o
@@ -50,8 +51,14 @@ console.log("[AvsIaPanel] BACKEND_URL =", BACKEND_URL || "(EMPTY → fetch será
 interface Terminal {
   terminal_id: string;
   last_register_at?: string | null;
+  last_seen_at?: string | null;
   last_peer?: string | null;
   online: boolean;
+  alias?: string | null;
+  model?: string | null;
+  manufacturer?: string | null;
+  firmware_version?: string | null;
+  iccid?: string | null;
 }
 
 interface AvsIaAlert {
@@ -204,6 +211,36 @@ export function AvsIaPanel() {
   const [dbgLines, setDbgLines] = useState<string[]>([]);
   const [expandedAlertIdx, setExpandedAlertIdx] = useState<number | null>(null);
   const [cfgGenOpen, setCfgGenOpen] = useState(false);
+  const [renameFor, setRenameFor] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+
+  // Tenant timezone — toda hora que se muestra al usuario tiene que ir
+  // en la TZ configurada en Empresa (no en la del navegador). Si la
+  // empresa no tiene TZ configurada, caemos a la del browser.
+  const { empresa } = useAuth();
+  const tenantTz = empresa?.timezone || null;
+  const fmtDateTime = useCallback(
+    (iso: string | null | undefined) => {
+      if (!iso) return "";
+      try {
+        const d = new Date(iso);
+        if (isNaN(d.getTime())) return String(iso);
+        return new Intl.DateTimeFormat("es-PA", {
+          timeZone: tenantTz || undefined,
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+          hour12: false,
+        }).format(d);
+      } catch {
+        return String(iso);
+      }
+    },
+    [tenantTz],
+  );
   const pushDbg = useCallback((line: string) => {
     const ts = new Date().toLocaleTimeString();
     setDbgLines((prev) => [`[${ts}] ${line}`, ...prev].slice(0, 30));
@@ -456,6 +493,81 @@ export function AvsIaPanel() {
     }
   };
 
+  const renameTerminal = async (terminal_id: string, alias: string) => {
+    pushDbg(`✏️  Rename → ${terminal_id} = "${alias}"`);
+    try {
+      const token = await getToken();
+      const r: any = await apiPost(
+        `/api/avs-ia/terminals/${encodeURIComponent(terminal_id)}/rename`,
+        token,
+        { alias },
+      );
+      pushDbg(`✓ Renombrada. modified=${r?.modified}`);
+      setRenameFor(null);
+      setRenameValue("");
+      await load();
+    } catch (e: any) {
+      pushDbg(`✗ Rename ERROR — ${e?.message || String(e)}`);
+      Alert.alert("Error", e?.message || String(e));
+    }
+  };
+
+  const backfillUnknown = async () => {
+    pushDbg("🧹 Backfill → POST /api/avs-ia/debug/backfill-unknown …");
+    try {
+      const token = await getToken();
+      const r: any = await apiPost("/api/avs-ia/debug/backfill-unknown", token, {});
+      if (r?.ok) {
+        pushDbg(
+          `✓ Backfill → canonical=${r.canonical} ` +
+          `alertas=${r.alertas_actualizadas} tele=${r.telemetria_actualizada} ` +
+          `sup=${r.terminales_marcados_obsoletos}`,
+        );
+        Alert.alert(
+          "Re-etiquetado completo",
+          `Las alertas y telemetría ahora apuntan a:\n${r.canonical}\n\n` +
+          `Alertas actualizadas: ${r.alertas_actualizadas}\n` +
+          `Telemetría actualizada: ${r.telemetria_actualizada}`,
+        );
+        await load();
+      } else {
+        pushDbg(`⚠ Backfill rechazado — ${r?.error ?? "?"}  found=${JSON.stringify(r?.found)}`);
+        Alert.alert(
+          "No se pudo re-etiquetar",
+          r?.error === "need_exactly_one_canonical_terminal"
+            ? `Hay ${(r?.found || []).length} cámaras reales registradas. Para evitar mezclar datos entre cámaras, renombrá cada una con alias en el panel y las alertas viejas quedarán correctamente asociadas por socket.`
+            : (r?.error || "error desconocido"),
+        );
+      }
+    } catch (e: any) {
+      pushDbg(`✗ Backfill ERROR — ${e?.message || String(e)}`);
+      Alert.alert("Error", e?.message || String(e));
+    }
+  };
+
+  // Mapa terminal_id → datos del terminal para resolver etiqueta
+  // amigable en las alertas (alias humano si existe, si no ICCID corto,
+  // si no "cámara pendiente de ID").
+  const termsByIdRef = React.useRef<Record<string, Terminal>>({});
+  termsByIdRef.current = React.useMemo(() => {
+    const m: Record<string, Terminal> = {};
+    for (const t of terminals) if (t?.terminal_id) m[t.terminal_id] = t;
+    return m;
+  }, [terminals]);
+
+  const shortId = (id: string | null | undefined): string => {
+    if (!id) return "?";
+    if (id.startsWith("unknown-")) return "cámara pendiente de ID";
+    if (id.length > 10) return `…${id.slice(-8)}`;
+    return id;
+  };
+  const labelForTerminalId = (id: string | null | undefined): string => {
+    if (!id) return "cámara ?";
+    const t = termsByIdRef.current[id];
+    if (t?.alias) return t.alias;
+    return shortId(id);
+  };
+
   return (
     <ScrollView style={styles.container} contentContainerStyle={{ paddingBottom: 60 }}>
       {/* Header */}
@@ -552,7 +664,7 @@ export function AvsIaPanel() {
           testID="avs-ia-dbg-panel"
         >
           <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
-            AVS IA Panel · build v3.4 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
+            AVS IA Panel · build v3.5 · tz={tenantTz || "browser"} · BACKEND_URL={BACKEND_URL || "(vacío!)"}
           </Text>
           {dbgLines.length === 0 ? (
             <Text style={[styles.empty, { fontSize: 11 }]}>
@@ -582,6 +694,15 @@ export function AvsIaPanel() {
         <AlertTriangle size={16} color={colors.tactical.panic} />
         <Text style={styles.sectionTitle}>Alertas IA activas</Text>
         <Text style={styles.sectionBadge}>{alerts.length}</Text>
+        {alerts.some((a) => a?.terminal_id?.startsWith("unknown-")) && (
+          <TouchableOpacity
+            onPress={backfillUnknown}
+            style={[styles.btnGhost, { marginLeft: "auto", paddingVertical: 4, paddingHorizontal: 8 }]}
+            testID="avs-ia-backfill-unknown"
+          >
+            <Text style={[styles.btnGhostText, { fontSize: 11 }]}>🧹 Re-etiquetar históricas</Text>
+          </TouchableOpacity>
+        )}
       </View>
       {alerts.length === 0 ? (
         <Text style={styles.empty}>Sin alertas activas</Text>
@@ -591,15 +712,8 @@ export function AvsIaPanel() {
           const lat = typeof a?.lat === "number" ? a.lat.toFixed(6) : null;
           const lon = typeof a?.lon === "number" ? a.lon.toFixed(6) : null;
           const spd = typeof a?.speed_kmh === "number" ? a.speed_kmh.toFixed(1) : null;
-          let whenStr = "";
-          try {
-            whenStr = a?.received_at ? new Date(a.received_at).toLocaleString() : "";
-          } catch {
-            whenStr = String(a?.received_at ?? "");
-          }
-          const termLabel = a?.terminal_id?.startsWith("unknown-")
-            ? "cámara anónima"
-            : a?.terminal_id ?? "?";
+          const whenStr = fmtDateTime(a?.received_at);
+          const termLabel = labelForTerminalId(a?.terminal_id);
           const isOpen = expandedAlertIdx === i;
           return (
             <View key={`${a?.terminal_id ?? "?"}_${a?.received_at ?? i}_${i}`}>
@@ -628,7 +742,7 @@ export function AvsIaPanel() {
                   {isOpen ? "▼ Ocultar detalle" : "▶ Ver detalle"}
                 </Text>
               </TouchableOpacity>
-              {isOpen && <AlertInlineDetail alert={a} color={typeInfo.color} />}
+              {isOpen && <AlertInlineDetail alert={a} color={typeInfo.color} fmtDateTime={fmtDateTime} termLabel={termLabel} />}
             </View>
           );
         })
@@ -649,46 +763,97 @@ export function AvsIaPanel() {
           <Text style={styles.strong}>6015</Text> (JT808-2013).
         </Text>
       ) : (
-        terminals.map((t) => (
-          <View key={t.terminal_id} style={styles.termCard}>
-            <View style={styles.rowBetween}>
-              <View style={styles.rowAlign}>
-                {t.online ? (
-                  <CheckCircle2 size={16} color={colors.tactical.safe} />
-                ) : (
-                  <XCircle size={16} color={colors.text.muted} />
-                )}
-                <Text style={styles.termId}>{t.terminal_id}</Text>
-                <Text
-                  style={{
-                    color: t.online ? colors.tactical.safe : colors.text.muted,
-                    fontSize: 11,
-                    fontWeight: "700",
-                    marginLeft: spacing.xs,
-                  }}
-                >
-                  {t.online ? "ONLINE" : "OFFLINE"}
-                </Text>
+        terminals.map((t) => {
+          const display = t.alias || shortId(t.terminal_id);
+          const isRenaming = renameFor === t.terminal_id;
+          return (
+            <View key={t.terminal_id} style={styles.termCard}>
+              <View style={styles.rowBetween}>
+                <View style={[styles.rowAlign, { flex: 1, flexWrap: "wrap" }]}>
+                  {t.online ? (
+                    <CheckCircle2 size={16} color={colors.tactical.safe} />
+                  ) : (
+                    <XCircle size={16} color={colors.text.muted} />
+                  )}
+                  <Text style={styles.termId}>{display}</Text>
+                  <Text
+                    style={{
+                      color: t.online ? colors.tactical.safe : colors.text.muted,
+                      fontSize: 11,
+                      fontWeight: "700",
+                      marginLeft: spacing.xs,
+                    }}
+                  >
+                    {t.online ? "ONLINE" : "OFFLINE"}
+                  </Text>
+                  {t.alias && (
+                    <Text style={[styles.metaTxt, { marginLeft: spacing.xs, fontSize: 10 }]}>
+                      · ID: {shortId(t.terminal_id)}
+                    </Text>
+                  )}
+                </View>
+                <View style={{ flexDirection: "row", gap: 6 }}>
+                  <TouchableOpacity
+                    onPress={() => {
+                      setRenameFor(isRenaming ? null : t.terminal_id);
+                      setRenameValue(t.alias || "");
+                    }}
+                    style={styles.btnGhost}
+                    testID={`avs-ia-rename-${t.terminal_id}`}
+                  >
+                    <Text style={styles.btnGhostText}>{isRenaming ? "Cancelar" : "✏️ Nombre"}</Text>
+                  </TouchableOpacity>
+                  {t.online && (
+                    <TouchableOpacity
+                      onPress={() => startStream(t.terminal_id)}
+                      style={styles.btnPrimary}
+                      testID={`avs-ia-stream-${t.terminal_id}`}
+                    >
+                      <Play size={12} color="#fff" />
+                      <Text style={styles.btnPrimaryText}>Iniciar video</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
               </View>
-              {t.online && (
-                <TouchableOpacity
-                  onPress={() => startStream(t.terminal_id)}
-                  style={styles.btnPrimary}
-                  testID={`avs-ia-stream-${t.terminal_id}`}
-                >
-                  <Play size={12} color="#fff" />
-                  <Text style={styles.btnPrimaryText}>Iniciar video</Text>
-                </TouchableOpacity>
+              {isRenaming && (
+                <View style={{ flexDirection: "row", marginTop: spacing.sm, gap: 6 }}>
+                  <TextInput
+                    value={renameValue}
+                    onChangeText={setRenameValue}
+                    placeholder="Ej: Cámara 42 · camión Toyota"
+                    placeholderTextColor={colors.text.muted}
+                    style={{
+                      flex: 1,
+                      backgroundColor: colors.surface.elevated,
+                      borderWidth: 1,
+                      borderColor: colors.surface.border,
+                      borderRadius: 6,
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                      color: colors.text.primary,
+                      fontSize: 13,
+                    }}
+                    maxLength={80}
+                  />
+                  <TouchableOpacity
+                    onPress={() => renameTerminal(t.terminal_id, renameValue.trim())}
+                    style={styles.btnPrimary}
+                  >
+                    <Text style={styles.btnPrimaryText}>Guardar</Text>
+                  </TouchableOpacity>
+                </View>
               )}
+              <Text style={styles.termMeta}>
+                {t.last_register_at || t.last_seen_at
+                  ? `Última actividad: ${fmtDateTime(t.last_seen_at || t.last_register_at)}`
+                  : "Sin registros"}
+                {t.last_peer ? ` · ${t.last_peer}` : ""}
+                {t.model ? ` · ${t.model}` : ""}
+                {t.firmware_version ? ` · fw ${t.firmware_version}` : ""}
+              </Text>
             </View>
-            <Text style={styles.termMeta}>
-              {t.last_register_at
-                ? `Último registro: ${new Date(t.last_register_at).toLocaleString()}`
-                : "Sin registros"}
-              {t.last_peer ? ` · ${t.last_peer}` : ""}
-            </Text>
-          </View>
-        ))
+          );
+        })
       )}
 
       {/* Formulario de generación de config.xml */}
@@ -712,14 +877,25 @@ export function AvsIaPanel() {
 // ─────────────────────────────────────────────────────────────────────────
 // Detalle inline de alerta — se expande dentro del card tocado, sin overlay
 // ─────────────────────────────────────────────────────────────────────────
-function AlertInlineDetail({ alert, color }: { alert: AvsIaAlert; color: string }) {
+function AlertInlineDetail({
+  alert,
+  color,
+  fmtDateTime,
+  termLabel,
+}: {
+  alert: AvsIaAlert;
+  color: string;
+  fmtDateTime: (iso: string | null | undefined) => string;
+  termLabel: string;
+}) {
   const rows: [string, string][] = [];
   const addRow = (k: string, v: string | number | null | undefined) => {
     if (v !== null && v !== undefined && v !== "" && v !== "?") rows.push([k, String(v)]);
   };
-  addRow("Terminal", alert.terminal_id);
-  addRow("Recibida", alert.received_at ? new Date(alert.received_at).toLocaleString() : null);
-  addRow("Hora dispositivo", alert.device_time ? new Date(alert.device_time).toLocaleString() : null);
+  addRow("Cámara", termLabel);
+  addRow("Terminal ID", alert.terminal_id);
+  addRow("Recibida", fmtDateTime(alert.received_at));
+  addRow("Hora dispositivo", fmtDateTime(alert.device_time));
   if (typeof alert.alarm_state === "number") {
     addRow(
       "Estado",
