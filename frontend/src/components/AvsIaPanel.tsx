@@ -337,6 +337,72 @@ export function AvsIaPanel() {
     }
   };
 
+  const identityResolve = async () => {
+    pushDbg("🪪 Identity → GET /api/avs-ia/debug/identity-resolve?peer_ip=100.64.0.1 …");
+    try {
+      const token = await getToken();
+      const r: any = await apiGet("/api/avs-ia/debug/identity-resolve?peer_ip=100.64.0.1", token);
+      const c = r?.counts || {};
+      const w = r?.would_resolve_to || {};
+      pushDbg(
+        `✓ canonical=${c.canonical_live} unknown=${c.unknown_marker} ` +
+        `sup=${c.superseded} → resuelve a: ${w.terminal_id} (modo=${w.mode})`,
+      );
+      pushDbg(`   handler_has_fallback=${r?.handler_has_fallback}`);
+      const msg = [
+        `Resuelve a: ${w.terminal_id}  (${w.mode})`,
+        "",
+        `Canónicas: ${c.canonical_live}`,
+        `Unknowns:  ${c.unknown_marker}`,
+        `Obsoletos: ${c.superseded}`,
+        "",
+        `Handler con fallback nuevo: ${r?.handler_has_fallback ? "SÍ" : "NO ← falta redeployar standalone"}`,
+        "",
+        (r?.canonical_terminals || []).map(
+          (t: any) => `  • ${t.terminal_id} ${t.alias ? `(${t.alias})` : ""} peer=${t.last_peer || "?"}`,
+        ).join("\n"),
+        "",
+        r?.hint ? `⚠ ${r.hint}` : "",
+      ].filter(Boolean).join("\n");
+      Alert.alert("Diagnóstico de identidad", msg);
+      console.log("[AVS IA] identity-resolve:", JSON.stringify(r, null, 2));
+    } catch (e: any) {
+      const msg = e?.message || String(e);
+      pushDbg(`✗ Identity ERROR — ${msg}`);
+      Alert.alert("Error", msg);
+    }
+  };
+
+  const forceIdentity = async () => {
+    pushDbg("🎯 Forzar identidad → POST /api/avs-ia/debug/force-identity …");
+    try {
+      const token = await getToken();
+      const r: any = await apiPost("/api/avs-ia/debug/force-identity", token, {});
+      if (r?.ok) {
+        pushDbg(
+          `✓ Forzado → canonical=${r.canonical} ` +
+          `alertas=${r.alertas_actualizadas} tele=${r.telemetria_actualizada} ` +
+          `sup=${r.terminales_marcados_obsoletos}`,
+        );
+        Alert.alert(
+          "Identidad forzada",
+          `Todas las conexiones huérfanas ahora apuntan a:\n${r.canonical}\n\n` +
+          `Alertas re-etiquetadas: ${r.alertas_actualizadas}\n` +
+          `Telemetría re-etiquetada: ${r.telemetria_actualizada}\n` +
+          `Unknowns marcados obsoletos: ${r.terminales_marcados_obsoletos}\n\n` +
+          `⚠ IMPORTANTE: ${r.important_note}`,
+        );
+        await load();
+      } else {
+        pushDbg(`⚠ Forzar rechazado — ${r?.error} found=${JSON.stringify(r?.found)}`);
+        Alert.alert("No se pudo forzar", r?.error ?? "error desconocido");
+      }
+    } catch (e: any) {
+      pushDbg(`✗ Forzar ERROR — ${e?.message || String(e)}`);
+      Alert.alert("Error", e?.message || String(e));
+    }
+  };
+
   const debugLastRegister = async () => {
     pushDbg("🔍 0x0100 → GET /api/avs-ia/frame-trace?msg_id=0x0100 …");
     await _dumpLastFrame("0x0100");
@@ -634,6 +700,25 @@ export function AvsIaPanel() {
           <TouchableOpacity onPress={mongoWiring} style={styles.btnGhost} testID="avs-ia-mongo-wiring">
             <Text style={styles.btnGhostText}>🧪 Diagnóstico Mongo</Text>
           </TouchableOpacity>
+          <TouchableOpacity onPress={identityResolve} style={styles.btnGhost} testID="avs-ia-identity-resolve">
+            <Text style={styles.btnGhostText}>🪪 Identidad</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => {
+              Alert.alert(
+                "Forzar identidad",
+                "Esto marca TODAS las conexiones 'unknown-*' como la única cámara real registrada, y re-etiqueta sus alertas/telemetría. Útil cuando una cámara aparece como 'cámara pendiente de ID' aunque ya la habías identificado antes.\n\n¿Continuar?",
+                [
+                  { text: "Cancelar", style: "cancel" },
+                  { text: "Forzar", style: "destructive", onPress: forceIdentity },
+                ],
+              );
+            }}
+            style={[styles.btnGhost, { borderColor: colors.tactical.warning }]}
+            testID="avs-ia-force-identity"
+          >
+            <Text style={[styles.btnGhostText, { color: colors.tactical.warning }]}>🎯 Forzar identidad</Text>
+          </TouchableOpacity>
           <TouchableOpacity
             onPress={() => setCfgGenOpen((v) => !v)}
             style={styles.btnGhost}
@@ -670,7 +755,7 @@ export function AvsIaPanel() {
           testID="avs-ia-dbg-panel"
         >
           <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
-            AVS IA Panel · build v3.8 · tz={tenantTz || "browser"} · BACKEND_URL={BACKEND_URL || "(vacío!)"}
+            AVS IA Panel · build v3.9 · tz={tenantTz || "browser"} · BACKEND_URL={BACKEND_URL || "(vacío!)"}
           </Text>
           {dbgLines.length === 0 ? (
             <Text style={[styles.empty, { fontSize: 11 }]}>

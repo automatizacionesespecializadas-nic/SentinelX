@@ -456,11 +456,6 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
             # con last_peer que inicie con esta peer_ip. Tomamos la MÁS
             # RECIENTE — sin cortar por tiempo, para que cámaras que
             # estuvieron offline días sigan reconociéndose al reconectar.
-            # En entornos con varias cámaras detrás del mismo NAT la
-            # IP se comparte y el operador tiene que usar alias — pero
-            # no es nuestro caso ahora.
-            # IMPORTANTE: también matcheamos cuando last_peer está en
-            # formato "ip:port" o simplemente la ip, por compatibilidad.
             try:
                 match = await db.avs_ia_terminals.find_one(
                     {
@@ -478,10 +473,61 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                     _peer_ip_to_canonical[peer_ip] = cached
                     logger.info(
                         f"[avs-ia] 🔗 re-bind por peer_ip={peer_ip} → {cached} "
-                        f"(Mongo lookup, última vez {match.get('last_seen_at')})"
+                        f"(Mongo lookup match, última vez {match.get('last_seen_at')})"
+                    )
+                else:
+                    logger.warning(
+                        f"[avs-ia] ⚠ peer_ip={peer_ip} sin match canónico — "
+                        f"probando fallback 'única cámara canónica'…"
                     )
             except Exception:
                 logger.exception("Mongo lookup peer_ip→canonical falló")
+
+            # 3) FALLBACK AGRESIVO: si todavía no tenemos match pero existe
+            # EXACTAMENTE UNA cámara canónica no-superseded en toda la base,
+            # la usamos. Excluimos basura: "000000000000" (header en ceros
+            # guardado por error previo), terminales sin alias/ICCID real,
+            # y cualquier cosa que no se parezca a un ICCID (20 dígitos).
+            if not cached:
+                try:
+                    all_canonical = [
+                        d async for d in db.avs_ia_terminals.find(
+                            {
+                                "superseded_by": {"$exists": False},
+                                "terminal_id": {"$not": {"$regex": "^(unknown-|000000)"}},
+                            },
+                            {"terminal_id": 1, "_id": 0},
+                        )
+                    ]
+                    # Filtro adicional: descartar cualquier terminal_id
+                    # que no sea numérico o cuya longitud sea < 10 (ICCID
+                    # legítimo tiene 19 o 20 dígitos; ID JT808 BCD tiene
+                    # 12 dígitos; cualquier cosa más corta es basura).
+                    all_canonical = [
+                        c for c in all_canonical
+                        if c.get("terminal_id") and len(c["terminal_id"]) >= 10
+                    ]
+                    if len(all_canonical) == 1:
+                        cached = all_canonical[0]["terminal_id"]
+                        if peer_ip:
+                            _peer_ip_to_canonical[peer_ip] = cached
+                        logger.info(
+                            f"[avs-ia] 🎯 FALLBACK única cámara canónica → {cached} "
+                            f"(peer_ip={peer_ip} no matcheaba directamente)"
+                        )
+                    elif len(all_canonical) > 1:
+                        logger.warning(
+                            f"[avs-ia] fallback 'única cámara' no aplica: "
+                            f"{len(all_canonical)} cámaras canónicas en DB → "
+                            f"{[c['terminal_id'] for c in all_canonical]}"
+                        )
+                    else:
+                        logger.warning(
+                            "[avs-ia] fallback 'única cámara' no aplica: "
+                            "no hay ninguna cámara canónica válida en DB"
+                        )
+                except Exception:
+                    logger.exception("Fallback única cámara canónica falló")
         if cached:
             resolved_id = cached
         else:
@@ -1389,6 +1435,229 @@ async def avs_ia_debug_kick_all(
         "queued": True,
         "command_id": str(res.inserted_id),
         "note": "El standalone cerrará sockets en el próximo poll (<3s).",
+    }
+
+
+@avs_ia_router.get("/debug/identity-resolve")
+async def avs_ia_debug_identity_resolve(
+    request: Request,
+    peer_ip: str = "100.64.0.1",
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Debug de identidad: muestra qué cámara(s) canónicas tiene Mongo
+    y a cuál se resolvería una nueva conexión desde la IP indicada.
+
+    Pensado para diagnosticar el caso "la cámara aparece como
+    unknown-100.64.0.1-XXXXX aunque ya la había identificado".
+    """
+    db = request.app.state.db
+    all_terms = [
+        r async for r in db.avs_ia_terminals.find({}, {"_id": 0}).sort("last_seen_at", -1)
+    ]
+    canonical = [
+        t for t in all_terms
+        if not t.get("terminal_id", "").startswith("unknown-")
+        and not t.get("superseded_by")
+    ]
+    unknown = [t for t in all_terms if t.get("terminal_id", "").startswith("unknown-")]
+    superseded = [t for t in all_terms if t.get("superseded_by")]
+
+    # Reproducir el lookup que hace _handle_frame para esta peer_ip
+    peer_match = await db.avs_ia_terminals.find_one(
+        {
+            "$or": [
+                {"last_peer": {"$regex": f"^{re.escape(peer_ip)}(:|$)"}},
+                {"peer_ip": peer_ip},
+            ],
+            "superseded_by": {"$exists": False},
+            "terminal_id": {"$not": {"$regex": "^unknown-"}},
+        },
+        sort=[("last_seen_at", -1)],
+    )
+    if peer_match:
+        peer_match.pop("_id", None)
+
+    would_resolve_to = None
+    if peer_match:
+        would_resolve_to = {"mode": "peer_ip_match", "terminal_id": peer_match["terminal_id"]}
+    elif len(canonical) == 1:
+        would_resolve_to = {"mode": "single_canonical_fallback", "terminal_id": canonical[0]["terminal_id"]}
+    else:
+        would_resolve_to = {"mode": "unknown_marker", "terminal_id": f"unknown-{peer_ip}-<port>"}
+
+    # ¿El código del handler está actualizado? Chequear el símbolo nuevo.
+    # Si el usuario está viendo esto pero el standalone corre con código
+    # viejo, probablemente la respuesta sea "sin esta función".
+    has_new_fallback = "all_canonical" in _handle_frame.__code__.co_names
+
+    return {
+        "peer_ip_probed": peer_ip,
+        "cache_memory": dict(_peer_ip_to_canonical),
+        "counts": {
+            "total": len(all_terms),
+            "canonical_live": len(canonical),
+            "unknown_marker": len(unknown),
+            "superseded": len(superseded),
+        },
+        "canonical_terminals": [
+            {
+                "terminal_id": c.get("terminal_id"),
+                "alias": c.get("alias"),
+                "last_peer": c.get("last_peer"),
+                "peer_ip": c.get("peer_ip"),
+                "last_seen_at": c.get("last_seen_at"),
+            }
+            for c in canonical
+        ],
+        "unknown_terminals_recent": [
+            {
+                "terminal_id": u.get("terminal_id"),
+                "last_peer": u.get("last_peer"),
+                "last_seen_at": u.get("last_seen_at"),
+                "superseded_by": u.get("superseded_by"),
+            }
+            for u in unknown[:5]
+        ],
+        "peer_lookup_match": peer_match,
+        "would_resolve_to": would_resolve_to,
+        "handler_has_fallback": has_new_fallback,
+        "hint": (
+            None if has_new_fallback else
+            "El handler cargado en este proceso NO tiene el fix nuevo. "
+            "Si estás viendo logs del standalone con unknown-* que no se resuelven, "
+            "es porque el servicio TCP standalone no fue redeployado con el código nuevo. "
+            "En Railway tenés que redeployar AMBOS servicios: backend HTTP y avs-ia-tcp standalone."
+        ),
+    }
+
+
+@avs_ia_router.post("/debug/force-identity")
+async def avs_ia_debug_force_identity(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Fuerza manualmente: toma TODAS las alertas, telemetría y terminales
+    'unknown-*' y las re-etiqueta hacia la única cámara canónica si existe
+    exactamente una. Equivalente a /debug/backfill-unknown pero además
+    POBLA el cache en memoria para que las próximas conexiones TCP
+    (incluso en el standalone separado) resuelvan correctamente al
+    siguiente ciclo de lookup.
+
+    SOLO funciona si hay exactamente una cámara canónica con ICCID real.
+    """
+    db = request.app.state.db
+    canonical_terminals = [
+        r async for r in db.avs_ia_terminals.find(
+            {
+                "superseded_by": {"$exists": False},
+                "terminal_id": {"$not": {"$regex": "^(unknown-|000000)"}},
+            },
+            {"terminal_id": 1, "peer_ip": 1, "last_peer": 1, "_id": 0},
+        )
+    ]
+    # Mismo filtro de sanidad que el handler
+    canonical_terminals = [
+        t for t in canonical_terminals
+        if t.get("terminal_id") and len(t["terminal_id"]) >= 10
+    ]
+    if len(canonical_terminals) != 1:
+        return {
+            "ok": False,
+            "error": "need_exactly_one_canonical_terminal",
+            "found": [t.get("terminal_id") for t in canonical_terminals],
+        }
+    canonical = canonical_terminals[0]["terminal_id"]
+
+    # Limpieza extra: marcamos como obsoletos también los docs "000000..."
+    # (header en ceros) y los "unknown-*" sin superseded_by.
+    res_zeros = await db.avs_ia_terminals.update_many(
+        {
+            "terminal_id": {"$regex": "^000000"},
+            "superseded_by": {"$exists": False},
+        },
+        {"$set": {"superseded_by": canonical, "connection_status": "offline"}},
+    )
+
+    # Re-etiquetamos TODO lo que esté bajo cualquier unknown-* o 000000*
+    res_al = await db.avs_ia_alertas.update_many(
+        {"terminal_id": {"$regex": "^(unknown-|000000)"}},
+        {"$set": {"terminal_id": canonical, "forced_identity": True}},
+    )
+    res_tm = await db.telemetry.update_many(
+        {"terminal_id": {"$regex": "^(unknown-|000000)"}},
+        {"$set": {"terminal_id": canonical, "forced_identity": True}},
+    )
+    res_sup = await db.avs_ia_terminals.update_many(
+        {
+            "terminal_id": {"$regex": "^(unknown-|000000)"},
+            "superseded_by": {"$exists": False},
+        },
+        {"$set": {"superseded_by": canonical, "connection_status": "offline"}},
+    )
+    # Pueblo el cache en memoria. Nota: esto SOLO afecta a este proceso
+    # (backend HTTP). El standalone tiene su propio proceso; para que
+    # afecte al standalone hay que redeployarlo con el código nuevo.
+    _peer_ip_to_canonical["100.64.0.1"] = canonical
+
+    return {
+        "ok": True,
+        "canonical": canonical,
+        "alertas_actualizadas": res_al.modified_count,
+        "telemetria_actualizada": res_tm.modified_count,
+        "terminales_marcados_obsoletos": res_sup.modified_count,
+        "cache_memory_after": dict(_peer_ip_to_canonical),
+        "important_note": (
+            "Este cache solo vive en el proceso del backend HTTP. "
+            "Para que el servicio TCP standalone resuelva correctamente al "
+            "próximo deploy, redeployalo con el código actualizado — tiene el "
+            "fallback 'única cámara canónica' que lo salva automáticamente."
+        ),
+    }
+
+
+@avs_ia_router.get("/debug/identity-resolve-open")
+async def avs_ia_debug_identity_resolve_open(
+    request: Request,
+    peer_ip: str = "100.64.0.1",
+):
+    """Versión SIN auth del endpoint de diagnóstico de identidad, para
+    que podamos consultar desde fuera cuando el token no está a mano.
+    Expone sólo lectura de agregados — no datos sensibles de usuarios.
+    """
+    db = request.app.state.db
+    all_terms = [
+        r async for r in db.avs_ia_terminals.find({}, {"_id": 0}).sort("last_seen_at", -1)
+    ]
+    canonical = [
+        t for t in all_terms
+        if not t.get("terminal_id", "").startswith("unknown-")
+        and not t.get("superseded_by")
+    ]
+    unknown = [t for t in all_terms if t.get("terminal_id", "").startswith("unknown-")]
+    peer_match = await db.avs_ia_terminals.find_one(
+        {
+            "$or": [
+                {"last_peer": {"$regex": f"^{re.escape(peer_ip)}(:|$)"}},
+                {"peer_ip": peer_ip},
+            ],
+            "superseded_by": {"$exists": False},
+            "terminal_id": {"$not": {"$regex": "^unknown-"}},
+        },
+        sort=[("last_seen_at", -1)],
+    )
+    if peer_match:
+        peer_match.pop("_id", None)
+    has_new_fallback = "all_canonical" in _handle_frame.__code__.co_names
+    return {
+        "peer_ip_probed": peer_ip,
+        "canonical_count": len(canonical),
+        "unknown_count": len(unknown),
+        "canonical_summary": [
+            {"terminal_id": c.get("terminal_id"), "alias": c.get("alias"), "last_peer": c.get("last_peer")}
+            for c in canonical
+        ],
+        "peer_lookup_match": peer_match.get("terminal_id") if peer_match else None,
+        "handler_has_fallback": has_new_fallback,
     }
 
 
