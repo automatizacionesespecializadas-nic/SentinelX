@@ -255,18 +255,67 @@ export function AvsIaPanel() {
 
   const debugLastRegister = async () => {
     pushDbg("🔍 0x0100 → GET /api/avs-ia/frame-trace?msg_id=0x0100 …");
+    await _dumpLastFrame("0x0100");
+  };
+
+  const debugUnknownMsgs = async () => {
+    pushDbg("🕵️  Last frames → GET /api/avs-ia/frame-trace?limit=15 …");
     try {
       const token = await getToken();
-      const r: any = await apiGet("/api/avs-ia/frame-trace?msg_id=0x0100&limit=1", token);
+      const r: any = await apiGet("/api/avs-ia/frame-trace?limit=15", token);
+      const items: any[] = r?.items || [];
+      if (items.length === 0) {
+        pushDbg("⚠ no hay tramas en Mongo todavía");
+        return;
+      }
+      // Agrupamos por msg_id para ver qué tipos de mensaje envía la cámara
+      const byId: Record<string, number> = {};
+      items.forEach((f: any) => {
+        const id = f.msg_id || "?";
+        byId[id] = (byId[id] || 0) + 1;
+      });
+      pushDbg(`✓ tipos vistos (últimos ${items.length}): ${JSON.stringify(byId)}`);
+      // Muestro body_hex de cualquier msg_id que NO sea 0x0200 ni 0x0002
+      // (los conocidos sin identidad). Nos interesan los custom.
+      const customFrames = items.filter(
+        (f: any) => f.msg_id && !["0x0200", "0x0002"].includes(f.msg_id),
+      );
+      for (const f of customFrames.slice(0, 5)) {
+        const hex = f.body_hex || "";
+        pushDbg(`   ${f.msg_id} len=${hex.length / 2}b peer=${f.peer}`);
+        if (hex) {
+          try {
+            const bytes: number[] = [];
+            for (let i = 0; i < hex.length; i += 2) bytes.push(parseInt(hex.slice(i, i + 2), 16));
+            const ascii = bytes.map((b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : ".")).join("");
+            pushDbg(`      hex=${hex.slice(0, 120)}${hex.length > 120 ? "…" : ""}`);
+            pushDbg(`      ascii="${ascii.slice(0, 80)}"`);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      console.log("[AVS IA] last frames:", JSON.stringify(items, null, 2));
+    } catch (e: any) {
+      pushDbg(`✗ last-frames ERROR — ${e?.message || String(e)}`);
+    }
+  };
+
+  async function _dumpLastFrame(msgId: string) {
+    try {
+      const token = await getToken();
+      const r: any = await apiGet(
+        `/api/avs-ia/frame-trace?msg_id=${encodeURIComponent(msgId)}&limit=1`,
+        token,
+      );
       const frame = (r?.items && r.items[0]) || null;
       if (!frame) {
-        pushDbg("⚠ 0x0100: no hay tramas aún en avs_ia_frame_trace (haz Kick primero)");
-        Alert.alert("Sin tramas", "No hay ningún 0x0100 capturado todavía en avs_ia_frame_trace. Usá Kick cámaras primero.");
+        pushDbg(`⚠ ${msgId}: no hay tramas aún (hacé Kick primero)`);
         return;
       }
       const reg = frame.register_body_parsed || {};
       pushDbg(
-        `✓ 0x0100 body_len=${(frame.body_hex || "").length / 2} ` +
+        `✓ ${msgId} body_len=${(frame.body_hex || "").length / 2} ` +
         `layout=${reg.layout ?? "null"} id=${reg.resolved_terminal_id ?? "null"}`,
       );
       // Partimos el body_hex en chunks para que se lea completo en el
@@ -305,14 +354,14 @@ export function AvsIaPanel() {
         "— body_hex (copia esto) —",
         frame.body_hex || "(vacío)",
       ].join("\n");
-      Alert.alert("Último 0x0100", summary);
-      console.log("[AVS IA] 0x0100 full dump:", JSON.stringify(frame, null, 2));
+      Alert.alert(`Último ${msgId}`, summary);
+      console.log(`[AVS IA] ${msgId} full dump:`, JSON.stringify(frame, null, 2));
     } catch (e: any) {
       const msg = e?.message || String(e);
-      pushDbg(`✗ 0x0100 ERROR — ${msg}`);
+      pushDbg(`✗ ${msgId} ERROR — ${msg}`);
       Alert.alert("Error", msg);
     }
-  };
+  }
 
   const testZlm = async () => {
     setZlmResult("…");
@@ -400,6 +449,9 @@ export function AvsIaPanel() {
           <TouchableOpacity onPress={debugLastRegister} style={styles.btnGhost} testID="avs-ia-debug-0100">
             <Text style={styles.btnGhostText}>🔍 Último 0x0100</Text>
           </TouchableOpacity>
+          <TouchableOpacity onPress={debugUnknownMsgs} style={styles.btnGhost} testID="avs-ia-debug-unknown">
+            <Text style={styles.btnGhostText}>🕵️ Mensajes raros</Text>
+          </TouchableOpacity>
           <TouchableOpacity onPress={kickAll} style={styles.btnGhost} testID="avs-ia-kick-all">
             <Text style={styles.btnGhostText}>🔌 Kick cámaras</Text>
           </TouchableOpacity>
@@ -435,7 +487,7 @@ export function AvsIaPanel() {
           testID="avs-ia-dbg-panel"
         >
           <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
-            AVS IA Panel · build v2.7 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
+            AVS IA Panel · build v2.8 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
           </Text>
           {dbgLines.length === 0 ? (
             <Text style={[styles.empty, { fontSize: 11 }]}>

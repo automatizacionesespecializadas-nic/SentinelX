@@ -583,15 +583,28 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
                     continue
 
                 # ── Trazabilidad forense (Fase 1 diagnóstico 2013 vs 2019) ──
-                # Loggea la estructura EXACTA del header de ciertos msg_ids
-                # críticos. NO modifica la lógica del parser; es solo
-                # observabilidad. Se persiste en Mongo `avs_ia_frame_trace`
-                # (capped-like por índice TTL) para análisis posterior sin
-                # tener que capturar logs en vivo.
+                # Loggea la estructura EXACTA del header de los msg_ids
+                # críticos + CUALQUIER msg_id custom (0xA***, 0xE***,
+                # 0xF***, 0x8***) que pueda traer IMEI/serial/ICCID
+                # como mensajes propietarios de Streamax.
                 try:
                     insp = inspect_frame(frame)
-                    _mid_str = insp.get("msg_id", "")
-                    if _mid_str in ("0x0100", "0x0102", "0x0200", "0x0B12"):
+                    _mid_str = insp.get("msg_id", "") or ""
+                    # Decidimos si loggear a Mongo + stdout. Siempre los 4
+                    # críticos, y CUALQUIER msg_id custom o desconocido para
+                    # cazar mensajes propietarios con identidad del equipo.
+                    _KNOWN_STANDARD = {
+                        "0x0001",  # terminal general ack
+                        "0x0002",  # heartbeat (muy frecuente, evitamos ruido)
+                        "0x0100",  # register
+                        "0x0102",  # auth
+                        "0x0200",  # location
+                        "0x0704",  # location batch
+                        "0x0B12",  # Streamax AI alert (lo trataremos como crítico)
+                    }
+                    _CRITICAL = {"0x0100", "0x0102", "0x0200", "0x0B12"}
+                    should_log = (_mid_str in _CRITICAL) or (_mid_str and _mid_str not in _KNOWN_STANDARD)
+                    if should_log:
                         trace_doc = {
                             **insp,
                             "peer": f"{peer[0]}:{peer[1]}" if peer else None,
