@@ -162,7 +162,7 @@ export function AvsIaPanel() {
   const [dbgLines, setDbgLines] = useState<string[]>([]);
   const pushDbg = useCallback((line: string) => {
     const ts = new Date().toLocaleTimeString();
-    setDbgLines((prev) => [`[${ts}] ${line}`, ...prev].slice(0, 12));
+    setDbgLines((prev) => [`[${ts}] ${line}`, ...prev].slice(0, 30));
   }, []);
 
   const load = useCallback(async () => {
@@ -269,7 +269,23 @@ export function AvsIaPanel() {
         `✓ 0x0100 body_len=${(frame.body_hex || "").length / 2} ` +
         `layout=${reg.layout ?? "null"} id=${reg.resolved_terminal_id ?? "null"}`,
       );
-      pushDbg(`   body_hex=${(frame.body_hex || "").slice(0, 80)}…`);
+      // Partimos el body_hex en chunks para que se lea completo en el
+      // panel (sin truncar con "…").
+      const hex = frame.body_hex || "";
+      for (let i = 0; i < hex.length; i += 80) {
+        pushDbg(`   body[${i}..]=${hex.slice(i, i + 80)}`);
+      }
+      // ASCII tentativo del body (útil para ver "MDVR" y similares)
+      try {
+        const bytes: number[] = [];
+        for (let i = 0; i < hex.length; i += 2) bytes.push(parseInt(hex.slice(i, i + 2), 16));
+        const ascii = bytes
+          .map((b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : "."))
+          .join("");
+        pushDbg(`   ascii="${ascii}"`);
+      } catch {
+        /* ignore */
+      }
       const summary = [
         `peer: ${frame.peer ?? "?"}`,
         `received_at: ${frame.received_at ?? "?"}`,
@@ -419,7 +435,7 @@ export function AvsIaPanel() {
           testID="avs-ia-dbg-panel"
         >
           <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
-            AVS IA Panel · build v2.6 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
+            AVS IA Panel · build v2.7 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
           </Text>
           {dbgLines.length === 0 ? (
             <Text style={[styles.empty, { fontSize: 11 }]}>

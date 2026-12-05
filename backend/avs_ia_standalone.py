@@ -98,95 +98,116 @@ async def _dispatch_pending_commands(db) -> None:
         try:
             cursor = coll.find({"status": "pending"}).limit(32)
             async for doc in cursor:
-                tid = str(doc.get("terminal_id", ""))
-                cmd = str(doc.get("cmd", ""))
-
-                # ---------- Comando de debug: kick_all ----------
-                # Cierra TODOS los sockets activos para forzar reconexión
-                # (y por tanto un nuevo 0x0100 Register). Útil cuando la
-                # cámara ya está autenticada en sesión previa y no re-emite
-                # el Register con la identidad.
-                if cmd == "kick_all":
-                    try:
-                        # import diferido para evitar circulares
-                        from avs_ia_server import active_connections  # type: ignore
-                    except Exception:
-                        active_connections = {}
-                    kicked = 0
-                    for k, (w, _p) in list(active_connections.items()):
-                        try:
-                            w.close()
-                            kicked += 1
-                        except Exception:
-                            pass
-                    await coll.update_one(
-                        {"_id": doc["_id"]},
-                        {"$set": {
-                            "status": "sent",
-                            "sent_at": _utcnow(),
-                            "result": {"kicked": kicked},
-                        }},
-                    )
-                    log.warning(f"🔌 KICK_ALL ejecutado — sockets cerrados={kicked}")
-                    continue
-
-                if cmd != "start_stream":
-                    await coll.update_one(
-                        {"_id": doc["_id"]},
-                        {"$set": {"status": "unknown_cmd", "errored_at": _utcnow()}},
-                    )
-                    log.warning(f"Comando desconocido '{cmd}' en doc {doc['_id']}")
-                    continue
-
-                params = doc.get("params", {}) or {}
                 try:
-                    res = await send_stream_start_cmd(
-                        terminal_id=tid,
-                        server_ip=params.get("server_ip"),
-                        tcp_port=params.get("tcp_port"),
-                        udp_port=int(params.get("udp_port", 0)),
-                        channel=int(params.get("channel", 1)),
-                        data_type=int(params.get("data_type", 0)),
-                        stream_type=int(params.get("stream_type", 0)),
-                    )
-                    await coll.update_one(
-                        {"_id": doc["_id"]},
-                        {"$set": {
-                            "status": "sent",
-                            "sent_at": _utcnow(),
-                            "result": res,
-                        }},
-                    )
-                    log.info(f"→ 0x9101 enviado a terminal {tid}")
-                except TerminalNotConnectedError:
-                    await coll.update_one(
-                        {"_id": doc["_id"]},
-                        {"$set": {"last_try_no_conn_at": _utcnow()}},
-                    )
-                except ValueError as e:
-                    await coll.update_one(
-                        {"_id": doc["_id"]},
-                        {"$set": {
-                            "status": "error",
-                            "error": str(e),
-                            "errored_at": _utcnow(),
-                        }},
-                    )
-                    log.warning(f"Comando inválido para {tid}: {e}")
+                    await _process_pending_doc(coll, doc)
                 except Exception as e:
-                    await coll.update_one(
-                        {"_id": doc["_id"]},
-                        {"$set": {
-                            "status": "error",
-                            "error": str(e),
-                            "errored_at": _utcnow(),
-                        }},
-                    )
-                    log.exception(f"Error enviando 0x9101 a {tid}")
+                    # Marcamos el doc como error para que no reintentemos
+                    # eternamente (evita loop del dispatcher que vimos con
+                    # el bug de unpacking del StreamWriter).
+                    try:
+                        await coll.update_one(
+                            {"_id": doc["_id"]},
+                            {"$set": {
+                                "status": "error",
+                                "error": f"{type(e).__name__}: {e}",
+                                "errored_at": _utcnow(),
+                            }},
+                        )
+                    except Exception:
+                        pass
+                    log.exception(f"Excepción procesando cmd doc {doc.get('_id')} — marcado error")
         except Exception:
             log.exception("Error en dispatcher loop, sigo iterando")
 
         await asyncio.sleep(poll_sec)
+
+
+async def _process_pending_doc(coll, doc) -> None:
+    """Procesa un documento pending del dispatcher. Separado para que
+    el envoltorio try/except del loop pueda marcarlo como error si algo
+    tira una excepción no capturada (evita loops eternos)."""
+    tid = str(doc.get("terminal_id", ""))
+    cmd = str(doc.get("cmd", ""))
+
+    # ---------- Comando de debug: kick_all ----------
+    if cmd == "kick_all":
+        try:
+            from avs_ia_server import active_connections  # type: ignore
+        except Exception:
+            active_connections = {}
+        kicked = 0
+        # `active_connections` map es {terminal_id -> StreamWriter}
+        # (NO tuplas). Iteramos sobre writers directamente.
+        for _k, w in list(active_connections.items()):
+            try:
+                w.close()
+                kicked += 1
+            except Exception:
+                pass
+        await coll.update_one(
+            {"_id": doc["_id"]},
+            {"$set": {
+                "status": "sent",
+                "sent_at": _utcnow(),
+                "result": {"kicked": kicked},
+            }},
+        )
+        log.warning(f"🔌 KICK_ALL ejecutado — sockets cerrados={kicked}")
+        return
+
+    if cmd != "start_stream":
+        await coll.update_one(
+            {"_id": doc["_id"]},
+            {"$set": {"status": "unknown_cmd", "errored_at": _utcnow()}},
+        )
+        log.warning(f"Comando desconocido '{cmd}' en doc {doc['_id']}")
+        return
+
+    params = doc.get("params", {}) or {}
+    try:
+        res = await send_stream_start_cmd(
+            terminal_id=tid,
+            server_ip=params.get("server_ip"),
+            tcp_port=params.get("tcp_port"),
+            udp_port=int(params.get("udp_port", 0)),
+            channel=int(params.get("channel", 1)),
+            data_type=int(params.get("data_type", 0)),
+            stream_type=int(params.get("stream_type", 0)),
+        )
+        await coll.update_one(
+            {"_id": doc["_id"]},
+            {"$set": {
+                "status": "sent",
+                "sent_at": _utcnow(),
+                "result": res,
+            }},
+        )
+        log.info(f"→ 0x9101 enviado a terminal {tid}")
+    except TerminalNotConnectedError:
+        await coll.update_one(
+            {"_id": doc["_id"]},
+            {"$set": {"last_try_no_conn_at": _utcnow()}},
+        )
+    except ValueError as e:
+        await coll.update_one(
+            {"_id": doc["_id"]},
+            {"$set": {
+                "status": "error",
+                "error": str(e),
+                "errored_at": _utcnow(),
+            }},
+        )
+        log.warning(f"Comando inválido para {tid}: {e}")
+    except Exception as e:
+        await coll.update_one(
+            {"_id": doc["_id"]},
+            {"$set": {
+                "status": "error",
+                "error": str(e),
+                "errored_at": _utcnow(),
+            }},
+        )
+        log.exception(f"Error enviando 0x9101 a {tid}")
 
 
 async def _heartbeat_loop(db) -> None:
