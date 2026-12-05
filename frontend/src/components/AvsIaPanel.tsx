@@ -56,14 +56,22 @@ interface Terminal {
 interface AvsIaAlert {
   id?: string;  // Iter 78 (follow-up) — id string del ObjectId para cerrar.
   terminal_id: string;
-  alarm_flag: number;
-  lat: number;
-  lon: number;
-  speed_kmh: number;
-  device_time: string;
+  alarm_flag?: number | null;        // solo presente si vino de 0x0200
+  lat?: number | null;
+  lon?: number | null;
+  speed_kmh?: number | null;
+  device_time?: string | null;
   received_at: string;
   estado: string;
   hits?: number;
+  // Campos propios de alertas 0x0B12 (DMS/ADAS/FR/BSD)
+  source?: string;                   // ej. "jt808_0x0B12"
+  alarm_id?: number | null;
+  alarm_state?: number | null;       // 0=inicio, 1=en curso, 2=fin
+  alarm_type?: number | null;        // 1=DMS 2=ADAS 3=FR 4=BSD 5=panel
+  alarm_type_label?: string | null;  // "DMS (fatiga/distracción)" etc.
+  alarm_level?: number | null;       // 1=baja 2=media 3=alta
+  raw_hex?: string | null;
 }
 
 interface StatusRes {
@@ -151,6 +159,39 @@ async function getToken(): Promise<string | null> {
   }
 }
 
+// Icono + color + etiqueta legible según el tipo de alerta.
+// Soporta tanto alertas 0x0200 (GPS con bit de alarma) como 0x0B12
+// (DMS/ADAS/FR/BSD/panel ocupación de Streamax).
+function _alarmTypeInfo(a: AvsIaAlert): { icon: string; label: string; color: string } {
+  // 0x0B12 — Streamax custom AI
+  if (a?.source === "jt808_0x0B12" || typeof a?.alarm_type === "number") {
+    switch (a?.alarm_type) {
+      case 0x01: return { icon: "😴", label: "DMS · fatiga/distracción", color: "#F59E0B" };
+      case 0x02: return { icon: "⚠️", label: "ADAS · colisión/carril", color: "#EF4444" };
+      case 0x03: return { icon: "👤", label: "Reconocimiento facial",   color: "#3B82F6" };
+      case 0x04: return { icon: "🚫", label: "BSD · punto ciego",       color: "#8B5CF6" };
+      case 0x05: return { icon: "👥", label: "Panel · ocupación",        color: "#10B981" };
+      case 0x64: return { icon: "😴", label: "DMS extendido",           color: "#F59E0B" };
+      case 0x65: return { icon: "⚠️", label: "ADAS extendido",          color: "#EF4444" };
+      default:
+        return {
+          icon: "🤖",
+          label: a?.alarm_type_label || `Alerta IA tipo 0x${(a?.alarm_type ?? 0).toString(16).toUpperCase()}`,
+          color: "#EF4444",
+        };
+    }
+  }
+  // 0x0200 — GPS con alarm_flag
+  if (typeof a?.alarm_flag === "number" && a.alarm_flag !== 0) {
+    return {
+      icon: "📍",
+      label: `GPS · alarma 0x${a.alarm_flag.toString(16).padStart(8, "0").toUpperCase()}`,
+      color: "#EF4444",
+    };
+  }
+  return { icon: "🔔", label: "Alerta", color: "#6B7280" };
+}
+
 export function AvsIaPanel() {
   const [status, setStatus] = useState<StatusRes | null>(null);
   const [terminals, setTerminals] = useState<Terminal[]>([]);
@@ -160,6 +201,7 @@ export function AvsIaPanel() {
   // Panel de debug visible IN-SITU — en lugar de depender de Alert.alert
   // (que en React Native Web dentro de iframe puede estar bloqueado).
   const [dbgLines, setDbgLines] = useState<string[]>([]);
+  const [alertDetail, setAlertDetail] = useState<AvsIaAlert | null>(null);
   const pushDbg = useCallback((line: string) => {
     const ts = new Date().toLocaleTimeString();
     setDbgLines((prev) => [`[${ts}] ${line}`, ...prev].slice(0, 30));
@@ -487,7 +529,7 @@ export function AvsIaPanel() {
           testID="avs-ia-dbg-panel"
         >
           <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
-            AVS IA Panel · build v2.8 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
+            AVS IA Panel · build v2.9 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
           </Text>
           {dbgLines.length === 0 ? (
             <Text style={[styles.empty, { fontSize: 11 }]}>
@@ -522,37 +564,44 @@ export function AvsIaPanel() {
         <Text style={styles.empty}>Sin alertas activas</Text>
       ) : (
         alerts.map((a, i) => {
-          // Render defensivo — las alertas 0x0B12 custom de Streamax
-          // pueden traer campos faltantes (no es la trama binaria
-          // estándar). Nunca crashear la pantalla por una alerta.
-          const alarmHex =
-            typeof a?.alarm_flag === "number"
-              ? a.alarm_flag.toString(16).padStart(8, "0").toUpperCase()
-              : "--------";
-          const lat = typeof a?.lat === "number" ? a.lat.toFixed(6) : "?";
-          const lon = typeof a?.lon === "number" ? a.lon.toFixed(6) : "?";
-          const spd = typeof a?.speed_kmh === "number" ? a.speed_kmh.toFixed(1) : "?";
+          // Elegimos icono + color según tipo de alerta
+          const typeInfo = _alarmTypeInfo(a);
+          const lat = typeof a?.lat === "number" ? a.lat.toFixed(6) : null;
+          const lon = typeof a?.lon === "number" ? a.lon.toFixed(6) : null;
+          const spd = typeof a?.speed_kmh === "number" ? a.speed_kmh.toFixed(1) : null;
           let whenStr = "";
           try {
             whenStr = a?.received_at ? new Date(a.received_at).toLocaleString() : "";
           } catch {
             whenStr = String(a?.received_at ?? "");
           }
+          // Mostramos un identificador LEGIBLE para la cámara
+          const termLabel = a?.terminal_id?.startsWith("unknown-")
+            ? "cámara anónima"
+            : a?.terminal_id ?? "?";
           return (
-            <View
+            <TouchableOpacity
               key={`${a?.terminal_id ?? "?"}_${a?.received_at ?? i}_${i}`}
-              style={styles.alertCard}
+              onPress={() => setAlertDetail(a)}
+              style={[styles.alertCard, { borderLeftColor: typeInfo.color }]}
+              testID={`avs-ia-alert-${i}`}
             >
               <View style={styles.rowBetween}>
                 <Text style={styles.alertTitle}>
-                  Terminal {a?.terminal_id ?? "?"} · alarm 0x{alarmHex}
+                  {typeInfo.icon} {typeInfo.label}
                 </Text>
                 <Text style={styles.metaTxt}>{whenStr}</Text>
               </View>
               <Text style={styles.alertMeta}>
-                {lat}, {lon} · {spd} km/h
+                {termLabel}
+                {typeof a?.alarm_level === "number" ? ` · nivel ${a.alarm_level}` : ""}
+                {lat && lon ? ` · ${lat}, ${lon}` : ""}
+                {spd !== null ? ` · ${spd} km/h` : ""}
               </Text>
-            </View>
+              <Text style={[styles.metaTxt, { fontSize: 10, marginTop: 2 }]}>
+                Toca para ver detalle completo
+              </Text>
+            </TouchableOpacity>
           );
         })
       )}
@@ -613,7 +662,107 @@ export function AvsIaPanel() {
           </View>
         ))
       )}
+
+      {/* Modal de detalle de alerta */}
+      {alertDetail && (
+        <AlertDetailModal
+          alert={alertDetail}
+          onClose={() => setAlertDetail(null)}
+        />
+      )}
     </ScrollView>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Modal de detalle de alerta — muestra todo lo que sabemos del evento IA
+// ─────────────────────────────────────────────────────────────────────────
+function AlertDetailModal({ alert, onClose }: { alert: AvsIaAlert; onClose: () => void }) {
+  const info = _alarmTypeInfo(alert);
+  const rows: [string, string][] = [
+    ["Tipo", `${info.icon} ${info.label}`],
+    ["Terminal", alert.terminal_id || "?"],
+    ["Recibida", alert.received_at ? new Date(alert.received_at).toLocaleString() : "?"],
+    ["Hora del dispositivo", alert.device_time ? new Date(alert.device_time).toLocaleString() : "?"],
+    ["Estado alarma (0/1/2)", alert.alarm_state !== null && alert.alarm_state !== undefined ? String(alert.alarm_state) : "—"],
+    ["Nivel (1=baja..3=alta)", alert.alarm_level !== null && alert.alarm_level !== undefined ? String(alert.alarm_level) : "—"],
+    ["Alarm ID", alert.alarm_id !== null && alert.alarm_id !== undefined ? String(alert.alarm_id) : "—"],
+    ["Latitud", typeof alert.lat === "number" ? alert.lat.toFixed(6) : "—"],
+    ["Longitud", typeof alert.lon === "number" ? alert.lon.toFixed(6) : "—"],
+    ["Velocidad", typeof alert.speed_kmh === "number" ? `${alert.speed_kmh.toFixed(1)} km/h` : "—"],
+    ["Hits", String(alert.hits ?? 1)],
+    ["Fuente", alert.source || "jt808_0x0200"],
+  ];
+  return (
+    <View
+      style={{
+        position: "absolute",
+        left: 0,
+        right: 0,
+        top: 0,
+        bottom: 0,
+        backgroundColor: "rgba(0,0,0,0.6)",
+        justifyContent: "center",
+        padding: spacing.md,
+      }}
+    >
+      <View
+        style={{
+          backgroundColor: colors.surface.card,
+          borderRadius: 8,
+          padding: spacing.md,
+          borderWidth: 1,
+          borderColor: info.color,
+          maxHeight: "90%",
+        }}
+      >
+        <ScrollView>
+          <Text style={{ ...(typography.h3 as object), color: info.color, marginBottom: spacing.sm }}>
+            {info.icon} {info.label}
+          </Text>
+          {rows.map(([k, v]) => (
+            <View key={k} style={{ flexDirection: "row", marginBottom: 4 }}>
+              <Text style={{ color: colors.text.muted, fontSize: 12, width: 160 }}>{k}</Text>
+              <Text style={{ color: colors.text.primary, fontSize: 12, flex: 1 }} selectable>
+                {v}
+              </Text>
+            </View>
+          ))}
+          {alert.raw_hex && (
+            <View style={{ marginTop: spacing.sm }}>
+              <Text style={{ color: colors.text.muted, fontSize: 11, marginBottom: 4 }}>
+                Payload binario (hex)
+              </Text>
+              <Text
+                selectable
+                style={{
+                  fontFamily: Platform.select({ ios: "Menlo", android: "monospace", default: "monospace" }) as any,
+                  fontSize: 10,
+                  color: colors.text.secondary,
+                  backgroundColor: colors.surface.elevated,
+                  padding: spacing.xs,
+                  borderRadius: 4,
+                }}
+              >
+                {alert.raw_hex}
+              </Text>
+            </View>
+          )}
+          <TouchableOpacity
+            onPress={onClose}
+            style={{
+              marginTop: spacing.md,
+              padding: spacing.sm,
+              backgroundColor: colors.tactical.telemetry,
+              borderRadius: 6,
+              alignItems: "center",
+            }}
+          >
+            <Text style={{ color: "#fff", fontWeight: "700" }}>Cerrar</Text>
+          </TouchableOpacity>
+        </ScrollView>
+      </View>
+    </View>
   );
 }
 
