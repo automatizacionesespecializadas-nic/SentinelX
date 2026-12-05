@@ -243,6 +243,12 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
             resolved_id = f"unknown-{peer[0]}-{peer[1]}" if peer else "unknown"
         # Bindear a la conexión y al mapa global
         writer._avs_ia_resolved_id = resolved_id  # type: ignore[attr-defined]
+        # IMPORTANTE: también guardamos el term_bcd ORIGINAL del header
+        # del DVR. Los mensajes que le mandemos (0x9101, 0x9102, 0x8107,
+        # 0x8103, etc.) deben llevar ese mismo BCD en el header, porque
+        # el DVR lo usa como "su propia dirección". Con ICCID / ID de
+        # 20 dígitos no podemos convertirlo a 6 bytes BCD.
+        writer._avs_ia_header_bcd = term_bcd  # type: ignore[attr-defined]
         active_connections[resolved_id] = writer
 
         # 3) Upsert del modelo canónico — NUNCA pisar con nulos/ceros
@@ -400,6 +406,12 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
     # con "000000000000".
     if resolved_id != "000000000000":
         writer._avs_ia_resolved_id = resolved_id  # type: ignore[attr-defined]
+        # Si aún no habíamos capturado el term_bcd del DVR en esta
+        # conexión, lo guardamos ahora. En los 0x9101/0x9102 lo usamos
+        # para que el header del paquete lleve el mismo BCD que el DVR
+        # usa como propio.
+        if not hasattr(writer, "_avs_ia_header_bcd"):
+            writer._avs_ia_header_bcd = term_bcd  # type: ignore[attr-defined]
         active_connections[resolved_id] = writer
 
     terminal_id = resolved_id  # alias interno para el resto del handler
@@ -1486,6 +1498,131 @@ async def avs_ia_stream_start(
     return {**result, **_build_hls_urls(req.terminal_id, req.channel)}
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# Talkback (audio bidireccional server → cámara) — JT/T 1078
+# ═══════════════════════════════════════════════════════════════════════════
+class TalkbackReq(BaseModel):
+    terminal_id: str
+    channel: int = 1
+    server_ip: Optional[str] = None
+    tcp_port: Optional[int] = None
+
+
+@avs_ia_router.post("/talkback/start")
+async def avs_ia_talkback_start(
+    req: TalkbackReq,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Inicia audio bidireccional server → cámara (talkback / intercom).
+
+    Envía 0x9101 con data_type=2 (solo audio), stream_type=0. El DVR
+    abre un canal TCP hacia el server de audio y se queda esperando RTP
+    con muestras G.711A / G.726. Devolvemos el `ingest_url` a donde el
+    frontend debe pushear el audio del micrófono (vía WebRTC a ZLM).
+    """
+    use_queue = os.environ.get("AVS_IA_USE_PENDING_QUEUE", "").strip().lower() in ("true", "1", "yes", "on")
+    tcp_enabled = os.environ.get("AVS_IA_TCP_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
+    distributed_mode = use_queue or not tcp_enabled
+
+    if distributed_mode:
+        db = request.app.state.db
+        doc = {
+            "terminal_id": req.terminal_id,
+            "cmd": "start_stream",
+            "params": {
+                "server_ip": req.server_ip,
+                "tcp_port": req.tcp_port,
+                "udp_port": 0,
+                "channel": req.channel,
+                "data_type": 2,   # 2 = solo audio
+                "stream_type": 0,
+            },
+            "status": "pending",
+            "created_at": datetime.now(timezone.utc),
+            "created_by": getattr(user, "user_id", None),
+            "is_talkback": True,
+        }
+        res = await db["avs_ia_commands_pending"].insert_one(doc)
+        return {
+            "ok": True,
+            "queued": True,
+            "command_id": str(res.inserted_id),
+            **_build_talkback_ingest_url(req.terminal_id, req.channel),
+        }
+
+    try:
+        result = await send_stream_start_cmd(
+            terminal_id=req.terminal_id,
+            server_ip=req.server_ip,
+            tcp_port=req.tcp_port,
+            udp_port=0,
+            channel=req.channel,
+            data_type=2,
+            stream_type=0,
+        )
+    except TerminalNotConnectedError:
+        raise HTTPException(status_code=404, detail="Terminal no conectado")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {**result, **_build_talkback_ingest_url(req.terminal_id, req.channel)}
+
+
+@avs_ia_router.post("/talkback/stop")
+async def avs_ia_talkback_stop(
+    req: TalkbackReq,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Detiene el canal de audio con 0x9102 close_type=0 data_type=2."""
+    use_queue = os.environ.get("AVS_IA_USE_PENDING_QUEUE", "").strip().lower() in ("true", "1", "yes", "on")
+    tcp_enabled = os.environ.get("AVS_IA_TCP_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
+    distributed_mode = use_queue or not tcp_enabled
+
+    if distributed_mode:
+        db = request.app.state.db
+        doc = {
+            "terminal_id": req.terminal_id,
+            "cmd": "stop_stream",
+            "params": {"channel": req.channel, "data_type": 2, "close_type": 0, "stream_type": 0},
+            "status": "pending",
+            "created_at": datetime.now(timezone.utc),
+            "created_by": getattr(user, "user_id", None),
+            "is_talkback": True,
+        }
+        res = await db["avs_ia_commands_pending"].insert_one(doc)
+        return {"ok": True, "queued": True, "command_id": str(res.inserted_id)}
+
+    try:
+        result = await send_stream_stop_cmd(
+            terminal_id=req.terminal_id,
+            channel=req.channel,
+            close_type=0,
+            data_type=2,
+        )
+    except TerminalNotConnectedError:
+        raise HTTPException(status_code=404, detail="Terminal no conectado")
+    return result
+
+
+def _build_talkback_ingest_url(terminal_id: str, channel: int) -> Dict[str, Any]:
+    """Construye la URL WebRTC-publish donde el frontend sube el audio
+    del micrófono a ZLM. ZLM re-publica como JT/T 1078 RTP hacia el DVR
+    (requiere que el módulo JT1078 Talkback esté habilitado en ZLM).
+    """
+    base = (os.environ.get("ZLM_PUBLIC_URL") or "").rstrip("/")
+    if not base:
+        return {"talkback_ingest_url": None, "talkback_stream_id": None}
+    http_base = base if base.startswith(("http://", "https://")) else f"https://{base}"
+    stream_id = f"{terminal_id}_tb{channel}"
+    app = os.environ.get("ZLM_APP", "live")
+    return {
+        "talkback_stream_id": stream_id,
+        "talkback_ingest_url": f"{http_base}/index/api/webrtc?app={app}&stream={stream_id}&type=push",
+        "talkback_whip_url": f"{http_base}/{app}/{stream_id}.whip",
+    }
+
+
 def _build_hls_urls(terminal_id: str, channel: int) -> Dict[str, Any]:
     """Construye las URLs públicas del stream HLS/FLV para que el frontend
     pueda reproducir el video una vez que ZLMediaKit reciba el push JT1078.
@@ -1536,13 +1673,19 @@ async def send_stream_start_cmd(
 ) -> dict:
     """Envía 0x9101 al terminal conectado localmente. Levanta
     TerminalNotConnectedError si la cámara no está conectada a ESTE
-    proceso (recordar que active_connections es memoria por proceso)."""
+    proceso (recordar que active_connections es memoria por proceso).
+
+    IMPORTANTE: usa el `term_bcd` ORIGINAL del header del DVR, guardado
+    en writer._avs_ia_header_bcd durante el 0x0100 Register. Esto permite
+    usar como `terminal_id` canónico un ICCID de 20 dígitos (que no cabe
+    en 6 bytes BCD) sin romper la comunicación con el DVR.
+    """
     writer = active_connections.get(terminal_id)
     if not writer:
         raise TerminalNotConnectedError(terminal_id)
 
     ip = server_ip or os.environ.get("ZLM_TCP_HOST")
-    port = tcp_port or int(os.environ.get("ZLM_TCP_PORT", "1935"))
+    port = tcp_port or int(os.environ.get("ZLM_TCP_PORT", "1078"))  # JT1078 default
     if not ip:
         raise ValueError("server_ip (o ZLM_TCP_HOST env) requerido")
 
@@ -1556,12 +1699,20 @@ async def send_stream_start_cmd(
         + bytes([channel, data_type, stream_type])
     )
 
-    try:
-        term_bcd = bytes.fromhex(terminal_id)
-    except ValueError:
-        raise ValueError("terminal_id inválido")
-    if len(term_bcd) != 6:
-        raise ValueError("terminal_id debe ser 12 hex dígitos")
+    # Preferimos el term_bcd ORIGINAL del DVR (guardado en el writer
+    # durante el 0x0100). Si no lo tenemos, caemos a interpretar el
+    # terminal_id como hex (compatible hacia atrás).
+    term_bcd = getattr(writer, "_avs_ia_header_bcd", None)
+    if term_bcd is None:
+        try:
+            term_bcd = bytes.fromhex(terminal_id)
+        except ValueError:
+            raise ValueError(
+                f"terminal_id '{terminal_id}' no es hex y no tenemos "
+                f"header_bcd guardado. ¿Primera conexión aún sin 0x0100?"
+            )
+        if len(term_bcd) != 6:
+            raise ValueError("terminal_id debe ser 12 hex dígitos")
 
     server_seq = _next_server_seq(terminal_id)
     packet = build_packet(0x9101, term_bcd, server_seq, body)
@@ -1573,6 +1724,44 @@ async def send_stream_start_cmd(
         "server_ip": ip,
         "tcp_port": port,
         "channel": channel,
+        "data_type": data_type,
+        "stream_type": stream_type,
+        "seq": server_seq,
+    }
+
+
+async def send_stream_stop_cmd(
+    *,
+    terminal_id: str,
+    channel: int = 1,
+    close_type: int = 0,  # 0=close stream, 1=pause, 2=resume, 3=switch stream_type
+    stream_type: int = 0,  # 0=main, 1=sub
+    data_type: int = 0,    # 0=video+audio, 1=video, 2=audio
+) -> dict:
+    """Envía 0x9102 — Control de Streaming (JT/T 1078). Cierra el stream
+    que inició el 0x9101. Usamos data_type=2 close para cortar el audio
+    talkback al soltar el botón push-to-talk.
+    """
+    writer = active_connections.get(terminal_id)
+    if not writer:
+        raise TerminalNotConnectedError(terminal_id)
+    term_bcd = getattr(writer, "_avs_ia_header_bcd", None)
+    if term_bcd is None:
+        try:
+            term_bcd = bytes.fromhex(terminal_id)
+        except ValueError:
+            raise ValueError("terminal_id y header_bcd ambos inválidos")
+    body = bytes([channel, close_type, stream_type, data_type])
+    server_seq = _next_server_seq(terminal_id)
+    packet = build_packet(0x9102, term_bcd, server_seq, body)
+    writer.write(packet)
+    await writer.drain()
+    return {
+        "ok": True,
+        "sent_to": terminal_id,
+        "channel": channel,
+        "close_type": close_type,
+        "data_type": data_type,
         "seq": server_seq,
     }
 

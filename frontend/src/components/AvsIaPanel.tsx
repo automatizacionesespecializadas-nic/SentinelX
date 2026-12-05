@@ -552,7 +552,7 @@ export function AvsIaPanel() {
           testID="avs-ia-dbg-panel"
         >
           <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
-            AVS IA Panel · build v3.3 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
+            AVS IA Panel · build v3.4 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
           </Text>
           {dbgLines.length === 0 ? (
             <Text style={[styles.empty, { fontSize: 11 }]}>
@@ -960,8 +960,12 @@ function VideoPlayerModal({
 }) {
   const [status, setStatus] = useState("Iniciando stream… (la cámara tarda ~3-5s en empezar a pushear)");
   const [err, setErr] = useState<string | null>(null);
+  const [talkback, setTalkback] = useState<"idle" | "connecting" | "live" | "error">("idle");
+  const [talkbackErr, setTalkbackErr] = useState<string | null>(null);
   const videoRef = React.useRef<any>(null);
   const hlsRef = React.useRef<any>(null);
+  const pcRef = React.useRef<any>(null);
+  const micStreamRef = React.useRef<any>(null);
 
   React.useEffect(() => {
     if (Platform.OS !== "web" || !hlsUrl) return;
@@ -1031,6 +1035,115 @@ function VideoPlayerModal({
     };
   }, [hlsUrl]);
 
+  // ── Talkback (audio bidireccional server → cámara) ─────────────────
+  // Flujo: usamos WHIP (WebRTC-HTTP Ingest) para publicar el micrófono
+  // a ZLMediaKit. ZLM (con módulo JT1078 Talkback) convierte el Opus
+  // a G.711A y lo re-emite como JT/T 1078 RTP hacia el DVR.
+  const startTalkback = async () => {
+    setTalkbackErr(null);
+    if (Platform.OS !== "web") {
+      setTalkbackErr("Solo web por ahora");
+      return;
+    }
+    if (talkback === "live" || talkback === "connecting") return;
+    setTalkback("connecting");
+    try {
+      // 1. Pedimos al server que active el canal JT1078 (0x9101 data_type=2)
+      const token = await getToken();
+      const r: any = await apiPost("/api/avs-ia/talkback/start", token, {
+        terminal_id: terminalId,
+        channel: 1,
+      });
+      const whipUrl: string | null = r?.talkback_whip_url || null;
+      if (!whipUrl) {
+        setTalkback("error");
+        setTalkbackErr("Backend no devolvió talkback_whip_url (¿ZLM_PUBLIC_URL configurada?)");
+        return;
+      }
+      // 2. Capturamos el micrófono
+      const w = window as any;
+      const stream = await w.navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      micStreamRef.current = stream;
+      // 3. Creamos PeerConnection y publicamos vía WHIP
+      const pc = new w.RTCPeerConnection();
+      pcRef.current = pc;
+      stream.getAudioTracks().forEach((t: any) => pc.addTrack(t, stream));
+      const offer = await pc.createOffer({ offerToReceiveAudio: false, offerToReceiveVideo: false });
+      await pc.setLocalDescription(offer);
+      const resp = await fetch(whipUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/sdp" },
+        body: offer.sdp,
+      });
+      if (!resp.ok) {
+        const t = await resp.text();
+        throw new Error(`WHIP ingest HTTP ${resp.status}: ${t.slice(0, 120)}`);
+      }
+      const answerSdp = await resp.text();
+      await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+      setTalkback("live");
+    } catch (e: any) {
+      setTalkback("error");
+      setTalkbackErr(e?.message || String(e));
+      // Limpiamos recursos
+      try {
+        micStreamRef.current?.getTracks?.().forEach((t: any) => t.stop());
+      } catch {
+        /* noop */
+      }
+      try {
+        pcRef.current?.close?.();
+      } catch {
+        /* noop */
+      }
+      micStreamRef.current = null;
+      pcRef.current = null;
+    }
+  };
+
+  const stopTalkback = async () => {
+    // Cerramos recursos locales primero (corta el mic al instante)
+    try {
+      micStreamRef.current?.getTracks?.().forEach((t: any) => t.stop());
+    } catch {
+      /* noop */
+    }
+    try {
+      pcRef.current?.close?.();
+    } catch {
+      /* noop */
+    }
+    micStreamRef.current = null;
+    pcRef.current = null;
+    setTalkback("idle");
+    // Mandamos el stop del canal JT1078 al DVR
+    try {
+      const token = await getToken();
+      await apiPost("/api/avs-ia/talkback/stop", token, {
+        terminal_id: terminalId,
+        channel: 1,
+      });
+    } catch {
+      /* noop */
+    }
+  };
+
+  // Al desmontar el modal, asegurar cleanup de talkback
+  React.useEffect(() => {
+    return () => {
+      try {
+        micStreamRef.current?.getTracks?.().forEach((t: any) => t.stop());
+      } catch {
+        /* noop */
+      }
+      try {
+        pcRef.current?.close?.();
+      } catch {
+        /* noop */
+      }
+    };
+  }, []);
+
   return (
     <View
       style={{
@@ -1095,6 +1208,46 @@ function VideoPlayerModal({
           {hlsUrl && (
             <Text selectable style={{ color: colors.text.muted, fontSize: 10, marginTop: 4 }}>
               {hlsUrl}
+            </Text>
+          )}
+
+          {/* ── Audio bidireccional (push-to-talk) ── */}
+          <View style={{ flexDirection: "row", alignItems: "center", marginTop: spacing.sm }}>
+            <TouchableOpacity
+              onPressIn={startTalkback}
+              onPressOut={stopTalkback}
+              disabled={Platform.OS !== "web"}
+              style={{
+                paddingHorizontal: spacing.md,
+                paddingVertical: spacing.sm,
+                borderRadius: 24,
+                backgroundColor:
+                  talkback === "live"
+                    ? colors.tactical.panic
+                    : talkback === "connecting"
+                    ? colors.tactical.warning
+                    : colors.tactical.telemetry,
+                opacity: Platform.OS !== "web" ? 0.5 : 1,
+              }}
+              testID="avs-ia-talkback-btn"
+            >
+              <Text style={{ color: "#fff", fontWeight: "700", fontSize: 13 }}>
+                {talkback === "live"
+                  ? "🔴 Transmitiendo — soltá para cortar"
+                  : talkback === "connecting"
+                  ? "⏳ Conectando mic…"
+                  : "🎤 Mantené presionado para hablar"}
+              </Text>
+            </TouchableOpacity>
+          </View>
+          {talkbackErr && (
+            <Text style={{ color: colors.tactical.panic, fontSize: 11, marginTop: 4 }}>
+              ✗ Talkback: {talkbackErr}
+            </Text>
+          )}
+          {Platform.OS !== "web" && (
+            <Text style={{ color: colors.text.muted, fontSize: 10, marginTop: 4 }}>
+              Audio bidireccional disponible solo en el panel web por ahora.
             </Text>
           )}
         </View>
