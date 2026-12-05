@@ -43,10 +43,12 @@ from auth import CurrentUser, get_current_user, require_roles  # type: ignore
 
 from jt808 import (
     build_general_ack,
+    build_query_property,
     build_register_ack,
     build_packet,
     inspect_frame,
     parse_packet,
+    parse_terminal_property,
 )
 
 logger = logging.getLogger("sentinelx.avs_ia")
@@ -287,6 +289,106 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
             f"model={register_info.get('model')}, plate={register_info.get('vehicle_plate')}) "
             f"0x8100 OK"
         )
+
+        # 4) Pedir al terminal su Terminal Property (0x8107) para obtener
+        # ICCID + IMEI + firmware/hardware real SIN que el operador haya
+        # tenido que configurar Veyes. La cámara responderá con 0x0107 y
+        # ahí binqueamos la identidad definitiva en `avs_ia_terminals`.
+        try:
+            q_seq = _next_server_seq(resolved_id or "0")
+            writer.write(build_query_property(term_bcd, q_seq))
+            await writer.drain()
+            logger.info(f"[avs-ia] → 0x8107 Query Terminal Property enviado a {resolved_id}")
+        except Exception:
+            logger.exception(f"Error enviando 0x8107 a {resolved_id}")
+        return
+
+    # ── Respuesta a Query Terminal Property (0x0107) ────────────────────
+    if msg_id == 0x0107:
+        # ACK estándar primero para que el DVR no reintente
+        try:
+            resp = build_general_ack(term_bcd, server_seq, client_seq, msg_id)
+            writer.write(resp)
+            await writer.drain()
+        except Exception:
+            pass
+
+        body = parsed.get("body", b"") or b""
+        prop = parse_terminal_property(body)
+        logger.info(f"[avs-ia] ← 0x0107 props={prop}")
+
+        iccid = prop.get("iccid", "").strip()
+        new_id = None
+        if iccid and iccid != "0" * len(iccid):
+            new_id = iccid  # lo usamos como identidad canónica
+
+        # Recuperamos el id actual (puede ser "unknown-..." si la cámara
+        # llegó con header BCD en ceros y body vacío en el 0x0100).
+        old_id = getattr(writer, "_avs_ia_resolved_id", None)
+
+        if new_id and old_id and new_id != old_id:
+            # Re-bindear la conexión con la identidad real
+            try:
+                active_connections.pop(old_id, None)
+            except Exception:
+                pass
+            writer._avs_ia_resolved_id = new_id  # type: ignore[attr-defined]
+            active_connections[new_id] = writer
+
+            # Migración de documentos: si había un doc "unknown-..." en
+            # Mongo, lo marcamos como obsoleto y arrancamos uno nuevo
+            # con la identidad real. NUNCA pisamos docs con identidad.
+            try:
+                if old_id.startswith("unknown-"):
+                    await db.avs_ia_terminals.update_one(
+                        {"terminal_id": old_id},
+                        {"$set": {"superseded_by": new_id, "connection_status": "offline"}},
+                    )
+            except Exception:
+                logger.exception("Error marcando unknown doc superseded")
+
+        # Upsert del doc canónico con todos los metadatos de fábrica
+        canonical_id = new_id or old_id or "unknown"
+        set_fields: Dict[str, Any] = {
+            "terminal_id": canonical_id,
+            "last_seen_at": datetime.now(timezone.utc),
+            "connection_status": "online",
+        }
+        for src, dst in [
+            ("iccid", "iccid"),
+            ("manufacturer_id", "manufacturer"),
+            ("terminal_model", "model"),
+            ("terminal_id", "vendor_terminal_id"),
+            ("terminal_type", "terminal_type"),
+            ("hardware_version", "hardware_version"),
+            ("firmware_version", "firmware_version"),
+            ("gnss_property", "gnss_property"),
+            ("comm_property", "comm_property"),
+        ]:
+            v = prop.get(src)
+            if v not in (None, "", 0):
+                set_fields[dst] = v
+        try:
+            await db.avs_ia_terminals.update_one(
+                {"terminal_id": canonical_id},
+                {
+                    "$set": set_fields,
+                    "$setOnInsert": {
+                        "first_seen_at": datetime.now(timezone.utc),
+                        "internal_device_id": canonical_id,
+                        "protocol": "JT808-2013",
+                    },
+                },
+                upsert=True,
+            )
+        except Exception:
+            logger.exception("Mongo upsert 0x0107 falló")
+
+        print(
+            f"[avs-ia] 🔖 identidad real → iccid={iccid or '-'} "
+            f"fw={prop.get('firmware_version', '-')} hw={prop.get('hardware_version', '-')} "
+            f"model={prop.get('terminal_model', '-')} manuf={prop.get('manufacturer_id', '-')}"
+        )
         return
 
     # ── Para mensajes NO-Register: si no teníamos resolved_id, usamos el header
@@ -308,6 +410,20 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
         resp = build_general_ack(term_bcd, server_seq, client_seq, msg_id)
         writer.write(resp)
         await writer.drain()
+
+        # Si el terminal se autentica directo sin pasar por 0x0100 (ya
+        # tenía auth guardada), le pedimos de una vez la Terminal
+        # Property para extraer su ICCID / IMEI real. Solo lo hacemos
+        # una vez por conexión para no inundar.
+        if msg_id == 0x0102 and not getattr(writer, "_avs_ia_queried_prop", False):
+            try:
+                writer._avs_ia_queried_prop = True  # type: ignore[attr-defined]
+                q_seq = _next_server_seq(terminal_id or "0")
+                writer.write(build_query_property(term_bcd, q_seq))
+                await writer.drain()
+                logger.info(f"[avs-ia] → 0x8107 (post-0x0102) a {terminal_id}")
+            except Exception:
+                logger.exception("Error enviando 0x8107 post-0x0102")
 
         # Auto-registro: muchas cámaras se "recuerdan" autenticadas y NO
         # vuelven a mandar 0x0100 al reconectar. Para que aparezcan en

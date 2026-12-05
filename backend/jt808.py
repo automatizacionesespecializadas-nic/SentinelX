@@ -87,6 +87,73 @@ def build_general_ack(term_bcd: bytes, server_seq: int, client_seq: int, client_
     return build_packet(0x8001, term_bcd, server_seq, body)
 
 
+def build_query_property(term_bcd: bytes, server_seq: int) -> bytes:
+    """Mensaje 0x8107 — Query Terminal Property.
+
+    Sin body. La cámara responde con 0x0107 que trae:
+      - terminal_type (2 bytes)
+      - manufacturer_id (5 bytes GBK)
+      - terminal_model (20 bytes GBK, derecha padded con 0x00)
+      - terminal_id (7 bytes GBK)
+      - iccid (10 bytes BCD = 20 dígitos del SIM)  ← identidad única
+      - hardware_version_len (1), hardware_version (var)
+      - firmware_version_len (1), firmware_version (var)
+      - gnss_module_property (1)
+      - communication_module_property (1)
+
+    Útil para identificar la cámara sin depender del terminal_id BCD del
+    header (que en algunos firmwares Streamax llega en ceros).
+    """
+    return build_packet(0x8107, term_bcd, server_seq, b"")
+
+
+def parse_terminal_property(body: bytes) -> dict:
+    """Parsea el body del mensaje 0x0107 (respuesta a 0x8107).
+
+    Devuelve un dict con las propiedades extraídas. Es best-effort —
+    si el body es más corto de lo esperado devuelve lo que pudo extraer
+    sin lanzar excepción.
+    """
+    result: dict = {}
+    try:
+        if len(body) < 34:
+            return result
+        off = 0
+        result["terminal_type"] = struct.unpack(">H", body[off:off + 2])[0]
+        off += 2
+        result["manufacturer_id"] = body[off:off + 5].rstrip(b"\x00").decode("gbk", errors="replace")
+        off += 5
+        result["terminal_model"] = body[off:off + 20].rstrip(b"\x00").decode("gbk", errors="replace")
+        off += 20
+        result["terminal_id"] = body[off:off + 7].rstrip(b"\x00").decode("gbk", errors="replace")
+        off += 7
+        # ICCID: 10 bytes BCD → 20 dígitos
+        iccid_bcd = body[off:off + 10]
+        off += 10
+        iccid_str = "".join(f"{b:02X}" for b in iccid_bcd).rstrip("F")  # BCD padding = 0xF
+        result["iccid"] = iccid_str
+        if len(body) > off:
+            hw_len = body[off]
+            off += 1
+            if len(body) >= off + hw_len:
+                result["hardware_version"] = body[off:off + hw_len].decode("ascii", errors="replace").rstrip("\x00")
+                off += hw_len
+        if len(body) > off:
+            fw_len = body[off]
+            off += 1
+            if len(body) >= off + fw_len:
+                result["firmware_version"] = body[off:off + fw_len].decode("ascii", errors="replace").rstrip("\x00")
+                off += fw_len
+        if len(body) > off:
+            result["gnss_property"] = body[off]
+            off += 1
+        if len(body) > off:
+            result["comm_property"] = body[off]
+    except Exception:
+        pass
+    return result
+
+
 # ─────────────────────────────────────────────────────────────────────────
 # Inspección forense de trama (solo diagnóstico — NO modifica el parser).
 #
