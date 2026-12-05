@@ -185,4 +185,42 @@ def inspect_frame(frame_escaped: bytes) -> dict:
     except Exception as e:
         out["error_cs"] = str(e)
 
+    # Body (siempre, para análisis forense)
+    try:
+        body_off = (out.get("if_2019") or {}).get("body_offset") if out.get("version_bit_14") else (out.get("if_2013") or {}).get("body_offset")
+        if body_off and len(unescaped) > body_off + 1:
+            body_bytes = unescaped[body_off:-1]
+            out["body_hex"] = body_bytes.hex()
+            out["body_len"] = len(body_bytes)
+            # Si es 0x0100 Register, intentar descubrir el terminal_id real
+            # Formato JT808-2013:
+            #   [province:2][city:2][manufacturer:5 ASCII][terminal_model:20 ASCII]
+            #   [terminal_id:7 ASCII][plate_color:1][plate_number:resto]
+            # Formato JT808-2011 (algunas cámaras legadas):
+            #   [province:2][city:2][manufacturer:5][terminal_model:8][terminal_id:7]...
+            if out.get("msg_id") == "0x0100":
+                reg = {}
+                try:
+                    if len(body_bytes) >= 37:
+                        reg["province"] = struct.unpack(">H", body_bytes[0:2])[0]
+                        reg["city"] = struct.unpack(">H", body_bytes[2:4])[0]
+                        reg["manufacturer"] = body_bytes[4:9].rstrip(b"\x00").decode("ascii", "replace")
+                        # Variante 2013: model 20 bytes, id 7 bytes (offsets 9..29, 29..36)
+                        reg["model_2013"] = body_bytes[9:29].rstrip(b"\x00").decode("ascii", "replace")
+                        reg["terminal_id_2013"] = body_bytes[29:36].rstrip(b"\x00").decode("ascii", "replace")
+                        # Variante 2011/custom Streamax: model 8 bytes, id 7 bytes (offsets 9..17, 17..24)
+                        reg["model_2011"] = body_bytes[9:17].rstrip(b"\x00").decode("ascii", "replace")
+                        reg["terminal_id_2011"] = body_bytes[17:24].rstrip(b"\x00").decode("ascii", "replace")
+                        # Variante extendida: model 20 bytes + id 7 bytes ASCII hex (algunas Streamax)
+                        # también dumpear "hoy visible" (ASCII crudo del body)
+                        try:
+                            reg["body_ascii"] = body_bytes.decode("ascii", "replace")
+                        except Exception:
+                            pass
+                except Exception as e:
+                    reg["error"] = str(e)
+                out["register_body_parsed"] = reg
+    except Exception as e:
+        out["error_body"] = str(e)
+
     return out

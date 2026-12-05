@@ -102,6 +102,86 @@ def _next_server_seq(terminal_id: str) -> int:
     return n
 
 
+def _ascii_clean(b: bytes) -> str:
+    """Decodifica ASCII dejando solo imprimibles y sin nulls finales."""
+    try:
+        s = b.decode("ascii", "replace").rstrip("\x00").strip()
+        return "".join(c for c in s if c.isprintable())
+    except Exception:
+        return ""
+
+
+def _parse_register_body(body: bytes) -> Dict[str, Any]:
+    """Extrae `resolved_terminal_id`, `manufacturer`, `model`,
+    `vehicle_plate`, `serial_number`, `province`, `city` del body
+    del 0x0100 (Register).
+
+    Soporta dos layouts observados en el campo:
+      A) JT/T 808-2013 estándar:
+         [province:2][city:2][manufacturer:5][model:20][terminal_id:7]
+         [plate_color:1][plate_number:resto GBK]
+      B) JT/T 808-2011 compact (algunas Streamax / cámaras legadas):
+         [province:2][city:2][manufacturer:5][model:8][terminal_id:7]...
+
+    Heurística: priorizamos la variante cuyo campo `terminal_id` tenga
+    ≥ 3 chars ASCII imprimibles. Si ambas, 2013 por ser más estándar.
+    Devuelve dict con los campos no-vacíos encontrados y los candidatos
+    para diagnóstico.
+    """
+    out: Dict[str, Any] = {"raw_body_hex": body.hex()}
+    if len(body) < 25:
+        return out
+    try:
+        out["province"] = struct.unpack(">H", body[0:2])[0]
+        out["city"] = struct.unpack(">H", body[2:4])[0]
+        out["manufacturer"] = _ascii_clean(body[4:9])
+    except Exception:
+        return out
+
+    cand_2013_id = _ascii_clean(body[29:36]) if len(body) >= 36 else ""
+    cand_2013_model = _ascii_clean(body[9:29]) if len(body) >= 29 else ""
+    cand_2011_id = _ascii_clean(body[17:24]) if len(body) >= 24 else ""
+    cand_2011_model = _ascii_clean(body[9:17]) if len(body) >= 17 else ""
+
+    chosen_id = ""
+    chosen_model = ""
+    layout = None
+    plate_off = 0
+    if cand_2013_id and len(cand_2013_id) >= 3:
+        chosen_id, chosen_model, layout, plate_off = cand_2013_id, cand_2013_model, "2013", 36
+    elif cand_2011_id and len(cand_2011_id) >= 3:
+        chosen_id, chosen_model, layout, plate_off = cand_2011_id, cand_2011_model, "2011", 24
+    else:
+        out["cand_2013_id"] = cand_2013_id
+        out["cand_2013_model"] = cand_2013_model
+        out["cand_2011_id"] = cand_2011_id
+        out["cand_2011_model"] = cand_2011_model
+        return out
+
+    out["layout"] = layout
+    out["model"] = chosen_model
+    out["resolved_terminal_id"] = chosen_id
+    out["serial_number"] = chosen_id
+
+    try:
+        if len(body) > plate_off + 1:
+            out["plate_color"] = body[plate_off]
+            plate_bytes = body[plate_off + 1 :]
+            try:
+                plate = plate_bytes.decode("gbk", "replace").rstrip("\x00").strip()
+            except Exception:
+                plate = _ascii_clean(plate_bytes)
+            plate = "".join(c for c in plate if c.isprintable())
+            if plate:
+                out["vehicle_plate"] = plate
+    except Exception:
+        pass
+
+    return out
+
+
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # TCP server
 # ═══════════════════════════════════════════════════════════════════════════
@@ -110,6 +190,17 @@ def _next_server_seq(terminal_id: str) -> int:
 async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
     """Decodifica una trama completa (ya des-enmarcada entre 0x7e) y
     responde según `msg_id`. Persiste GPS en Mongo.
+
+    Resolución del `terminal_id` canónico:
+      - El header JT808-2013 lleva 6 bytes BCD como "Terminal Phone".
+      - Algunas cámaras (Streamax AD Plus confirmado) envían ese campo
+        en CEROS y el ID real va en el body del 0x0100 (7 bytes ASCII).
+      - Por eso mantenemos dos niveles:
+          header_terminal_id : lo que llega en el header (puede ser "000000000000")
+          resolved_id        : el ID "verdadero" para persistencia / panel.
+      - Cuando llega 0x0100 con BCD en ceros, extraemos el ID del body
+        y lo bindeamos a esta conexión (via `writer._avs_ia_resolved_id`).
+      - Todos los msg siguientes de este writer reutilizan ese resolved_id.
     """
     parsed = parse_packet(frame)
     if not parsed:
@@ -117,36 +208,100 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
         return
 
     msg_id = parsed["msg_id"]
-    terminal_id = parsed["terminal_id"]
+    header_terminal_id = parsed["terminal_id"]
     term_bcd = parsed["terminal_bcd"]
     client_seq = parsed["seq_num"]
 
-    # Registramos la conexión viva del terminal (primer frame o cualquiera)
-    active_connections[terminal_id] = writer
-    peer = writer.get_extra_info("peername")
-    print(f"[avs-ia] ← terminal={terminal_id} msg_id=0x{msg_id:04X} seq={client_seq} from {peer}")
+    # Resolver terminal_id definitivo para esta conexión
+    resolved_id = getattr(writer, "_avs_ia_resolved_id", None)
+    if not resolved_id:
+        resolved_id = header_terminal_id if header_terminal_id != "000000000000" else None
 
-    server_seq = _next_server_seq(terminal_id)
+    peer = writer.get_extra_info("peername")
+    server_seq = _next_server_seq(resolved_id or header_terminal_id)
 
     # ── Registro ────────────────────────────────────────────────────────
     if msg_id == 0x0100:
+        # 1) Responder al dispositivo con el term_bcd que ÉL nos envió
         resp = build_register_ack(term_bcd, server_seq, client_seq, auth_code="123456")
         writer.write(resp)
         await writer.drain()
+
+        # 2) Extraer el terminal_id REAL del body del Register
+        body = parsed.get("body", b"") or b""
+        register_info = _parse_register_body(body)
+        real_id = register_info.get("resolved_terminal_id")
+        if real_id:
+            resolved_id = real_id
+        elif header_terminal_id != "000000000000":
+            resolved_id = header_terminal_id
+        # Si todavía no hay id, usamos un marcador "unknown-<peer>" como
+        # último recurso para no mezclar con otros terminales ceros.
+        if not resolved_id:
+            resolved_id = f"unknown-{peer[0]}-{peer[1]}" if peer else "unknown"
+        # Bindear a la conexión y al mapa global
+        writer._avs_ia_resolved_id = resolved_id  # type: ignore[attr-defined]
+        active_connections[resolved_id] = writer
+
+        # 3) Upsert del modelo canónico — NUNCA pisar con nulos/ceros
+        set_fields: Dict[str, Any] = {
+            "terminal_id": resolved_id,
+            "header_terminal_bcd": header_terminal_id,
+            "last_register_at": datetime.now(timezone.utc),
+            "last_seen_at": datetime.now(timezone.utc),
+            "last_peer": f"{peer[0]}:{peer[1]}" if peer else None,
+            "manufacturer": register_info.get("manufacturer") or "Streamax",
+            "model": register_info.get("model") or "AD Plus",
+            "protocol": "JT808-2013",
+            "connection_status": "online",
+        }
+        # Campos opcionales: solo escribir si vienen con valor
+        for k_src, k_dst in (
+            ("vehicle_plate", "vehicle_plate"),
+            ("serial_number", "serial_number"),
+            ("province", "province_code"),
+            ("city", "city_code"),
+        ):
+            v = register_info.get(k_src)
+            if v:
+                set_fields[k_dst] = v
+
         try:
             await db.avs_ia_terminals.update_one(
-                {"terminal_id": terminal_id},
-                {"$set": {
-                    "terminal_id": terminal_id,
-                    "last_register_at": datetime.now(timezone.utc),
-                    "last_peer": f"{peer[0]}:{peer[1]}" if peer else None,
-                }},
+                {"terminal_id": resolved_id},
+                {
+                    "$set": set_fields,
+                    "$setOnInsert": {
+                        "first_seen_at": datetime.now(timezone.utc),
+                        "internal_device_id": resolved_id,  # alias para SentinelX
+                    },
+                },
                 upsert=True,
             )
         except Exception:
-            logger.exception("Mongo upsert avs_ia_terminals falló")
-        print(f"[avs-ia] → terminal={terminal_id} 0x8100 Registro OK (auth=123456)")
+            logger.exception("Mongo upsert avs_ia_terminals (0x0100) falló")
+
+        print(
+            f"[avs-ia] → resolved_id={resolved_id} "
+            f"(header_bcd={header_terminal_id}, manuf={register_info.get('manufacturer')}, "
+            f"model={register_info.get('model')}, plate={register_info.get('vehicle_plate')}) "
+            f"0x8100 OK"
+        )
         return
+
+    # ── Para mensajes NO-Register: si no teníamos resolved_id, usamos el header
+    if not resolved_id:
+        resolved_id = header_terminal_id  # puede ser "000000000000"
+
+    # Asegurar binding de la conexión también cuando la cámara saltea 0x0100
+    # (reconexiones con auth guardada). Pero NUNCA pisar un resolved_id válido
+    # con "000000000000".
+    if resolved_id != "000000000000":
+        writer._avs_ia_resolved_id = resolved_id  # type: ignore[attr-defined]
+        active_connections[resolved_id] = writer
+
+    terminal_id = resolved_id  # alias interno para el resto del handler
+    print(f"[avs-ia] ← terminal={terminal_id} msg_id=0x{msg_id:04X} seq={client_seq} from {peer}")
 
     # ── Autenticación / Heartbeat / Reporte GPS → ACK general ───────────
     if msg_id in (0x0102, 0x0002, 0x0200):
