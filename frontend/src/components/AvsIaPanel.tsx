@@ -419,7 +419,7 @@ export function AvsIaPanel() {
           testID="avs-ia-dbg-panel"
         >
           <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
-            AVS IA Panel · build v2.5 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
+            AVS IA Panel · build v2.6 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
           </Text>
           {dbgLines.length === 0 ? (
             <Text style={[styles.empty, { fontSize: 11 }]}>
@@ -453,22 +453,40 @@ export function AvsIaPanel() {
       {alerts.length === 0 ? (
         <Text style={styles.empty}>Sin alertas activas</Text>
       ) : (
-        alerts.map((a, i) => (
-          <View key={`${a.terminal_id}_${a.received_at}_${i}`} style={styles.alertCard}>
-            <View style={styles.rowBetween}>
-              <Text style={styles.alertTitle}>
-                Terminal {a.terminal_id} · alarm 0x
-                {a.alarm_flag.toString(16).padStart(8, "0").toUpperCase()}
-              </Text>
-              <Text style={styles.metaTxt}>
-                {new Date(a.received_at).toLocaleString()}
+        alerts.map((a, i) => {
+          // Render defensivo — las alertas 0x0B12 custom de Streamax
+          // pueden traer campos faltantes (no es la trama binaria
+          // estándar). Nunca crashear la pantalla por una alerta.
+          const alarmHex =
+            typeof a?.alarm_flag === "number"
+              ? a.alarm_flag.toString(16).padStart(8, "0").toUpperCase()
+              : "--------";
+          const lat = typeof a?.lat === "number" ? a.lat.toFixed(6) : "?";
+          const lon = typeof a?.lon === "number" ? a.lon.toFixed(6) : "?";
+          const spd = typeof a?.speed_kmh === "number" ? a.speed_kmh.toFixed(1) : "?";
+          let whenStr = "";
+          try {
+            whenStr = a?.received_at ? new Date(a.received_at).toLocaleString() : "";
+          } catch {
+            whenStr = String(a?.received_at ?? "");
+          }
+          return (
+            <View
+              key={`${a?.terminal_id ?? "?"}_${a?.received_at ?? i}_${i}`}
+              style={styles.alertCard}
+            >
+              <View style={styles.rowBetween}>
+                <Text style={styles.alertTitle}>
+                  Terminal {a?.terminal_id ?? "?"} · alarm 0x{alarmHex}
+                </Text>
+                <Text style={styles.metaTxt}>{whenStr}</Text>
+              </View>
+              <Text style={styles.alertMeta}>
+                {lat}, {lon} · {spd} km/h
               </Text>
             </View>
-            <Text style={styles.alertMeta}>
-              {a.lat.toFixed(6)}, {a.lon.toFixed(6)} · {a.speed_kmh.toFixed(1)} km/h
-            </Text>
-          </View>
-        ))
+          );
+        })
       )}
 
       {/* Terminales */}
