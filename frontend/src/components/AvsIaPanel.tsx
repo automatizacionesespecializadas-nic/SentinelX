@@ -34,6 +34,7 @@ import { colors, spacing, radius, typography } from "@/src/theme";
 import { getBaseUrl, TOKEN_KEY } from "@/src/api/client";
 import { storage } from "@/src/utils/storage";
 import { useAuth } from "@/src/context/AuthContext";
+import { useRouter } from "expo-router";
 
 // CRÍTICO: reutilizamos el resolver centralizado del api/client.ts.
 // Antes esto usaba `Constants.expoConfig.extra.EXPO_BACKEND_URL` o
@@ -463,36 +464,17 @@ export function AvsIaPanel() {
     }
   };
 
-  const [streamPlayer, setStreamPlayer] = useState<{ terminal_id: string; hls_url: string | null; flv_url: string | null; stream_id: string | null } | null>(null);
-
-  const startStream = async (terminal_id: string) => {
-    pushDbg(`🎥 Stream → POST /api/avs-ia/stream/start terminal=${terminal_id}`);
-    try {
-      const token = await getToken();
-      const r: any = await apiPost("/api/avs-ia/stream/start", token, {
-        terminal_id,
-        channel: 1,
-        data_type: 0,
-        stream_type: 0,
-      });
-      pushDbg(`✓ Stream enviado (seq=${r?.seq ?? r?.command_id}). HLS=${r?.hls_url ?? "sin ZLM_PUBLIC_URL"}`);
-      if (r?.hls_url || r?.flv_url) {
-        setStreamPlayer({
-          terminal_id,
-          hls_url: r.hls_url || null,
-          flv_url: r.flv_url || null,
-          stream_id: r.stream_id || null,
-        });
-      } else {
-        Alert.alert(
-          "Streaming iniciado",
-          `Comando enviado pero no hay ZLM_PUBLIC_URL configurada para reproducir. Cmd id: ${r?.command_id ?? r?.seq}`,
-        );
-      }
-    } catch (e: any) {
-      pushDbg(`✗ Stream ERROR — ${e?.message || String(e)}`);
-      Alert.alert("Error", e?.message || String(e));
-    }
+  const router = useRouter();
+  const startStream = (terminal_id: string) => {
+    // Navegamos a la página dedicada /avs-ia/stream/[terminalId] en vez de
+    // abrir un modal. La página se encarga de llamar al endpoint, mostrar
+    // el video y el botón de talkback a pantalla completa — sin obligar
+    // al operador a scrollear buscando el modal.
+    pushDbg(`🎥 Abriendo pantalla de video para ${terminal_id}`);
+    router.push({
+      pathname: "/avs-ia/stream/[terminalId]",
+      params: { terminalId: terminal_id },
+    });
   };
 
   const renameTerminal = async (terminal_id: string, alias: string) => {
@@ -688,7 +670,7 @@ export function AvsIaPanel() {
           testID="avs-ia-dbg-panel"
         >
           <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
-            AVS IA Panel · build v3.7 · tz={tenantTz || "browser"} · BACKEND_URL={BACKEND_URL || "(vacío!)"}
+            AVS IA Panel · build v3.8 · tz={tenantTz || "browser"} · BACKEND_URL={BACKEND_URL || "(vacío!)"}
           </Text>
           {dbgLines.length === 0 ? (
             <Text style={[styles.empty, { fontSize: 11 }]}>
@@ -978,16 +960,6 @@ export function AvsIaPanel() {
       {cfgGenOpen && (
         <ConfigXmlGenerator onClose={() => setCfgGenOpen(false)} />
       )}
-      {/* Player de video en modal */}
-      {streamPlayer && (
-        <VideoPlayerModal
-          terminalId={streamPlayer.terminal_id}
-          hlsUrl={streamPlayer.hls_url}
-          flvUrl={streamPlayer.flv_url}
-          streamId={streamPlayer.stream_id}
-          onClose={() => setStreamPlayer(null)}
-        />
-      )}
     </ScrollView>
   );
 }
@@ -1239,316 +1211,6 @@ function ConfigXmlGenerator({ onClose }: { onClose: () => void }) {
 // cámara tras recibir el 0x9101). Solo web usando hls.js; en nativo
 // quedaría a implementar con expo-video (no bloqueante para MVP).
 // ─────────────────────────────────────────────────────────────────────────
-function VideoPlayerModal({
-  terminalId,
-  hlsUrl,
-  flvUrl,
-  streamId,
-  onClose,
-}: {
-  terminalId: string;
-  hlsUrl: string | null;
-  flvUrl: string | null;
-  streamId: string | null;
-  onClose: () => void;
-}) {
-  const [status, setStatus] = useState("Iniciando stream… (la cámara tarda ~3-5s en empezar a pushear)");
-  const [err, setErr] = useState<string | null>(null);
-  const [talkback, setTalkback] = useState<"idle" | "connecting" | "live" | "error">("idle");
-  const [talkbackErr, setTalkbackErr] = useState<string | null>(null);
-  const videoRef = React.useRef<any>(null);
-  const hlsRef = React.useRef<any>(null);
-  const pcRef = React.useRef<any>(null);
-  const micStreamRef = React.useRef<any>(null);
-
-  React.useEffect(() => {
-    if (Platform.OS !== "web" || !hlsUrl) return;
-    const video = videoRef.current;
-    if (!video) return;
-    let cancelled = false;
-    let retryTimer: any = null;
-
-    const tryPlay = (attempt: number) => {
-      if (cancelled) return;
-      setStatus(`Intentando conectar HLS… (intento ${attempt})`);
-      // Safari/iOS soporta HLS nativo
-      const canNative = video.canPlayType && video.canPlayType("application/vnd.apple.mpegurl");
-      if (canNative) {
-        video.src = hlsUrl;
-        video.play().catch(() => {/* require user gesture */});
-        setStatus("Stream en vivo (HLS nativo)");
-        return;
-      }
-      // Chrome/Firefox: cargar hls.js dinámicamente
-      const w = window as any;
-      if (!w.Hls) {
-        const s = w.document.createElement("script");
-        s.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js";
-        s.onload = () => tryPlay(attempt);
-        s.onerror = () => setErr("No se pudo cargar hls.js desde CDN");
-        w.document.head.appendChild(s);
-        return;
-      }
-      try {
-        if (hlsRef.current) {
-          hlsRef.current.destroy();
-        }
-        const hls = new w.Hls({ liveSyncDurationCount: 2, lowLatencyMode: true });
-        hlsRef.current = hls;
-        hls.loadSource(hlsUrl);
-        hls.attachMedia(video);
-        hls.on(w.Hls.Events.MANIFEST_PARSED, () => {
-          setStatus("Stream en vivo");
-          video.play().catch(() => {/* user gesture */});
-        });
-        hls.on(w.Hls.Events.ERROR, (_e: any, data: any) => {
-          if (data?.fatal) {
-            if (attempt < 10) {
-              retryTimer = setTimeout(() => tryPlay(attempt + 1), 2000);
-            } else {
-              setErr(`HLS error: ${data?.details ?? data?.type ?? "desconocido"}`);
-            }
-          }
-        });
-      } catch (e: any) {
-        setErr(`hls.js init: ${e?.message}`);
-      }
-    };
-
-    // Pequeño delay inicial para darle tiempo al DVR a empezar a pushear
-    retryTimer = setTimeout(() => tryPlay(1), 2500);
-
-    return () => {
-      cancelled = true;
-      if (retryTimer) clearTimeout(retryTimer);
-      try {
-        hlsRef.current?.destroy();
-      } catch {
-        /* noop */
-      }
-    };
-  }, [hlsUrl]);
-
-  // ── Talkback (audio bidireccional server → cámara) ─────────────────
-  // Flujo: usamos WHIP (WebRTC-HTTP Ingest) para publicar el micrófono
-  // a ZLMediaKit. ZLM (con módulo JT1078 Talkback) convierte el Opus
-  // a G.711A y lo re-emite como JT/T 1078 RTP hacia el DVR.
-  const startTalkback = async () => {
-    setTalkbackErr(null);
-    if (Platform.OS !== "web") {
-      setTalkbackErr("Solo web por ahora");
-      return;
-    }
-    if (talkback === "live" || talkback === "connecting") return;
-    setTalkback("connecting");
-    try {
-      // 1. Pedimos al server que active el canal JT1078 (0x9101 data_type=2)
-      const token = await getToken();
-      const r: any = await apiPost("/api/avs-ia/talkback/start", token, {
-        terminal_id: terminalId,
-        channel: 1,
-      });
-      const whipUrl: string | null = r?.talkback_whip_url || null;
-      if (!whipUrl) {
-        setTalkback("error");
-        setTalkbackErr("Backend no devolvió talkback_whip_url (¿ZLM_PUBLIC_URL configurada?)");
-        return;
-      }
-      // 2. Capturamos el micrófono
-      const w = window as any;
-      const stream = await w.navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      micStreamRef.current = stream;
-      // 3. Creamos PeerConnection y publicamos vía WHIP
-      const pc = new w.RTCPeerConnection();
-      pcRef.current = pc;
-      stream.getAudioTracks().forEach((t: any) => pc.addTrack(t, stream));
-      const offer = await pc.createOffer({ offerToReceiveAudio: false, offerToReceiveVideo: false });
-      await pc.setLocalDescription(offer);
-      const resp = await fetch(whipUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/sdp" },
-        body: offer.sdp,
-      });
-      if (!resp.ok) {
-        const t = await resp.text();
-        throw new Error(`WHIP ingest HTTP ${resp.status}: ${t.slice(0, 120)}`);
-      }
-      const answerSdp = await resp.text();
-      await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
-      setTalkback("live");
-    } catch (e: any) {
-      setTalkback("error");
-      setTalkbackErr(e?.message || String(e));
-      // Limpiamos recursos
-      try {
-        micStreamRef.current?.getTracks?.().forEach((t: any) => t.stop());
-      } catch {
-        /* noop */
-      }
-      try {
-        pcRef.current?.close?.();
-      } catch {
-        /* noop */
-      }
-      micStreamRef.current = null;
-      pcRef.current = null;
-    }
-  };
-
-  const stopTalkback = async () => {
-    // Cerramos recursos locales primero (corta el mic al instante)
-    try {
-      micStreamRef.current?.getTracks?.().forEach((t: any) => t.stop());
-    } catch {
-      /* noop */
-    }
-    try {
-      pcRef.current?.close?.();
-    } catch {
-      /* noop */
-    }
-    micStreamRef.current = null;
-    pcRef.current = null;
-    setTalkback("idle");
-    // Mandamos el stop del canal JT1078 al DVR
-    try {
-      const token = await getToken();
-      await apiPost("/api/avs-ia/talkback/stop", token, {
-        terminal_id: terminalId,
-        channel: 1,
-      });
-    } catch {
-      /* noop */
-    }
-  };
-
-  // Al desmontar el modal, asegurar cleanup de talkback
-  React.useEffect(() => {
-    return () => {
-      try {
-        micStreamRef.current?.getTracks?.().forEach((t: any) => t.stop());
-      } catch {
-        /* noop */
-      }
-      try {
-        pcRef.current?.close?.();
-      } catch {
-        /* noop */
-      }
-    };
-  }, []);
-
-  return (
-    <View
-      style={{
-        position: "absolute",
-        left: 0, right: 0, top: 0, bottom: 0,
-        backgroundColor: "rgba(0,0,0,0.85)",
-        justifyContent: "center",
-        alignItems: "center",
-        padding: spacing.md,
-      }}
-    >
-      <View
-        style={{
-          backgroundColor: colors.surface.card,
-          borderRadius: 10,
-          borderWidth: 1,
-          borderColor: colors.tactical.telemetry,
-          width: "100%",
-          maxWidth: 720,
-          overflow: "hidden",
-        }}
-      >
-        <View style={{ paddingHorizontal: spacing.md, paddingVertical: spacing.sm, borderBottomWidth: 1, borderBottomColor: colors.surface.border, flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-          <View>
-            <Text style={{ color: colors.tactical.telemetry, fontSize: 14, fontWeight: "700" }}>
-              🎥 Video en vivo · {terminalId}
-            </Text>
-            <Text style={{ color: colors.text.muted, fontSize: 11 }}>
-              stream_id: {streamId ?? "?"}
-            </Text>
-          </View>
-          <TouchableOpacity onPress={onClose}>
-            <Text style={{ color: colors.text.muted, fontSize: 20 }}>✕</Text>
-          </TouchableOpacity>
-        </View>
-
-        {Platform.OS === "web" && hlsUrl ? (
-          // En Expo Web React Native no expone <video>, usamos createElement
-          // de React para inyectar el tag nativo.
-          React.createElement("video", {
-            ref: videoRef,
-            controls: true,
-            autoPlay: true,
-            muted: true,
-            playsInline: true,
-            style: { width: "100%", maxHeight: 420, backgroundColor: "#000" },
-          })
-        ) : (
-          <View style={{ padding: spacing.md }}>
-            <Text style={{ color: colors.tactical.panic, fontSize: 12 }}>
-              Reproducción solo soportada en el panel web por ahora.
-              {"\n"}HLS URL: {hlsUrl ?? "(no disponible)"}
-              {"\n"}FLV URL: {flvUrl ?? "(no disponible)"}
-            </Text>
-          </View>
-        )}
-
-        <View style={{ padding: spacing.sm, borderTopWidth: 1, borderTopColor: colors.surface.border }}>
-          <Text style={{ color: err ? colors.tactical.panic : colors.text.secondary, fontSize: 12 }}>
-            {err ?? status}
-          </Text>
-          {hlsUrl && (
-            <Text selectable style={{ color: colors.text.muted, fontSize: 10, marginTop: 4 }}>
-              {hlsUrl}
-            </Text>
-          )}
-
-          {/* ── Audio bidireccional (push-to-talk) ── */}
-          <View style={{ flexDirection: "row", alignItems: "center", marginTop: spacing.sm }}>
-            <TouchableOpacity
-              onPressIn={startTalkback}
-              onPressOut={stopTalkback}
-              disabled={Platform.OS !== "web"}
-              style={{
-                paddingHorizontal: spacing.md,
-                paddingVertical: spacing.sm,
-                borderRadius: 24,
-                backgroundColor:
-                  talkback === "live"
-                    ? colors.tactical.panic
-                    : talkback === "connecting"
-                    ? colors.tactical.warning
-                    : colors.tactical.telemetry,
-                opacity: Platform.OS !== "web" ? 0.5 : 1,
-              }}
-              testID="avs-ia-talkback-btn"
-            >
-              <Text style={{ color: "#fff", fontWeight: "700", fontSize: 13 }}>
-                {talkback === "live"
-                  ? "🔴 Transmitiendo — soltá para cortar"
-                  : talkback === "connecting"
-                  ? "⏳ Conectando mic…"
-                  : "🎤 Mantené presionado para hablar"}
-              </Text>
-            </TouchableOpacity>
-          </View>
-          {talkbackErr && (
-            <Text style={{ color: colors.tactical.panic, fontSize: 11, marginTop: 4 }}>
-              ✗ Talkback: {talkbackErr}
-            </Text>
-          )}
-          {Platform.OS !== "web" && (
-            <Text style={{ color: colors.text.muted, fontSize: 10, marginTop: 4 }}>
-              Audio bidireccional disponible solo en el panel web por ahora.
-            </Text>
-          )}
-        </View>
-      </View>
-    </View>
-  );
-}
 
 const styles = StyleSheet.create({
   container: { flex: 1, padding: spacing.md },

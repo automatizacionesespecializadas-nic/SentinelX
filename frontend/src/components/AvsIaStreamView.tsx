@@ -1,0 +1,459 @@
+import React, { useState, useCallback } from "react";
+import {
+  View,
+  Text,
+  TouchableOpacity,
+  Platform,
+  StyleSheet,
+  ActivityIndicator,
+  ScrollView,
+} from "react-native";
+import { ArrowLeft, Mic, X } from "lucide-react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { colors, spacing } from "@/src/theme";
+import { getBaseUrl, TOKEN_KEY } from "@/src/api/client";
+import { storage } from "@/src/utils/storage";
+
+/**
+ * AvsIaStreamView — pantalla completa de video + talkback para una cámara.
+ * Se invoca como ruta /avs-ia/stream/[terminalId] en vez de modal, así el
+ * operador no tiene que scrollear ni compite con el resto del panel.
+ */
+export function AvsIaStreamView({
+  terminalId,
+  onBack,
+}: {
+  terminalId: string;
+  onBack: () => void;
+}) {
+  const insets = useSafeAreaInsets();
+  const [streamData, setStreamData] = useState<{
+    hls_url: string | null;
+    flv_url: string | null;
+    stream_id: string | null;
+    queued?: boolean;
+  } | null>(null);
+  const [starting, setStarting] = useState(false);
+  const [status, setStatus] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  const [talkback, setTalkback] = useState<"idle" | "connecting" | "live" | "error">("idle");
+  const [talkbackErr, setTalkbackErr] = useState<string | null>(null);
+  const videoRef = React.useRef<any>(null);
+  const hlsRef = React.useRef<any>(null);
+  const pcRef = React.useRef<any>(null);
+  const micStreamRef = React.useRef<any>(null);
+
+  const getToken = async (): Promise<string> =>
+    (await storage.secureGet<string>(TOKEN_KEY, "")) || "";
+
+  const apiPost = async (path: string, body: any) => {
+    const BACKEND_URL = getBaseUrl() || "";
+    const token = await getToken();
+    const r = await fetch(`${BACKEND_URL}${path}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(body),
+    });
+    const text = await r.text();
+    if (!r.ok) throw new Error(`HTTP ${r.status}: ${text.slice(0, 160)}`);
+    try {
+      return JSON.parse(text);
+    } catch {
+      return {};
+    }
+  };
+
+  const startStream = useCallback(async () => {
+    setStarting(true);
+    setErr(null);
+    setStatus("Enviando comando 0x9101 a la cámara…");
+    try {
+      const r: any = await apiPost("/api/avs-ia/stream/start", {
+        terminal_id: terminalId,
+        channel: 1,
+        data_type: 0,
+        stream_type: 0,
+      });
+      setStreamData({
+        hls_url: r?.hls_url ?? null,
+        flv_url: r?.flv_url ?? null,
+        stream_id: r?.stream_id ?? null,
+        queued: r?.queued === true,
+      });
+      if (r?.queued) {
+        setStatus("Comando encolado — se enviará cuando la cámara abra el próximo TCP (<5s)");
+      } else {
+        setStatus("Comando enviado. Esperando que el DVR empiece a pushear video (~3-5s)…");
+      }
+    } catch (e: any) {
+      setErr(e?.message || String(e));
+      setStatus("");
+    } finally {
+      setStarting(false);
+    }
+  }, [terminalId]);
+
+  // Arranca el stream automáticamente al entrar a la página
+  React.useEffect(() => {
+    startStream();
+  }, [startStream]);
+
+  // Cuando tenemos hls_url, cargamos el player
+  React.useEffect(() => {
+    if (Platform.OS !== "web" || !streamData?.hls_url) return;
+    const video = videoRef.current;
+    if (!video) return;
+    let cancelled = false;
+    let retryTimer: any = null;
+    const hlsUrl = streamData.hls_url;
+
+    const tryPlay = (attempt: number) => {
+      if (cancelled) return;
+      setStatus(`Conectando HLS… (intento ${attempt})`);
+      const canNative = video.canPlayType && video.canPlayType("application/vnd.apple.mpegurl");
+      if (canNative) {
+        video.src = hlsUrl;
+        video.play().catch(() => {});
+        setStatus("🔴 Stream en vivo (HLS nativo)");
+        return;
+      }
+      const w = window as any;
+      if (!w.Hls) {
+        const s = w.document.createElement("script");
+        s.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js";
+        s.onload = () => tryPlay(attempt);
+        s.onerror = () => setErr("No se pudo cargar hls.js desde CDN");
+        w.document.head.appendChild(s);
+        return;
+      }
+      try {
+        if (hlsRef.current) hlsRef.current.destroy();
+        const hls = new w.Hls({ liveSyncDurationCount: 2, lowLatencyMode: true });
+        hlsRef.current = hls;
+        hls.loadSource(hlsUrl);
+        hls.attachMedia(video);
+        hls.on(w.Hls.Events.MANIFEST_PARSED, () => {
+          setStatus("🔴 Stream en vivo");
+          video.play().catch(() => {});
+        });
+        hls.on(w.Hls.Events.ERROR, (_e: any, data: any) => {
+          if (data?.fatal) {
+            if (attempt < 20) {
+              retryTimer = setTimeout(() => tryPlay(attempt + 1), 2000);
+            } else {
+              setErr(
+                `HLS no responde después de ${attempt} intentos. ` +
+                  `Verificá que ZLMediaKit esté recibiendo el push JT1078 del DVR.`,
+              );
+            }
+          }
+        });
+      } catch (e: any) {
+        setErr(`hls.js init: ${e?.message}`);
+      }
+    };
+    retryTimer = setTimeout(() => tryPlay(1), 2500);
+    return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      try {
+        hlsRef.current?.destroy();
+      } catch {
+        /* noop */
+      }
+    };
+  }, [streamData?.hls_url]);
+
+  // Talkback — WHIP publish mic → ZLM → JT1078 → DVR
+  const startTalkback = async () => {
+    setTalkbackErr(null);
+    if (Platform.OS !== "web") {
+      setTalkbackErr("Solo web por ahora");
+      return;
+    }
+    if (talkback === "live" || talkback === "connecting") return;
+    setTalkback("connecting");
+    try {
+      const r: any = await apiPost("/api/avs-ia/talkback/start", {
+        terminal_id: terminalId,
+        channel: 1,
+      });
+      const whipUrl: string | null = r?.talkback_whip_url || null;
+      if (!whipUrl) {
+        setTalkback("error");
+        setTalkbackErr("Backend no devolvió talkback_whip_url (¿ZLM_PUBLIC_URL configurada?)");
+        return;
+      }
+      const w = window as any;
+      const stream = await w.navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      micStreamRef.current = stream;
+      const pc = new w.RTCPeerConnection();
+      pcRef.current = pc;
+      stream.getAudioTracks().forEach((t: any) => pc.addTrack(t, stream));
+      const offer = await pc.createOffer({ offerToReceiveAudio: false, offerToReceiveVideo: false });
+      await pc.setLocalDescription(offer);
+      const resp = await fetch(whipUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/sdp" },
+        body: offer.sdp,
+      });
+      if (!resp.ok) {
+        const t = await resp.text();
+        throw new Error(`WHIP ingest HTTP ${resp.status}: ${t.slice(0, 120)}`);
+      }
+      const answerSdp = await resp.text();
+      await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+      setTalkback("live");
+    } catch (e: any) {
+      setTalkback("error");
+      setTalkbackErr(e?.message || String(e));
+      try {
+        micStreamRef.current?.getTracks?.().forEach((t: any) => t.stop());
+      } catch {
+        /* noop */
+      }
+      try {
+        pcRef.current?.close?.();
+      } catch {
+        /* noop */
+      }
+      micStreamRef.current = null;
+      pcRef.current = null;
+    }
+  };
+  const stopTalkback = async () => {
+    try {
+      micStreamRef.current?.getTracks?.().forEach((t: any) => t.stop());
+    } catch {
+      /* noop */
+    }
+    try {
+      pcRef.current?.close?.();
+    } catch {
+      /* noop */
+    }
+    micStreamRef.current = null;
+    pcRef.current = null;
+    setTalkback("idle");
+    try {
+      await apiPost("/api/avs-ia/talkback/stop", {
+        terminal_id: terminalId,
+        channel: 1,
+      });
+    } catch {
+      /* noop */
+    }
+  };
+
+  // Cleanup al desmontar
+  React.useEffect(() => {
+    return () => {
+      try {
+        micStreamRef.current?.getTracks?.().forEach((t: any) => t.stop());
+      } catch {
+        /* noop */
+      }
+      try {
+        pcRef.current?.close?.();
+      } catch {
+        /* noop */
+      }
+    };
+  }, []);
+
+  return (
+    <View style={[styles.wrap, { paddingTop: insets.top }]}>
+      {/* Top bar */}
+      <View style={styles.topBar}>
+        <TouchableOpacity onPress={onBack} style={styles.backBtn} testID="stream-back">
+          <ArrowLeft size={20} color={colors.text.primary} />
+          <Text style={styles.backTxt}>Volver</Text>
+        </TouchableOpacity>
+        <View style={{ flex: 1 }}>
+          <Text style={styles.title} numberOfLines={1}>
+            🎥 Video en vivo
+          </Text>
+          <Text style={styles.subtitle} numberOfLines={1}>
+            {terminalId}
+          </Text>
+        </View>
+      </View>
+
+      <ScrollView contentContainerStyle={{ padding: spacing.md }}>
+        {/* Player */}
+        <View style={styles.playerBox}>
+          {Platform.OS === "web" && streamData?.hls_url ? (
+            React.createElement("video", {
+              ref: videoRef,
+              controls: true,
+              autoPlay: true,
+              muted: true,
+              playsInline: true,
+              style: { width: "100%", maxHeight: 520, backgroundColor: "#000" },
+            })
+          ) : starting ? (
+            <View style={styles.center}>
+              <ActivityIndicator color={colors.tactical.telemetry} />
+              <Text style={styles.statusTxt}>{status || "Iniciando…"}</Text>
+            </View>
+          ) : (
+            <View style={styles.center}>
+              <Text style={styles.statusTxt}>
+                {Platform.OS !== "web"
+                  ? "Reproducción solo soportada en el panel web por ahora.\nHLS: " +
+                    (streamData?.hls_url ?? "(no disponible)")
+                  : "Esperando URL del stream…"}
+              </Text>
+            </View>
+          )}
+        </View>
+
+        {/* Status + URLs */}
+        <View style={styles.statusCard}>
+          <Text style={[styles.statusTxt, err && { color: colors.tactical.panic }]}>
+            {err ?? status}
+          </Text>
+          {streamData?.queued && (
+            <Text style={styles.hintTxt}>
+              ⏳ El comando está en cola. Si la cámara no conecta en 30-60s, probablemente el DVR no
+              está accesible desde el servidor TCP.
+            </Text>
+          )}
+          {streamData?.hls_url && (
+            <Text selectable style={styles.urlTxt}>
+              {streamData.hls_url}
+            </Text>
+          )}
+        </View>
+
+        {/* Talkback */}
+        <View style={styles.talkCard}>
+          <Text style={styles.talkTitle}>🎤 Audio bidireccional (talkback)</Text>
+          <Text style={styles.talkHelp}>
+            Mantené el botón presionado para hablar. Tu voz llega al parlante del vehículo.
+          </Text>
+          <TouchableOpacity
+            onPressIn={startTalkback}
+            onPressOut={stopTalkback}
+            disabled={Platform.OS !== "web"}
+            style={[
+              styles.talkBtn,
+              {
+                backgroundColor:
+                  talkback === "live"
+                    ? colors.tactical.panic
+                    : talkback === "connecting"
+                    ? colors.tactical.warning
+                    : colors.tactical.telemetry,
+                opacity: Platform.OS !== "web" ? 0.5 : 1,
+              },
+            ]}
+            testID="talkback-btn"
+          >
+            <Mic size={18} color="#fff" />
+            <Text style={styles.talkBtnTxt}>
+              {talkback === "live"
+                ? "🔴 Transmitiendo — soltá para cortar"
+                : talkback === "connecting"
+                ? "⏳ Conectando mic…"
+                : "Mantené presionado para hablar"}
+            </Text>
+          </TouchableOpacity>
+          {talkbackErr && <Text style={styles.errTxt}>✗ Talkback: {talkbackErr}</Text>}
+          {Platform.OS !== "web" && (
+            <Text style={styles.hintTxt}>
+              Audio bidireccional disponible solo en el panel web por ahora.
+            </Text>
+          )}
+        </View>
+
+        <TouchableOpacity onPress={startStream} style={styles.retryBtn}>
+          <Text style={styles.retryTxt}>↻ Reintentar stream</Text>
+        </TouchableOpacity>
+      </ScrollView>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  wrap: {
+    flex: 1,
+    backgroundColor: colors.bg.charcoal,
+  },
+  topBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    gap: spacing.sm,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.surface.border,
+    backgroundColor: colors.surface.card,
+  },
+  backBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+  },
+  backTxt: { color: colors.text.primary, fontSize: 13, fontWeight: "600" },
+  title: { color: colors.tactical.telemetry, fontSize: 15, fontWeight: "700" },
+  subtitle: { color: colors.text.muted, fontSize: 11 },
+  playerBox: {
+    backgroundColor: "#000",
+    borderRadius: 10,
+    overflow: "hidden",
+    minHeight: 220,
+  },
+  center: { flex: 1, padding: spacing.lg, alignItems: "center", justifyContent: "center", gap: spacing.sm },
+  statusCard: {
+    marginTop: spacing.md,
+    backgroundColor: colors.surface.card,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: 10,
+    padding: spacing.md,
+  },
+  statusTxt: { color: colors.text.secondary, fontSize: 13 },
+  hintTxt: { color: colors.text.muted, fontSize: 11, marginTop: 6 },
+  urlTxt: { color: colors.text.muted, fontSize: 10, marginTop: 6 },
+  talkCard: {
+    marginTop: spacing.md,
+    backgroundColor: colors.surface.card,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: 10,
+    padding: spacing.md,
+  },
+  talkTitle: { color: colors.text.primary, fontSize: 14, fontWeight: "700" },
+  talkHelp: { color: colors.text.muted, fontSize: 12, marginTop: 4, marginBottom: spacing.sm },
+  talkBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    paddingVertical: 14,
+    paddingHorizontal: spacing.lg,
+    borderRadius: 28,
+  },
+  talkBtnTxt: { color: "#fff", fontWeight: "700", fontSize: 14 },
+  errTxt: { color: colors.tactical.panic, fontSize: 11, marginTop: spacing.sm },
+  retryBtn: {
+    marginTop: spacing.md,
+    alignSelf: "center",
+    paddingVertical: 8,
+    paddingHorizontal: spacing.lg,
+    borderRadius: 20,
+    backgroundColor: colors.surface.elevated,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+  },
+  retryTxt: { color: colors.text.secondary, fontSize: 12, fontWeight: "600" },
+});
+
+// Compat: X icon import used but no longer required
+export { X };

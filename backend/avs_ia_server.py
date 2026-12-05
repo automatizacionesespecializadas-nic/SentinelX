@@ -268,6 +268,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
             "last_register_at": datetime.now(timezone.utc),
             "last_seen_at": datetime.now(timezone.utc),
             "last_peer": f"{peer[0]}:{peer[1]}" if peer else None,
+            "peer_ip": peer[0] if peer else None,
             "manufacturer": register_info.get("manufacturer") or "Streamax",
             "model": register_info.get("model") or "AD Plus",
             "protocol": "JT808-2013",
@@ -452,16 +453,21 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
         cached = _peer_ip_to_canonical.get(peer_ip) if peer_ip else None
         if not cached and peer_ip:
             # 2) Lookup en Mongo: cámara canónica (ICCID real, no unknown-*)
-            # con last_peer que inicie con esta peer_ip en la última hora.
-            # SOBREVIVE a restarts del standalone y evita duplicación como
-            # "Kia Sorento OFFLINE" + "cámara pendiente de ID ONLINE" en
-            # el panel cuando la cámara reconecta tras un deploy.
+            # con last_peer que inicie con esta peer_ip. Tomamos la MÁS
+            # RECIENTE — sin cortar por tiempo, para que cámaras que
+            # estuvieron offline días sigan reconociéndose al reconectar.
+            # En entornos con varias cámaras detrás del mismo NAT la
+            # IP se comparte y el operador tiene que usar alias — pero
+            # no es nuestro caso ahora.
+            # IMPORTANTE: también matcheamos cuando last_peer está en
+            # formato "ip:port" o simplemente la ip, por compatibilidad.
             try:
-                one_hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
                 match = await db.avs_ia_terminals.find_one(
                     {
-                        "last_peer": {"$regex": f"^{re.escape(peer_ip)}:"},
-                        "last_seen_at": {"$gte": one_hour_ago},
+                        "$or": [
+                            {"last_peer": {"$regex": f"^{re.escape(peer_ip)}(:|$)"}},
+                            {"peer_ip": peer_ip},
+                        ],
                         "superseded_by": {"$exists": False},
                         "terminal_id": {"$not": {"$regex": "^unknown-"}},
                     },
@@ -471,7 +477,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                     cached = match["terminal_id"]
                     _peer_ip_to_canonical[peer_ip] = cached
                     logger.info(
-                        f"[avs-ia] 🔗 re-bind por peer_ip={peer_ip} → {cached} (Mongo lookup)"
+                        f"[avs-ia] 🔗 re-bind por peer_ip={peer_ip} → {cached} "
+                        f"(Mongo lookup, última vez {match.get('last_seen_at')})"
                     )
             except Exception:
                 logger.exception("Mongo lookup peer_ip→canonical falló")
@@ -1958,6 +1965,22 @@ async def avs_ia_talkback_start(
     tcp_enabled = os.environ.get("AVS_IA_TCP_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
     distributed_mode = use_queue or not tcp_enabled
 
+    # Auto-detect por heartbeat (igual que stream/start).
+    if not distributed_mode and _tcp_server is None:
+        try:
+            db_probe = request.app.state.db
+            hb = await db_probe["avs_ia_server_health"].find_one(
+                {"service": "avs_ia_tcp"}, sort=[("last_seen_at", -1)],
+            )
+            if hb and hb.get("last_seen_at"):
+                ls = hb["last_seen_at"]
+                if ls.tzinfo is None:
+                    ls = ls.replace(tzinfo=timezone.utc)
+                if (datetime.now(timezone.utc) - ls).total_seconds() < 30:
+                    distributed_mode = True
+        except Exception:
+            pass
+
     if distributed_mode:
         db = request.app.state.db
         doc = {
@@ -1995,7 +2018,33 @@ async def avs_ia_talkback_start(
             stream_type=0,
         )
     except TerminalNotConnectedError:
-        raise HTTPException(status_code=404, detail="Terminal no conectado")
+        # Fallback: encolar en vez de 404
+        db_fb = request.app.state.db
+        doc = {
+            "terminal_id": req.terminal_id,
+            "cmd": "start_stream",
+            "params": {
+                "server_ip": req.server_ip,
+                "tcp_port": req.tcp_port,
+                "udp_port": 0,
+                "channel": req.channel,
+                "data_type": 2,
+                "stream_type": 0,
+            },
+            "status": "pending",
+            "created_at": datetime.now(timezone.utc),
+            "created_by": getattr(user, "user_id", None),
+            "is_talkback": True,
+            "queued_fallback": True,
+        }
+        res_fb = await db_fb["avs_ia_commands_pending"].insert_one(doc)
+        return {
+            "ok": True,
+            "queued": True,
+            "command_id": str(res_fb.inserted_id),
+            "note": "Terminal no tenía socket activo — comando encolado para delivery en la próxima conexión.",
+            **_build_talkback_ingest_url(req.terminal_id, req.channel),
+        }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {**result, **_build_talkback_ingest_url(req.terminal_id, req.channel)}
@@ -2011,6 +2060,21 @@ async def avs_ia_talkback_stop(
     use_queue = os.environ.get("AVS_IA_USE_PENDING_QUEUE", "").strip().lower() in ("true", "1", "yes", "on")
     tcp_enabled = os.environ.get("AVS_IA_TCP_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
     distributed_mode = use_queue or not tcp_enabled
+
+    if not distributed_mode and _tcp_server is None:
+        try:
+            db_probe = request.app.state.db
+            hb = await db_probe["avs_ia_server_health"].find_one(
+                {"service": "avs_ia_tcp"}, sort=[("last_seen_at", -1)],
+            )
+            if hb and hb.get("last_seen_at"):
+                ls = hb["last_seen_at"]
+                if ls.tzinfo is None:
+                    ls = ls.replace(tzinfo=timezone.utc)
+                if (datetime.now(timezone.utc) - ls).total_seconds() < 30:
+                    distributed_mode = True
+        except Exception:
+            pass
 
     if distributed_mode:
         db = request.app.state.db
@@ -2034,7 +2098,8 @@ async def avs_ia_talkback_stop(
             data_type=2,
         )
     except TerminalNotConnectedError:
-        raise HTTPException(status_code=404, detail="Terminal no conectado")
+        # Si ya no está conectada, considerarlo "stop ok" implícito.
+        return {"ok": True, "queued": False, "note": "Terminal ya no estaba conectado"}
     return result
 
 
