@@ -900,7 +900,34 @@ async def avs_ia_frame_trace(
     return {"count": len(rows), "items": rows}
 
 
-@avs_ia_router.get("/alerts")
+@avs_ia_router.post("/debug/kick-all")
+async def avs_ia_debug_kick_all(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Debug: encola un comando ``kick_all`` para que el servicio AVS IA
+    standalone cierre TODOS los sockets activos y fuerce a cada cámara a
+    reconectar — con lo que vuelven a enviar un 0x0100 Register nuevo y
+    podemos capturar el body hex completo con identidad real.
+
+    Útil únicamente durante la auditoría de identidad JT808. Operación
+    reversible, no modifica configuración persistente.
+    """
+    db = request.app.state.db
+    doc = {
+        "terminal_id": "*",
+        "cmd": "kick_all",
+        "status": "pending",
+        "created_at": datetime.now(timezone.utc),
+        "created_by": getattr(user, "user_id", None),
+    }
+    res = await db["avs_ia_commands_pending"].insert_one(doc)
+    return {
+        "ok": True,
+        "queued": True,
+        "command_id": str(res.inserted_id),
+        "note": "El standalone cerrará sockets en el próximo poll (<3s).",
+    }
 async def avs_ia_alerts(
     request: Request,
     estado: Optional[str] = None,

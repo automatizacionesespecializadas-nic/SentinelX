@@ -87,6 +87,36 @@ async def _dispatch_pending_commands(db) -> None:
             async for doc in cursor:
                 tid = str(doc.get("terminal_id", ""))
                 cmd = str(doc.get("cmd", ""))
+
+                # ---------- Comando de debug: kick_all ----------
+                # Cierra TODOS los sockets activos para forzar reconexión
+                # (y por tanto un nuevo 0x0100 Register). Útil cuando la
+                # cámara ya está autenticada en sesión previa y no re-emite
+                # el Register con la identidad.
+                if cmd == "kick_all":
+                    try:
+                        # import diferido para evitar circulares
+                        from avs_ia_server import active_connections  # type: ignore
+                    except Exception:
+                        active_connections = {}
+                    kicked = 0
+                    for k, (w, _p) in list(active_connections.items()):
+                        try:
+                            w.close()
+                            kicked += 1
+                        except Exception:
+                            pass
+                    await coll.update_one(
+                        {"_id": doc["_id"]},
+                        {"$set": {
+                            "status": "sent",
+                            "sent_at": _utcnow(),
+                            "result": {"kicked": kicked},
+                        }},
+                    )
+                    log.warning(f"🔌 KICK_ALL ejecutado — sockets cerrados={kicked}")
+                    continue
+
                 if cmd != "start_stream":
                     await coll.update_one(
                         {"_id": doc["_id"]},

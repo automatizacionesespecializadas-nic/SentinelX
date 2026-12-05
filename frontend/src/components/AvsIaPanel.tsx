@@ -148,6 +148,19 @@ export function AvsIaPanel() {
     return () => clearInterval(id);
   }, [load]);
 
+  const kickAll = async () => {
+    try {
+      const token = await getToken();
+      const r: any = await apiPost("/api/avs-ia/debug/kick-all", token, {});
+      Alert.alert(
+        "Kick enviado",
+        `Comando encolado. En <3s el standalone cerrará los sockets y las cámaras reconectarán enviando un nuevo 0x0100.\n\ncommand_id: ${r?.command_id ?? "?"}`,
+      );
+    } catch (e: any) {
+      Alert.alert("Error", e?.message || String(e));
+    }
+  };
+
   const debugLastRegister = async () => {
     try {
       const token = await getToken();
@@ -269,6 +282,9 @@ export function AvsIaPanel() {
           </TouchableOpacity>
           <TouchableOpacity onPress={debugLastRegister} style={styles.btnGhost} testID="avs-ia-debug-0100">
             <Text style={styles.btnGhostText}>🔍 Último 0x0100</Text>
+          </TouchableOpacity>
+          <TouchableOpacity onPress={kickAll} style={styles.btnGhost} testID="avs-ia-kick-all">
+            <Text style={styles.btnGhostText}>🔌 Kick cámaras</Text>
           </TouchableOpacity>
           {zlmResult && (
             <Text
