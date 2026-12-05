@@ -30,7 +30,8 @@ import {
 } from "react-native";
 import { Camera, Wifi, WifiOff, Play, AlertTriangle, RefreshCw, CheckCircle2, XCircle } from "lucide-react-native";
 import { colors, spacing, radius, typography } from "@/src/theme";
-import { getBaseUrl } from "@/src/api/client";
+import { getBaseUrl, TOKEN_KEY } from "@/src/api/client";
+import { storage } from "@/src/utils/storage";
 
 // CRÍTICO: reutilizamos el resolver centralizado del api/client.ts.
 // Antes esto usaba `Constants.expoConfig.extra.EXPO_BACKEND_URL` o
@@ -137,20 +138,14 @@ async function apiPost<T>(path: string, token: string | null, body: any): Promis
 
 async function getToken(): Promise<string | null> {
   try {
-    const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
-    // La clave correcta usada por AuthContext es "sentinelx_token" (ver
-    // /app/frontend/src/api/client.ts → TOKEN_KEY). La versión anterior
-    // buscaba "sentinelx_access_token" que no existe y devolvía null →
-    // todas las llamadas salían sin Authorization y recibían 401.
-    const t = await AsyncStorage.getItem("sentinelx_token");
-    if (t) return t;
-    // Fallbacks defensivos por si alguna versión histórica guardó con
-    // otra clave. Nunca deben hacer falta en producción actual.
-    const alt =
-      (await AsyncStorage.getItem("sentinelx_access_token")) ||
-      (await AsyncStorage.getItem("access_token")) ||
-      null;
-    return alt;
+    // CRÍTICO: AuthContext guarda el token con storage.secureSet (cifrado
+    // con una clave simétrica + padding). Si leyéramos con
+    // AsyncStorage.getItem obtendríamos el CIPHERTEXT en base64 → el
+    // backend intenta decodificar el JWT y falla con
+    // "Invalid crypto padding". Debemos usar el MISMO helper secureGet
+    // que AuthContext para que la cadena se descifre correctamente.
+    const t = await storage.secureGet<string>(TOKEN_KEY, "");
+    return t || null;
   } catch {
     return null;
   }
@@ -424,7 +419,7 @@ export function AvsIaPanel() {
           testID="avs-ia-dbg-panel"
         >
           <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
-            AVS IA Panel · build v2.4 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
+            AVS IA Panel · build v2.5 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
           </Text>
           {dbgLines.length === 0 ? (
             <Text style={[styles.empty, { fontSize: 11 }]}>
