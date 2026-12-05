@@ -213,6 +213,8 @@ export function AvsIaPanel() {
   const [cfgGenOpen, setCfgGenOpen] = useState(false);
   const [renameFor, setRenameFor] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
+  const [expandedCam, setExpandedCam] = useState<string | null>(null);
+  const [mergeMode, setMergeMode] = useState<{ obsolete: string } | null>(null);
 
   // Tenant timezone — toda hora que se muestra al usuario tiene que ir
   // en la TZ configurada en Empresa (no en la del navegador). Si la
@@ -512,6 +514,28 @@ export function AvsIaPanel() {
     }
   };
 
+  const mergeInto = async (keepId: string, obsoleteId: string) => {
+    pushDbg(`🔗 Merge → mover ${obsoleteId} → ${keepId}`);
+    try {
+      const token = await getToken();
+      const r: any = await apiPost(
+        `/api/avs-ia/terminals/${encodeURIComponent(keepId)}/merge-from/${encodeURIComponent(obsoleteId)}`,
+        token,
+        {},
+      );
+      pushDbg(`✓ Merge OK — alertas=${r?.alertas_movidas} tele=${r?.telemetria_movida}`);
+      Alert.alert(
+        "Cámaras fusionadas",
+        `${r?.alertas_movidas ?? 0} alertas y ${r?.telemetria_movida ?? 0} puntos de telemetría movidos a:\n${keepId}`,
+      );
+      setMergeMode(null);
+      await load();
+    } catch (e: any) {
+      pushDbg(`✗ Merge ERROR — ${e?.message || String(e)}`);
+      Alert.alert("Error", e?.message || String(e));
+    }
+  };
+
   const backfillUnknown = async () => {
     pushDbg("🧹 Backfill → POST /api/avs-ia/debug/backfill-unknown …");
     try {
@@ -664,7 +688,7 @@ export function AvsIaPanel() {
           testID="avs-ia-dbg-panel"
         >
           <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
-            AVS IA Panel · build v3.6 · tz={tenantTz || "browser"} · BACKEND_URL={BACKEND_URL || "(vacío!)"}
+            AVS IA Panel · build v3.7 · tz={tenantTz || "browser"} · BACKEND_URL={BACKEND_URL || "(vacío!)"}
           </Text>
           {dbgLines.length === 0 ? (
             <Text style={[styles.empty, { fontSize: 11 }]}>
@@ -689,71 +713,28 @@ export function AvsIaPanel() {
         </View>
       </View>
 
-      {/* Alertas IA (activas) */}
+      {/* ═══════════════════════════════════════════════════════
+          CÁMARAS CON ALERTAS — UX jerárquica
+          Cada cámara muestra: nombre, estado, contador de alertas.
+          Al tocarla se despliegan sus alertas. Mucho más limpio que
+          tener una lista global de alertas suelta del contexto de
+          qué cámara disparó cada una.
+         ═══════════════════════════════════════════════════════ */}
       <View style={styles.sectionHdr}>
-        <AlertTriangle size={16} color={colors.tactical.panic} />
-        <Text style={styles.sectionTitle}>Alertas IA activas</Text>
-        <Text style={styles.sectionBadge}>{alerts.length}</Text>
+        <Camera size={16} color={colors.text.secondary} />
+        <Text style={styles.sectionTitle}>Cámaras</Text>
+        <Text style={styles.sectionBadge}>{terminals.length}</Text>
         {alerts.some((a) => a?.terminal_id?.startsWith("unknown-")) && (
           <TouchableOpacity
             onPress={backfillUnknown}
             style={[styles.btnGhost, { marginLeft: "auto", paddingVertical: 4, paddingHorizontal: 8 }]}
             testID="avs-ia-backfill-unknown"
           >
-            <Text style={[styles.btnGhostText, { fontSize: 11 }]}>🧹 Re-etiquetar históricas</Text>
+            <Text style={[styles.btnGhostText, { fontSize: 11 }]}>🧹 Re-etiquetar</Text>
           </TouchableOpacity>
         )}
       </View>
-      {alerts.length === 0 ? (
-        <Text style={styles.empty}>Sin alertas activas</Text>
-      ) : (
-        alerts.map((a, i) => {
-          const typeInfo = _alarmTypeInfo(a);
-          const lat = typeof a?.lat === "number" ? a.lat.toFixed(6) : null;
-          const lon = typeof a?.lon === "number" ? a.lon.toFixed(6) : null;
-          const spd = typeof a?.speed_kmh === "number" ? a.speed_kmh.toFixed(1) : null;
-          const whenStr = fmtDateTime(a?.received_at);
-          const termLabel = labelForTerminalId(a?.terminal_id);
-          const isOpen = expandedAlertIdx === i;
-          return (
-            <View key={`${a?.terminal_id ?? "?"}_${a?.received_at ?? i}_${i}`}>
-              <TouchableOpacity
-                onPress={() => setExpandedAlertIdx(isOpen ? null : i)}
-                style={[
-                  styles.alertCard,
-                  { borderLeftColor: typeInfo.color },
-                  isOpen && { borderBottomLeftRadius: 0, borderBottomRightRadius: 0, marginBottom: 0 },
-                ]}
-                testID={`avs-ia-alert-${i}`}
-              >
-                <View style={styles.rowBetween}>
-                  <Text style={styles.alertTitle}>
-                    {typeInfo.icon} {typeInfo.label}
-                  </Text>
-                  <Text style={styles.metaTxt}>{whenStr}</Text>
-                </View>
-                <Text style={styles.alertMeta}>
-                  {termLabel}
-                  {typeof a?.alarm_level === "number" ? ` · nivel ${a.alarm_level}` : ""}
-                  {lat && lon ? ` · ${lat}, ${lon}` : ""}
-                  {spd !== null ? ` · ${spd} km/h` : ""}
-                </Text>
-                <Text style={[styles.metaTxt, { fontSize: 10, marginTop: 2 }]}>
-                  {isOpen ? "▼ Ocultar detalle" : "▶ Ver detalle"}
-                </Text>
-              </TouchableOpacity>
-              {isOpen && <AlertInlineDetail alert={a} color={typeInfo.color} fmtDateTime={fmtDateTime} termLabel={termLabel} />}
-            </View>
-          );
-        })
-      )}
 
-      {/* Terminales */}
-      <View style={styles.sectionHdr}>
-        <Camera size={16} color={colors.text.secondary} />
-        <Text style={styles.sectionTitle}>Terminales registrados</Text>
-        <Text style={styles.sectionBadge}>{terminals.length}</Text>
-      </View>
       {loading && terminals.length === 0 ? (
         <ActivityIndicator color={colors.tactical.telemetry} style={{ marginTop: spacing.md }} />
       ) : terminals.length === 0 ? (
@@ -766,52 +747,96 @@ export function AvsIaPanel() {
         terminals.map((t) => {
           const display = t.alias || shortId(t.terminal_id);
           const isRenaming = renameFor === t.terminal_id;
+          const isExpanded = expandedCam === t.terminal_id;
           const recentlyActive = (t as any).recently_active === true;
           const secsAgo = (t as any).seconds_since_last_frame;
           const statusLabel = t.online
             ? "ONLINE"
             : recentlyActive
-            ? `ACTIVA (hace ${secsAgo}s)`
+            ? `ACTIVA · ${secsAgo}s`
             : "OFFLINE";
           const statusColor = t.online
             ? colors.tactical.safe
             : recentlyActive
             ? colors.tactical.telemetry
             : colors.text.muted;
-          // Mostramos Iniciar video también para recently_active: el
-          // standalone encolará el 0x9101 y lo mandará cuando la cámara
-          // abra el próximo TCP (suele ser cada pocos segundos para DVRs
-          // que envían alertas en ráfaga).
           const canStartStream = t.online || recentlyActive;
+          const camAlerts = alerts.filter((a) => a?.terminal_id === t.terminal_id);
+          const isPending = t.terminal_id?.startsWith("unknown-");
           return (
             <View key={t.terminal_id} style={styles.termCard}>
-              <View style={styles.rowBetween}>
-                <View style={[styles.rowAlign, { flex: 1, flexWrap: "wrap" }]}>
-                  {t.online ? (
-                    <CheckCircle2 size={16} color={colors.tactical.safe} />
-                  ) : recentlyActive ? (
-                    <Wifi size={16} color={colors.tactical.telemetry} />
-                  ) : (
-                    <XCircle size={16} color={colors.text.muted} />
-                  )}
-                  <Text style={styles.termId}>{display}</Text>
-                  <Text
-                    style={{
-                      color: statusColor,
-                      fontSize: 11,
-                      fontWeight: "700",
-                      marginLeft: spacing.xs,
-                    }}
-                  >
-                    {statusLabel}
-                  </Text>
-                  {t.alias && (
-                    <Text style={[styles.metaTxt, { marginLeft: spacing.xs, fontSize: 10 }]}>
-                      · ID: {shortId(t.terminal_id)}
+              {/* Header fila: estado + nombre + contador + acciones */}
+              <TouchableOpacity
+                onPress={() => setExpandedCam(isExpanded ? null : t.terminal_id)}
+                activeOpacity={0.7}
+              >
+                <View style={styles.rowBetween}>
+                  <View style={[styles.rowAlign, { flex: 1, flexWrap: "wrap" }]}>
+                    {t.online ? (
+                      <CheckCircle2 size={16} color={colors.tactical.safe} />
+                    ) : recentlyActive ? (
+                      <Wifi size={16} color={colors.tactical.telemetry} />
+                    ) : (
+                      <XCircle size={16} color={colors.text.muted} />
+                    )}
+                    <Text style={styles.termId}>{display}</Text>
+                    <Text
+                      style={{
+                        color: statusColor,
+                        fontSize: 11,
+                        fontWeight: "700",
+                        marginLeft: spacing.xs,
+                      }}
+                    >
+                      {statusLabel}
                     </Text>
-                  )}
+                    {camAlerts.length > 0 && (
+                      <View
+                        style={{
+                          marginLeft: spacing.sm,
+                          backgroundColor: colors.tactical.panic,
+                          borderRadius: 10,
+                          paddingHorizontal: 8,
+                          paddingVertical: 2,
+                        }}
+                      >
+                        <Text style={{ color: "#fff", fontSize: 11, fontWeight: "700" }}>
+                          {camAlerts.length} {camAlerts.length === 1 ? "alerta" : "alertas"}
+                        </Text>
+                      </View>
+                    )}
+                    {t.alias && (
+                      <Text style={[styles.metaTxt, { marginLeft: spacing.xs, fontSize: 10 }]}>
+                        · ID: {shortId(t.terminal_id)}
+                      </Text>
+                    )}
+                  </View>
+                  <Text style={[styles.metaTxt, { fontSize: 11 }]}>
+                    {isExpanded ? "▼" : "▶"}
+                  </Text>
                 </View>
-                <View style={{ flexDirection: "row", gap: 6 }}>
+                <Text style={styles.termMeta}>
+                  {t.last_register_at || t.last_seen_at
+                    ? `Última actividad: ${fmtDateTime(t.last_seen_at || t.last_register_at)}`
+                    : "Sin registros"}
+                  {t.last_peer ? ` · ${t.last_peer}` : ""}
+                  {t.model ? ` · ${t.model}` : ""}
+                </Text>
+              </TouchableOpacity>
+
+              {/* Si estamos eligiendo este terminal como destino de un merge */}
+              {mergeMode && mergeMode.obsolete !== t.terminal_id && !isPending && (
+                <TouchableOpacity
+                  onPress={() => mergeInto(t.terminal_id, mergeMode.obsolete)}
+                  style={[styles.btnPrimary, { marginTop: spacing.sm, alignSelf: "flex-start" }]}
+                >
+                  <Text style={styles.btnPrimaryText}>→ Fusionar {`"${shortId(mergeMode.obsolete)}"`} en esta</Text>
+                </TouchableOpacity>
+              )}
+
+              {/* Botones de acción cuando expandida */}
+              {isExpanded && !mergeMode && (
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: spacing.sm }}>
                   <TouchableOpacity
                     onPress={() => {
                       setRenameFor(isRenaming ? null : t.terminal_id);
@@ -820,7 +845,7 @@ export function AvsIaPanel() {
                     style={styles.btnGhost}
                     testID={`avs-ia-rename-${t.terminal_id}`}
                   >
-                    <Text style={styles.btnGhostText}>{isRenaming ? "Cancelar" : "✏️ Nombre"}</Text>
+                    <Text style={styles.btnGhostText}>{isRenaming ? "Cancelar" : "✏️ Renombrar"}</Text>
                   </TouchableOpacity>
                   {canStartStream && (
                     <TouchableOpacity
@@ -832,8 +857,29 @@ export function AvsIaPanel() {
                       <Text style={styles.btnPrimaryText}>Iniciar video</Text>
                     </TouchableOpacity>
                   )}
+                  {isPending && (
+                    <TouchableOpacity
+                      onPress={() => {
+                        setMergeMode({ obsolete: t.terminal_id });
+                        pushDbg(`🔗 Modo fusión: elegí una cámara real donde mover los datos de "${shortId(t.terminal_id)}"`);
+                      }}
+                      style={[styles.btnGhost, { borderColor: colors.tactical.telemetry }]}
+                    >
+                      <Text style={[styles.btnGhostText, { color: colors.tactical.telemetry }]}>🔗 Fusionar con otra</Text>
+                    </TouchableOpacity>
+                  )}
                 </View>
-              </View>
+              )}
+              {mergeMode?.obsolete === t.terminal_id && (
+                <View style={{ marginTop: spacing.sm, flexDirection: "row", gap: 6, alignItems: "center" }}>
+                  <Text style={[styles.metaTxt, { flex: 1 }]}>
+                    👆 Elegí abajo la cámara real donde mover los datos
+                  </Text>
+                  <TouchableOpacity onPress={() => setMergeMode(null)} style={styles.btnGhost}>
+                    <Text style={styles.btnGhostText}>Cancelar</Text>
+                  </TouchableOpacity>
+                </View>
+              )}
               {isRenaming && (
                 <View style={{ flexDirection: "row", marginTop: spacing.sm, gap: 6 }}>
                   <TextInput
@@ -862,14 +908,67 @@ export function AvsIaPanel() {
                   </TouchableOpacity>
                 </View>
               )}
-              <Text style={styles.termMeta}>
-                {t.last_register_at || t.last_seen_at
-                  ? `Última actividad: ${fmtDateTime(t.last_seen_at || t.last_register_at)}`
-                  : "Sin registros"}
-                {t.last_peer ? ` · ${t.last_peer}` : ""}
-                {t.model ? ` · ${t.model}` : ""}
-                {t.firmware_version ? ` · fw ${t.firmware_version}` : ""}
-              </Text>
+
+              {/* Alertas de esta cámara — se despliegan al abrir el card */}
+              {isExpanded && (
+                <View style={{ marginTop: spacing.sm }}>
+                  <Text style={[styles.metaTxt, { marginBottom: 4, fontSize: 11 }]}>
+                    <AlertTriangle size={11} color={colors.tactical.panic} />{" "}
+                    Alertas activas de esta cámara: {camAlerts.length}
+                  </Text>
+                  {camAlerts.length === 0 ? (
+                    <Text style={[styles.empty, { fontSize: 11, paddingVertical: spacing.xs }]}>
+                      Sin alertas activas
+                    </Text>
+                  ) : (
+                    camAlerts.map((a, i) => {
+                      const typeInfo = _alarmTypeInfo(a);
+                      const lat = typeof a?.lat === "number" ? a.lat.toFixed(6) : null;
+                      const lon = typeof a?.lon === "number" ? a.lon.toFixed(6) : null;
+                      const spd = typeof a?.speed_kmh === "number" ? a.speed_kmh.toFixed(1) : null;
+                      const whenStr = fmtDateTime(a?.received_at);
+                      const alertKey = `${t.terminal_id}_${a?.received_at ?? i}_${i}`;
+                      const isAlertOpen = expandedAlertIdx === i && expandedCam === t.terminal_id;
+                      return (
+                        <View key={alertKey}>
+                          <TouchableOpacity
+                            onPress={() => setExpandedAlertIdx(isAlertOpen ? null : i)}
+                            style={[
+                              styles.alertCard,
+                              { borderLeftColor: typeInfo.color },
+                              isAlertOpen && { borderBottomLeftRadius: 0, borderBottomRightRadius: 0, marginBottom: 0 },
+                            ]}
+                          >
+                            <View style={styles.rowBetween}>
+                              <Text style={styles.alertTitle}>
+                                {typeInfo.icon} {typeInfo.label}
+                              </Text>
+                              <Text style={styles.metaTxt}>{whenStr}</Text>
+                            </View>
+                            <Text style={styles.alertMeta}>
+                              {typeof a?.alarm_level === "number" ? `Nivel ${a.alarm_level}` : ""}
+                              {lat && lon ? ` · ${lat}, ${lon}` : ""}
+                              {spd !== null ? ` · ${spd} km/h` : ""}
+                              {(a as any)?.hits > 1 ? ` · ${(a as any).hits} repeticiones` : ""}
+                            </Text>
+                            <Text style={[styles.metaTxt, { fontSize: 10, marginTop: 2 }]}>
+                              {isAlertOpen ? "▼ Ocultar detalle" : "▶ Ver detalle"}
+                            </Text>
+                          </TouchableOpacity>
+                          {isAlertOpen && (
+                            <AlertInlineDetail
+                              alert={a}
+                              color={typeInfo.color}
+                              fmtDateTime={fmtDateTime}
+                              termLabel={display}
+                            />
+                          )}
+                        </View>
+                      );
+                    })
+                  )}
+                </View>
+              )}
             </View>
           );
         })

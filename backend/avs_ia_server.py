@@ -27,8 +27,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import struct
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -446,9 +447,34 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
     # "unknown-<peer>" para tener AL MENOS una referencia en
     # active_connections y que el panel vea la cámara.
     if resolved_id == "000000000000" or not resolved_id:
-        # Cache en módulo: peer_ip → último ICCID visto.
         peer_ip = peer[0] if peer else None
+        # 1) Cache en memoria (rápido pero volátil entre restarts)
         cached = _peer_ip_to_canonical.get(peer_ip) if peer_ip else None
+        if not cached and peer_ip:
+            # 2) Lookup en Mongo: cámara canónica (ICCID real, no unknown-*)
+            # con last_peer que inicie con esta peer_ip en la última hora.
+            # SOBREVIVE a restarts del standalone y evita duplicación como
+            # "Kia Sorento OFFLINE" + "cámara pendiente de ID ONLINE" en
+            # el panel cuando la cámara reconecta tras un deploy.
+            try:
+                one_hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
+                match = await db.avs_ia_terminals.find_one(
+                    {
+                        "last_peer": {"$regex": f"^{re.escape(peer_ip)}:"},
+                        "last_seen_at": {"$gte": one_hour_ago},
+                        "superseded_by": {"$exists": False},
+                        "terminal_id": {"$not": {"$regex": "^unknown-"}},
+                    },
+                    sort=[("last_seen_at", -1)],
+                )
+                if match:
+                    cached = match["terminal_id"]
+                    _peer_ip_to_canonical[peer_ip] = cached
+                    logger.info(
+                        f"[avs-ia] 🔗 re-bind por peer_ip={peer_ip} → {cached} (Mongo lookup)"
+                    )
+            except Exception:
+                logger.exception("Mongo lookup peer_ip→canonical falló")
         if cached:
             resolved_id = cached
         else:
@@ -1359,6 +1385,60 @@ async def avs_ia_debug_kick_all(
     }
 
 
+@avs_ia_router.post("/terminals/{keep_id}/merge-from/{obsolete_id}")
+async def avs_ia_terminal_merge(
+    keep_id: str,
+    obsolete_id: str,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Fusiona dos terminales duplicados en uno. Mueve TODAS las alertas
+    y telemetría del `obsolete_id` al `keep_id`, y marca el obsolete_id
+    como superseded_by=keep_id. Útil cuando una cámara aparece como
+    "cámara pendiente de ID" + "Kia Sorento" después de un deploy porque
+    el cache peer_ip→ICCID se perdió.
+
+    No borra NADA: solo re-etiqueta y marca obsoleto. Reversible.
+    """
+    if keep_id == obsolete_id:
+        return {"ok": False, "error": "keep_id == obsolete_id"}
+    db = request.app.state.db
+    res_al = await db.avs_ia_alertas.update_many(
+        {"terminal_id": obsolete_id},
+        {"$set": {"terminal_id": keep_id, "merged_from": obsolete_id}},
+    )
+    res_tm = await db.telemetry.update_many(
+        {"terminal_id": obsolete_id},
+        {"$set": {"terminal_id": keep_id, "merged_from": obsolete_id}},
+    )
+    res_sup = await db.avs_ia_terminals.update_one(
+        {"terminal_id": obsolete_id},
+        {"$set": {"superseded_by": keep_id, "connection_status": "offline"}},
+    )
+    # También actualizamos last_seen_at del keep_id al mayor de ambos
+    try:
+        obs_doc = await db.avs_ia_terminals.find_one({"terminal_id": obsolete_id})
+        keep_doc = await db.avs_ia_terminals.find_one({"terminal_id": keep_id})
+        if obs_doc and keep_doc:
+            o_ls = obs_doc.get("last_seen_at")
+            k_ls = keep_doc.get("last_seen_at")
+            if o_ls and (not k_ls or o_ls > k_ls):
+                await db.avs_ia_terminals.update_one(
+                    {"terminal_id": keep_id},
+                    {"$set": {"last_seen_at": o_ls, "last_peer": obs_doc.get("last_peer")}},
+                )
+    except Exception:
+        logger.exception("Error sincronizando last_seen tras merge")
+    return {
+        "ok": True,
+        "keep": keep_id,
+        "obsolete": obsolete_id,
+        "alertas_movidas": res_al.modified_count,
+        "telemetria_movida": res_tm.modified_count,
+        "obsolete_marked": res_sup.modified_count,
+    }
+
+
 @avs_ia_router.post("/terminals/{terminal_id}/rename")
 async def avs_ia_terminal_rename(
     terminal_id: str,
@@ -1744,11 +1824,36 @@ async def avs_ia_stream_start(
          el TCP corre en otro servicio (p.ej. `avs_ia_standalone.py` en
          un segundo contenedor de Railway) → encolamos el comando en
          `avs_ia_commands_pending` y el standalone lo despacha.
+
+    Auto-detección: si no hay flag explícita PERO existe un heartbeat
+    fresco (<30s) del standalone en Mongo, forzamos modo distribuido.
+    Esto evita el bug que resultaba en 404 "Terminal no conectado"
+    cuando las env vars no estaban correctamente configuradas.
     """
     # Detectar modo
     use_queue = os.environ.get("AVS_IA_USE_PENDING_QUEUE", "").strip().lower() in ("true", "1", "yes", "on")
     tcp_enabled = os.environ.get("AVS_IA_TCP_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
     distributed_mode = use_queue or not tcp_enabled
+
+    # Auto-detección por heartbeat. Si el TCP local no está arriba pero
+    # hay un heartbeat fresco del standalone, estamos de facto en modo
+    # distribuido aunque los env vars no lo digan.
+    if not distributed_mode and _tcp_server is None:
+        try:
+            db_probe = request.app.state.db
+            hb = await db_probe["avs_ia_server_health"].find_one(
+                {"service": "avs_ia_tcp"},
+                sort=[("last_seen_at", -1)],
+            )
+            if hb and hb.get("last_seen_at"):
+                ls = hb["last_seen_at"]
+                if ls.tzinfo is None:
+                    ls = ls.replace(tzinfo=timezone.utc)
+                if (datetime.now(timezone.utc) - ls).total_seconds() < 30:
+                    distributed_mode = True
+                    logger.info("[avs-ia] stream/start: auto-detectado distribuido por heartbeat fresco")
+        except Exception:
+            logger.exception("Auto-detect distribuido falló; sigo monolítico")
 
     if distributed_mode:
         # MODO DISTRIBUIDO → encolar en Mongo
@@ -1789,7 +1894,34 @@ async def avs_ia_stream_start(
             stream_type=req.stream_type,
         )
     except TerminalNotConnectedError:
-        raise HTTPException(status_code=404, detail="Terminal no conectado")
+        # Fallback: en vez de 404 inútil, encolar el comando. El
+        # dispatcher lo entregará cuando la cámara abra su próximo TCP
+        # (típicamente <5s en cámaras que mandan alertas en ráfaga).
+        db_fb = request.app.state.db
+        doc = {
+            "terminal_id": req.terminal_id,
+            "cmd": "start_stream",
+            "params": {
+                "server_ip": req.server_ip,
+                "tcp_port": req.tcp_port,
+                "udp_port": req.udp_port,
+                "channel": req.channel,
+                "data_type": req.data_type,
+                "stream_type": req.stream_type,
+            },
+            "status": "pending",
+            "created_at": datetime.now(timezone.utc),
+            "created_by": getattr(user, "user_id", None),
+            "queued_fallback": True,
+        }
+        res_fb = await db_fb["avs_ia_commands_pending"].insert_one(doc)
+        return {
+            "ok": True,
+            "queued": True,
+            "command_id": str(res_fb.inserted_id),
+            "note": "Terminal no tenía socket activo — comando encolado para delivery en la próxima conexión.",
+            **_build_hls_urls(req.terminal_id, req.channel),
+        }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception:
