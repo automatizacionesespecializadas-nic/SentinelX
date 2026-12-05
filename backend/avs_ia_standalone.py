@@ -7,25 +7,30 @@ mismo repo). SOLO expone el puerto TCP 6015 para que las cámaras JT808
 ni endpoints REST → Railway no hace healthcheck HTTP que podría matar
 el proceso.
 
-Comparte MongoDB con el backend principal (misma `MONGO_URL`, misma
-db `SentinelX`, mismas collections `telemetry` / `avs_ia_terminals` /
-`avs_ia_alertas` / `avs_ia_commands_pending`).
+Comparte MongoDB con el backend principal — usa EXACTAMENTE el mismo
+``mongo_config.py`` (resolución de MONGO_URL con override
+MONGO_PUBLIC_URL y DB_NAME con override RAILWAY_DB_NAME). Esto garantiza
+que los dos procesos leen/escriben la MISMA base de datos sin importar
+qué overrides haya en Railway.
 
-El backend principal lee esos datos para el panel y escribe comandos
-pendientes (p.ej. iniciar stream 0x9101) en `avs_ia_commands_pending`;
-este standalone hace polling corto y despacha los comandos a las cámaras
-que tenga conectadas.
+El backend principal lee ``avs_ia_server_health`` para saber si este
+servicio TCP está vivo, lee ``avs_ia_terminals`` / ``avs_ia_alertas`` /
+telemetría para el panel, y escribe comandos pendientes
+(``avs_ia_commands_pending``) que este standalone despacha.
 
 Variables de entorno:
-  - MONGO_URL              (REQUERIDA)  Compartida con backend principal.
-  - MONGO_DB_NAME          (opc.)       Default "SentinelX".
-  - AVS_IA_TCP_PORT        (opc.)       Default 6015.
-  - AVS_IA_TCP_HOST        (opc.)       Default "0.0.0.0".
-  - AVS_IA_CMD_POLL_SEC    (opc.)       Default 3 (polling de comandos).
+  - MONGO_URL              (REQ)     Igual que backend principal.
+  - MONGO_PUBLIC_URL       (opc.)    Override Railway → preview Emergent.
+  - DB_NAME                (REQ)     Igual que backend principal.
+  - RAILWAY_DB_NAME        (opc.)    Override preview Emergent.
+  - AVS_IA_TCP_PORT        (opc.)    Default 6015.
+  - AVS_IA_TCP_HOST        (opc.)    Default "0.0.0.0".
+  - AVS_IA_CMD_POLL_SEC    (opc.)    Default 3.
 
 Uso en Railway:
-  - Custom Start Command: `python backend/avs_ia_standalone.py`
-  - Networking → TCP Proxy → Puerto: 6015
+  - Root Directory: ``backend``
+  - Start Command:  ``python avs_ia_standalone.py``
+  - Networking → TCP Proxy → Puerto 6015
 """
 from __future__ import annotations
 
@@ -38,9 +43,17 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from dotenv import load_dotenv
-from motor.motor_asyncio import AsyncIOMotorClient
 
 load_dotenv()
+
+# Usamos EL MISMO resolver que el backend HTTP. Garantiza que ambos
+# procesos (HTTP y TCP) acaban hablando con la MISMA base de datos
+# aunque Railway tenga MONGO_PUBLIC_URL / RAILWAY_DB_NAME configurados.
+from mongo_config import (  # noqa: E402
+    get_db_name,
+    get_primary_mongo_url,
+    resolve_mongo_client,
+)
 
 from avs_ia_server import (  # noqa: E402
     active_connections,
@@ -204,20 +217,44 @@ async def _heartbeat_loop(db) -> None:
 
 
 async def main() -> int:
-    mongo_url = os.environ.get("MONGO_URL")
-    if not mongo_url:
-        log.error("❌ MONGO_URL no está configurada. Saliendo.")
+    # Usamos el MISMO resolver que el backend HTTP. Esto garantiza que
+    # ambos procesos acaban en la misma DB aunque Railway tenga overrides
+    # (MONGO_PUBLIC_URL / RAILWAY_DB_NAME).
+    primary = get_primary_mongo_url()
+    if not primary:
+        log.error("❌ No hay MONGO_URL ni MONGO_PUBLIC_URL definidas. Saliendo.")
         return 1
 
-    db_name = os.environ.get("MONGO_DB_NAME", "SentinelX")
-    client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=10000)
-    db = client[db_name]
+    db_name = get_db_name()
+    if not db_name:
+        log.error("❌ No hay DB_NAME ni RAILWAY_DB_NAME definidas. Saliendo.")
+        return 1
+
     try:
-        await db.command("ping")
-        log.info(f"✅ MongoDB conectado → db='{db_name}'")
+        client, uri_used = await resolve_mongo_client()
     except Exception as e:
         log.exception(f"❌ No se pudo conectar a MongoDB: {e}")
         return 2
+    db = client[db_name]
+    try:
+        await db.command("ping")
+    except Exception as e:
+        log.exception(f"❌ Ping a db='{db_name}' falló: {e}")
+        return 3
+
+    # Log de verificación cruzada: debe coincidir con el backend HTTP.
+    try:
+        from urllib.parse import urlparse
+        p = urlparse(uri_used)
+        host_port = p.hostname or "?"
+        if p.port:
+            host_port += f":{p.port}"
+    except Exception:
+        host_port = "?"
+    log.warning(
+        "🔗 Mongo resuelto → host=%s db='%s'. DEBE COINCIDIR con el backend HTTP.",
+        host_port, db_name,
+    )
 
     fake_app = SimpleNamespace()
     fake_app.state = SimpleNamespace()

@@ -797,14 +797,16 @@ async def avs_ia_status(request: Request, user: CurrentUser = Depends(get_curren
         }
 
     # Modo distribuido: leer heartbeat del servicio standalone.
+    hb = None
+    hb_error = None
     try:
         db = request.app.state.db
         hb = await db["avs_ia_server_health"].find_one(
             {"service": "avs_ia_tcp"},
             sort=[("last_seen_at", -1)],
         )
-    except Exception:
-        hb = None
+    except Exception as e:
+        hb_error = f"{type(e).__name__}: {e}"
 
     if hb and hb.get("last_seen_at"):
         last_seen = hb["last_seen_at"]
@@ -820,6 +822,15 @@ async def avs_ia_status(request: Request, user: CurrentUser = Depends(get_curren
                 "active_terminals": hb.get("active_terminals", []),
                 "count": int(hb.get("count", 0)),
             }
+        # Heartbeat presente pero obsoleto → útil para diagnóstico
+        return {
+            "tcp_server_up": False,
+            "mode": "distributed",
+            "active_terminals": [],
+            "count": 0,
+            "offline_reason": "stale_heartbeat",
+            "standalone_last_seen_sec_ago": int(age),
+        }
 
     # Ni local ni distribuido saludable → TCP OFFLINE.
     return {
@@ -827,6 +838,12 @@ async def avs_ia_status(request: Request, user: CurrentUser = Depends(get_curren
         "mode": "monolithic" if local_up else "distributed",
         "active_terminals": [],
         "count": 0,
+        "offline_reason": (
+            "no_heartbeat_document_in_db"
+            if hb is None and hb_error is None else
+            ("db_error:" + hb_error) if hb_error else
+            "heartbeat_missing_last_seen_at"
+        ),
     }
 
 
@@ -927,6 +944,86 @@ async def avs_ia_debug_kick_all(
         "queued": True,
         "command_id": str(res.inserted_id),
         "note": "El standalone cerrará sockets en el próximo poll (<3s).",
+    }
+
+
+@avs_ia_router.get("/debug/mongo-wiring")
+async def avs_ia_debug_mongo_wiring(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Debug crítico: devuelve qué DB está usando ESTE backend HTTP y qué
+    ve en las colecciones AVS IA. Útil para confirmar que backend y
+    standalone están hablando a la MISMA base de datos.
+
+    No expone credenciales. Solo nombre de DB, host + estado de colecciones.
+    """
+    from urllib.parse import urlparse
+    import os as _os
+    db = request.app.state.db
+    uri = _os.environ.get("MONGO_PUBLIC_URL") or _os.environ.get("MONGO_URL") or ""
+    try:
+        p = urlparse(uri)
+        host = p.hostname or "?"
+        port = p.port
+    except Exception:
+        host, port = "?", None
+
+    # Documento de heartbeat del standalone
+    hb = await db["avs_ia_server_health"].find_one({"service": "avs_ia_tcp"})
+    hb_info: Dict[str, Any] = {"present": bool(hb)}
+    if hb:
+        hb.pop("_id", None)
+        last = hb.get("last_seen_at")
+        if isinstance(last, datetime):
+            delta = (datetime.now(timezone.utc) - last).total_seconds()
+            hb_info["last_seen_at_iso"] = last.isoformat()
+            hb_info["seconds_ago"] = int(delta)
+            hb_info["fresh_lt_60s"] = delta < 60
+        hb_info["pid"] = hb.get("pid")
+        hb_info["count"] = hb.get("count")
+        hb_info["active_terminals"] = hb.get("active_terminals")
+
+    # Comandos pendientes
+    pend_total = await db["avs_ia_commands_pending"].count_documents({})
+    pend_pending = await db["avs_ia_commands_pending"].count_documents({"status": "pending"})
+    last_cmd = None
+    cursor = db["avs_ia_commands_pending"].find({}).sort("created_at", -1).limit(1)
+    async for d in cursor:
+        d["_id"] = str(d["_id"])
+        if isinstance(d.get("created_at"), datetime):
+            d["created_at"] = d["created_at"].isoformat()
+        if isinstance(d.get("sent_at"), datetime):
+            d["sent_at"] = d["sent_at"].isoformat()
+        last_cmd = d
+
+    # Trazas forenses
+    trace_total = await db["avs_ia_frame_trace"].count_documents({})
+    trace_0100 = await db["avs_ia_frame_trace"].count_documents({"msg_id": "0x0100"})
+
+    return {
+        "ok": True,
+        "backend_mongo": {
+            "host": host, "port": port,
+            "db_name": db.name,
+            "override_public_url_active": bool(_os.environ.get("MONGO_PUBLIC_URL")),
+            "override_railway_db_name_active": bool(_os.environ.get("RAILWAY_DB_NAME")),
+        },
+        "standalone_heartbeat": hb_info,
+        "commands_pending": {
+            "total": pend_total,
+            "pending": pend_pending,
+            "last_command": last_cmd,
+        },
+        "frame_trace": {
+            "total": trace_total,
+            "count_0x0100": trace_0100,
+        },
+        "verdict": (
+            "✅ backend y standalone comparten DB"
+            if hb_info.get("fresh_lt_60s")
+            else "⚠️ NO hay heartbeat fresco del standalone — revisar MONGO_URL/DB_NAME o que el standalone esté vivo"
+        ),
     }
 async def avs_ia_alerts(
     request: Request,

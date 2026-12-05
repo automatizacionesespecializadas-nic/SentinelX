@@ -161,6 +161,43 @@ export function AvsIaPanel() {
     }
   };
 
+  const mongoWiring = async () => {
+    try {
+      const token = await getToken();
+      const r: any = await apiGet("/api/avs-ia/debug/mongo-wiring", token);
+      const b = r?.backend_mongo || {};
+      const hb = r?.standalone_heartbeat || {};
+      const cp = r?.commands_pending || {};
+      const ft = r?.frame_trace || {};
+      const msg = [
+        `VERDICT: ${r?.verdict ?? "?"}`,
+        "",
+        "— BACKEND HTTP (este proceso) —",
+        `host: ${b.host}:${b.port ?? "?"}`,
+        `db:   ${b.db_name}`,
+        `MONGO_PUBLIC_URL activo: ${b.override_public_url_active}`,
+        `RAILWAY_DB_NAME activo:  ${b.override_railway_db_name_active}`,
+        "",
+        "— HEARTBEAT standalone —",
+        `present: ${hb.present}`,
+        `seconds_ago: ${hb.seconds_ago ?? "?"}`,
+        `fresh_lt_60s: ${hb.fresh_lt_60s ?? "?"}`,
+        `pid: ${hb.pid ?? "?"}  count: ${hb.count ?? "?"}`,
+        "",
+        "— QUEUE (commands_pending) —",
+        `total: ${cp.total}   pending: ${cp.pending}`,
+        `last: ${cp.last_command ? JSON.stringify(cp.last_command).slice(0, 180) : "none"}`,
+        "",
+        "— FRAME TRACE —",
+        `total: ${ft.total}   count_0x0100: ${ft.count_0x0100}`,
+      ].join("\n");
+      Alert.alert("Diagnóstico Mongo", msg);
+      console.log("[AVS IA] mongo-wiring:", JSON.stringify(r, null, 2));
+    } catch (e: any) {
+      Alert.alert("Error", e?.message || String(e));
+    }
+  };
+
   const debugLastRegister = async () => {
     try {
       const token = await getToken();
@@ -285,6 +322,9 @@ export function AvsIaPanel() {
           </TouchableOpacity>
           <TouchableOpacity onPress={kickAll} style={styles.btnGhost} testID="avs-ia-kick-all">
             <Text style={styles.btnGhostText}>🔌 Kick cámaras</Text>
+          </TouchableOpacity>
+          <TouchableOpacity onPress={mongoWiring} style={styles.btnGhost} testID="avs-ia-mongo-wiring">
+            <Text style={styles.btnGhostText}>🧪 Diagnóstico Mongo</Text>
           </TouchableOpacity>
           {zlmResult && (
             <Text
