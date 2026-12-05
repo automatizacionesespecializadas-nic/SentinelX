@@ -1173,7 +1173,11 @@ async def avs_ia_generate_config_xml(
     if not phone or not phone.isdigit() or not (6 <= len(phone) <= 20):
         raise HTTPException(
             status_code=400,
-            detail="terminal_phone_number debe ser 6-20 dígitos numéricos",
+            detail=(
+                "terminal_phone_number debe ser 6-20 dígitos numéricos. "
+                "Podés usar el Serial Number del DVR (solo dígitos), el IMEI del "
+                "módem 4G, el ICCID del SIM, o un ID propio tipo 010001."
+            ),
         )
     if not device_id:
         raise HTTPException(status_code=400, detail="device_id es requerido")
@@ -1210,8 +1214,8 @@ async def avs_ia_generate_config_xml(
         f'strFD_ProvincialId="{esc(province_id)}" '
         f'strFD_CityDomainId="{esc(city_id)}" '
         f'strFD_CarColors="{plate_color}" '
-        f'strFD_TerminalType="" '
-        f'strFD_TerminalID="" '
+        f'strFD_TerminalType="SentinelX" '
+        f'strFD_TerminalID="{esc(phone)}" '   # replicamos Phone acá por compatibilidad
         f'strFD_FacturerID="SMX" '
         f'strFD_CarVIN="" '
         f'strFD_CarType="" '

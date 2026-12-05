@@ -538,7 +538,7 @@ export function AvsIaPanel() {
           testID="avs-ia-dbg-panel"
         >
           <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
-            AVS IA Panel · build v3.1 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
+            AVS IA Panel · build v3.2 · BACKEND_URL={BACKEND_URL || "(vacío!)"}
           </Text>
           {dbgLines.length === 0 ? (
             <Text style={[styles.empty, { fontSize: 11 }]}>
@@ -773,13 +773,22 @@ function ConfigXmlGenerator({ onClose }: { onClose: () => void }) {
   const [xml, setXml] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
+  // Toma un string arbitrario (serial con letras, IMEI con separadores, etc.)
+  // y devuelve solo sus dígitos. Trunca a 20 porque es el max del campo BCD.
+  const digitsOnly = (s: string) => s.replace(/\D/g, "").slice(0, 20);
+
   const generate = async () => {
     setErr(null);
     setXml(null);
+    const cleanPhone = digitsOnly(phone);
+    if (cleanPhone.length < 6) {
+      setErr("Terminal Phone Number necesita ≥ 6 dígitos después de limpiar letras y símbolos");
+      return;
+    }
     try {
       const token = await getToken();
       const r: any = await apiPost("/api/avs-ia/generate-config-xml", token, {
-        terminal_phone_number: phone.trim(),
+        terminal_phone_number: cleanPhone,
         device_id: deviceId.trim(),
         vehicle_plate: plate.trim(),
         server_ip: serverIp.trim(),
@@ -833,7 +842,7 @@ function ConfigXmlGenerator({ onClose }: { onClose: () => void }) {
       </Text>
 
       {[
-        { label: "Terminal Phone Number (BCD, 6-20 dígitos)", value: phone, set: setPhone, hint: "ej. 010001" },
+        { label: "Terminal Phone Number (6-20 dígitos — podés usar Serial, IMEI o tu propio ID)", value: phone, set: setPhone, hint: "ej. 010001 · o 866425049123456 (IMEI) · o SMX2508156000 (Serial)" },
         { label: "Device ID (alfanum)", value: deviceId, set: setDeviceId, hint: "ej. AD001" },
         { label: "Vehicle Plate", value: plate, set: setPlate, hint: "ej. ABC123" },
         { label: "Server IP (host JT808)", value: serverIp, set: setServerIp, hint: "iriguchi.proxy.rlwy.net" },
@@ -858,6 +867,9 @@ function ConfigXmlGenerator({ onClose }: { onClose: () => void }) {
           />
         </View>
       ))}
+      <Text style={{ color: colors.text.muted, fontSize: 10, marginTop: 4, marginBottom: 2 }}>
+        💡 Al generar, limpiamos letras/guiones del Phone Number para dejar solo dígitos (compatible BCD).
+      </Text>
 
       <TouchableOpacity
         onPress={generate}
