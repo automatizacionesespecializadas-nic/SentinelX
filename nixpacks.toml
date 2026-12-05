@@ -22,3 +22,17 @@ cmds = [
 # No seteamos [start] aquí — respetamos el comando que ya configuraste
 # en Railway dashboard (según RAILWAY_DEPLOY.md:
 #   `uvicorn server:app --host 0.0.0.0 --port $PORT --app-dir backend`)
+#
+# IMPORTANTE (Iter 78): FORZAMOS --workers 1 explícitamente aunque
+# Railway o WEB_CONCURRENCY intenten correr multi-worker. Razón:
+# `avs_ia_server.py` abre un TCP listener en el puerto 6015 dentro
+# del lifespan de FastAPI; con N workers el problema es doble:
+#   (a) todos intentan bindear el mismo puerto → errno 98 y crashes
+#       de contenedor (aunque SO_REUSEPORT lo resuelve, el ruido de
+#       logs confunde);
+#   (b) `active_connections` es memoria por proceso → un REST
+#       /stream/start cae en cualquier worker y puede devolver 404.
+# Con 1 worker ambos problemas desaparecen. Para escalar horizontalmente,
+# se suben REPLICAS en Railway (separan IP:puerto a nivel red), no workers.
+[start]
+cmd = "uvicorn server:app --host 0.0.0.0 --port $PORT --app-dir backend --workers 1"
