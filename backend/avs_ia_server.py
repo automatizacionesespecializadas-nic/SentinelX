@@ -1283,8 +1283,10 @@ async def test_zlm(user: CurrentUser = Depends(get_current_user)):
     """
     import httpx
 
-    # Tolerante a typos frecuentes: aceptamos ZLM_SECRET (correcto),
-    # ZML_SECRET (typo) y ZLMEDIAKIT_SECRET (nombre largo).
+    # Tolerante a typos frecuentes y variantes: aceptamos ZLM_SECRET
+    # (nombre más corto), ZLM_API_SECRET (el que suele poner Railway en
+    # la imagen oficial de ZLMediaKit), ZML_SECRET (typo) y
+    # ZLMEDIAKIT_SECRET (nombre largo).
     zlm_url = (
         os.environ.get("ZLM_INTERNAL_URL")
         or os.environ.get("ZML_INTERNAL_URL")
@@ -1292,6 +1294,7 @@ async def test_zlm(user: CurrentUser = Depends(get_current_user)):
     )
     zlm_secret = (
         os.environ.get("ZLM_SECRET")
+        or os.environ.get("ZLM_API_SECRET")
         or os.environ.get("ZML_SECRET")
         or os.environ.get("ZLMEDIAKIT_SECRET")
     )
