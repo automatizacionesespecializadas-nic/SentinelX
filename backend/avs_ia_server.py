@@ -226,6 +226,16 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
         resolved_id = header_terminal_id if header_terminal_id != "000000000000" else None
 
     peer = writer.get_extra_info("peername")
+    # NORMALIZACIÓN CRÍTICA: Railway (y muchos proxys Linux) exponen el
+    # socket TCP como IPv6 dual-stack, así que peer[0] puede llegar como
+    # "::ffff:100.64.0.1" en lugar de "100.64.0.1". Si guardamos uno en
+    # Mongo y matcheamos con el otro, el lookup por peer_ip nunca
+    # encuentra a la cámara. Normalizamos a la forma IPv4 pura siempre
+    # que sea un mapped-address.
+    if peer:
+        _p0 = peer[0]
+        if isinstance(_p0, str) and _p0.startswith("::ffff:"):
+            peer = (_p0[len("::ffff:"):],) + peer[1:]
     server_seq = _next_server_seq(resolved_id or header_terminal_id)
 
     # ── Registro ────────────────────────────────────────────────────────
@@ -532,6 +542,14 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
             resolved_id = cached
         else:
             resolved_id = f"unknown-{peer[0]}-{peer[1]}" if peer else "unknown"
+            # Log diagnóstico: ¿por qué caímos al marcador? (ver qué peer
+            # exacto estamos viendo y qué canónicas hay para comparar).
+            logger.warning(
+                f"[avs-ia] ⚠ cayendo a {resolved_id} — "
+                f"peer_raw={writer.get_extra_info('peername')} "
+                f"peer_normalized_ip={peer_ip} "
+                f"cache_keys={list(_peer_ip_to_canonical.keys())}"
+            )
 
     # Asegurar binding de la conexión también cuando la cámara saltea 0x0100
     # (reconexiones con auth guardada). Pero NUNCA pisar un resolved_id válido

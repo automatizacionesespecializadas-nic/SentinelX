@@ -841,7 +841,7 @@ export function AvsIaPanel() {
           testID="avs-ia-dbg-panel"
         >
           <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
-            AVS IA Panel · build v4.3 · tz={tenantTz || "browser"} · diag-tools · BACKEND_URL={BACKEND_URL || "(vacío!)"}
+            AVS IA Panel · build v4.4 · tz={tenantTz || "browser"} · IPv6-mapped fix · BACKEND_URL={BACKEND_URL || "(vacío!)"}
           </Text>
           {dbgLines.length === 0 ? (
             <Text style={[styles.empty, { fontSize: 11 }]}>
