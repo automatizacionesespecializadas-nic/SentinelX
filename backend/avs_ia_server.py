@@ -2504,24 +2504,30 @@ async def _resolve_stream_impl(terminal_id: str, request: Request):
             except Exception as e:
                 api_error = f"{api_error} | zlm: {e}"
 
-    # Normalizar nombres: m7s usa "streamPath", ZLM usa app+stream
+    # Normalizar nombres: distintas versiones de m7s y ZLM usan distintos campos
     def _get_stream_path(s: dict) -> str:
-        sp = s.get("streamPath") or s.get("StreamPath")
-        if sp:
-            return sp
-        app = s.get("app") or ""
-        stream = s.get("stream") or ""
-        return f"{app}/{stream}" if app else stream
+        # m7s v5 formato Go: PascalCase
+        for k in ("StreamPath", "streamPath", "Path", "path", "ID", "id", "Name", "name"):
+            v = s.get(k)
+            if v and isinstance(v, str):
+                return v
+        # ZLM: app + stream
+        app = s.get("app") or s.get("App") or ""
+        stream = s.get("stream") or s.get("Stream") or ""
+        if app and stream:
+            return f"{app}/{stream}"
+        return stream or app or ""
 
     all_streams_summary = [
         {
             "streamPath": _get_stream_path(s),
-            "app": s.get("app"),
-            "stream": s.get("stream"),
-            "online": s.get("online", True),
+            "raw_keys": sorted(list(s.keys())) if isinstance(s, dict) else [],
+            # Primer item también incluye los VALUES completos para debug
         }
         for s in data
     ]
+    # Agregar el primer stream completo en raw para ver el formato exacto
+    first_raw = data[0] if data else None
 
     # Candidatos: match por cualquier needle en streamPath
     candidates = []
@@ -2603,6 +2609,7 @@ async def _resolve_stream_impl(terminal_id: str, request: Request):
         "api_error": api_error,
         "all_zlm_streams_count": len(all_streams_summary),
         "all_zlm_streams": all_streams_summary,
+        "first_raw": first_raw,
     }
 
 
