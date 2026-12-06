@@ -133,10 +133,11 @@ export function AvsIaStreamView({
                 id_resolution: null, command_id: null,
               }),
               hls_url: rr.hls_url,
-              stream_id: rr?.chosen?.stream ?? prev?.stream_id ?? null,
+              stream_id: rr?.chosen_stream_path ?? prev?.stream_id ?? null,
             }));
+            const sp = String(rr?.chosen_stream_path || "");
             setStatus(
-              `🎯 Stream encontrado en ZLM: app=${rr?.chosen?.app} stream=${String(rr?.chosen?.stream || "").slice(-12)}. Cargando reproductor…`,
+              `🎯 Stream encontrado: ${sp.slice(-24)} (${rr?.matched_by}). Cargando reproductor…`,
             );
             found = true;
             break;
@@ -204,12 +205,41 @@ export function AvsIaStreamView({
         });
         hls.on(w.Hls.Events.ERROR, (_e: any, data: any) => {
           if (data?.fatal) {
+            // Intento 1-5: reintentar la misma URL (puede ser transitorio)
+            // Intento 6+: re-resolver por si el DVR republicó con otro streamPath
+            if (attempt >= 6) {
+              (async () => {
+                try {
+                  const rr: any = await apiGet(
+                    `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}`,
+                  );
+                  if (rr?.found && rr?.hls_url && rr.hls_url !== hlsUrl) {
+                    setStatus(`🔄 Stream republicado: ${String(rr?.chosen_stream_path || "").slice(-24)}`);
+                    setStreamData((prev) => ({
+                      ...(prev || { hls_url: null, flv_url: null, stream_id: null, queued: false, effective_terminal_id: null, id_resolution: null, command_id: null }),
+                      hls_url: rr.hls_url,
+                      stream_id: rr?.chosen_stream_path ?? prev?.stream_id ?? null,
+                    }));
+                    return; // El useEffect va a re-disparar con la URL nueva
+                  }
+                } catch { /* reintentamos la URL vieja */ }
+                if (attempt < 20) {
+                  retryTimer = setTimeout(() => tryPlay(attempt + 1), 2000);
+                } else {
+                  setErr(
+                    `Sin video después de ${attempt} intentos. ` +
+                      `El DVR no está pusheando frames decodificables (ver logs del gateway).`,
+                  );
+                }
+              })();
+              return;
+            }
             if (attempt < 20) {
               retryTimer = setTimeout(() => tryPlay(attempt + 1), 2000);
             } else {
               setErr(
                 `HLS no responde después de ${attempt} intentos. ` +
-                  `Verificá que ZLMediaKit esté recibiendo el push JT1078 del DVR.`,
+                  `Verificá que el gateway JT1078 esté recibiendo el push del DVR.`,
               );
             }
           }

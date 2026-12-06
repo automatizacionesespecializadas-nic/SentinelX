@@ -3676,26 +3676,6 @@ async def avs_ia_stream_start(
             "requested_terminal_id": req.terminal_id,
             "id_resolution": reason,
         }
-        # CRÍTICO: encolamos primero un stop_stream (0x9102) para que el
-        # DVR cierre cualquier sesión anterior y vuelva a modo H.264 limpio.
-        # Sin esto, varios "Ver video" consecutivos dejan al DVR en un
-        # estado donde solo manda pt=26 (Streamax proprietary) y m7s no
-        # puede decodificar el video.
-        stop_doc = {
-            "terminal_id": effective_id,
-            "cmd": "stop_stream",
-            "params": {"channel": req.channel, "stream_type": req.stream_type, "data_type": req.data_type},
-            "status": "pending",
-            "created_at": datetime.now(timezone.utc) - timedelta(milliseconds=10),  # antes del start
-            "created_by": getattr(user, "user_id", None),
-            "requested_terminal_id": req.terminal_id,
-            "id_resolution": reason,
-            "auto_pre_stop": True,
-        }
-        try:
-            await db["avs_ia_commands_pending"].insert_one(stop_doc)
-        except Exception:
-            logger.exception("No pude encolar el pre-stop; continúo con el start")
         res = await db["avs_ia_commands_pending"].insert_one(doc)
         # Buscar el header_bcd del terminal para construir la URL del nuevo media server
         phone_bcd = None
