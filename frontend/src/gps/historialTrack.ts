@@ -68,6 +68,12 @@ export const TRACK_CONFIG = {
   MAX_RATIO: 1.7,
   JOIN_MAX_M: 60, // unión recta máxima entre piezas contiguas
   CONCURRENCY: 4,
+  // [soporte 2026-12-06] "ganchos": ida y vuelta corta y angosta (rebote GPS en
+  // un cruce o U-turn falso del snap OSRM). Se reemplaza por el tramo recto.
+  SPUR_MAX_M: 120, // largo máximo de cada pata del gancho
+  SPUR_CLOSE_M: 25, // el gancho vuelve a menos de esto de donde salió
+  SPUR_MIN_M: 30, // ganchos más cortos que esto no se notan: se ignoran
+  SPUR_WIDTH_M: 4, // área / largo máximo (≈ separación media ida-vuelta 8 m); cuadras y rotondas dan más
 };
 
 const R_EARTH = 6371000;
@@ -513,6 +519,60 @@ function pushLine(lines: DrawLine[], coords: LatLng[], kind: DrawKind, tip?: str
   lines.push({ coords: coords.slice(), kind, tip });
 }
 
+/** Área (m²) del polígono coords[j..k] cerrado k→j, en metros locales (shoelace). */
+function loopAreaM2(coords: LatLng[], j: number, k: number): number {
+  const lat0 = coords[j][0], lng0 = coords[j][1];
+  const ky = toRad(1) * R_EARTH, kx = ky * Math.cos(toRad(lat0));
+  let a = 0;
+  for (let i = j; i <= k; i++) {
+    const n = i === k ? j : i + 1;
+    const x1 = (coords[i][1] - lng0) * kx, y1 = (coords[i][0] - lat0) * ky;
+    const x2 = (coords[n][1] - lng0) * kx, y2 = (coords[n][0] - lat0) * ky;
+    a += x1 * y2 - x2 * y1;
+  }
+  return Math.abs(a) / 2;
+}
+
+/**
+ * Quita "ganchos": tramos que salen y regresan casi al mismo punto (≤ SPUR_CLOSE_M)
+ * con forma angosta (área ≤ SPUR_WIDTH_M × largo). Una vuelta a la manzana o una
+ * rotonda tienen área grande y se conservan. El gancho se reemplaza por la recta j→k.
+ */
+export function removeSpurs(coords: LatLng[]): LatLng[] {
+  const C = TRACK_CONFIG;
+  if (!coords || coords.length < 3) return coords ? coords.slice() : [];
+  const n = coords.length;
+  const cum: number[] = [0];
+  for (let i = 1; i < n; i++) cum.push(cum[i - 1] + distLL(coords[i - 1], coords[i]));
+  // ¿j..k es solo la punta de una ida y vuelta más larga (calle sin salida real)?
+  // Si ~SPUR_CLOSE_M antes de j y ~SPUR_CLOSE_M después de k siguen juntos, sí: no se toca.
+  const isTipOfLongerRetrace = (j: number, k: number): boolean => {
+    let a = j, b = k;
+    while (a > 0 && cum[j] - cum[a] < C.SPUR_CLOSE_M) a--;
+    while (b < n - 1 && cum[b] - cum[k] < C.SPUR_CLOSE_M) b++;
+    if (a === j || b === k) return false;
+    return distLL(coords[a], coords[b]) < C.SPUR_CLOSE_M;
+  };
+  const out: LatLng[] = [];
+  let j = 0;
+  while (j < n) {
+    out.push(coords[j]);
+    let L = 0, best = -1;
+    for (let k = j + 1; k < n; k++) {
+      L = cum[k] - cum[j];
+      if (L > 2 * C.SPUR_MAX_M) break;
+      if (k < j + 2) continue;
+      const d = distLL(coords[j], coords[k]);
+      if (d > C.SPUR_CLOSE_M || L < Math.max(C.SPUR_MIN_M, 3 * d)) continue;
+      if (loopAreaM2(coords, j, k) > C.SPUR_WIDTH_M * L) continue;
+      if (isTipOfLongerRetrace(j, k)) continue;
+      best = k;
+    }
+    j = best > 0 ? best : j + 1;
+  }
+  return out;
+}
+
 export type BuildResult = { lines: DrawLine[]; snapSegs: SnapSeg[]; stats: Record<string, number> };
 
 /**
@@ -575,6 +635,13 @@ export async function buildDrawLines(
       }
     }
   });
+  // [soporte 2026-12-06] quitar ganchos de ida y vuelta (ver removeSpurs)
+  stats.spursRemoved = 0;
+  for (const l of lines) {
+    if (l.kind === "nodata") continue;
+    const c = removeSpurs(l.coords);
+    if (c.length !== l.coords.length) { stats.spursRemoved++; l.coords = c; }
+  }
   return { lines, snapSegs, stats };
 }
 
