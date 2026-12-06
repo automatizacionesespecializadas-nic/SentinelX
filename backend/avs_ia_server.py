@@ -2140,6 +2140,90 @@ async def avs_ia_debug_video_pipeline_open(terminal_id: str, request: Request):
     return await avs_ia_debug_video_pipeline(terminal_id, request, user=_U())  # type: ignore
 
 
+@avs_ia_router.get("/debug/zlm-send-probe-open")
+async def avs_ia_debug_zlm_send_probe_open(request: Request):
+    """Abre TCP a ZLM_TCP_HOST:ZLM_TCP_PORT, manda un frame de bytes
+    reconocible y mantiene el socket abierto 3s. Después, si en los logs
+    del mediaserver aparece ALGUNA línea nueva (accept, handshake, etc.),
+    sabemos que el Railway TCP proxy sí enruta a la app. Si no aparece
+    nada → el proxy no llega al mediaserver (puerto erróneo en el proxy
+    o servicio mal enlazado).
+    """
+    import socket as _sock
+    import asyncio as _asyncio
+    host = os.environ.get("ZLM_TCP_HOST")
+    port = int(os.environ.get("ZLM_TCP_PORT", "1078"))
+    if not host:
+        raise HTTPException(status_code=400, detail="ZLM_TCP_HOST no configurado")
+
+    # Resolver DNS
+    resolved_ip = None
+    try:
+        resolved_ip = _sock.gethostbyname(host)
+    except Exception as e:
+        resolved_ip = f"ERROR: {e}"
+
+    # Frame "firma" reconocible — no es JT1078 real, es algo que si llega
+    # al mediaserver debería hacer log por "bytes raros".
+    sig = b"SENTINELX-PROBE " + os.urandom(8).hex().encode() + b"\n"
+
+    loop = _asyncio.get_event_loop()
+    t0 = loop.time()
+    status: Dict[str, Any] = {
+        "zlm_tcp_host": host,
+        "zlm_tcp_port": port,
+        "resolved_ip": resolved_ip,
+        "probe_hex": sig.hex(),
+        "probe_len": len(sig),
+        "elapsed_ms": None,
+        "connect_ok": False,
+        "write_ok": False,
+        "read_bytes": None,
+        "read_hex": None,
+        "error": None,
+    }
+    try:
+        fut = _asyncio.open_connection(host=host, port=port)
+        reader, writer = await _asyncio.wait_for(fut, timeout=5.0)
+        status["connect_ok"] = True
+        try:
+            writer.write(sig)
+            await writer.drain()
+            status["write_ok"] = True
+        except Exception as we:
+            status["error"] = f"write: {we}"
+        # Esperar brevemente por respuesta
+        try:
+            data = await _asyncio.wait_for(reader.read(256), timeout=2.0)
+            status["read_bytes"] = len(data)
+            status["read_hex"] = data.hex()
+        except _asyncio.TimeoutError:
+            status["read_bytes"] = 0
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:
+            pass
+    except _asyncio.TimeoutError:
+        status["error"] = "connect timeout 5s"
+    except Exception as e:
+        status["error"] = f"{type(e).__name__}: {e}"
+    status["elapsed_ms"] = int((loop.time() - t0) * 1000)
+
+    status["instructions"] = (
+        "1) Inmediatamente después de abrir este endpoint, mirá los logs "
+        "del mediaserver en Railway los próximos 10 segundos. "
+        "2) Si aparece CUALQUIER línea nueva distinta del on_gmap_check_timer → "
+        "el Railway proxy SÍ enruta al mediaserver, pero el puerto expuesto "
+        "no es el JT1078 (ej. no hay plugin JT1078 corriendo en ese puerto). "
+        "3) Si NO aparece ninguna línea nueva → el Railway TCP proxy :55634 "
+        "no está realmente enlazado al 7001 del mediaserver. Revisar en "
+        "Railway → Mediaserver → Settings → Networking → TCP Proxy → confirmar "
+        "'target port' = 7001 y que esté asociado al servicio correcto."
+    )
+    return status
+
+
 @avs_ia_router.get("/debug/env-open")
 async def avs_ia_debug_env_open(request: Request):
     """Devuelve las env vars que el backend ACTUALMENTE está usando para
