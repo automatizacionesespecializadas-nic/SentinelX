@@ -92,7 +92,7 @@ for _name in ("asyncio", "uvicorn.error"):
 # que afecta el flujo de resolución de identidad. Se publica en el
 # heartbeat y en /debug/identity-resolve-open para que pueda confirmarse
 # sin ambigüedades qué versión está corriendo en Railway.
-HANDLER_VERSION = "v4.7-lookup-debug"
+HANDLER_VERSION = "v4.8-retry-until-canonical"
 
 # terminal_id (12 dígitos BCD en hex str) → StreamWriter
 active_connections: Dict[str, asyncio.StreamWriter] = {}
@@ -463,7 +463,16 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
     # una alerta y cierra, sin reenviar 0x0100. Si no, caemos a un marcador
     # "unknown-<peer>" para tener AL MENOS una referencia en
     # active_connections y que el panel vea la cámara.
-    if resolved_id == "000000000000" or not resolved_id:
+    # Condición de activación del lookup: activa si no tenemos id útil
+    # O si el id actual es un marcador unknown-* (tenemos que reintentar
+    # identificar cada frame hasta que la cámara pase por 0x0100/0x0107
+    # o aparezca una canónica en Mongo que podamos adoptar).
+    needs_resolution = (
+        resolved_id == "000000000000"
+        or not resolved_id
+        or (isinstance(resolved_id, str) and resolved_id.startswith("unknown-"))
+    )
+    if needs_resolution:
         peer_ip = peer[0] if peer else None
         cached = _peer_ip_to_canonical.get(peer_ip) if peer_ip else None
 
@@ -471,6 +480,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
         _lookup_debug: Dict[str, Any] = {
             "lookup_ran": True,
             "cached_hit": bool(cached),
+            "previous_resolved_id": resolved_id,
         }
 
         if not cached:
@@ -526,11 +536,26 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
             pass
 
         if cached:
+            # Si el writer estaba bajo un "unknown-*", lo migramos al
+            # ICCID canónico: remove del unknown, agregamos al canonical.
+            old_id = resolved_id
+            if isinstance(old_id, str) and old_id.startswith("unknown-"):
+                try:
+                    if active_connections.get(old_id) is writer:
+                        active_connections.pop(old_id, None)
+                    logger.info(
+                        f"[avs-ia] 🔄 re-bind writer {old_id} → {cached}"
+                    )
+                except Exception:
+                    pass
             resolved_id = cached
         else:
-            resolved_id = f"unknown-{peer[0]}-{peer[1]}" if peer else "unknown"
+            # Solo generamos un unknown-* NUEVO si todavía no teníamos
+            # ninguno. Si ya veníamos con unknown-X-Y, lo conservamos.
+            if not (isinstance(resolved_id, str) and resolved_id.startswith("unknown-")):
+                resolved_id = f"unknown-{peer[0]}-{peer[1]}" if peer else "unknown"
             logger.warning(
-                f"[avs-ia] ⚠ cayendo a {resolved_id} — debug={_lookup_debug}"
+                f"[avs-ia] ⚠ sin match, queda {resolved_id} — debug={_lookup_debug}"
             )
 
     # Asegurar binding de la conexión también cuando la cámara saltea 0x0100
@@ -1556,6 +1581,13 @@ async def avs_ia_terminals(request: Request, user: CurrentUser = Depends(get_cur
         else:
             r["seconds_since_last_frame"] = None
             r["recently_active"] = False
+        # Serializar datetimes a ISO con tz UTC explícita (ver /alerts).
+        for dt_field in ("last_seen_at", "last_register_at", "first_seen_at", "alias_updated_at"):
+            v = r.get(dt_field)
+            if isinstance(v, datetime):
+                if v.tzinfo is None:
+                    v = v.replace(tzinfo=timezone.utc)
+                r[dt_field] = v.isoformat()
     return {"terminals": rows}
 
 
@@ -2534,9 +2566,19 @@ async def avs_ia_alerts(
         q["estado"] = estado
     # Iter 78 (follow-up) — Incluimos el id string para que el frontend
     # pueda cerrar la alerta correcta. Convertimos ObjectId → str.
+    # IMPORTANTE: PyMongo lee datetimes de Mongo como NAIVE (sin tz).
+    # Si los serializamos con isoformat() sin tz, JavaScript los
+    # interpreta como hora LOCAL del navegador en vez de UTC, y la
+    # hora del tenant queda desfasada. Marcamos UTC explícitamente.
     rows = []
     async for r in db.avs_ia_alertas.find(q).sort("received_at", -1).limit(min(max(limit, 1), 500)):
         r["id"] = str(r.pop("_id"))
+        for dt_field in ("received_at", "device_time", "created_at", "closed_at"):
+            v = r.get(dt_field)
+            if isinstance(v, datetime):
+                if v.tzinfo is None:
+                    v = v.replace(tzinfo=timezone.utc)
+                r[dt_field] = v.isoformat()
         rows.append(r)
     return {"alertas": rows}
 
