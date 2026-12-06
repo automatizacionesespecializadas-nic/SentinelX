@@ -612,6 +612,42 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
     except Exception:
         logger.exception("No pude escribir resolution_trace")
 
+    # ── 0x0001 — Respuesta General del Terminal (ACK del DVR a NUESTROS
+    # comandos 0x9101/0x9102/0x8107/etc.). Clave para saber si el DVR
+    # recibió el comando y si lo aceptó o lo rechazó.
+    # Body JT/T 808: [answer_seq(2)] [answer_msg_id(2)] [result(1)]
+    #   result: 0=success, 1=failure, 2=msg_error, 3=not_supported, 4=alarm_confirm
+    if msg_id == 0x0001:
+        try:
+            body = parsed.get("body", b"") or b""
+            if len(body) >= 5:
+                ans_seq = int.from_bytes(body[0:2], "big")
+                ans_msg = int.from_bytes(body[2:4], "big")
+                result = body[4]
+                result_text = {
+                    0: "success", 1: "failure", 2: "msg_error",
+                    3: "not_supported", 4: "alarm_confirm",
+                }.get(result, f"unknown({result})")
+                logger.info(
+                    f"[avs-ia] ✔ DVR ACK terminal={terminal_id} "
+                    f"ack_msg=0x{ans_msg:04X} ack_seq={ans_seq} result={result_text}"
+                )
+                try:
+                    await db["avs_ia_dvr_responses"].insert_one({
+                        "terminal_id": terminal_id,
+                        "acked_msg_id": f"0x{ans_msg:04X}",
+                        "acked_seq": ans_seq,
+                        "result_code": int(result),
+                        "result_text": result_text,
+                        "received_at": datetime.now(timezone.utc),
+                        "peer": f"{peer[0]}:{peer[1]}" if peer else None,
+                    })
+                except Exception:
+                    logger.exception("No pude guardar avs_ia_dvr_responses")
+        except Exception:
+            logger.exception("Error parseando 0x0001 body")
+        return
+
     # ── Autenticación / Heartbeat / Reporte GPS → ACK general ───────────
     if msg_id in (0x0102, 0x0002, 0x0200):
         resp = build_general_ack(term_bcd, server_seq, client_seq, msg_id)
@@ -1710,6 +1746,278 @@ async def avs_ia_debug_resolution_trace_open(
         .sort("at", -1).limit(max(1, min(limit, 100)))
     ]
     return {"count": len(rows), "entries": rows}
+
+
+@avs_ia_router.get("/debug/video-pipeline/{terminal_id}")
+async def avs_ia_debug_video_pipeline(
+    terminal_id: str,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Diagnóstico COMPLETO de la cadena de video de una cámara.
+
+    Verifica eslabón por eslabón:
+      1. ¿El terminal está online en el heartbeat del standalone?
+      2. ¿Hay comandos 0x9101 pendientes/despachados recientes?
+      3. ¿El DVR nos respondió con 0x0001 (ACK) a esos comandos?
+      4. ¿ZLM es alcanzable desde el backend?
+      5. ¿ZLM tiene algún stream activo que coincida con esta cámara?
+      6. ¿Qué URL HLS deberíamos usar?
+    """
+    import httpx
+    db = request.app.state.db
+    now = datetime.now(timezone.utc)
+    report: Dict[str, Any] = {
+        "terminal_id": terminal_id,
+        "generated_at": now.isoformat(),
+        "steps": [],
+        "verdict": "",
+        "next_action": "",
+    }
+
+    # Paso 1 — heartbeat / online
+    online = False
+    active_list: list = []
+    hb_age: Optional[float] = None
+    try:
+        hb = await db["avs_ia_server_health"].find_one(
+            {"service": "avs_ia_tcp"}, sort=[("last_seen_at", -1)]
+        )
+        if hb and hb.get("last_seen_at"):
+            ls = hb["last_seen_at"]
+            if ls.tzinfo is None:
+                ls = ls.replace(tzinfo=timezone.utc)
+            hb_age = (now - ls).total_seconds()
+            active_list = list(hb.get("active_terminals", []) or [])
+            online = terminal_id in active_list
+    except Exception as e:
+        report["steps"].append({"step": 1, "name": "heartbeat", "error": str(e)})
+    report["steps"].append({
+        "step": 1,
+        "name": "standalone_online",
+        "ok": online and (hb_age is not None and hb_age < 30),
+        "heartbeat_age_sec": hb_age,
+        "active_terminals_sample": active_list[:10],
+        "terminal_in_active": online,
+    })
+
+    # Paso 2 — últimos comandos
+    cmds = [
+        c async for c in db["avs_ia_commands_pending"].find(
+            {"$or": [
+                {"terminal_id": terminal_id},
+                {"requested_terminal_id": terminal_id},
+            ]},
+            {"_id": 0},
+        ).sort("created_at", -1).limit(5)
+    ]
+    for c in cmds:
+        for k in ("created_at", "sent_at", "errored_at", "last_try_no_conn_at"):
+            v = c.get(k)
+            if isinstance(v, datetime):
+                if v.tzinfo is None:
+                    v = v.replace(tzinfo=timezone.utc)
+                c[k] = v.isoformat()
+    report["steps"].append({
+        "step": 2,
+        "name": "recent_commands",
+        "ok": len(cmds) > 0,
+        "count": len(cmds),
+        "latest": cmds[0] if cmds else None,
+        "all": cmds,
+    })
+
+    # Paso 3 — ACKs del DVR (0x0001)
+    acks = [
+        a async for a in db["avs_ia_dvr_responses"].find(
+            {"terminal_id": terminal_id},
+            {"_id": 0},
+        ).sort("received_at", -1).limit(10)
+    ]
+    for a in acks:
+        v = a.get("received_at")
+        if isinstance(v, datetime):
+            if v.tzinfo is None:
+                v = v.replace(tzinfo=timezone.utc)
+            a["received_at"] = v.isoformat()
+    ack_9101 = next((a for a in acks if a.get("acked_msg_id") == "0x9101"), None)
+    ack_9102 = next((a for a in acks if a.get("acked_msg_id") == "0x9102"), None)
+    report["steps"].append({
+        "step": 3,
+        "name": "dvr_acks",
+        "ok": ack_9101 is not None,
+        "ack_9101": ack_9101,
+        "ack_9102": ack_9102,
+        "all_recent": acks,
+        "note": "Si ack_9101 es None → el DVR no recibió/no respondió nuestro comando de video. "
+                "Si result_text != 'success' → el firmware del DVR rechazó el comando.",
+    })
+
+    # Paso 4 — ZLM reachable
+    zlm_url = (
+        os.environ.get("ZLM_INTERNAL_URL")
+        or os.environ.get("ZML_INTERNAL_URL")
+        or os.environ.get("ZLMEDIAKIT_INTERNAL_URL")
+    )
+    zlm_secret = (
+        os.environ.get("ZLM_SECRET")
+        or os.environ.get("ZLM_API_SECRET")
+        or os.environ.get("ZML_SECRET")
+        or os.environ.get("ZLMEDIAKIT_SECRET")
+    )
+    zlm_public = os.environ.get("ZLM_PUBLIC_URL")
+    zlm_tcp_host = os.environ.get("ZLM_TCP_HOST")
+    zlm_tcp_port = os.environ.get("ZLM_TCP_PORT", "1078")
+    zlm_step: Dict[str, Any] = {
+        "step": 4,
+        "name": "zlm_api_reachable",
+        "zlm_internal_url": zlm_url,
+        "zlm_public_url": zlm_public,
+        "zlm_tcp_host": zlm_tcp_host,
+        "zlm_tcp_port": zlm_tcp_port,
+        "has_secret": bool(zlm_secret),
+    }
+    zlm_api_ok = False
+    zlm_config: Dict[str, Any] = {}
+    if zlm_url and zlm_secret:
+        url_norm = zlm_url.strip()
+        if not (url_norm.startswith("http://") or url_norm.startswith("https://")):
+            url_norm = "http://" + url_norm
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as c:
+                r = await c.get(
+                    f"{url_norm.rstrip('/')}/index/api/getServerConfig",
+                    params={"secret": zlm_secret},
+                )
+            zlm_api_ok = r.status_code == 200
+            zlm_step["http_status"] = r.status_code
+            try:
+                cfg = r.json()
+                if isinstance(cfg, dict) and cfg.get("code") == 0:
+                    data = cfg.get("data") or []
+                    if isinstance(data, list) and data:
+                        c0 = data[0]
+                        # Extraer solo los campos útiles para diagnosticar
+                        # ingest de JT1078, no todo (secret, etc).
+                        zlm_config = {
+                            "http_port": c0.get("http.port") or c0.get("http", {}).get("port") if isinstance(c0.get("http"), dict) else c0.get("http.port"),
+                            "rtsp_port": c0.get("rtsp.port"),
+                            "rtmp_port": c0.get("rtmp.port"),
+                            "shell_port": c0.get("shell.port"),
+                            "rtp_proxy_port": c0.get("rtp_proxy.port") or c0.get("rtp_proxy", {}).get("port") if isinstance(c0.get("rtp_proxy"), dict) else None,
+                        }
+                        zlm_step["config_subset"] = zlm_config
+            except Exception:
+                zlm_step["body_preview"] = (r.text or "")[:300]
+        except Exception as e:
+            zlm_step["error"] = str(e)
+    zlm_step["ok"] = zlm_api_ok
+    report["steps"].append(zlm_step)
+
+    # Paso 5 — stream activo en ZLM
+    active_streams: list = []
+    stream_present = False
+    if zlm_api_ok and zlm_url and zlm_secret:
+        try:
+            url_norm = zlm_url.strip()
+            if not (url_norm.startswith("http://") or url_norm.startswith("https://")):
+                url_norm = "http://" + url_norm
+            async with httpx.AsyncClient(timeout=5.0) as c:
+                r = await c.get(
+                    f"{url_norm.rstrip('/')}/index/api/getMediaList",
+                    params={"secret": zlm_secret},
+                )
+            if r.status_code == 200:
+                js = r.json()
+                data = js.get("data") or []
+                if isinstance(data, list):
+                    active_streams = [
+                        {
+                            "app": s.get("app"),
+                            "stream": s.get("stream"),
+                            "vhost": s.get("vhost"),
+                            "schema": s.get("schema"),
+                            "online": s.get("online"),
+                        } for s in data
+                    ]
+                    # Match por stream id que contenga el terminal
+                    for s in active_streams:
+                        sid = str(s.get("stream") or "")
+                        if terminal_id in sid:
+                            stream_present = True
+                            break
+        except Exception as e:
+            report["steps"].append({"step": 5, "name": "zlm_media_list_error", "error": str(e)})
+    report["steps"].append({
+        "step": 5,
+        "name": "zlm_stream_received",
+        "ok": stream_present,
+        "active_streams_count": len(active_streams),
+        "active_streams_sample": active_streams[:10],
+        "note": "Si el stream NO aparece acá pero ack_9101 fue success → ZLM no está "
+                "ingestando JT/T 1078. Hay que usar un build de ZLM con soporte JT1078 "
+                "(wiki ZLMediaKit/JT1078) o un gateway JT1078 externo.",
+    })
+
+    # Paso 6 — URL HLS que el panel debería intentar
+    hls_url = None
+    if zlm_public:
+        base = zlm_public.strip().rstrip("/")
+        if not (base.startswith("http://") or base.startswith("https://")):
+            base = "http://" + base
+        app = os.environ.get("ZLM_APP", "live")
+        hls_url = f"{base}/{app}/{terminal_id}_ch1/hls.m3u8"
+    report["steps"].append({
+        "step": 6,
+        "name": "panel_hls_url",
+        "ok": hls_url is not None,
+        "hls_url": hls_url,
+    })
+
+    # Veredicto final
+    s1 = report["steps"][0]["ok"]
+    s2 = report["steps"][1]["ok"]
+    s3 = report["steps"][2]["ok"]
+    s4 = report["steps"][3]["ok"]
+    s5 = report["steps"][4]["ok"]
+    if not s1:
+        report["verdict"] = "❌ Standalone no reporta esta cámara ONLINE en el heartbeat"
+        report["next_action"] = "Verificar que el DVR esté enviando frames (ver /debug/resolution-trace-open)"
+    elif not s2:
+        report["verdict"] = "❌ No hay comandos de video encolados"
+        report["next_action"] = "Presionar 'Iniciar video' en el panel para encolar un 0x9101"
+    elif not s4:
+        report["verdict"] = "❌ ZLMediaKit no es alcanzable o el secret es incorrecto"
+        report["next_action"] = "Verificar ZLM_INTERNAL_URL y ZLM_API_SECRET en Railway"
+    elif not s3:
+        report["verdict"] = "⚠️ Comando encolado/enviado pero el DVR NO respondió con 0x0001"
+        report["next_action"] = (
+            "Posibles causas: (a) el standalone no logró enviar el 0x9101 (ver 'all_recent' en paso 2), "
+            "(b) el DVR no soporta 0x9101 con este payload, (c) el firewall bloquea la salida del DVR. "
+            "Mandar los próximos 10 traces y el detalle del comando."
+        )
+    elif not s5:
+        report["verdict"] = "⚠️ DVR aceptó el comando pero ZLM no está recibiendo el stream JT/T 1078"
+        report["next_action"] = (
+            "Esto es casi seguro falta de soporte JT1078 en ZLMediaKit. El build estándar de ZLM "
+            "NO acepta JT1078 por defecto; se necesita un build con el plugin JT1078 habilitado "
+            "o un gateway externo (go-jt1078). Alternativa: cambiar el output del DVR a RTMP si el firmware lo soporta."
+        )
+    else:
+        report["verdict"] = "✅ Pipeline completo; el panel debería poder reproducir el HLS"
+        report["next_action"] = f"Abrir {hls_url} en el panel o en un reproductor HLS (hls.js / VLC)"
+
+    return report
+
+
+@avs_ia_router.get("/debug/video-pipeline-open/{terminal_id}")
+async def avs_ia_debug_video_pipeline_open(terminal_id: str, request: Request):
+    """Versión sin auth del diagnóstico de video (igual que la autenticada)."""
+    # Reutilizamos la lógica llamando al handler autenticado con un user dummy.
+    class _U:
+        user_id = "debug"
+        tenant_id = "debug"
+    return await avs_ia_debug_video_pipeline(terminal_id, request, user=_U())  # type: ignore
 
 
 @avs_ia_router.post("/debug/healer-run-once")

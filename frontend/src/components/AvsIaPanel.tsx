@@ -414,6 +414,35 @@ export function AvsIaPanel() {
     }
   };
 
+  const videoPipelineDiag = async (termId: string) => {
+    if (!termId) return;
+    pushDbg(`🎥 Diag video → GET /api/avs-ia/debug/video-pipeline/${termId.slice(-10)} …`);
+    try {
+      const token = await getToken();
+      const r: any = await apiGet(`/api/avs-ia/debug/video-pipeline/${encodeURIComponent(termId)}`, token);
+      pushDbg(`${r?.verdict || "(sin veredicto)"}`);
+      const steps = (r?.steps || []) as any[];
+      const stepsTxt = steps.map((s) => {
+        const mark = s.ok ? "✅" : "❌";
+        return `${mark} ${s.step}. ${s.name}`;
+      }).join("\n");
+      Alert.alert(
+        "Diagnóstico de video",
+        [
+          `${r?.verdict || ""}`,
+          "",
+          stepsTxt,
+          "",
+          `Siguiente paso:\n${r?.next_action || ""}`,
+        ].join("\n").trim(),
+      );
+      console.log("[AVS IA] video-pipeline:", JSON.stringify(r, null, 2));
+    } catch (e: any) {
+      pushDbg(`✗ Diag video ERROR — ${e?.message || String(e)}`);
+      Alert.alert("Error", e?.message || String(e));
+    }
+  };
+
   const dbIdentity = async () => {
     pushDbg("🗄️ DB identity → GET /api/avs-ia/debug/db-identity …");
     try {
@@ -785,6 +814,23 @@ export function AvsIaPanel() {
           </TouchableOpacity>
           <TouchableOpacity onPress={healerRunOnce} style={styles.btnGhost} testID="avs-ia-healer-run">
             <Text style={styles.btnGhostText}>🩺 Healer ahora</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => {
+              // Diagnostica el video de la primera cámara canónica si existe
+              const firstCanonical = (terminals || []).find(
+                (t: any) => t?.terminal_id && !String(t.terminal_id).startsWith("unknown-")
+              );
+              if (!firstCanonical) {
+                Alert.alert("Diagnóstico de video", "No hay cámara canónica identificada aún.");
+                return;
+              }
+              videoPipelineDiag(firstCanonical.terminal_id);
+            }}
+            style={styles.btnGhost}
+            testID="avs-ia-video-pipeline"
+          >
+            <Text style={styles.btnGhostText}>🎥 Diag video</Text>
           </TouchableOpacity>
           <TouchableOpacity onPress={dbIdentity} style={styles.btnGhost} testID="avs-ia-db-identity">
             <Text style={styles.btnGhostText}>🗄️ DB info</Text>
