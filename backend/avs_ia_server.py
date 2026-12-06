@@ -3417,6 +3417,14 @@ async def avs_ia_stream_start(
             "id_resolution": reason,
         }
         res = await db["avs_ia_commands_pending"].insert_one(doc)
+        # Buscar el header_bcd del terminal para construir la URL del nuevo media server
+        phone_bcd = None
+        try:
+            term_doc = await db.avs_ia_terminals.find_one({"terminal_id": req.terminal_id})
+            if term_doc:
+                phone_bcd = term_doc.get("header_terminal_bcd")
+        except Exception:
+            pass
         return {
             "ok": True,
             "queued": True,
@@ -3424,10 +3432,7 @@ async def avs_ia_stream_start(
             "effective_terminal_id": effective_id,
             "id_resolution": reason,
             "note": "Comando encolado — será despachado por el servicio AVS IA standalone.",
-            # URLs HLS basadas en el ID solicitado (lo que el DVR pushea a ZLM
-            # depende de cómo ZLM arme el stream_id, pero el cliente/panel
-            # siempre pide por ICCID canónico).
-            **_build_hls_urls(req.terminal_id, req.channel),
+            **_build_hls_urls(req.terminal_id, req.channel, phone_bcd=phone_bcd),
         }
 
     # MODO MONOLÍTICO → despacho directo
@@ -3463,12 +3468,19 @@ async def avs_ia_stream_start(
             "queued_fallback": True,
         }
         res_fb = await db_fb["avs_ia_commands_pending"].insert_one(doc)
+        phone_bcd_fb = None
+        try:
+            term_doc_fb = await db_fb.avs_ia_terminals.find_one({"terminal_id": req.terminal_id})
+            if term_doc_fb:
+                phone_bcd_fb = term_doc_fb.get("header_terminal_bcd")
+        except Exception:
+            pass
         return {
             "ok": True,
             "queued": True,
             "command_id": str(res_fb.inserted_id),
             "note": "Terminal no tenía socket activo — comando encolado para delivery en la próxima conexión.",
-            **_build_hls_urls(req.terminal_id, req.channel),
+            **_build_hls_urls(req.terminal_id, req.channel, phone_bcd=phone_bcd_fb),
         }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -3476,7 +3488,16 @@ async def avs_ia_stream_start(
         logger.exception("[avs-ia] Error enviando 0x9101")
         raise HTTPException(status_code=500, detail="Error enviando al terminal")
 
-    return {**result, **_build_hls_urls(req.terminal_id, req.channel)}
+    # Resolver phone_bcd para construir correctamente la URL del nuevo mediaserver
+    phone_bcd_m = None
+    try:
+        db_m = request.app.state.db
+        term_doc_m = await db_m.avs_ia_terminals.find_one({"terminal_id": req.terminal_id})
+        if term_doc_m:
+            phone_bcd_m = term_doc_m.get("header_terminal_bcd")
+    except Exception:
+        pass
+    return {**result, **_build_hls_urls(req.terminal_id, req.channel, phone_bcd=phone_bcd_m)}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -3694,32 +3715,57 @@ def _build_talkback_ingest_url(terminal_id: str, channel: int) -> Dict[str, Any]
     }
 
 
-def _build_hls_urls(terminal_id: str, channel: int) -> Dict[str, Any]:
-    """Construye las URLs públicas del stream HLS/FLV para que el frontend
-    pueda reproducir el video una vez que ZLMediaKit reciba el push JT1078.
+def _build_hls_urls(terminal_id: str, channel: int, phone_bcd: Optional[str] = None) -> Dict[str, Any]:
+    """Construye las URLs públicas del stream HLS/FLV/RTMP.
 
-    ZLM tiene una app específica para JT1078 — ver docs:
-    https://github.com/ZLMediaKit/ZLMediaKit/wiki/JT1078
-    El stream_id tipicamente es `<sim_no>_<channel>` donde sim_no = terminal_id.
+    Soporta dos convenciones de media server:
+      1. ZLMediaKit con plugin JT1078 (si existe): `/{app}/{terminal}_ch{N}/`
+      2. JTT1078MediaServer (leowade): `/{phone_number_bcd}/{channel}/hls.m3u8`
 
-    Devuelve varias URLs por conveniencia del player (HLS, FLV, RTSP).
-    Si `ZLM_PUBLIC_URL` no está configurada, devuelve None en las URLs.
+    Como no sabemos de antemano qué servidor hay, devolvemos las URLs para
+    AMBAS convenciones y el stream-resolve/player prueba cuál responde.
+    phone_bcd debería ser el header_terminal_bcd del DVR (generalmente
+    "000000000000" o el SIM/phone que el DVR usa en el header JT808).
     """
     base = (os.environ.get("ZLM_PUBLIC_URL") or "").rstrip("/")
     if not base:
-        return {"hls_url": None, "flv_url": None, "rtsp_url": None, "stream_id": None}
+        return {
+            "hls_url": None, "flv_url": None, "rtsp_url": None, "rtmp_url": None,
+            "stream_id": None, "hls_url_alt": None, "flv_url_alt": None,
+        }
     stream_id = f"{terminal_id}_{channel}"
-    # ZLM app por defecto = "live". Si está la env var ZLM_APP la usamos.
     app = os.environ.get("ZLM_APP", "live")
-    # Si ZLM_PUBLIC_URL ya trae esquema http(s)
     http_base = base if base.startswith(("http://", "https://")) else f"https://{base}"
-    # RTSP requiere scheme distinto
     rtsp_host = base.replace("http://", "").replace("https://", "")
+
+    # Convención 1: ZLM-style
+    zlm_hls = f"{http_base}/{app}/{stream_id}/hls.m3u8"
+    zlm_flv = f"{http_base}/{app}/{stream_id}.live.flv"
+    zlm_rtsp = f"rtsp://{rtsp_host}/{app}/{stream_id}"
+
+    # Convención 2: JTT1078MediaServer-style (preferida si tenemos phone_bcd)
+    # Pattern: /{phone_number}/{channel}/hls.m3u8
+    ms_hls = None
+    ms_flv = None
+    if phone_bcd:
+        ms_hls = f"{http_base}/{phone_bcd}/{channel}/hls.m3u8"
+        ms_flv = f"{http_base}/{phone_bcd}/{channel}/flv.live"
+
+    # El hls_url "primario" es el del mediaserver si tenemos phone_bcd,
+    # porque LeoWade/JTT1078MediaServer es el path más probable ahora.
+    primary_hls = ms_hls or zlm_hls
+    primary_flv = ms_flv or zlm_flv
+
     return {
         "stream_id": stream_id,
-        "hls_url": f"{http_base}/{app}/{stream_id}/hls.m3u8",
-        "flv_url": f"{http_base}/{app}/{stream_id}.live.flv",
-        "rtsp_url": f"rtsp://{rtsp_host}/{app}/{stream_id}",
+        "hls_url": primary_hls,
+        "flv_url": primary_flv,
+        "rtsp_url": zlm_rtsp,
+        "rtmp_url": f"rtmp://{rtsp_host}/{app}/{stream_id}",
+        # Alternativas (el player puede probar en orden si la primera falla)
+        "hls_url_alt": zlm_hls if ms_hls else None,
+        "flv_url_alt": zlm_flv if ms_flv else None,
+        "phone_bcd_used": phone_bcd,
     }
 
 
