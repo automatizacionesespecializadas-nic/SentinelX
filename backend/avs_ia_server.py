@@ -2140,6 +2140,95 @@ async def avs_ia_debug_video_pipeline_open(terminal_id: str, request: Request):
     return await avs_ia_debug_video_pipeline(terminal_id, request, user=_U())  # type: ignore
 
 
+@avs_ia_router.get("/debug/zlm-tcp-probe")
+async def avs_ia_debug_zlm_tcp_probe(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    return await _zlm_tcp_probe_impl()
+
+
+@avs_ia_router.get("/debug/zlm-tcp-probe-open")
+async def avs_ia_debug_zlm_tcp_probe_open(request: Request):
+    return await _zlm_tcp_probe_impl()
+
+
+async def _zlm_tcp_probe_impl():
+    """Intenta abrir un TCP al ZLM_TCP_HOST:ZLM_TCP_PORT desde el backend.
+    Si acá falla, también le falla al DVR → puerto no expuesto / firewall.
+    Si acá funciona pero el DVR sigue sin pushear → ZLM no soporta JT1078
+    y hay que desplegar un gateway (go-jt1078 u otro).
+    """
+    import socket as _sock
+    import asyncio as _asyncio
+    host = os.environ.get("ZLM_TCP_HOST")
+    port = int(os.environ.get("ZLM_TCP_PORT", "1078"))
+    if not host:
+        raise HTTPException(status_code=400, detail="ZLM_TCP_HOST no configurado")
+
+    # Resolver DNS
+    resolved_ip = None
+    dns_err = None
+    try:
+        resolved_ip = _sock.gethostbyname(host)
+    except Exception as e:
+        dns_err = str(e)
+
+    # Probar TCP connect con timeout corto
+    tcp_ok = False
+    tcp_err = None
+    tcp_elapsed_ms = None
+    try:
+        loop = _asyncio.get_event_loop()
+        start_t = loop.time()
+        fut = _asyncio.open_connection(host=host, port=port)
+        reader, writer = await _asyncio.wait_for(fut, timeout=5.0)
+        tcp_elapsed_ms = int((loop.time() - start_t) * 1000)
+        tcp_ok = True
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:
+            pass
+    except _asyncio.TimeoutError:
+        tcp_err = "timeout 5s — puerto cerrado o unreachable"
+    except Exception as e:
+        tcp_err = f"{type(e).__name__}: {e}"
+
+    verdict = ""
+    advice = ""
+    if not tcp_ok:
+        verdict = "❌ El backend TAMPOCO puede conectarse al puerto JT1078 de ZLM"
+        advice = (
+            "El DVR tampoco va a poder. Hay que exponer el puerto en Railway (TCP proxy) "
+            "o verificar que ZLMediaKit esté escuchando en ese puerto. "
+            "Revisar en Railway → ZLMediaKit → Settings → Networking → TCP Proxy."
+        )
+    else:
+        verdict = f"✅ Backend puede abrir TCP a {host}:{port} ({tcp_elapsed_ms}ms)"
+        advice = (
+            "El puerto es alcanzable. El DVR debería poder conectar también. "
+            "Si aún así no aparecen streams en ZLM, el problema es que ZLMediaKit "
+            "NO entiende el protocolo JT/T 1078 (su build estándar no lo incluye). "
+            "Solución: desplegar un gateway como go-jt1078 (https://github.com/fanap-infra/jt1078) "
+            "que reciba JT1078 del DVR y lo republique a ZLM como RTMP. "
+            "Alternativa: usar un build de ZLM con el plugin JT1078 habilitado."
+        )
+
+    return {
+        "ok": tcp_ok,
+        "zlm_tcp_host": host,
+        "zlm_tcp_port": port,
+        "dns_resolved_ip": resolved_ip,
+        "dns_error": dns_err,
+        "tcp_connect_ok": tcp_ok,
+        "tcp_connect_err": tcp_err,
+        "tcp_elapsed_ms": tcp_elapsed_ms,
+        "verdict": verdict,
+        "advice": advice,
+    }
+
+
 @avs_ia_router.get("/stream/resolve/{terminal_id}")
 async def avs_ia_stream_resolve(
     terminal_id: str,
