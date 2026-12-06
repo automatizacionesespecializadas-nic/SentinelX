@@ -3837,53 +3837,61 @@ def _build_talkback_ingest_url(terminal_id: str, channel: int) -> Dict[str, Any]
 def _build_hls_urls(terminal_id: str, channel: int, phone_bcd: Optional[str] = None) -> Dict[str, Any]:
     """Construye las URLs públicas del stream HLS/FLV/RTMP.
 
-    Soporta dos convenciones de media server:
-      1. ZLMediaKit con plugin JT1078 (si existe): `/{app}/{terminal}_ch{N}/`
-      2. JTT1078MediaServer (leowade): `/{phone_number_bcd}/{channel}/hls.m3u8`
+    Soporta tres convenciones de media server (en orden de preferencia):
+      1. Monibuca + m7s-jt1078 plugin: `/live/jt1078-{phone_bcd}-{channel}.m3u8`
+         (es el que usamos en producción ahora)
+      2. JTT1078MediaServer (leowade) legacy: `/{phone_bcd}/{channel}/hls.m3u8`
+      3. ZLMediaKit con plugin JT1078: `/{app}/{terminal}_ch{N}/hls.m3u8`
 
-    Como no sabemos de antemano qué servidor hay, devolvemos las URLs para
-    AMBAS convenciones y el stream-resolve/player prueba cuál responde.
-    phone_bcd debería ser el header_terminal_bcd del DVR (generalmente
-    "000000000000" o el SIM/phone que el DVR usa en el header JT808).
+    Como no sabemos qué servidor hay enfrente con certeza, devolvemos las
+    URLs para TODAS y el stream-resolve/player prueba cuál responde.
+    phone_bcd debería ser el header_terminal_bcd del DVR (lo que el DVR
+    usa realmente en los paquetes JT1078 como sim_number).
     """
     base = (os.environ.get("ZLM_PUBLIC_URL") or "").rstrip("/")
     if not base:
         return {
             "hls_url": None, "flv_url": None, "rtsp_url": None, "rtmp_url": None,
             "stream_id": None, "hls_url_alt": None, "flv_url_alt": None,
+            "hls_url_alt2": None,
         }
     stream_id = f"{terminal_id}_{channel}"
     app = os.environ.get("ZLM_APP", "live")
     http_base = base if base.startswith(("http://", "https://")) else f"https://{base}"
     rtsp_host = base.replace("http://", "").replace("https://", "")
 
-    # Convención 1: ZLM-style
+    # Convención 3 (ZLM-style, fallback remoto)
     zlm_hls = f"{http_base}/{app}/{stream_id}/hls.m3u8"
     zlm_flv = f"{http_base}/{app}/{stream_id}.live.flv"
-    zlm_rtsp = f"rtsp://{rtsp_host}/{app}/{stream_id}"
 
-    # Convención 2: JTT1078MediaServer-style (preferida si tenemos phone_bcd)
-    # Pattern: /{phone_number}/{channel}/hls.m3u8
-    ms_hls = None
-    ms_flv = None
+    # Convención 2 (JTT1078MediaServer legacy)
+    leo_hls = None
+    leo_flv = None
     if phone_bcd:
-        ms_hls = f"{http_base}/{phone_bcd}/{channel}/hls.m3u8"
-        ms_flv = f"{http_base}/{phone_bcd}/{channel}/flv.live"
+        leo_hls = f"{http_base}/{phone_bcd}/{channel}/hls.m3u8"
+        leo_flv = f"{http_base}/{phone_bcd}/{channel}/flv.live"
 
-    # El hls_url "primario" es el del mediaserver si tenemos phone_bcd,
-    # porque LeoWade/JTT1078MediaServer es el path más probable ahora.
-    primary_hls = ms_hls or zlm_hls
-    primary_flv = ms_flv or zlm_flv
+    # Convención 1 (Monibuca m7s-jt1078 — EL QUE ESTAMOS USANDO AHORA)
+    # stream_path = "live/jt1078-{phone_bcd}-{channel}"
+    m7s_hls = None
+    m7s_flv = None
+    if phone_bcd:
+        m7s_hls = f"{http_base}/{app}/jt1078-{phone_bcd}-{channel}.m3u8"
+        m7s_flv = f"{http_base}/{app}/jt1078-{phone_bcd}-{channel}.flv"
+
+    # Primary = Monibuca (porque es lo que tenemos desplegado)
+    primary_hls = m7s_hls or leo_hls or zlm_hls
+    primary_flv = m7s_flv or leo_flv or zlm_flv
 
     return {
         "stream_id": stream_id,
         "hls_url": primary_hls,
         "flv_url": primary_flv,
-        "rtsp_url": zlm_rtsp,
+        "rtsp_url": f"rtsp://{rtsp_host}/{app}/{stream_id}",
         "rtmp_url": f"rtmp://{rtsp_host}/{app}/{stream_id}",
-        # Alternativas (el player puede probar en orden si la primera falla)
-        "hls_url_alt": zlm_hls if ms_hls else None,
-        "flv_url_alt": zlm_flv if ms_flv else None,
+        "hls_url_alt": leo_hls if m7s_hls else zlm_hls,
+        "flv_url_alt": leo_flv if m7s_flv else zlm_flv,
+        "hls_url_alt2": zlm_hls if (m7s_hls and leo_hls) else None,
         "phone_bcd_used": phone_bcd,
     }
 
