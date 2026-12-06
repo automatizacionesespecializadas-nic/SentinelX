@@ -1980,6 +1980,19 @@ async def avs_ia_debug_video_pipeline(
     s3 = report["steps"][2]["ok"]
     s4 = report["steps"][3]["ok"]
     s5 = report["steps"][4]["ok"]
+
+    # Sub-estado del paso 2: ¿el standalone logró enviar el 0x9101 al socket?
+    latest_cmd = report["steps"][1].get("latest") or {}
+    cmd_status = latest_cmd.get("status")
+    cmd_had_no_conn = bool(latest_cmd.get("last_try_no_conn_at"))
+    cmd_error = latest_cmd.get("error")
+    report["cmd_summary"] = {
+        "status": cmd_status,
+        "no_connection": cmd_had_no_conn,
+        "error": cmd_error,
+        "sent_at": latest_cmd.get("sent_at"),
+    }
+
     if not s1:
         report["verdict"] = "❌ Standalone no reporta esta cámara ONLINE en el heartbeat"
         report["next_action"] = "Verificar que el DVR esté enviando frames (ver /debug/resolution-trace-open)"
@@ -1989,12 +2002,33 @@ async def avs_ia_debug_video_pipeline(
     elif not s4:
         report["verdict"] = "❌ ZLMediaKit no es alcanzable o el secret es incorrecto"
         report["next_action"] = "Verificar ZLM_INTERNAL_URL y ZLM_API_SECRET en Railway"
-    elif not s3:
-        report["verdict"] = "⚠️ Comando encolado/enviado pero el DVR NO respondió con 0x0001"
+    elif cmd_status == "pending" and cmd_had_no_conn:
+        report["verdict"] = (
+            "❌ El dispatcher del standalone NO encontró el writer en active_connections — "
+            "el 0x9101 nunca se envió al DVR"
+        )
         report["next_action"] = (
-            "Posibles causas: (a) el standalone no logró enviar el 0x9101 (ver 'all_recent' en paso 2), "
-            "(b) el DVR no soporta 0x9101 con este payload, (c) el firewall bloquea la salida del DVR. "
-            "Mandar los próximos 10 traces y el detalle del comando."
+            "Causa casi seguro: el effective_terminal_id del comando no coincide con la key "
+            "en active_connections del standalone. Ver `id_resolution` y `effective_terminal_id` "
+            "del comando en paso 2. Posible remedio: forzar que stream/start use directamente "
+            "el ICCID del heartbeat y no una traducción."
+        )
+    elif cmd_status == "error":
+        report["verdict"] = f"❌ El dispatcher falló al enviar el 0x9101: {cmd_error}"
+        report["next_action"] = "Revisar los logs del servicio AVS-IA-TCP en Railway para el stack trace"
+    elif cmd_status != "sent":
+        report["verdict"] = f"⚠️ Comando en estado inesperado: {cmd_status}"
+        report["next_action"] = "Esperar al próximo ciclo del dispatcher (poll=3s) y repetir diagnóstico"
+    elif not s3:
+        report["verdict"] = (
+            "⚠️ Dispatcher SÍ envió el 0x9101 al socket, pero el DVR no respondió con 0x0001"
+        )
+        report["next_action"] = (
+            "Causas posibles: (a) la cámara cerró el socket antes de procesarlo (JT/T 808 ADPlus a veces "
+            "lo hace entre heartbeats); (b) el firmware no acepta 0x9101 con ese payload; "
+            "(c) el DVR responde pero por otro socket que ya no asociamos. Próximo paso: capturar varios "
+            "intentos seguidos y ver si alguno llega. Si nunca llega, reducir el payload del 0x9101 al "
+            "formato mínimo documentado por Streamax."
         )
     elif not s5:
         report["verdict"] = "⚠️ DVR aceptó el comando pero ZLM no está recibiendo el stream JT/T 1078"

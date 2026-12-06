@@ -426,12 +426,22 @@ export function AvsIaPanel() {
         const mark = s.ok ? "✅" : "❌";
         return `${mark} ${s.step}. ${s.name}`;
       }).join("\n");
+      const cs = r?.cmd_summary || {};
+      const cmdTxt = [
+        `  status=${cs.status || "?"}`,
+        cs.no_connection ? "  no_connection=true (el dispatcher no halló writer)" : "",
+        cs.error ? `  error=${cs.error}` : "",
+        cs.sent_at ? `  sent_at=${cs.sent_at}` : "",
+      ].filter(Boolean).join("\n");
       Alert.alert(
         "Diagnóstico de video",
         [
           `${r?.verdict || ""}`,
           "",
           stepsTxt,
+          "",
+          "Último comando:",
+          cmdTxt || "  (ninguno)",
           "",
           `Siguiente paso:\n${r?.next_action || ""}`,
         ].join("\n").trim(),
