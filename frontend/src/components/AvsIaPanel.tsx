@@ -245,9 +245,16 @@ export function AvsIaPanel() {
     [tenantTz],
   );
   const pushDbg = useCallback((line: string) => {
-    const ts = new Date().toLocaleTimeString();
+    // Hora en TZ del tenant (no del navegador) también en el panel de debug
+    const ts = new Intl.DateTimeFormat("es-PA", {
+      timeZone: tenantTz || undefined,
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).format(new Date());
     setDbgLines((prev) => [`[${ts}] ${line}`, ...prev].slice(0, 30));
-  }, []);
+  }, [tenantTz]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -370,6 +377,27 @@ export function AvsIaPanel() {
       const msg = e?.message || String(e);
       pushDbg(`✗ Identity ERROR — ${msg}`);
       Alert.alert("Error", msg);
+    }
+  };
+
+  const alertSamples = async () => {
+    pushDbg("🔬 Muestras alertas → GET /api/avs-ia/debug/alert-samples …");
+    try {
+      const token = await getToken();
+      const r: any = await apiGet("/api/avs-ia/debug/alert-samples?limit=50", token);
+      const sigs = r?.unique_signatures || [];
+      pushDbg(`✓ ${r?.count_returned} alertas · ${sigs.length} firmas únicas`);
+      const msg = sigs.map(
+        (s: any) => `• [${s.keys}] ×${s.count}\n   ${JSON.stringify(s.sample)}`,
+      ).join("\n\n");
+      Alert.alert(
+        "Muestras de alertas (payloads reales)",
+        msg || "No hay alertas con raw_json guardado todavía.",
+      );
+      console.log("[AVS IA] alert-samples:", JSON.stringify(r, null, 2));
+    } catch (e: any) {
+      pushDbg(`✗ Muestras ERROR — ${e?.message || String(e)}`);
+      Alert.alert("Error", e?.message || String(e));
     }
   };
 
@@ -703,6 +731,9 @@ export function AvsIaPanel() {
           <TouchableOpacity onPress={identityResolve} style={styles.btnGhost} testID="avs-ia-identity-resolve">
             <Text style={styles.btnGhostText}>🪪 Identidad</Text>
           </TouchableOpacity>
+          <TouchableOpacity onPress={alertSamples} style={styles.btnGhost} testID="avs-ia-alert-samples">
+            <Text style={styles.btnGhostText}>🔬 Ver payloads</Text>
+          </TouchableOpacity>
           <TouchableOpacity
             onPress={() => {
               Alert.alert(
@@ -755,7 +786,7 @@ export function AvsIaPanel() {
           testID="avs-ia-dbg-panel"
         >
           <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
-            AVS IA Panel · build v4.1 · tz={tenantTz || "browser"} · auto-healer activo · ID bridge · BACKEND_URL={BACKEND_URL || "(vacío!)"}
+            AVS IA Panel · build v4.2 · tz={tenantTz || "browser"} · auto-healer + online-proxy · BACKEND_URL={BACKEND_URL || "(vacío!)"}
           </Text>
           {dbgLines.length === 0 ? (
             <Text style={[styles.empty, { fontSize: 11 }]}>

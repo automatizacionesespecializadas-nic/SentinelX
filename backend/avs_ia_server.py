@@ -894,13 +894,25 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                         elif at_category:
                             alarm_doc["alarm_type_label"] = f"{at_category} (evento {et_val if et_val is not None else '?'})"
                         else:
-                            # Fallback: código crudo con hint de keys
-                            # para que el operador no vea "streamax_json(ES)".
-                            alarm_doc["alarm_type_label"] = (
-                                f"Evento sin clasificar (AT={at_val} ET={et_val})"
-                                if (at_val is not None or et_val is not None)
-                                else f"Evento sin clasificar — keys={','.join(sorted(j.keys()))}"
-                            )
+                            # Fallback HONESTO: el DVR sólo mandó claves
+                            # mínimas ({"ES":1}). No inventamos tipo.
+                            # Mostramos las claves exactas para que el
+                            # operador/dev pueda mapearlas luego.
+                            es_val = alarm_doc.get("alarm_state")
+                            if es_val is not None and len(j) <= 2:
+                                # Probable "keepalive" del canal IA (ES
+                                # solo). Streamax lo manda con frecuencia
+                                # durante eventos en curso para sostener
+                                # la alerta activa. Lo etiquetamos así.
+                                state_map = {0: "inicio", 1: "en curso", 2: "fin"}
+                                st = state_map.get(es_val, f"estado {es_val}")
+                                alarm_doc["alarm_type_label"] = f"Evento IA activo ({st})"
+                                alarm_doc["is_heartbeat_alarm"] = True
+                            else:
+                                keys_str = ",".join(sorted(j.keys()))
+                                alarm_doc["alarm_type_label"] = (
+                                    f"Evento Streamax [{keys_str}]"
+                                )
                         if et_val is not None:
                             alarm_doc["event_type"] = et_val
                 except Exception as _e:
@@ -1450,6 +1462,8 @@ async def avs_ia_terminals(request: Request, user: CurrentUser = Depends(get_cur
 
     # Set de terminales ONLINE según el servicio TCP real.
     online_set = set(active_connections.keys())  # modo monolítico
+    # Lista completa de active_terminals del heartbeat (incluye unknown-*)
+    heartbeat_active: list = []
     try:
         hb = await db["avs_ia_server_health"].find_one(
             {"service": "avs_ia_tcp"},
@@ -1462,7 +1476,8 @@ async def avs_ia_terminals(request: Request, user: CurrentUser = Depends(get_cur
             age = (datetime.now(timezone.utc) - last_seen).total_seconds()
             # Heartbeat fresco → distribuido autoritativo.
             if age < 30:
-                online_set = set(hb.get("active_terminals", []) or [])
+                heartbeat_active = list(hb.get("active_terminals", []) or [])
+                online_set = set(heartbeat_active)
     except Exception:
         logger.exception("No pude leer avs_ia_server_health para /terminals")
 
@@ -1474,10 +1489,29 @@ async def avs_ia_terminals(request: Request, user: CurrentUser = Depends(get_cur
             {"_id": 0},
         ).sort("last_seen_at", -1)
     ]
+    # PROXY ONLINE: si una cámara canónica (ICCID) no está directamente en
+    # active_terminals pero SÍ hay un unknown-<peer_ip>-* activo cuyo IP
+    # coincide con el peer_ip canónico, consideramos a la cámara ONLINE.
+    # Esto cubre el caso en que el standalone viejo registra las
+    # conexiones con unknown-* pero la cámara real sigue estando conectada.
     now = datetime.now(timezone.utc)
+    import re as _re
+    unknown_ips = set()
+    for at in heartbeat_active:
+        if isinstance(at, str) and at.startswith("unknown-"):
+            m = _re.match(r"^unknown-([^-]+)-\d+$", at)
+            if m:
+                unknown_ips.add(m.group(1))
     for r in rows:
         tid = r.get("terminal_id")
-        r["online"] = tid in online_set
+        directly_online = tid in online_set
+        proxy_online = False
+        if not directly_online and unknown_ips:
+            cam_ip = r.get("peer_ip") or (r.get("last_peer") or "").split(":")[0]
+            if cam_ip and cam_ip in unknown_ips:
+                proxy_online = True
+        r["online"] = directly_online or proxy_online
+        r["online_via_proxy"] = proxy_online
         # recently_active: trama en los últimos 2 min aunque el socket
         # ya esté cerrado. Útil para cámaras que abren TCP corto.
         ls = r.get("last_seen_at")
@@ -1578,6 +1612,44 @@ async def avs_ia_debug_kick_all(
         "queued": True,
         "command_id": str(res.inserted_id),
         "note": "El standalone cerrará sockets en el próximo poll (<3s).",
+    }
+
+
+@avs_ia_router.get("/debug/alert-samples")
+async def avs_ia_debug_alert_samples(
+    request: Request,
+    limit: int = 20,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Devuelve los últimos N raw_json de alertas 0x0B12 con las claves
+    que tiene cada uno, para poder mapear códigos Streamax. Útil para
+    debugear 'los registros llegan a ciegas'.
+    """
+    db = request.app.state.db
+    rows = [
+        r async for r in db.avs_ia_alertas.find(
+            {},
+            {"_id": 0, "received_at": 1, "terminal_id": 1, "alarm_type_label": 1, "raw_json": 1, "raw_body_hex": 1},
+        ).sort("received_at", -1).limit(max(1, min(limit, 100)))
+    ]
+    # Agregamos distribución de "firmas" (conjunto de claves de raw_json)
+    # para que sea obvio cuántos eventos únicos hay.
+    sig_counts: Dict[str, int] = {}
+    sig_samples: Dict[str, Any] = {}
+    for r in rows:
+        rj = r.get("raw_json")
+        if isinstance(rj, dict):
+            sig = ",".join(sorted(rj.keys()))
+            sig_counts[sig] = sig_counts.get(sig, 0) + 1
+            if sig not in sig_samples:
+                sig_samples[sig] = rj
+    return {
+        "count_returned": len(rows),
+        "unique_signatures": [
+            {"keys": sig, "count": cnt, "sample": sig_samples.get(sig)}
+            for sig, cnt in sorted(sig_counts.items(), key=lambda kv: -kv[1])
+        ],
+        "recent_alerts": rows,
     }
 
 
