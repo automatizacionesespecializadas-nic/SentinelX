@@ -69,6 +69,21 @@ export function AvsIaStreamView({
     }
   };
 
+  const apiGet = async (path: string) => {
+    const BACKEND_URL = getBaseUrl() || "";
+    const token = await getToken();
+    const r = await fetch(`${BACKEND_URL}${path}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const text = await r.text();
+    if (!r.ok) throw new Error(`HTTP ${r.status}: ${text.slice(0, 160)}`);
+    try {
+      return JSON.parse(text);
+    } catch {
+      return {};
+    }
+  };
+
   const startStream = useCallback(async () => {
     setStarting(true);
     setErr(null);
@@ -80,6 +95,9 @@ export function AvsIaStreamView({
         data_type: 0,
         stream_type: 0,
       });
+      // Primera URL: la "optimista" construida por el backend con template.
+      // Después polleamos /stream/resolve hasta que ZLM confirme el stream
+      // REAL y usamos ESA URL (puede diferir en app o stream_id).
       setStreamData({
         hls_url: r?.hls_url ?? null,
         flv_url: r?.flv_url ?? null,
@@ -92,11 +110,46 @@ export function AvsIaStreamView({
       if (r?.queued) {
         setStatus(
           `Comando encolado (cmd=${r?.command_id?.slice(-6) ?? "?"}). ` +
-          `Se envía como terminal="${r?.effective_terminal_id ?? terminalId}" ` +
-          `(resolución=${r?.id_resolution ?? "?"}). El DVR debe empezar a pushear en <5s.`,
+          `Buscando el stream real en ZLMediaKit…`,
         );
       } else {
-        setStatus("Comando enviado. Esperando que el DVR empiece a pushear video (~3-5s)…");
+        setStatus("Comando enviado. Buscando el stream real en ZLMediaKit…");
+      }
+
+      // Pollear /stream/resolve hasta 20s. Si encontramos el stream real,
+      // actualizamos la URL para que apunte al nombre que ZLM le dio.
+      let found = false;
+      for (let i = 0; i < 20; i++) {
+        await new Promise((res) => setTimeout(res, 1000));
+        try {
+          const rr: any = await apiGet(
+            `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}`,
+          );
+          if (rr?.found && rr?.hls_url) {
+            setStreamData((prev) => ({
+              ...(prev || {
+                hls_url: null, flv_url: null, stream_id: null,
+                queued: false, effective_terminal_id: null,
+                id_resolution: null, command_id: null,
+              }),
+              hls_url: rr.hls_url,
+              stream_id: rr?.chosen?.stream ?? prev?.stream_id ?? null,
+            }));
+            setStatus(
+              `🎯 Stream encontrado en ZLM: app=${rr?.chosen?.app} stream=${String(rr?.chosen?.stream || "").slice(-12)}. Cargando reproductor…`,
+            );
+            found = true;
+            break;
+          }
+          setStatus(`Esperando que ZLM reciba el stream del DVR… (${i + 1}/20s)`);
+        } catch {
+          // Reintentar silenciosamente
+        }
+      }
+      if (!found) {
+        setStatus(
+          "⚠️ El DVR no pusheó stream a ZLM en 20s. Verificá el diagnóstico 🎥 Diag video del panel.",
+        );
       }
     } catch (e: any) {
       setErr(e?.message || String(e));

@@ -2140,6 +2140,94 @@ async def avs_ia_debug_video_pipeline_open(terminal_id: str, request: Request):
     return await avs_ia_debug_video_pipeline(terminal_id, request, user=_U())  # type: ignore
 
 
+@avs_ia_router.get("/stream/resolve/{terminal_id}")
+async def avs_ia_stream_resolve(
+    terminal_id: str,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Consulta ZLMediaKit por streams activos que coincidan con este
+    terminal y devuelve la URL HLS REAL (la que ZLM registró, no la
+    que inventamos con un template). Clave para que el player funcione
+    cuando el plugin JT1078 nombra los streams distinto al `_chN` que
+    asumíamos (ej. "rtp"/"jt1078" app, stream=ICCID directo, etc.).
+    """
+    import httpx
+    zlm_url = (
+        os.environ.get("ZLM_INTERNAL_URL")
+        or os.environ.get("ZML_INTERNAL_URL")
+        or os.environ.get("ZLMEDIAKIT_INTERNAL_URL")
+    )
+    zlm_secret = (
+        os.environ.get("ZLM_SECRET")
+        or os.environ.get("ZLM_API_SECRET")
+        or os.environ.get("ZML_SECRET")
+        or os.environ.get("ZLMEDIAKIT_SECRET")
+    )
+    zlm_public = (os.environ.get("ZLM_PUBLIC_URL") or "").rstrip("/")
+    if not zlm_url or not zlm_secret:
+        raise HTTPException(status_code=400, detail="ZLM_INTERNAL_URL / ZLM_SECRET no configurados")
+    url_norm = zlm_url.strip()
+    if not (url_norm.startswith("http://") or url_norm.startswith("https://")):
+        url_norm = "http://" + url_norm
+    public_norm = zlm_public
+    if public_norm and not (public_norm.startswith("http://") or public_norm.startswith("https://")):
+        public_norm = "http://" + public_norm
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as c:
+            r = await c.get(
+                f"{url_norm.rstrip('/')}/index/api/getMediaList",
+                params={"secret": zlm_secret},
+            )
+        if r.status_code != 200:
+            raise HTTPException(status_code=502, detail=f"ZLM HTTP {r.status_code}")
+        js = r.json()
+        data = js.get("data") or []
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"ZLM unreachable: {e}")
+
+    # Filtrar por streams que contengan el terminal_id (ICCID) en app, stream o vhost.
+    # Preferimos los que coincidan EXACTO con el stream_id, y entre los
+    # `schema`, preferimos 'hls' si existe (así devolvemos un HLS probado
+    # por ZLM), si no 'fmp4' / 'rtsp' / etc. como info.
+    candidates = []
+    for s in data:
+        app = str(s.get("app") or "")
+        stream = str(s.get("stream") or "")
+        if terminal_id in app or terminal_id in stream:
+            candidates.append(s)
+
+    hls_url = None
+    chosen = None
+    for s in candidates:
+        if str(s.get("schema") or "") == "hls":
+            chosen = s
+            break
+    if chosen is None and candidates:
+        chosen = candidates[0]
+
+    if chosen and public_norm:
+        app = chosen.get("app")
+        stream = chosen.get("stream")
+        hls_url = f"{public_norm}/{app}/{stream}/hls.m3u8"
+
+    return {
+        "ok": True,
+        "terminal_id": terminal_id,
+        "found": len(candidates) > 0,
+        "candidates_count": len(candidates),
+        "candidates": [
+            {"app": s.get("app"), "stream": s.get("stream"), "schema": s.get("schema"), "online": s.get("online")}
+            for s in candidates
+        ],
+        "chosen": {"app": chosen.get("app"), "stream": chosen.get("stream"), "schema": chosen.get("schema")} if chosen else None,
+        "hls_url": hls_url,
+    }
+
+
 @avs_ia_router.post("/debug/stream-try/{terminal_id}")
 async def avs_ia_debug_stream_try(
     terminal_id: str,
