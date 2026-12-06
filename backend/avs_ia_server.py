@@ -2411,16 +2411,19 @@ async def avs_ia_stream_resolve_open(terminal_id: str, request: Request):
 
 
 async def _resolve_stream_impl(terminal_id: str, request: Request):
-    """Consulta ZLMediaKit por streams activos y devuelve la URL HLS REAL.
+    """Consulta el media server (ZLM o Monibuca m7s) por streams activos y
+    devuelve la URL HLS REAL.
 
-    Match multi-criterio porque el plugin JT1078 de ZLM puede usar:
-      - el header_terminal_bcd del DVR (ej. "000000000000") como stream_id
-      - los últimos N dígitos del ICCID
-      - el ICCID completo
-      - o un alias que operador configuró en el DVR.
+    Soporta DOS APIs de media server:
+      - ZLMediaKit: /index/api/getMediaList?secret=...
+      - Monibuca m7s: /api/stream/list (sin secret)
 
-    Devolvemos TODOS los streams de ZLM además del elegido, para que
-    si el filtro no matchea podamos identificar visualmente el patrón.
+    Match multi-criterio:
+      - terminal_id (ICCID)
+      - header_terminal_bcd (BCD del header JT808, p.ej. "000000000000")
+      - Últimos N dígitos del ICCID
+      - SIM number del DVR en JT1078 (puede ser DIFERENTE a ICCID/BCD)
+      - Cualquier stream `live/jt1078-*-N` si hay solo uno activo (one-DVR mode)
     """
     import httpx
     db = request.app.state.db
@@ -2436,8 +2439,8 @@ async def _resolve_stream_impl(terminal_id: str, request: Request):
         or os.environ.get("ZLMEDIAKIT_SECRET")
     )
     zlm_public = (os.environ.get("ZLM_PUBLIC_URL") or "").rstrip("/")
-    if not zlm_url or not zlm_secret:
-        raise HTTPException(status_code=400, detail="ZLM_INTERNAL_URL / ZLM_SECRET no configurados")
+    if not zlm_url:
+        raise HTTPException(status_code=400, detail="ZLM_INTERNAL_URL no configurado")
     url_norm = zlm_url.strip()
     if not (url_norm.startswith("http://") or url_norm.startswith("https://")):
         url_norm = "http://" + url_norm
@@ -2445,7 +2448,6 @@ async def _resolve_stream_impl(terminal_id: str, request: Request):
     if public_norm and not (public_norm.startswith("http://") or public_norm.startswith("https://")):
         public_norm = "http://" + public_norm
 
-    # Buscar también por header_terminal_bcd del DVR (no solo por ICCID).
     header_bcd = None
     try:
         term_doc = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id})
@@ -2454,68 +2456,133 @@ async def _resolve_stream_impl(terminal_id: str, request: Request):
     except Exception:
         pass
 
-    # Criterios de match ordenados por preferencia
     needles: list = [terminal_id]
     if header_bcd:
         needles.append(header_bcd)
-    # Últimos 10 dígitos (algunos plugins lo usan)
     if len(terminal_id) >= 10:
         needles.append(terminal_id[-10:])
-
+    # SIM mapping (si ya se detectó antes para esta cámara, se usa primero)
     try:
-        async with httpx.AsyncClient(timeout=5.0) as c:
-            r = await c.get(
-                f"{url_norm.rstrip('/')}/index/api/getMediaList",
-                params={"secret": zlm_secret},
-            )
-        if r.status_code != 200:
-            raise HTTPException(status_code=502, detail=f"ZLM HTTP {r.status_code}")
-        js = r.json()
-        data = js.get("data") or []
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"ZLM unreachable: {e}")
+        sim_map = await db.avs_ia_jt1078_sim.find_one({"terminal_id": terminal_id})
+        if sim_map and sim_map.get("sim"):
+            needles.insert(0, str(sim_map["sim"]))
+    except Exception:
+        pass
+
+    # Intentar varias APIs en orden: m7s v5 → m7s legacy → ZLM
+    data: list = []
+    api_used = None
+    api_error = None
+    async with httpx.AsyncClient(timeout=5.0) as c:
+        # 1. m7s v5 API (Monibuca v5 — nuestro gateway actual)
+        for path in ("/api/stream/list", "/api/v5/stream/list"):
+            try:
+                r = await c.get(f"{url_norm.rstrip('/')}{path}")
+                if r.status_code == 200:
+                    js = r.json()
+                    if isinstance(js, dict):
+                        d = js.get("data") or js.get("streams") or js.get("result") or []
+                        if isinstance(d, list) and d:
+                            data = d
+                            api_used = f"m7s {path}"
+                            break
+            except Exception as e:
+                api_error = f"{path}: {e}"
+        # 2. ZLM legacy API
+        if not data and zlm_secret:
+            try:
+                r = await c.get(
+                    f"{url_norm.rstrip('/')}/index/api/getMediaList",
+                    params={"secret": zlm_secret},
+                )
+                if r.status_code == 200:
+                    js = r.json()
+                    d = js.get("data") or []
+                    if isinstance(d, list):
+                        data = d
+                        api_used = "zlm getMediaList"
+            except Exception as e:
+                api_error = f"{api_error} | zlm: {e}"
+
+    # Normalizar nombres: m7s usa "streamPath", ZLM usa app+stream
+    def _get_stream_path(s: dict) -> str:
+        sp = s.get("streamPath") or s.get("StreamPath")
+        if sp:
+            return sp
+        app = s.get("app") or ""
+        stream = s.get("stream") or ""
+        return f"{app}/{stream}" if app else stream
 
     all_streams_summary = [
         {
+            "streamPath": _get_stream_path(s),
             "app": s.get("app"),
             "stream": s.get("stream"),
-            "schema": s.get("schema"),
-            "online": s.get("online"),
-            "vhost": s.get("vhost"),
+            "online": s.get("online", True),
         }
         for s in data
     ]
 
-    # Candidatos: match por cualquier needle en app o stream
+    # Candidatos: match por cualquier needle en streamPath
     candidates = []
     matched_by = None
     for n in needles:
         if not n:
             continue
         for s in data:
-            app = str(s.get("app") or "")
-            stream = str(s.get("stream") or "")
-            if n in app or n in stream:
+            sp = _get_stream_path(s)
+            if n in sp:
                 candidates.append(s)
         if candidates:
-            matched_by = n
+            matched_by = f"needle:{n}"
             break
 
-    chosen = None
-    for s in candidates:
-        if str(s.get("schema") or "") == "hls":
-            chosen = s
-            break
-    if chosen is None and candidates:
-        chosen = candidates[0]
+    # FALLBACK one-DVR: si no hubo match pero hay UN stream `live/jt1078-*-N`
+    # vivo, lo adoptamos y además guardamos la mapping sim→terminal_id para
+    # futuras resoluciones (así la segunda vez es instantáneo).
+    if not candidates:
+        jt_streams = [s for s in data if "jt1078-" in _get_stream_path(s)]
+        if len(jt_streams) == 1:
+            candidates.append(jt_streams[0])
+            matched_by = "one-dvr-fallback"
+        elif len(jt_streams) > 1:
+            # Elegir el más reciente si hay varios
+            jt_streams.sort(key=lambda s: s.get("startTime") or s.get("StartTime") or "", reverse=True)
+            candidates.append(jt_streams[0])
+            matched_by = "most-recent-jt1078"
+
+    chosen = candidates[0] if candidates else None
+
+    # Si matcheamos vía fallback, extraer y persistir el SIM del streamPath
+    # (`live/jt1078-SIM-CHANNEL`) para esta cámara.
+    if chosen and matched_by in ("one-dvr-fallback", "most-recent-jt1078"):
+        sp = _get_stream_path(chosen)
+        import re as _re
+        m = _re.search(r"jt1078-(\d+)-\d+", sp)
+        if m:
+            sim_detected = m.group(1)
+            try:
+                await db.avs_ia_jt1078_sim.update_one(
+                    {"terminal_id": terminal_id},
+                    {"$set": {
+                        "terminal_id": terminal_id,
+                        "sim": sim_detected,
+                        "updated_at": datetime.now(timezone.utc),
+                        "streamPath": sp,
+                        "matched_by": matched_by,
+                    }},
+                    upsert=True,
+                )
+                logger.info(f"[avs-ia] 🔗 SIM mapping persistido: terminal={terminal_id} → sim={sim_detected}")
+            except Exception:
+                logger.exception("No pude persistir el SIM mapping")
 
     hls_url = None
+    flv_url = None
     if chosen and public_norm:
-        app = chosen.get("app")
-        stream = chosen.get("stream")
-        hls_url = f"{public_norm}/{app}/{stream}/hls.m3u8"
+        sp = _get_stream_path(chosen)
+        hls_url = f"{public_norm}/{sp}.m3u8"
+        flv_url = f"{public_norm}/{sp}.flv"
 
     return {
         "ok": True,
@@ -2526,19 +2593,16 @@ async def _resolve_stream_impl(terminal_id: str, request: Request):
         "found": len(candidates) > 0,
         "candidates_count": len(candidates),
         "candidates": [
-            {"app": s.get("app"), "stream": s.get("stream"), "schema": s.get("schema"), "online": s.get("online")}
+            {"streamPath": _get_stream_path(s), "online": s.get("online", True)}
             for s in candidates
         ],
-        "chosen": {"app": chosen.get("app"), "stream": chosen.get("stream"), "schema": chosen.get("schema")} if chosen else None,
+        "chosen_stream_path": _get_stream_path(chosen) if chosen else None,
         "hls_url": hls_url,
+        "flv_url": flv_url,
+        "api_used": api_used,
+        "api_error": api_error,
         "all_zlm_streams_count": len(all_streams_summary),
         "all_zlm_streams": all_streams_summary,
-        "note": (
-            "Si all_zlm_streams está vacío → ZLM no está recibiendo NADA del DVR "
-            "(el DVR hizo ACK pero no pushea; firewall/red o plugin JT1078 ausente). "
-            "Si all_zlm_streams tiene streams pero NINGUNO matchea → el plugin usa "
-            "otro naming; mirá la lista y agregamos ese patrón a needles."
-        ),
     }
 
 
