@@ -74,6 +74,11 @@ export const TRACK_CONFIG = {
   SPUR_CLOSE_M: 25, // el gancho vuelve a menos de esto de donde salió
   SPUR_MIN_M: 30, // ganchos más cortos que esto no se notan: se ignoran
   SPUR_WIDTH_M: 4, // área / largo máximo (≈ separación media ida-vuelta 8 m); cuadras y rotondas dan más
+  // [soporte 2026-12-06b] oficial quieto con GPS impreciso (precisión 20-30 m): la
+  // deriva de varios minutos dibujaba zigzags dentro del predio. Se toma como ruido
+  // todo lo que queda dentro de NOISE_ACC_X × precisión (tope NOISE_MAX_M).
+  STILL_NOISE_ACC_X: 4,
+  STILL_NOISE_MAX_M: 120,
 };
 
 const R_EARTH = 6371000;
@@ -219,11 +224,13 @@ export function simplifyM(coords: LatLng[], tolM: number): LatLng[] {
 /** Officer not moving (or crawling): the shape without the GPS jitter around the spot. */
 function stillCoords(pts: CleanPoint[]): LatLng[] {
   const ll = pts.map((p) => [p.lat, p.lng] as LatLng);
-  const cLat = ll.reduce((a, c) => a + c[0], 0) / ll.length;
-  const cLng = ll.reduce((a, c) => a + c[1], 0) / ll.length;
+  // Median, not mean: a few drifted fixes must not pull the centre off the spot.
+  const med = (v: number[]) => v.slice().sort((x, y) => x - y)[Math.floor(v.length / 2)];
+  const cLat = med(ll.map((c) => c[0]));
+  const cLng = med(ll.map((c) => c[1]));
   const acc = medianAcc(pts);
   // Inside the GPS uncertainty of one spot = noise: keep only where it began and ended.
-  const noiseRadius = Math.max(40, 1.5 * acc);
+  const noiseRadius = Math.max(40, Math.min(TRACK_CONFIG.STILL_NOISE_MAX_M, TRACK_CONFIG.STILL_NOISE_ACC_X * acc));
   const stationary = ll.every((c) => haversineM(c[0], c[1], cLat, cLng) <= noiseRadius);
   if (stationary) return [ll[0], ll[ll.length - 1]];
   // Wider than that (e.g. a foot patrol around the site): keep its shape, minus jitter.
@@ -320,7 +327,30 @@ export function splitPieces(cleaned: CleanPoint[]): Piece[] {
     }
   }
   flush();
-  return demoteBlips(out);
+  return absorbPauses(demoteBlips(out));
+}
+
+/**
+ * [soporte 2026-12-06b] A pause shorter than a stop (semáforo, portón, < STOP_MIN_S)
+ * between two moving runs is part of the drive: send it to OSRM with them, so it
+ * snaps to the road instead of being drawn as a raw stub into the next lot.
+ */
+function absorbPauses(pieces: Piece[]): Piece[] {
+  const out: Piece[] = [];
+  for (let k = 0; k < pieces.length; k++) {
+    const pc = pieces[k];
+    const prev = out[out.length - 1];
+    const next = pieces[k + 1];
+    if (pc.kind === "still" && prev && prev.kind === "move" && next && next.kind === "move" &&
+        (pc.pts[pc.pts.length - 1].ms - pc.pts[0].ms) / 1000 < TRACK_CONFIG.STOP_MIN_S) {
+      const joined = prev.pts.concat(pc.pts.slice(1), next.pts.slice(1));
+      prev.pts = joined;
+      k++; // next is merged too
+      continue;
+    }
+    out.push(pc);
+  }
+  return out;
 }
 
 function batchesWithOverlap(pts: CleanPoint[], size: number): CleanPoint[][] {
