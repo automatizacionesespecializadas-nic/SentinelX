@@ -216,6 +216,7 @@ export function AvsIaPanel() {
   const [renameValue, setRenameValue] = useState("");
   const [expandedCam, setExpandedCam] = useState<string | null>(null);
   const [mergeMode, setMergeMode] = useState<{ obsolete: string } | null>(null);
+  const [variantIdx, setVariantIdx] = useState(0);
 
   // Tenant timezone — toda hora que se muestra al usuario tiene que ir
   // en la TZ configurada en Empresa (no en la del navegador). Si la
@@ -891,22 +892,23 @@ export function AvsIaPanel() {
                 return;
               }
               const tid = firstCanonical.terminal_id;
-              Alert.alert(
-                "Probar variante 0x9101",
-                "El DVR ignora el default (ch=1 dt=0 st=0). Probá otra combinación:",
-                [
-                  { text: "ch=1 dt=1 st=0 (video main)", onPress: () => streamTryVariant(tid, 1, 1, 0, "V main") },
-                  { text: "ch=1 dt=1 st=1 (video sub)", onPress: () => streamTryVariant(tid, 1, 1, 1, "V sub") },
-                  { text: "ch=0 dt=0 st=0 (ch 0)", onPress: () => streamTryVariant(tid, 0, 0, 0, "ch 0") },
-                  { text: "ch=2 dt=0 st=0 (cabin DMS)", onPress: () => streamTryVariant(tid, 2, 0, 0, "ch 2") },
-                  { text: "Cancelar", style: "cancel" },
-                ],
-              );
+              const variants = [
+                { ch: 1, dt: 1, st: 0, label: "V-main ch1" },
+                { ch: 1, dt: 1, st: 1, label: "V-sub ch1" },
+                { ch: 0, dt: 0, st: 0, label: "A+V ch0" },
+                { ch: 2, dt: 0, st: 0, label: "A+V ch2 (cabin)" },
+                { ch: 1, dt: 0, st: 1, label: "A+V sub ch1" },
+                { ch: 1, dt: 2, st: 0, label: "Audio only ch1" },
+              ];
+              const v = variants[variantIdx % variants.length];
+              pushDbg(`🧪 Probando variante ${variantIdx + 1}/${variants.length}: ${v.label}`);
+              streamTryVariant(tid, v.ch, v.dt, v.st, v.label);
+              setVariantIdx(variantIdx + 1);
             }}
             style={styles.btnGhost}
             testID="avs-ia-stream-try"
           >
-            <Text style={styles.btnGhostText}>🧪 Probar variante</Text>
+            <Text style={styles.btnGhostText}>🧪 Variante ({(variantIdx % 6) + 1}/6)</Text>
           </TouchableOpacity>
           <TouchableOpacity onPress={dbIdentity} style={styles.btnGhost} testID="avs-ia-db-identity">
             <Text style={styles.btnGhostText}>🗄️ DB info</Text>
