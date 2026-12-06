@@ -427,12 +427,25 @@ export function AvsIaPanel() {
         return `${mark} ${s.step}. ${s.name}`;
       }).join("\n");
       const cs = r?.cmd_summary || {};
+      // Extra: paquete hex enviado + actividad post-envío
+      const latestResult = (r?.steps?.[1]?.latest?.result) || {};
+      const pktHex = latestResult.packet_hex || "";
+      const bodyHex = latestResult.body_hex || "";
+      const postActivity = (r?.steps || []).find((s: any) => s?.name === "dvr_activity_after_send") || {};
+      const afterMsg = postActivity.msg_id_counts
+        ? Object.entries(postActivity.msg_id_counts).map(([k, v]) => `${k}×${v}`).join(" ")
+        : "";
       const cmdTxt = [
         `  status=${cs.status || "?"}`,
         cs.no_connection ? "  no_connection=true (el dispatcher no halló writer)" : "",
         cs.error ? `  error=${cs.error}` : "",
         cs.sent_at ? `  sent_at=${cs.sent_at}` : "",
+        bodyHex ? `  body_hex=${bodyHex}` : "",
+        pktHex ? `  pkt_hex=${pktHex.slice(0, 80)}${pktHex.length > 80 ? "…" : ""}` : "",
       ].filter(Boolean).join("\n");
+      const afterTxt = postActivity.available
+        ? `  frames después del envío: ${postActivity.frames_after_send || 0}${afterMsg ? ` (${afterMsg})` : ""}`
+        : "  (sin datos de actividad post-envío)";
       Alert.alert(
         "Diagnóstico de video",
         [
@@ -442,6 +455,9 @@ export function AvsIaPanel() {
           "",
           "Último comando:",
           cmdTxt || "  (ninguno)",
+          "",
+          "Actividad post-envío:",
+          afterTxt,
           "",
           `Siguiente paso:\n${r?.next_action || ""}`,
         ].join("\n").trim(),

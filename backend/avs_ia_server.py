@@ -1853,6 +1853,61 @@ async def avs_ia_debug_video_pipeline(
                 "Si result_text != 'success' → el firmware del DVR rechazó el comando.",
     })
 
+    # Paso 3b — Frames que el DVR mandó DESPUÉS del último sent_at.
+    # Clave para saber si el DVR siguió vivo (heartbeats 0x0002) pero
+    # simplemente IGNORÓ nuestro 0x9101 (payload no soportado).
+    post_frames_summary: Dict[str, Any] = {"available": False}
+    try:
+        latest_sent = None
+        for c in cmds:
+            if c.get("status") == "sent" and c.get("sent_at"):
+                latest_sent = c["sent_at"]
+                break
+        if latest_sent:
+            # sent_at viene ya serializado como ISO string → parsear a datetime
+            from datetime import datetime as _dt
+            sent_dt = _dt.fromisoformat(latest_sent.replace("Z", "+00:00"))
+            post = [
+                r async for r in db["avs_ia_resolution_trace"].find(
+                    {
+                        "final_resolved_id": terminal_id,
+                        "at": {"$gt": sent_dt},
+                    },
+                    {"_id": 0, "msg_id": 1, "at": 1},
+                ).sort("at", 1).limit(50)
+            ]
+            for p in post:
+                v = p.get("at")
+                if isinstance(v, datetime):
+                    if v.tzinfo is None:
+                        v = v.replace(tzinfo=timezone.utc)
+                    p["at"] = v.isoformat()
+            msg_counts: Dict[str, int] = {}
+            for p in post:
+                mid = p.get("msg_id", "?")
+                msg_counts[mid] = msg_counts.get(mid, 0) + 1
+            post_frames_summary = {
+                "available": True,
+                "sent_at": latest_sent,
+                "frames_after_send": len(post),
+                "msg_id_counts": msg_counts,
+                "first_5": post[:5],
+                "last_5": post[-5:] if len(post) > 5 else [],
+            }
+    except Exception as e:
+        post_frames_summary = {"available": False, "error": str(e)}
+    report["steps"].append({
+        "step": 3.5,
+        "name": "dvr_activity_after_send",
+        "ok": post_frames_summary.get("frames_after_send", 0) > 0,
+        **post_frames_summary,
+        "interpretation": (
+            "Si hay heartbeats 0x0002 después del sent_at pero ningún 0x0001 → "
+            "el DVR está vivo pero IGNORÓ el 0x9101 (payload no reconocido por el firmware). "
+            "Si NO hay nada después del sent_at → el socket se cerró al recibir el 0x9101."
+        ),
+    })
+
     # Paso 4 — ZLM reachable
     zlm_url = (
         os.environ.get("ZLM_INTERNAL_URL")
@@ -2020,16 +2075,47 @@ async def avs_ia_debug_video_pipeline(
         report["verdict"] = f"⚠️ Comando en estado inesperado: {cmd_status}"
         report["next_action"] = "Esperar al próximo ciclo del dispatcher (poll=3s) y repetir diagnóstico"
     elif not s3:
-        report["verdict"] = (
-            "⚠️ Dispatcher SÍ envió el 0x9101 al socket, pero el DVR no respondió con 0x0001"
-        )
-        report["next_action"] = (
-            "Causas posibles: (a) la cámara cerró el socket antes de procesarlo (JT/T 808 ADPlus a veces "
-            "lo hace entre heartbeats); (b) el firmware no acepta 0x9101 con ese payload; "
-            "(c) el DVR responde pero por otro socket que ya no asociamos. Próximo paso: capturar varios "
-            "intentos seguidos y ver si alguno llega. Si nunca llega, reducir el payload del 0x9101 al "
-            "formato mínimo documentado por Streamax."
-        )
+        # Refinar: ¿el DVR siguió vivo después del envío?
+        pf = next((s for s in report["steps"] if s.get("name") == "dvr_activity_after_send"), {})
+        frames_after = pf.get("frames_after_send", 0) if isinstance(pf, dict) else 0
+        has_heartbeats_after = False
+        if isinstance(pf, dict):
+            cnt = pf.get("msg_id_counts") or {}
+            has_heartbeats_after = any(
+                k in ("0x0002", "0x0200", "0x0102") and v > 0
+                for k, v in cnt.items()
+            )
+        if frames_after == 0:
+            report["verdict"] = (
+                "⚠️ Dispatcher envió el 0x9101 y el DVR se quedó mudo "
+                "(ni ACK ni heartbeats después) — probable cierre de socket"
+            )
+            report["next_action"] = (
+                "El DVR cerró o perdió el socket al recibir el 0x9101. "
+                "Verificar en el log del standalone si hubo desconexión inmediatamente "
+                "después del envío. Posible causa: payload demasiado largo o campo inválido."
+            )
+        elif has_heartbeats_after:
+            report["verdict"] = (
+                "⚠️ El DVR siguió vivo (heartbeats llegando) pero IGNORÓ el 0x9101 — "
+                "payload o formato no soportado por este firmware"
+            )
+            report["next_action"] = (
+                "El DVR recibe el comando pero no lo procesa. Próximo paso: probar variantes "
+                "del payload de 0x9101. Streamax AD Plus puede requerir: channel=0 en vez de 1, "
+                "o server_ip como IP numérica en vez de hostname, o el protocolo privado 0x9101 "
+                "de Streamax. Capturar el packet_hex en recent_commands.latest.result y "
+                "contrastar con una captura Wireshark de una AVS/Veyes funcional."
+            )
+        else:
+            report["verdict"] = (
+                "⚠️ Dispatcher SÍ envió el 0x9101 al socket, pero el DVR no respondió con 0x0001"
+            )
+            report["next_action"] = (
+                "Causas posibles: (a) la cámara cerró el socket antes de procesarlo (JT/T 808 ADPlus a veces "
+                "lo hace entre heartbeats); (b) el firmware no acepta 0x9101 con ese payload; "
+                "(c) el DVR responde pero por otro socket que ya no asociamos."
+            )
     elif not s5:
         report["verdict"] = "⚠️ DVR aceptó el comando pero ZLM no está recibiendo el stream JT/T 1078"
         report["next_action"] = (
@@ -3410,8 +3496,15 @@ async def send_stream_start_cmd(
 
     server_seq = _next_server_seq(terminal_id)
     packet = build_packet(0x9101, term_bcd, server_seq, body)
+    packet_hex = packet.hex()
+    body_hex = body.hex()
     writer.write(packet)
     await writer.drain()
+    logger.info(
+        f"[avs-ia] → 0x9101 SENT terminal={terminal_id} seq={server_seq} "
+        f"ip={ip} port={port} ch={channel} dt={data_type} st={stream_type} "
+        f"body_hex={body_hex} packet_hex={packet_hex}"
+    )
     return {
         "ok": True,
         "sent_to": terminal_id,
@@ -3421,6 +3514,8 @@ async def send_stream_start_cmd(
         "data_type": data_type,
         "stream_type": stream_type,
         "seq": server_seq,
+        "body_hex": body_hex,
+        "packet_hex": packet_hex,
     }
 
 
