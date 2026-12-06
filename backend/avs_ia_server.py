@@ -2598,8 +2598,10 @@ async def _resolve_stream_impl(terminal_id: str, request: Request):
     flv_url = None
     if chosen and public_norm:
         sp = _get_stream_path(chosen)
-        hls_url = f"{public_norm}/{sp}.m3u8"
-        flv_url = f"{public_norm}/{sp}.flv"
+        # Monibuca m7s usa /preview/{streamPath}?type={fmt} para streams.
+        # https://github.com/cuteLittleDevil/m7s-jt1078 ejemplos oficiales
+        hls_url = f"{public_norm}/preview/{sp}?type=m3u8"
+        flv_url = f"{public_norm}/preview/{sp}?type=flv"
         # KEEP-ALIVE: muchos DVRs dejan de pushear si no hay subscriber dentro
         # de ~20s. Hacemos una request HEAD inmediata al HLS para forzar que
         # m7s empiece a generar segmentos y cree un "subscriber" lógico, lo
