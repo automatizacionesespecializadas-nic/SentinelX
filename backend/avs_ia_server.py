@@ -2504,6 +2504,17 @@ async def _resolve_stream_impl(terminal_id: str, request: Request):
             except Exception as e:
                 api_error = f"{api_error} | zlm: {e}"
 
+    # Filtrar streams simulados del config default de m7s-jt1078
+    # (295696659617 es la simulación de video, 156987000796 la de audio)
+    SIMULATION_SIMS = {"295696659617", "156987000796"}
+
+    def _is_simulation(path: str) -> bool:
+        import re as _re
+        m = _re.search(r"jt107[89]-(\d+)-\d+", path)
+        if m and m.group(1) in SIMULATION_SIMS:
+            return True
+        return False
+
     # Normalizar nombres: distintas versiones de m7s y ZLM usan distintos campos
     def _get_stream_path(s: dict) -> str:
         # m7s v5 formato Go: PascalCase
@@ -2518,24 +2529,26 @@ async def _resolve_stream_impl(terminal_id: str, request: Request):
             return f"{app}/{stream}"
         return stream or app or ""
 
+    # Excluir simulaciones del conjunto activo para el matching
+    real_data = [s for s in data if not _is_simulation(_get_stream_path(s))]
+
     all_streams_summary = [
         {
             "streamPath": _get_stream_path(s),
             "raw_keys": sorted(list(s.keys())) if isinstance(s, dict) else [],
-            # Primer item también incluye los VALUES completos para debug
+            "is_simulation": _is_simulation(_get_stream_path(s)),
         }
         for s in data
     ]
-    # Agregar el primer stream completo en raw para ver el formato exacto
     first_raw = data[0] if data else None
 
-    # Candidatos: match por cualquier needle en streamPath
+    # Candidatos: match por cualquier needle en streamPath (sobre streams reales)
     candidates = []
     matched_by = None
     for n in needles:
         if not n:
             continue
-        for s in data:
+        for s in real_data:
             sp = _get_stream_path(s)
             if n in sp:
                 candidates.append(s)
@@ -2544,15 +2557,13 @@ async def _resolve_stream_impl(terminal_id: str, request: Request):
             break
 
     # FALLBACK one-DVR: si no hubo match pero hay UN stream `live/jt1078-*-N`
-    # vivo, lo adoptamos y además guardamos la mapping sim→terminal_id para
-    # futuras resoluciones (así la segunda vez es instantáneo).
+    # vivo (REAL, no simulación), lo adoptamos y persistimos el SIM mapping.
     if not candidates:
-        jt_streams = [s for s in data if "jt1078-" in _get_stream_path(s)]
+        jt_streams = [s for s in real_data if "jt1078-" in _get_stream_path(s)]
         if len(jt_streams) == 1:
             candidates.append(jt_streams[0])
             matched_by = "one-dvr-fallback"
         elif len(jt_streams) > 1:
-            # Elegir el más reciente si hay varios
             jt_streams.sort(key=lambda s: s.get("startTime") or s.get("StartTime") or "", reverse=True)
             candidates.append(jt_streams[0])
             matched_by = "most-recent-jt1078"
@@ -2589,6 +2600,16 @@ async def _resolve_stream_impl(terminal_id: str, request: Request):
         sp = _get_stream_path(chosen)
         hls_url = f"{public_norm}/{sp}.m3u8"
         flv_url = f"{public_norm}/{sp}.flv"
+        # KEEP-ALIVE: muchos DVRs dejan de pushear si no hay subscriber dentro
+        # de ~20s. Hacemos una request HEAD inmediata al HLS para forzar que
+        # m7s empiece a generar segmentos y cree un "subscriber" lógico, lo
+        # que a su vez le dice al DVR "seguí pusheando, hay audiencia".
+        try:
+            import httpx as _hx
+            async with _hx.AsyncClient(timeout=3.0, follow_redirects=True) as _c:
+                await _c.get(hls_url)  # fire-and-forget
+        except Exception:
+            pass  # No es crítico: el player del panel va a hacer la request real
 
     return {
         "ok": True,
