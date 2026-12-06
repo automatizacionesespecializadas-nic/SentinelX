@@ -2553,13 +2553,207 @@ async def avs_ia_stream_resolve_open(terminal_id: str, request: Request):
     return await _resolve_stream_impl(terminal_id, request)
 
 
+async def _try_lkm_resolve(
+    terminal_id: str,
+    needles: list,
+    db,
+    lkm_public: str,
+    lkm_internal: Optional[str] = None,
+) -> Optional[dict]:
+    """ETAPA 2 — Cliente HTTP para LKM (``lkmio/lkm``).
+
+    LKM expone ``GET /api/v1/source/list`` con formato:
+        { "code": 200, "msg": "ok",
+          "data": [{ "id": "{sim}/{channel}", "protocol": "jt1078",
+                     "tracks": ["H264"], "bitrate": "204KBS",
+                     "sink_count": 0, "time": "...", "urls": [...] }] }
+
+    Match por SIM/canal usando los mismos ``needles`` que el resolver
+    histórico (ICCID, BCD del header, últimos N dígitos, SIM persistido
+    en ``avs_ia_jt1078_sim``). Si hay UN único stream ``jt1078``, se
+    adopta como fallback y se persiste el SIM mapping (igual que la
+    lógica de m7s).
+
+    Las URLs de reproducción **se construyen con ``lkm_public``**: NO se
+    usan las URLs internas del campo ``urls[]`` del response (traen el
+    ``public_ip`` del config.json de LKM, p.ej. 192.168.2.148).
+
+    Retorna:
+      - ``None`` si LKM está mal configurado o inalcanzable (deja que
+        el caller caiga a m7s / ZLM).
+      - ``dict`` con ``found=True`` y ``hls_url`` si encuentra match.
+      - ``dict`` con ``found=False`` si LKM respondió pero no hubo match
+        (deja que el caller caiga a m7s / ZLM también).
+    """
+    import httpx as _httpx
+
+    query_base = (lkm_internal or lkm_public).rstrip("/")
+    if not (query_base.startswith("http://") or query_base.startswith("https://")):
+        query_base = "https://" + query_base
+    public_norm = lkm_public.rstrip("/")
+    if not (public_norm.startswith("http://") or public_norm.startswith("https://")):
+        public_norm = "https://" + public_norm
+
+    data: list = []
+    api_error: Optional[str] = None
+    try:
+        async with _httpx.AsyncClient(timeout=5.0, follow_redirects=True) as c:
+            r = await c.get(f"{query_base}/api/v1/source/list")
+            if r.status_code != 200:
+                api_error = f"HTTP {r.status_code}: {r.text[:200]}"
+                logger.warning(f"[lkm-resolve] {api_error}")
+                return None
+            try:
+                js = r.json()
+            except Exception as e:
+                logger.warning(f"[lkm-resolve] respuesta no-JSON: {e} body={r.text[:200]}")
+                return None
+            # Formato esperado {"code":200,"msg":"ok","data":[...]}
+            # Aceptamos también root-array por si cambia en futuras versiones.
+            if isinstance(js, dict):
+                raw = js.get("data")
+                if not isinstance(raw, list):
+                    logger.info(
+                        f"[lkm-resolve] source/list sin streams activos (code={js.get('code')}, msg={js.get('msg')})"
+                    )
+                    raw = []
+                data = raw
+            elif isinstance(js, list):
+                data = js
+            else:
+                logger.warning(f"[lkm-resolve] formato inesperado: {type(js).__name__}")
+                return None
+    except _httpx.TimeoutException:
+        api_error = "timeout 5s"
+        logger.warning(f"[lkm-resolve] timeout consultando {query_base}/api/v1/source/list")
+        return None
+    except Exception as e:
+        api_error = f"exc: {e}"
+        logger.warning(f"[lkm-resolve] {api_error}")
+        return None
+
+    # Solo streams jt1078 activos (filtramos otros protocolos para no
+    # confundirnos con RTMP/GB28181 que LKM también lista).
+    jt_streams = [
+        s for s in data
+        if isinstance(s, dict)
+        and str(s.get("protocol", "")).lower() in ("jt1078", "1078")
+        and isinstance(s.get("id"), str)
+        and "/" in s["id"]
+    ]
+
+    logger.info(
+        f"[lkm-resolve] terminal={terminal_id} total_streams={len(data)} "
+        f"jt1078_streams={len(jt_streams)} needles={needles[:5]}"
+    )
+
+    chosen: Optional[dict] = None
+    matched_by: Optional[str] = None
+
+    # Match por needle: ICCID, BCD, últimos N dígitos, SIM mapping persistido
+    for n in needles:
+        if not n:
+            continue
+        for s in jt_streams:
+            sid = s["id"]  # "{sim}/{channel}"
+            sim_part = sid.split("/", 1)[0]
+            # Match estricto por sim_part O match por substring del id completo
+            if sim_part == str(n) or str(n) in sid:
+                chosen = s
+                matched_by = f"needle:{n}"
+                break
+        if chosen:
+            break
+
+    # FALLBACK one-dvr: si hay UN solo stream jt1078 activo, adoptarlo
+    # y persistir el SIM mapping para futuras resoluciones.
+    if not chosen and len(jt_streams) == 1:
+        chosen = jt_streams[0]
+        matched_by = "one-dvr-fallback"
+    elif not chosen and len(jt_streams) > 1:
+        # Varios DVRs activos pero ninguno matchea → elegir el MÁS RECIENTE
+        # por 'time' ISO-8601. Mejor que m7s que no tenía campo temporal.
+        try:
+            jt_streams.sort(key=lambda s: s.get("time") or "", reverse=True)
+            chosen = jt_streams[0]
+            matched_by = "most-recent-jt1078"
+        except Exception:
+            pass
+
+    # Persistir SIM mapping si matcheamos por fallback
+    if chosen and matched_by in ("one-dvr-fallback", "most-recent-jt1078"):
+        try:
+            sim_detected = chosen["id"].split("/", 1)[0]
+            await db.avs_ia_jt1078_sim.update_one(
+                {"terminal_id": terminal_id},
+                {"$set": {
+                    "terminal_id": terminal_id,
+                    "sim": sim_detected,
+                    "updated_at": datetime.now(timezone.utc),
+                    "streamPath": chosen["id"],
+                    "matched_by": matched_by,
+                    "source": "lkm",
+                }},
+                upsert=True,
+            )
+            logger.info(
+                f"[lkm-resolve] 🔗 SIM mapping persistido: terminal={terminal_id} → sim={sim_detected} (via {matched_by})"
+            )
+        except Exception:
+            logger.exception("[lkm-resolve] no pude persistir SIM mapping")
+
+    hls_url: Optional[str] = None
+    flv_url: Optional[str] = None
+    if chosen:
+        sid = chosen["id"]
+        # CRÍTICO: URLs públicas construidas con lkm_public, NO con
+        # chosen['urls'] (ese campo trae el public_ip del config.json
+        # de LKM, p.ej. 192.168.2.148, inútil desde fuera de Railway).
+        # El patrón "/{source}/{stream}.ext" está confirmado en api.go
+        # del repo lkmio/lkm (handlers HandleFunc del router).
+        hls_url = f"{public_norm}/{sid}.m3u8"
+        flv_url = f"{public_norm}/{sid}.flv"
+        logger.info(
+            f"[lkm-resolve] ✅ terminal={terminal_id} match={matched_by} "
+            f"stream_id={sid} hls={hls_url}"
+        )
+
+    return {
+        "ok": True,
+        "terminal_id": terminal_id,
+        "needles_tried": needles,
+        "matched_by": matched_by,
+        "found": chosen is not None,
+        "candidates_count": len(jt_streams),
+        "candidates": [
+            {"streamPath": s.get("id"), "protocol": s.get("protocol"),
+             "tracks": s.get("tracks"), "bitrate": s.get("bitrate"),
+             "sink_count": s.get("sink_count"), "time": s.get("time")}
+            for s in jt_streams
+        ],
+        "chosen_stream_path": chosen["id"] if chosen else None,
+        "chosen_tracks": chosen.get("tracks") if chosen else None,
+        "chosen_bitrate": chosen.get("bitrate") if chosen else None,
+        "hls_url": hls_url,
+        "flv_url": flv_url,
+        "api_used": "lkm",
+        "api_error": api_error,
+        "all_zlm_streams_count": len(data),
+        "all_zlm_streams": [
+            {"streamPath": s.get("id"), "protocol": s.get("protocol")}
+            for s in data if isinstance(s, dict)
+        ],
+    }
+
+
 async def _resolve_stream_impl(terminal_id: str, request: Request):
     """Consulta el media server (ZLM o Monibuca m7s) por streams activos y
     devuelve la URL HLS REAL.
 
-    Soporta DOS APIs de media server:
-      - ZLMediaKit: /index/api/getMediaList?secret=...
-      - Monibuca m7s: /api/stream/list (sin secret)
+    Soporta TRES APIs de media server (en orden de prioridad):
+      - LKM (Etapa 2):     /api/v1/source/list       ← via LKM_PUBLIC_URL
+      - Monibuca m7s:      /api/stream/list          ← fallback histórico
+      - ZLMediaKit legacy: /index/api/getMediaList   ← fallback histórico
 
     Match multi-criterio:
       - terminal_id (ICCID)
@@ -2570,6 +2764,14 @@ async def _resolve_stream_impl(terminal_id: str, request: Request):
     """
     import httpx
     db = request.app.state.db
+
+    # ── LKM (Etapa 2): nuevo cliente HTTP. Opt-in via LKM_PUBLIC_URL.
+    # Si LKM está configurado Y encuentra el stream, retornamos directo
+    # sin consultar m7s/ZLM. Si está configurado y NO encuentra, caemos
+    # al fallback m7s/ZLM. Si no está configurado, se ignora por completo.
+    lkm_public = (os.environ.get("LKM_PUBLIC_URL") or "").strip().rstrip("/")
+    lkm_internal = (os.environ.get("LKM_INTERNAL_URL") or "").strip().rstrip("/")
+
     zlm_url = (
         os.environ.get("ZLM_INTERNAL_URL")
         or os.environ.get("ZML_INTERNAL_URL")
@@ -2582,10 +2784,16 @@ async def _resolve_stream_impl(terminal_id: str, request: Request):
         or os.environ.get("ZLMEDIAKIT_SECRET")
     )
     zlm_public = (os.environ.get("ZLM_PUBLIC_URL") or "").rstrip("/")
-    if not zlm_url:
-        raise HTTPException(status_code=400, detail="ZLM_INTERNAL_URL no configurado")
-    url_norm = zlm_url.strip()
-    if not (url_norm.startswith("http://") or url_norm.startswith("https://")):
+    # Reglas del chequeo "no configurado":
+    #   - Sin LKM ni ZLM → error 400 (comportamiento histórico).
+    #   - Con LKM pero sin ZLM → OK: LKM es suficiente.
+    if not zlm_url and not lkm_public:
+        raise HTTPException(
+            status_code=400,
+            detail="Ningún media server configurado (ni LKM_PUBLIC_URL ni ZLM_INTERNAL_URL)",
+        )
+    url_norm = (zlm_url or "").strip()
+    if url_norm and not (url_norm.startswith("http://") or url_norm.startswith("https://")):
         url_norm = "http://" + url_norm
     public_norm = zlm_public
     if public_norm and not (public_norm.startswith("http://") or public_norm.startswith("https://")):
@@ -2611,6 +2819,37 @@ async def _resolve_stream_impl(terminal_id: str, request: Request):
             needles.insert(0, str(sim_map["sim"]))
     except Exception:
         pass
+
+    # ── Rama LKM primero (si está configurado)
+    if lkm_public:
+        lkm_result = await _try_lkm_resolve(
+            terminal_id, needles, db, lkm_public, lkm_internal or None
+        )
+        if lkm_result and lkm_result.get("found"):
+            # Keep-alive: pedimos HLS para que LKM empiece a cortar segmentos
+            # y "cree subscriber" (mismo truco que hacíamos con m7s).
+            try:
+                async with httpx.AsyncClient(timeout=3.0, follow_redirects=True) as _c:
+                    await _c.get(lkm_result["hls_url"])
+            except Exception:
+                pass
+            return lkm_result
+        # Si LKM está configurado pero no encontró y tampoco hay ZLM,
+        # devolvemos el resultado honest (found=False) en vez de 400.
+        if not zlm_url:
+            if lkm_result is None:
+                return {
+                    "ok": True, "terminal_id": terminal_id, "found": False,
+                    "api_used": "lkm", "api_error": "LKM inalcanzable",
+                    "needles_tried": needles, "candidates_count": 0,
+                    "candidates": [], "hls_url": None, "flv_url": None,
+                    "all_zlm_streams_count": 0, "all_zlm_streams": [],
+                }
+            return lkm_result
+        # Si ZLM está configurado, seguimos con el fallback histórico ↓
+        logger.info(
+            f"[lkm-resolve] terminal={terminal_id} sin match en LKM → fallback m7s/ZLM"
+        )
 
     # Intentar varias APIs en orden: m7s v5 → m7s legacy → ZLM
     data: list = []
