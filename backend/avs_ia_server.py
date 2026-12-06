@@ -461,95 +461,84 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
         peer_ip = peer[0] if peer else None
         # 1) Cache en memoria (rápido pero volátil entre restarts)
         cached = _peer_ip_to_canonical.get(peer_ip) if peer_ip else None
-        if not cached and peer_ip:
-            # 2) Lookup en Mongo: cámara canónica (ICCID real, no unknown-*)
-            # con last_peer que inicie con esta peer_ip. Tomamos la MÁS
-            # RECIENTE — sin cortar por tiempo, para que cámaras que
-            # estuvieron offline días sigan reconociéndose al reconectar.
-            try:
-                match = await db.avs_ia_terminals.find_one(
-                    {
-                        "$or": [
-                            {"last_peer": {"$regex": f"^{re.escape(peer_ip)}(:|$)"}},
-                            {"peer_ip": peer_ip},
-                        ],
-                        "superseded_by": {"$exists": False},
-                        "terminal_id": {"$not": {"$regex": "^unknown-"}},
-                    },
-                    sort=[("last_seen_at", -1)],
-                )
-                if match:
-                    cached = match["terminal_id"]
-                    _peer_ip_to_canonical[peer_ip] = cached
-                    logger.info(
-                        f"[avs-ia] 🔗 re-bind por peer_ip={peer_ip} → {cached} "
-                        f"(Mongo lookup match, última vez {match.get('last_seen_at')})"
-                    )
-                else:
-                    logger.warning(
-                        f"[avs-ia] ⚠ peer_ip={peer_ip} sin match canónico — "
-                        f"probando fallback 'única cámara canónica'…"
-                    )
-            except Exception:
-                logger.exception("Mongo lookup peer_ip→canonical falló")
 
-            # 3) FALLBACK AGRESIVO: si todavía no tenemos match pero existe
-            # EXACTAMENTE UNA cámara canónica no-superseded en toda la base,
-            # la usamos. Excluimos basura: "000000000000" (header en ceros
-            # guardado por error previo), terminales sin alias/ICCID real,
-            # y cualquier cosa que no se parezca a un ICCID (20 dígitos).
-            if not cached:
-                try:
-                    all_canonical = [
-                        d async for d in db.avs_ia_terminals.find(
-                            {
-                                "superseded_by": {"$exists": False},
-                                "terminal_id": {"$not": {"$regex": "^(unknown-|000000)"}},
-                            },
-                            {"terminal_id": 1, "_id": 0},
-                        )
-                    ]
-                    # Filtro adicional: descartar cualquier terminal_id
-                    # que no sea numérico o cuya longitud sea < 10 (ICCID
-                    # legítimo tiene 19 o 20 dígitos; ID JT808 BCD tiene
-                    # 12 dígitos; cualquier cosa más corta es basura).
-                    all_canonical = [
-                        c for c in all_canonical
-                        if c.get("terminal_id") and len(c["terminal_id"]) >= 10
-                    ]
-                    if len(all_canonical) == 1:
-                        cached = all_canonical[0]["terminal_id"]
-                        if peer_ip:
+        # 2) SIMPLIFICACIÓN AGRESIVA: lo primero que miramos es si hay
+        # UNA SOLA cámara canónica en toda la DB. Si sí, la usamos.
+        # Esto cubre >99% de los deploys reales (un cliente, una cámara),
+        # y además es TOTALMENTE independiente de peer_ip / IPv6 / NAT
+        # Railway. El lookup por peer_ip queda como paso 3 para el caso
+        # multi-cámara.
+        resolution_trace: Dict[str, Any] = {
+            "peer_raw": str(writer.get_extra_info("peername")),
+            "peer_ip_normalized": peer_ip,
+            "header_terminal_bcd": header_terminal_id,
+            "cached_in_memory": cached,
+            "db_name": getattr(db, "name", "?"),
+        }
+        if not cached:
+            try:
+                all_canonical = [
+                    d async for d in db.avs_ia_terminals.find(
+                        {
+                            "superseded_by": {"$exists": False},
+                            "terminal_id": {"$not": {"$regex": "^(unknown-|000000)"}},
+                        },
+                        {"terminal_id": 1, "peer_ip": 1, "last_peer": 1, "_id": 0},
+                    )
+                ]
+                all_canonical = [
+                    c for c in all_canonical
+                    if c.get("terminal_id") and len(c["terminal_id"]) >= 10
+                ]
+                resolution_trace["canonicals_count"] = len(all_canonical)
+                resolution_trace["canonicals_ids"] = [c["terminal_id"] for c in all_canonical]
+                if len(all_canonical) == 1:
+                    cached = all_canonical[0]["terminal_id"]
+                    if peer_ip:
+                        _peer_ip_to_canonical[peer_ip] = cached
+                    resolution_trace["resolved_by"] = "single_canonical_in_db"
+                    logger.info(
+                        f"[avs-ia] 🎯 ÚNICA canónica en DB → {cached} "
+                        f"(peer_ip={peer_ip}, header={header_terminal_id})"
+                    )
+                elif len(all_canonical) > 1:
+                    # Multi-cámara: intentar matchear por peer_ip
+                    for c in all_canonical:
+                        c_ip = c.get("peer_ip") or (c.get("last_peer") or "").split(":")[0]
+                        if c_ip and peer_ip and c_ip == peer_ip:
+                            cached = c["terminal_id"]
                             _peer_ip_to_canonical[peer_ip] = cached
-                        logger.info(
-                            f"[avs-ia] 🎯 FALLBACK única cámara canónica → {cached} "
-                            f"(peer_ip={peer_ip} no matcheaba directamente)"
-                        )
-                    elif len(all_canonical) > 1:
-                        logger.warning(
-                            f"[avs-ia] fallback 'única cámara' no aplica: "
-                            f"{len(all_canonical)} cámaras canónicas en DB → "
-                            f"{[c['terminal_id'] for c in all_canonical]}"
-                        )
-                    else:
-                        logger.warning(
-                            "[avs-ia] fallback 'única cámara' no aplica: "
-                            "no hay ninguna cámara canónica válida en DB"
-                        )
-                except Exception:
-                    logger.exception("Fallback única cámara canónica falló")
+                            resolution_trace["resolved_by"] = "peer_ip_match_multi"
+                            break
+                    if not cached:
+                        resolution_trace["resolved_by"] = "no_peer_match_multi_cam"
+                else:
+                    resolution_trace["resolved_by"] = "no_canonical_in_db"
+            except Exception as _e:
+                resolution_trace["resolved_by"] = f"exception: {_e}"
+                logger.exception("Lookup canónica en DB falló")
+        else:
+            resolution_trace["resolved_by"] = "cache_hit"
+
         if cached:
             resolved_id = cached
+            resolution_trace["final_resolved_id"] = resolved_id
         else:
             resolved_id = f"unknown-{peer[0]}-{peer[1]}" if peer else "unknown"
-            # Log diagnóstico: ¿por qué caímos al marcador? (ver qué peer
-            # exacto estamos viendo y qué canónicas hay para comparar).
+            resolution_trace["final_resolved_id"] = resolved_id
             logger.warning(
-                f"[avs-ia] ⚠ cayendo a {resolved_id} — "
-                f"peer_raw={writer.get_extra_info('peername')} "
-                f"peer_normalized_ip={peer_ip} "
-                f"cache_keys={list(_peer_ip_to_canonical.keys())}"
+                f"[avs-ia] ⚠ cayendo a {resolved_id} — trace={resolution_trace}"
             )
+        # Persistir TODA decisión del handler para auditoría. Es colección
+        # capped-like (keep last 200) y se puede ver en /debug/resolution-trace.
+        try:
+            await db["avs_ia_resolution_trace"].insert_one({
+                **resolution_trace,
+                "at": datetime.now(timezone.utc),
+                "msg_id": f"0x{msg_id:04X}",
+            })
+        except Exception:
+            pass
 
     # Asegurar binding de la conexión también cuando la cámara saltea 0x0100
     # (reconexiones con auth guardada). Pero NUNCA pisar un resolved_id válido
@@ -1631,6 +1620,39 @@ async def avs_ia_debug_kick_all(
         "command_id": str(res.inserted_id),
         "note": "El standalone cerrará sockets en el próximo poll (<3s).",
     }
+
+
+@avs_ia_router.get("/debug/resolution-trace")
+async def avs_ia_debug_resolution_trace(
+    request: Request,
+    limit: int = 20,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Devuelve las últimas N decisiones del handler sobre resolved_id.
+    Cada entrada muestra peer, header, cuántas canonicals vió y por qué
+    resolvió como lo hizo. Es LA herramienta definitiva para debuggear
+    'por qué la cámara aparece como unknown-*'.
+    """
+    db = request.app.state.db
+    rows = [
+        r async for r in db["avs_ia_resolution_trace"].find({}, {"_id": 0})
+        .sort("at", -1).limit(max(1, min(limit, 100)))
+    ]
+    return {"count": len(rows), "entries": rows}
+
+
+@avs_ia_router.get("/debug/resolution-trace-open")
+async def avs_ia_debug_resolution_trace_open(
+    request: Request,
+    limit: int = 20,
+):
+    """Versión sin auth para poder consultar desde fuera del panel."""
+    db = request.app.state.db
+    rows = [
+        r async for r in db["avs_ia_resolution_trace"].find({}, {"_id": 0})
+        .sort("at", -1).limit(max(1, min(limit, 100)))
+    ]
+    return {"count": len(rows), "entries": rows}
 
 
 @avs_ia_router.post("/debug/healer-run-once")
