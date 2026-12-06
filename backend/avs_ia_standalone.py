@@ -216,9 +216,36 @@ async def _heartbeat_loop(db) -> None:
     está vivo (modo distribuido).
     """
     coll = db["avs_ia_server_health"]
-    import os as _os
+    import os as _os, subprocess as _sp, pathlib as _pl
     pid = _os.getpid()
-    log.info("💓 Heartbeat loop iniciado (cada 15s)")
+
+    # Capturar versión del código: commit git + fallback flags del handler
+    try:
+        from avs_ia_server import _handle_frame as _hf
+        has_fallback_var = "all_canonical" in _hf.__code__.co_varnames
+        has_peer_cache = "_peer_ip_to_canonical" in _hf.__code__.co_names
+        has_new_handler = has_fallback_var or has_peer_cache
+    except Exception:
+        has_new_handler = False
+    try:
+        _commit = _sp.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=_os.path.dirname(__file__),
+            stderr=_sp.DEVNULL,
+            timeout=2,
+        ).decode().strip()
+    except Exception:
+        _commit = "?"
+    try:
+        _mtime = datetime.fromtimestamp(
+            _pl.Path(__file__).stat().st_mtime, tz=timezone.utc,
+        ).isoformat()
+    except Exception:
+        _mtime = "?"
+    log.info(
+        f"💓 Heartbeat loop iniciado (cada 15s) — "
+        f"commit={_commit} has_new_handler={has_new_handler} mtime={_mtime}"
+    )
     while True:
         try:
             await coll.update_one(
@@ -229,6 +256,11 @@ async def _heartbeat_loop(db) -> None:
                     "pid": pid,
                     "count": len(active_connections),
                     "active_terminals": list(active_connections.keys()),
+                    "version_info": {
+                        "git_commit_short": _commit,
+                        "handler_has_fallback": has_new_handler,
+                        "standalone_file_mtime_utc": _mtime,
+                    },
                 }},
                 upsert=True,
             )

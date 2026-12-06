@@ -1862,7 +1862,37 @@ async def avs_ia_debug_identity_resolve_open(
     )
     if peer_match:
         peer_match.pop("_id", None)
-    has_new_fallback = "all_canonical" in _handle_frame.__code__.co_names
+    has_new_fallback = (
+        "all_canonical" in _handle_frame.__code__.co_varnames
+        or "_peer_ip_to_canonical" in _handle_frame.__code__.co_names
+    )
+    has_auto_healer = _auto_healer_task is not None and not _auto_healer_task.done()
+    # Versiones del archivo y del commit (si estamos en un repo git)
+    import pathlib, subprocess, os as _os
+    try:
+        src = pathlib.Path(__file__)
+        file_mtime = datetime.fromtimestamp(src.stat().st_mtime, tz=timezone.utc).isoformat()
+    except Exception:
+        file_mtime = "?"
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=_os.path.dirname(__file__),
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        ).decode().strip()
+    except Exception:
+        commit = "?"
+    # Heartbeat del standalone
+    try:
+        hb = await db["avs_ia_server_health"].find_one(
+            {"service": "avs_ia_tcp"},
+            sort=[("last_seen_at", -1)],
+        )
+        if hb:
+            hb.pop("_id", None)
+    except Exception:
+        hb = None
     return {
         "peer_ip_probed": peer_ip,
         "canonical_count": len(canonical),
@@ -1872,7 +1902,21 @@ async def avs_ia_debug_identity_resolve_open(
             for c in canonical
         ],
         "peer_lookup_match": peer_match.get("terminal_id") if peer_match else None,
-        "handler_has_fallback": has_new_fallback,
+        # DIAGNÓSTICO DE DEPLOY
+        "deploy_info": {
+            "handler_has_fallback": has_new_fallback,
+            "auto_healer_running": has_auto_healer,
+            "code_file_last_modified_utc": file_mtime,
+            "git_commit_short": commit,
+            "service_hint": (
+                "Si handler_has_fallback=false o auto_healer_running=false "
+                "después de Save to GitHub + redeploy exitoso, significa que "
+                "este proceso está corriendo código viejo. Revisá en Railway "
+                "la pestaña Deployments: debe mostrar el SHA del último commit."
+            ),
+        },
+        # Heartbeat del standalone TCP para saber si está vivo y qué está registrando
+        "standalone_heartbeat": hb,
     }
 
 
