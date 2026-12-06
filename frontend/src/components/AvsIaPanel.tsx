@@ -414,6 +414,29 @@ export function AvsIaPanel() {
     }
   };
 
+  const streamTryVariant = async (
+    termId: string,
+    channel: number,
+    dataType: number,
+    streamType: number,
+    label: string,
+  ) => {
+    if (!termId) return;
+    pushDbg(`🧪 ${label} → stream-try ch=${channel} dt=${dataType} st=${streamType}…`);
+    try {
+      const token = await getToken();
+      const qs = `channel=${channel}&data_type=${dataType}&stream_type=${streamType}`;
+      const r: any = await apiPost(
+        `/api/avs-ia/debug/stream-try/${encodeURIComponent(termId)}?${qs}`,
+        token,
+        {},
+      );
+      pushDbg(`✓ ${label}: encolado id=${(r?.command_id || "").slice(-6)}. Esperá ~5s y volvé a correr Diag video.`);
+    } catch (e: any) {
+      pushDbg(`✗ ${label} ERROR — ${e?.message || String(e)}`);
+    }
+  };
+
   const videoPipelineDiag = async (termId: string) => {
     if (!termId) return;
     pushDbg(`🎥 Diag video → GET /api/avs-ia/debug/video-pipeline/${termId.slice(-10)} …`);
@@ -857,6 +880,33 @@ export function AvsIaPanel() {
             testID="avs-ia-video-pipeline"
           >
             <Text style={styles.btnGhostText}>🎥 Diag video</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => {
+              const firstCanonical = (terminals || []).find(
+                (t: any) => t?.terminal_id && !String(t.terminal_id).startsWith("unknown-")
+              );
+              if (!firstCanonical) {
+                Alert.alert("Probar variante", "No hay cámara canónica.");
+                return;
+              }
+              const tid = firstCanonical.terminal_id;
+              Alert.alert(
+                "Probar variante 0x9101",
+                "El DVR ignora el default (ch=1 dt=0 st=0). Probá otra combinación:",
+                [
+                  { text: "ch=1 dt=1 st=0 (video main)", onPress: () => streamTryVariant(tid, 1, 1, 0, "V main") },
+                  { text: "ch=1 dt=1 st=1 (video sub)", onPress: () => streamTryVariant(tid, 1, 1, 1, "V sub") },
+                  { text: "ch=0 dt=0 st=0 (ch 0)", onPress: () => streamTryVariant(tid, 0, 0, 0, "ch 0") },
+                  { text: "ch=2 dt=0 st=0 (cabin DMS)", onPress: () => streamTryVariant(tid, 2, 0, 0, "ch 2") },
+                  { text: "Cancelar", style: "cancel" },
+                ],
+              );
+            }}
+            style={styles.btnGhost}
+            testID="avs-ia-stream-try"
+          >
+            <Text style={styles.btnGhostText}>🧪 Probar variante</Text>
           </TouchableOpacity>
           <TouchableOpacity onPress={dbIdentity} style={styles.btnGhost} testID="avs-ia-db-identity">
             <Text style={styles.btnGhostText}>🗄️ DB info</Text>

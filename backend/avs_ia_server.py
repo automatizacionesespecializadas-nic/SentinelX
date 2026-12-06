@@ -2140,6 +2140,61 @@ async def avs_ia_debug_video_pipeline_open(terminal_id: str, request: Request):
     return await avs_ia_debug_video_pipeline(terminal_id, request, user=_U())  # type: ignore
 
 
+@avs_ia_router.post("/debug/stream-try/{terminal_id}")
+async def avs_ia_debug_stream_try(
+    terminal_id: str,
+    request: Request,
+    channel: int = 1,
+    data_type: int = 0,
+    stream_type: int = 0,
+    server_ip: Optional[str] = None,
+    tcp_port: Optional[int] = None,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Encola un 0x9101 con parámetros CUSTOM para probar variantes del
+    payload sin tocar código. Útil cuando el DVR ignora el default
+    (channel=1, data_type=0, stream_type=0).
+
+    Ejemplos típicos para Streamax AD Plus:
+      channel=1 data_type=1 stream_type=1   → canal 1, solo video, sub stream
+      channel=2 data_type=0 stream_type=0   → canal 2 (cabin DMS)
+      channel=1 data_type=2 stream_type=0   → solo audio (talkback)
+    """
+    db = request.app.state.db
+    effective_id, reason = await _resolve_active_terminal_id(db, terminal_id)
+    doc = {
+        "terminal_id": effective_id,
+        "cmd": "start_stream",
+        "params": {
+            "server_ip": server_ip,
+            "tcp_port": tcp_port,
+            "udp_port": 0,
+            "channel": channel,
+            "data_type": data_type,
+            "stream_type": stream_type,
+        },
+        "status": "pending",
+        "created_at": datetime.now(timezone.utc),
+        "created_by": getattr(user, "user_id", None),
+        "requested_terminal_id": terminal_id,
+        "id_resolution": reason,
+        "try_variant": True,
+    }
+    res = await db["avs_ia_commands_pending"].insert_one(doc)
+    return {
+        "ok": True,
+        "queued": True,
+        "command_id": str(res.inserted_id),
+        "effective_terminal_id": effective_id,
+        "variant": {
+            "channel": channel,
+            "data_type": data_type,
+            "stream_type": stream_type,
+        },
+        "note": "Comando encolado — esperá ~5s y corré /debug/video-pipeline para ver si el DVR ahora responde 0x0001.",
+    }
+
+
 @avs_ia_router.post("/debug/healer-run-once")
 async def avs_ia_debug_healer_run_once(
     request: Request,
@@ -3469,6 +3524,20 @@ async def send_stream_start_cmd(
     if not ip:
         raise ValueError("server_ip (o ZLM_TCP_HOST env) requerido")
 
+    # CRÍTICO: muchos firmwares de DVRs chinos (Streamax, Howen, Hikvision
+    # low-end) tienen el resolvedor DNS roto o deshabilitado. Si les
+    # mandamos un hostname (ej. "iriguchi.proxy.rlwy.net") NO hacen DNS
+    # y descartan el 0x9101 sin enviar 0x0001. Resolvemos a IPv4 ACÁ.
+    ip_original = ip
+    try:
+        import socket as _sock
+        # Si ya es una IPv4 válida, gethostbyname la devuelve tal cual.
+        ip_resolved = _sock.gethostbyname(ip)
+        ip = ip_resolved
+    except Exception as _dns_e:
+        logger.warning(f"[avs-ia] no pude resolver {ip_original} a IPv4: {_dns_e}")
+        ip_resolved = None
+
     ip_bytes = ip.encode("ascii")
     if len(ip_bytes) > 255:
         raise ValueError("server_ip demasiado largo")
@@ -3502,13 +3571,15 @@ async def send_stream_start_cmd(
     await writer.drain()
     logger.info(
         f"[avs-ia] → 0x9101 SENT terminal={terminal_id} seq={server_seq} "
-        f"ip={ip} port={port} ch={channel} dt={data_type} st={stream_type} "
+        f"ip_original={ip_original} ip_sent={ip} port={port} ch={channel} dt={data_type} st={stream_type} "
         f"body_hex={body_hex} packet_hex={packet_hex}"
     )
     return {
         "ok": True,
         "sent_to": terminal_id,
         "server_ip": ip,
+        "server_ip_original": ip_original,
+        "server_ip_resolved": ip_resolved,
         "tcp_port": port,
         "channel": channel,
         "data_type": data_type,
