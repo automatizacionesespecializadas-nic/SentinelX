@@ -2226,11 +2226,12 @@ async def avs_ia_debug_zlm_send_probe_open(request: Request):
 
 @avs_ia_router.get("/debug/env-open")
 async def avs_ia_debug_env_open(request: Request):
-    """Devuelve las env vars que el backend ACTUALMENTE está usando para
-    construir los comandos 0x9101. Si los valores son los VIEJOS, es que
-    el redeploy del backend no tomó las vars nuevas → forzar restart.
+    """Devuelve las env vars que el backend HTTP y el standalone están
+    usando actualmente. Si NO coinciden, hay que actualizar las env vars
+    en AMBOS servicios de Railway (SentinelX Backend y AVS-IA-TCP).
     """
     import socket as _sock
+    db = request.app.state.db
     host = os.environ.get("ZLM_TCP_HOST")
     port = os.environ.get("ZLM_TCP_PORT", "1078")
     resolved_ip = None
@@ -2239,8 +2240,7 @@ async def avs_ia_debug_env_open(request: Request):
             resolved_ip = _sock.gethostbyname(host)
         except Exception as e:
             resolved_ip = f"ERROR: {e}"
-    return {
-        "backend_pid": os.getpid(),
+    backend_env = {
         "ZLM_TCP_HOST": host,
         "ZLM_TCP_PORT": port,
         "ZLM_PUBLIC_URL": os.environ.get("ZLM_PUBLIC_URL"),
@@ -2250,11 +2250,48 @@ async def avs_ia_debug_env_open(request: Request):
         ),
         "ZLM_APP": os.environ.get("ZLM_APP", "live"),
         "dns_resolved_ip": resolved_ip,
+    }
+    # Env vars del standalone (lo que realmente le llega al DVR dentro del 0x9101)
+    standalone_env: Dict[str, Any] = {"available": False}
+    mismatch = False
+    try:
+        hb = await db["avs_ia_server_health"].find_one(
+            {"service": "avs_ia_tcp"},
+            sort=[("last_seen_at", -1)],
+        )
+        if hb and hb.get("zlm_env"):
+            standalone_env = {"available": True, **hb.get("zlm_env", {})}
+            # Comparar las claves críticas
+            for k in ("ZLM_TCP_HOST", "ZLM_TCP_PORT", "ZLM_PUBLIC_URL"):
+                if standalone_env.get(k) != backend_env.get(k):
+                    mismatch = True
+                    break
+    except Exception as e:
+        standalone_env = {"available": False, "error": str(e)}
+
+    verdict = ""
+    if not standalone_env.get("available"):
+        verdict = "⚠️ El standalone no reporta sus env vars todavía (heartbeat viejo). Después del próximo redeploy, este endpoint mostrará su config."
+    elif mismatch:
+        verdict = (
+            "❌ MISMATCH: el backend HTTP y el standalone tienen env vars DISTINTAS. "
+            "El 0x9101 se arma en el standalone, así que el DVR está recibiendo "
+            f"ZLM_TCP_HOST={standalone_env.get('ZLM_TCP_HOST')}:{standalone_env.get('ZLM_TCP_PORT')}, "
+            f"no el {backend_env.get('ZLM_TCP_HOST')}:{backend_env.get('ZLM_TCP_PORT')} que ves en el backend. "
+            "Actualizar las mismas env vars también en el servicio AVS-IA-TCP."
+        )
+    else:
+        verdict = "✅ Backend y standalone tienen las mismas env vars críticas."
+
+    return {
+        "backend_pid": os.getpid(),
+        "verdict": verdict,
+        "backend_env": backend_env,
+        "standalone_env": standalone_env,
         "note": (
-            "Este endpoint muestra lo que ESTE backend actualmente tiene en memoria. "
-            "Si ZLM_TCP_HOST o ZLM_PUBLIC_URL siguen apuntando al servicio ZLM VIEJO, "
-            "hace falta que el backend reinicie para tomar las env vars nuevas. "
-            "El dns_resolved_ip es la IP real que se le está mandando al DVR dentro del 0x9101."
+            "El 0x9101 que llega al DVR se construye en el STANDALONE (AVS-IA-TCP), "
+            "no en el backend HTTP. Si cambiás ZLM_TCP_HOST/PORT, DEBE actualizarse "
+            "en ambos servicios de Railway."
         ),
     }
 

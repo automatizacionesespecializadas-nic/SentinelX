@@ -264,6 +264,15 @@ async def _heartbeat_loop(db) -> None:
                         "handler_has_fallback": has_new_handler,
                         "standalone_file_mtime_utc": _mtime,
                     },
+                    # Env vars del standalone — crítico para detectar
+                    # mismatch con el backend HTTP (ambos servicios deben
+                    # tener los mismos ZLM_TCP_HOST/PORT).
+                    "zlm_env": {
+                        "ZLM_TCP_HOST": os.environ.get("ZLM_TCP_HOST"),
+                        "ZLM_TCP_PORT": os.environ.get("ZLM_TCP_PORT"),
+                        "ZLM_PUBLIC_URL": os.environ.get("ZLM_PUBLIC_URL"),
+                        "ZLM_APP": os.environ.get("ZLM_APP"),
+                    },
                 }},
                 upsert=True,
             )
