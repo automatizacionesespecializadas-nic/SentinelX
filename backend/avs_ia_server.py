@@ -92,7 +92,7 @@ for _name in ("asyncio", "uvicorn.error"):
 # que afecta el flujo de resolución de identidad. Se publica en el
 # heartbeat y en /debug/identity-resolve-open para que pueda confirmarse
 # sin ambigüedades qué versión está corriendo en Railway.
-HANDLER_VERSION = "v4.6-trace-always"
+HANDLER_VERSION = "v4.7-lookup-debug"
 
 # terminal_id (12 dígitos BCD en hex str) → StreamWriter
 active_connections: Dict[str, asyncio.StreamWriter] = {}
@@ -465,25 +465,17 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
     # active_connections y que el panel vea la cámara.
     if resolved_id == "000000000000" or not resolved_id:
         peer_ip = peer[0] if peer else None
-        # 1) Cache en memoria (rápido pero volátil entre restarts)
         cached = _peer_ip_to_canonical.get(peer_ip) if peer_ip else None
 
-        # 2) SIMPLIFICACIÓN AGRESIVA: lo primero que miramos es si hay
-        # UNA SOLA cámara canónica en toda la DB. Si sí, la usamos.
-        # Esto cubre >99% de los deploys reales (un cliente, una cámara),
-        # y además es TOTALMENTE independiente de peer_ip / IPv6 / NAT
-        # Railway. El lookup por peer_ip queda como paso 3 para el caso
-        # multi-cámara.
-        resolution_trace: Dict[str, Any] = {
-            "peer_raw": str(writer.get_extra_info("peername")),
-            "peer_ip_normalized": peer_ip,
-            "header_terminal_bcd": header_terminal_id,
-            "cached_in_memory": cached,
-            "db_name": getattr(db, "name", "?"),
+        # debug_info se publica al final en el resolution_trace
+        _lookup_debug: Dict[str, Any] = {
+            "lookup_ran": True,
+            "cached_hit": bool(cached),
         }
+
         if not cached:
             try:
-                all_canonical = [
+                all_canonical_raw = [
                     d async for d in db.avs_ia_terminals.find(
                         {
                             "superseded_by": {"$exists": False},
@@ -492,59 +484,54 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                         {"terminal_id": 1, "peer_ip": 1, "last_peer": 1, "_id": 0},
                     )
                 ]
+                _lookup_debug["raw_count"] = len(all_canonical_raw)
+                _lookup_debug["raw_ids"] = [c.get("terminal_id") for c in all_canonical_raw]
                 all_canonical = [
-                    c for c in all_canonical
+                    c for c in all_canonical_raw
                     if c.get("terminal_id") and len(c["terminal_id"]) >= 10
                 ]
-                resolution_trace["canonicals_count"] = len(all_canonical)
-                resolution_trace["canonicals_ids"] = [c["terminal_id"] for c in all_canonical]
+                _lookup_debug["filtered_count"] = len(all_canonical)
+                _lookup_debug["filtered_ids"] = [c["terminal_id"] for c in all_canonical]
                 if len(all_canonical) == 1:
                     cached = all_canonical[0]["terminal_id"]
                     if peer_ip:
                         _peer_ip_to_canonical[peer_ip] = cached
-                    resolution_trace["resolved_by"] = "single_canonical_in_db"
+                    _lookup_debug["resolved_by"] = "single_canonical_in_db"
                     logger.info(
                         f"[avs-ia] 🎯 ÚNICA canónica en DB → {cached} "
                         f"(peer_ip={peer_ip}, header={header_terminal_id})"
                     )
                 elif len(all_canonical) > 1:
-                    # Multi-cámara: intentar matchear por peer_ip
                     for c in all_canonical:
                         c_ip = c.get("peer_ip") or (c.get("last_peer") or "").split(":")[0]
                         if c_ip and peer_ip and c_ip == peer_ip:
                             cached = c["terminal_id"]
                             _peer_ip_to_canonical[peer_ip] = cached
-                            resolution_trace["resolved_by"] = "peer_ip_match_multi"
+                            _lookup_debug["resolved_by"] = "peer_ip_match_multi"
                             break
                     if not cached:
-                        resolution_trace["resolved_by"] = "no_peer_match_multi_cam"
+                        _lookup_debug["resolved_by"] = "no_peer_match_multi_cam"
                 else:
-                    resolution_trace["resolved_by"] = "no_canonical_in_db"
+                    _lookup_debug["resolved_by"] = "no_canonical_in_db"
             except Exception as _e:
-                resolution_trace["resolved_by"] = f"exception: {_e}"
+                _lookup_debug["resolved_by"] = f"exception: {type(_e).__name__}: {_e}"
                 logger.exception("Lookup canónica en DB falló")
         else:
-            resolution_trace["resolved_by"] = "cache_hit"
+            _lookup_debug["resolved_by"] = "cache_hit"
+
+        # Guardamos para el trace final
+        try:
+            writer._avs_ia_lookup_debug = _lookup_debug  # type: ignore[attr-defined]
+        except Exception:
+            pass
 
         if cached:
             resolved_id = cached
-            resolution_trace["final_resolved_id"] = resolved_id
         else:
             resolved_id = f"unknown-{peer[0]}-{peer[1]}" if peer else "unknown"
-            resolution_trace["final_resolved_id"] = resolved_id
             logger.warning(
-                f"[avs-ia] ⚠ cayendo a {resolved_id} — trace={resolution_trace}"
+                f"[avs-ia] ⚠ cayendo a {resolved_id} — debug={_lookup_debug}"
             )
-        # Persistir TODA decisión del handler para auditoría. Es colección
-        # capped-like (keep last 200) y se puede ver en /debug/resolution-trace.
-        try:
-            await db["avs_ia_resolution_trace"].insert_one({
-                **resolution_trace,
-                "at": datetime.now(timezone.utc),
-                "msg_id": f"0x{msg_id:04X}",
-            })
-        except Exception:
-            pass
 
     # Asegurar binding de la conexión también cuando la cámara saltea 0x0100
     # (reconexiones con auth guardada). Pero NUNCA pisar un resolved_id válido
@@ -583,6 +570,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
     # La colección usa un TTL index (2h) para que no crezca sin control,
     # sin tocar hard-delete en app code.
     try:
+        _lu_dbg = getattr(writer, "_avs_ia_lookup_debug", None)
         await db["avs_ia_resolution_trace"].insert_one({
             "at": datetime.now(timezone.utc),
             "msg_id": f"0x{msg_id:04X}",
@@ -594,6 +582,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
             "was_unknown_fallback": resolved_id.startswith("unknown-") if isinstance(resolved_id, str) else False,
             "cache_in_memory_keys": list(_peer_ip_to_canonical.keys()),
             "db_name": getattr(db, "name", "?"),
+            "lookup_debug": _lu_dbg,
         })
     except Exception:
         logger.exception("No pude escribir resolution_trace")
