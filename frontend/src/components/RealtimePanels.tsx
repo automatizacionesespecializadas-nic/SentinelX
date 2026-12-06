@@ -163,6 +163,28 @@ export function GpsMapPanel() {
     setLoading(false);
   }, []);
 
+  // AVS IA — Cámaras DVR con GPS para pintar en el mismo mapa.
+  // Endpoint dedicado /api/avs-ia/live-map combina avs_ia_terminals +
+  // última fila de telemetry. Filtra GPS inválidos y >24h de silencio.
+  const [avsCameras, setAvsCameras] = useState<any[]>([]);
+  const loadCameras = useCallback(async () => {
+    try {
+      const resp = await api.get<{ cameras: any[] }>("/avs-ia/live-map");
+      if (resp.ok && Array.isArray(resp.data?.cameras)) {
+        setAvsCameras(resp.data.cameras);
+      }
+    } catch {
+      // Falla silenciosa: si el endpoint AVS IA no está, el mapa sigue
+      // funcionando con solo los guardias. No queremos romper monitoreo.
+    }
+  }, []);
+  useEffect(() => {
+    loadCameras();
+    if (!autoRefresh) return;
+    const id = setInterval(loadCameras, 10_000);
+    return () => clearInterval(id);
+  }, [loadCameras, autoRefresh]);
+
   useEffect(() => {
     load();
     if (!autoRefresh) return;
@@ -367,6 +389,7 @@ export function GpsMapPanel() {
             markers={items}
             tz={tz}
             focusCode={focusedCode}
+            cameras={avsCameras}
           />
         </View>
       )}
@@ -616,6 +639,7 @@ function LeafletMap({
   markers,
   tz,
   focusCode,
+  cameras,
 }: {
   center: { lat: number; lng: number; zoom?: number };
   markers: any[];
@@ -624,6 +648,8 @@ function LeafletMap({
   // markers y recentra en cada actualización del guardia con ese código
   // (modo "follow" estilo Waze).
   focusCode?: string | null;
+  // AVS IA — Cámaras DVR (misma proyección, ícono distinto)
+  cameras?: any[];
 }) {
   if (!isWeb) return null;
 
@@ -930,6 +956,99 @@ paintAll(Date.now());
   };
   legendCtl.addTo(mapObj);
 })();
+// ═══════════════════════════════════════════════════════════════
+// AVS IA — Cámaras vehiculares DVR (ícono distinto, mismo mapa)
+// ═══════════════════════════════════════════════════════════════
+let camData = [];
+const camLayers = {};
+function buildCamIcon(hasAlarm, stale) {
+  const color = hasAlarm ? '#FF1744' : '#FF6B35';
+  const glow  = hasAlarm ? 'rgba(255,23,68,0.9)' : 'rgba(255,107,53,0.75)';
+  const dim   = stale ? '20px' : '24px';
+  const op    = stale ? '0.55' : '1';
+  const pulse = hasAlarm ? 'sx-pulse' : '';
+  const html  = '<div class="' + pulse + '" style="width:' + dim + ';height:' + dim +
+    ';background:' + color + ';border:2px solid #050505;border-radius:5px;' +
+    'box-shadow:0 0 10px ' + glow + ';opacity:' + op +
+    ';display:flex;align-items:center;justify-content:center;' +
+    'font-size:13px;line-height:1;color:#fff">📷</div>';
+  return L.divIcon({ className:'', html: html, iconSize:[26,26], iconAnchor:[13,13] });
+}
+function buildCamPopup(c, nowMs) {
+  const name = c.alias || c.placa || ('Cámara ' + String(c.terminal_id).slice(-6));
+  const placa = c.placa ? ('<br><span style="color:#9aa6b2">Placa: ' + c.placa + '</span>') : '';
+  const ageSec = (typeof c.seconds_since_last_gps === 'number') ? c.seconds_since_last_gps : null;
+  let ageTxt = '';
+  if (ageSec != null) {
+    if (ageSec < 60)      ageTxt = 'hace ' + ageSec + 's';
+    else if (ageSec < 3600) ageTxt = 'hace ' + Math.round(ageSec/60) + ' min';
+    else                   ageTxt = 'hace ' + Math.round(ageSec/3600) + ' h';
+  }
+  const stale = ageSec != null && ageSec > 300;
+  const hasAlarm = c.alarm_flag && c.alarm_flag !== 0;
+  let stateBadge;
+  if (hasAlarm)      stateBadge = '<br><span style="color:#FF1744;font-weight:700">⚠ Alerta activa (flag 0x' + Number(c.alarm_flag).toString(16).toUpperCase() + ')</span>';
+  else if (stale)    stateBadge = '<br><span style="color:#FF9800;font-weight:700">📡 Sin señal GPS · ' + ageTxt + '</span>';
+  else               stateBadge = '<br><span style="color:#FF6B35;font-weight:700">● Transmitiendo</span>';
+  const kmh = (typeof c.speed_kmh === 'number') ? '<br>Velocidad: ' + Math.round(c.speed_kmh) + ' km/h' : '';
+  const srcBadge = '<span style="display:inline-block;background:#FF6B3522;color:#FF6B35;border:1px solid #FF6B3566;border-radius:8px;padding:1px 6px;font-size:10px;margin-left:6px;vertical-align:middle">Cámara DVR</span>';
+  return '<b>' + name + '</b>' + srcBadge + placa + kmh + stateBadge +
+    (ageTxt && !stale ? '<br><span style="color:#9aa6b2;font-size:10px">último GPS ' + ageTxt + '</span>' : '');
+}
+function paintCams(nowMs) {
+  const currentIds = {};
+  camData.forEach(function(c) {
+    const key = String(c.terminal_id);
+    currentIds[key] = true;
+    const ageSec = (typeof c.seconds_since_last_gps === 'number') ? c.seconds_since_last_gps : null;
+    const stale    = ageSec != null && ageSec > 300;
+    const hasAlarm = c.alarm_flag && c.alarm_flag !== 0;
+    if (camLayers[key]) {
+      const mk = camLayers[key];
+      const cur = mk.getLatLng();
+      const dx = c.lat - cur.lat, dy = c.lng - cur.lng;
+      const distApproxM = Math.hypot(dx*111000, dy*111000*Math.cos(cur.lat*Math.PI/180));
+      if (distApproxM > 150 || stale) {
+        if (mk._animRaf) cancelAnimationFrame(mk._animRaf);
+        mk._animRaf = null;
+        mk.setLatLng([c.lat, c.lng]);
+      } else if (distApproxM > 0.5) {
+        if (mk._animRaf) cancelAnimationFrame(mk._animRaf);
+        const fromLat = cur.lat, fromLng = cur.lng;
+        const toLat = c.lat, toLng = c.lng;
+        const t0 = performance.now();
+        const ANIM_MS = 1500;
+        function stepCam(now){
+          const t = Math.min(1,(now-t0)/ANIM_MS);
+          const e = t<0.5?2*t*t:1-Math.pow(-2*t+2,2)/2;
+          mk.setLatLng([fromLat+(toLat-fromLat)*e, fromLng+(toLng-fromLng)*e]);
+          if (t<1) mk._animRaf = requestAnimationFrame(stepCam);
+          else mk._animRaf = null;
+        }
+        mk._animRaf = requestAnimationFrame(stepCam);
+      }
+      mk.setIcon(buildCamIcon(hasAlarm, stale));
+      mk.setPopupContent(buildCamPopup(c, nowMs));
+    } else {
+      const mk = L.marker([c.lat, c.lng], { icon: buildCamIcon(hasAlarm, stale) })
+        .bindPopup(buildCamPopup(c, nowMs))
+        .addTo(mapObj);
+      camLayers[key] = mk;
+    }
+  });
+  Object.keys(camLayers).forEach(function(k){
+    if (!currentIds[k]) {
+      mapObj.removeLayer(camLayers[k]);
+      delete camLayers[k];
+    }
+  });
+}
+window.addEventListener('message', function(evt){
+  const msg = evt && evt.data;
+  if (!msg || msg.type !== 'sx_cams_update') return;
+  if (Array.isArray(msg.data)) camData = msg.data;
+  try { paintCams(Date.now()); } catch(e){}
+});
 if (data.length > 1 && !__restoredView) {
   mapObj.fitBounds(data.map(function(p){ return [p.lat, p.lng]; }), { padding:[40,40] });
 } else if (data.length === 1 && !__restoredView) {
@@ -1017,6 +1136,35 @@ window.addEventListener('message', function(evt) {
       }
     } catch {}
   }, [points, focusCode]);
+
+  // AVS IA — Empujamos cámaras por postMessage. El iframe queda intacto
+  // (no se recrea) y las cámaras aparecen/se mueven como marcadores
+  // distintos junto a los guardias.
+  const camPoints = React.useMemo(
+    () =>
+      (cameras ?? [])
+        .filter((c: any) => typeof c?.lat === "number" && typeof c?.lng === "number")
+        .map((c: any) => ({
+          terminal_id: String(c.terminal_id ?? ""),
+          lat: c.lat,
+          lng: c.lng,
+          alias: c.alias ?? null,
+          placa: c.placa ?? null,
+          speed_kmh: typeof c.speed_kmh === "number" ? c.speed_kmh : null,
+          alarm_flag: typeof c.alarm_flag === "number" ? c.alarm_flag : 0,
+          seconds_since_last_gps:
+            typeof c.seconds_since_last_gps === "number" ? c.seconds_since_last_gps : null,
+        })),
+    [cameras],
+  );
+  React.useEffect(() => {
+    try {
+      const w = iframeRef.current?.contentWindow;
+      if (w && typeof w.postMessage === "function") {
+        w.postMessage({ type: "sx_cams_update", data: camPoints }, "*");
+      }
+    } catch {}
+  }, [camPoints]);
 
   // Iter 78 (follow-up) — Al cambiar el guardia a seguir, levantamos la
   // pausa del follow (por si el operador había arrastrado antes) y

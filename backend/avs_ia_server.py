@@ -724,6 +724,55 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
             # puede escuchar y escalar al Centro de Monitoreo.
             if gps["alarm_flag"] != 0:
                 try:
+                    # ── Decodificar alarm_flag JT/T 808-2013 (4 bytes, bitmask)
+                    # Cada bit representa una alarma estándar. Lista basada
+                    # en JT/T 808-2013 Anexo A. Si un firmware Streamax usa
+                    # un bit custom no documentado, cae a "alarma %d".
+                    jt808_alarm_bits = {
+                        0:  "SOS / Pánico",
+                        1:  "Exceso de velocidad",
+                        2:  "Fatiga (tiempo continuo de manejo)",
+                        3:  "Alarma peligrosa de advertencia",
+                        4:  "Falla GNSS",
+                        5:  "Antena GNSS cortocircuitada",
+                        6:  "Alimentación GNSS anómala",
+                        7:  "Alimentación principal desconectada",
+                        8:  "Batería principal baja",
+                        9:  "Falla LCD",
+                        10: "TTS module failure",
+                        11: "Cámara falla",
+                        12: "Error tarjeta IC",
+                        13: "Exceso de velocidad warning",
+                        14: "Fatiga warning",
+                        18: "Horas acumuladas de manejo excedidas",
+                        19: "Tiempo de parada excedido",
+                        20: "Fuera de área autorizada",
+                        21: "Dentro de área prohibida",
+                        22: "Desvío de ruta",
+                        23: "Timeout de ruta",
+                        24: "VSS anormal",
+                        25: "Combustible anómalo",
+                        26: "Robo del vehículo",
+                        27: "Encendido ilegal",
+                        28: "Movimiento ilegal",
+                        29: "Colisión warning",
+                        30: "Vuelco warning",
+                        31: "Abrir puerta ilegal",
+                    }
+                    af = int(gps["alarm_flag"])
+                    labels: list = []
+                    for bit, name in jt808_alarm_bits.items():
+                        if af & (1 << bit):
+                            labels.append(name)
+                    if not labels:
+                        label_str = f"alarma 0x{af:08X}"
+                    elif len(labels) == 1:
+                        label_str = labels[0]
+                    else:
+                        label_str = " + ".join(labels[:3])
+                        if len(labels) > 3:
+                            label_str += f" (+{len(labels) - 3})"
+
                     # Iter 78 (follow-up) — Deduplicación.
                     # Antes: cada 0x0200 con alarm_flag != 0 creaba una
                     # entrada nueva. Una alarma que dura 10 min a 1 ping
@@ -748,6 +797,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                                 "speed_kmh": gps["speed_kmh"],
                                 "last_device_time": gps["timestamp"],
                                 "last_seen_at": datetime.now(timezone.utc),
+                                "alarm_type_label": label_str,
+                                "alarm_bits_decoded": labels,
                             },
                             "$setOnInsert": {
                                 "terminal_id": terminal_id,
@@ -761,7 +812,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                         },
                         upsert=True,
                     )
-                    print(f"[avs-ia] 🚨 alerta activa terminal={terminal_id} flag=0x{gps['alarm_flag']:08X}")
+                    print(f"[avs-ia] 🚨 alerta activa terminal={terminal_id} flag=0x{gps['alarm_flag']:08X} → {label_str}")
                 except Exception:
                     logger.exception("Mongo upsert avs_ia_alertas falló")
         return
@@ -1642,6 +1693,98 @@ async def avs_ia_telemetry(
         .limit(min(max(limit, 1), 500))
     ]
     return {"terminal_id": terminal_id, "points": rows}
+
+
+@avs_ia_router.get("/live-map")
+async def avs_ia_live_map(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Cámaras AVS IA con su última posición GPS para el mapa en vivo.
+
+    Combina:
+      • lista de terminales (``avs_ia_terminals``, filtra superseded).
+      • última fila de ``telemetry`` por terminal.
+
+    Devuelve sólo cámaras con lat/lon válidos (no 0,0 ni NaN) y cuya
+    última telemetría tenga <24h — evita marcadores "fantasma" en el
+    mapa cuando la cámara llevaba días apagada.
+    """
+    db = request.app.state.db
+    now = datetime.now(timezone.utc)
+
+    # 1) Terminales canónicos vivos (excluyendo superseded/unknown-*)
+    terminals_cursor = db.avs_ia_terminals.find(
+        {
+            "superseded_by": {"$exists": False},
+            "terminal_id": {"$not": {"$regex": r"^unknown-"}},
+        },
+        {"_id": 0, "terminal_id": 1, "alias": 1, "placa": 1, "last_seen_at": 1},
+    )
+    terminals = {t["terminal_id"]: t async for t in terminals_cursor}
+    if not terminals:
+        return {"cameras": [], "fetched_at": now.isoformat()}
+
+    # 2) Última telemetría por terminal (una agregación eficiente)
+    pipeline = [
+        {"$match": {"terminal_id": {"$in": list(terminals.keys())}}},
+        {"$sort": {"received_at": -1}},
+        {
+            "$group": {
+                "_id": "$terminal_id",
+                "lat": {"$first": "$lat"},
+                "lon": {"$first": "$lon"},
+                "speed_kmh": {"$first": "$speed_kmh"},
+                "direction": {"$first": "$direction"},
+                "alarm_flag": {"$first": "$alarm_flag"},
+                "device_time": {"$first": "$device_time"},
+                "received_at": {"$first": "$received_at"},
+            }
+        },
+    ]
+    cameras: list = []
+    async for row in db.telemetry.aggregate(pipeline):
+        tid = row["_id"]
+        lat = row.get("lat")
+        lon = row.get("lon")
+        # Filtrar GPS inválido (0,0 o fuera de rango o NaN)
+        try:
+            lat_f = float(lat)
+            lon_f = float(lon)
+        except Exception:
+            continue
+        if lat_f != lat_f or lon_f != lon_f:  # NaN
+            continue
+        if lat_f == 0 and lon_f == 0:
+            continue
+        if not (-90 <= lat_f <= 90 and -180 <= lon_f <= 180):
+            continue
+        received = row.get("received_at")
+        if isinstance(received, datetime):
+            if received.tzinfo is None:
+                received = received.replace(tzinfo=timezone.utc)
+            age_s = (now - received).total_seconds()
+            # >24h de silencio → no lo pintamos (ruido para el operador)
+            if age_s > 86400:
+                continue
+            received_iso = received.isoformat()
+        else:
+            age_s = None
+            received_iso = None
+        t = terminals.get(tid, {})
+        cameras.append({
+            "terminal_id": tid,
+            "alias": t.get("alias") or None,
+            "placa": t.get("placa") or None,
+            "lat": lat_f,
+            "lng": lon_f,  # el frontend usa lng
+            "speed_kmh": row.get("speed_kmh"),
+            "direction": row.get("direction"),
+            "alarm_flag": row.get("alarm_flag", 0),
+            "last_gps_at": received_iso,
+            "seconds_since_last_gps": int(age_s) if age_s is not None else None,
+        })
+    return {"cameras": cameras, "fetched_at": now.isoformat()}
 
 
 @avs_ia_router.get("/frame-trace")
