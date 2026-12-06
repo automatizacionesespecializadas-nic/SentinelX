@@ -2140,6 +2140,41 @@ async def avs_ia_debug_video_pipeline_open(terminal_id: str, request: Request):
     return await avs_ia_debug_video_pipeline(terminal_id, request, user=_U())  # type: ignore
 
 
+@avs_ia_router.get("/debug/env-open")
+async def avs_ia_debug_env_open(request: Request):
+    """Devuelve las env vars que el backend ACTUALMENTE está usando para
+    construir los comandos 0x9101. Si los valores son los VIEJOS, es que
+    el redeploy del backend no tomó las vars nuevas → forzar restart.
+    """
+    import socket as _sock
+    host = os.environ.get("ZLM_TCP_HOST")
+    port = os.environ.get("ZLM_TCP_PORT", "1078")
+    resolved_ip = None
+    if host:
+        try:
+            resolved_ip = _sock.gethostbyname(host)
+        except Exception as e:
+            resolved_ip = f"ERROR: {e}"
+    return {
+        "backend_pid": os.getpid(),
+        "ZLM_TCP_HOST": host,
+        "ZLM_TCP_PORT": port,
+        "ZLM_PUBLIC_URL": os.environ.get("ZLM_PUBLIC_URL"),
+        "ZLM_INTERNAL_URL": os.environ.get("ZLM_INTERNAL_URL"),
+        "ZLM_SECRET_set": bool(
+            os.environ.get("ZLM_SECRET") or os.environ.get("ZLM_API_SECRET")
+        ),
+        "ZLM_APP": os.environ.get("ZLM_APP", "live"),
+        "dns_resolved_ip": resolved_ip,
+        "note": (
+            "Este endpoint muestra lo que ESTE backend actualmente tiene en memoria. "
+            "Si ZLM_TCP_HOST o ZLM_PUBLIC_URL siguen apuntando al servicio ZLM VIEJO, "
+            "hace falta que el backend reinicie para tomar las env vars nuevas. "
+            "El dns_resolved_ip es la IP real que se le está mandando al DVR dentro del 0x9101."
+        ),
+    }
+
+
 @avs_ia_router.get("/debug/zlm-tcp-probe")
 async def avs_ia_debug_zlm_tcp_probe(
     request: Request,
