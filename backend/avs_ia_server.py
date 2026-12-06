@@ -88,6 +88,12 @@ for _name in ("asyncio", "uvicorn.error"):
 # un sticky-session load balancer sobre el puerto TCP o mover a Redis.
 # ───────────────────────────────────────────────────────────────────────────
 
+# Marca de versión del handler — se incrementa en cada cambio del código
+# que afecta el flujo de resolución de identidad. Se publica en el
+# heartbeat y en /debug/identity-resolve-open para que pueda confirmarse
+# sin ambigüedades qué versión está corriendo en Railway.
+HANDLER_VERSION = "v4.6-trace-always"
+
 # terminal_id (12 dígitos BCD en hex str) → StreamWriter
 active_connections: Dict[str, asyncio.StreamWriter] = {}
 
@@ -570,6 +576,27 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
 
     terminal_id = resolved_id  # alias interno para el resto del handler
     print(f"[avs-ia] ← terminal={terminal_id} msg_id=0x{msg_id:04X} seq={client_seq} from {peer}")
+
+    # TRACE INCONDICIONAL: escribimos la decisión del handler a Mongo
+    # SIEMPRE, independientemente del camino tomado. Así nunca más
+    # dudamos sobre qué hizo el handler en producción.
+    # La colección usa un TTL index (2h) para que no crezca sin control,
+    # sin tocar hard-delete en app code.
+    try:
+        await db["avs_ia_resolution_trace"].insert_one({
+            "at": datetime.now(timezone.utc),
+            "msg_id": f"0x{msg_id:04X}",
+            "handler_version": HANDLER_VERSION,
+            "peer_raw": str(writer.get_extra_info("peername")),
+            "peer_normalized": [peer[0], peer[1]] if peer else None,
+            "header_terminal_bcd": header_terminal_id,
+            "final_resolved_id": resolved_id,
+            "was_unknown_fallback": resolved_id.startswith("unknown-") if isinstance(resolved_id, str) else False,
+            "cache_in_memory_keys": list(_peer_ip_to_canonical.keys()),
+            "db_name": getattr(db, "name", "?"),
+        })
+    except Exception:
+        logger.exception("No pude escribir resolution_trace")
 
     # ── Autenticación / Heartbeat / Reporte GPS → ACK general ───────────
     if msg_id in (0x0102, 0x0002, 0x0200):
@@ -1245,8 +1272,17 @@ async def _identity_auto_healer_loop(db) -> None:
 
 
 async def start_identity_auto_healer(db) -> None:
-    """Idempotente: arranca el loop del auto-healer si aún no corre."""
+    """Idempotente: arranca el loop del auto-healer si aún no corre.
+    Además crea un TTL index sobre avs_ia_resolution_trace para que la
+    colección no crezca indefinidamente (datos expiran a las 2 horas).
+    """
     global _auto_healer_task
+    try:
+        await db["avs_ia_resolution_trace"].create_index(
+            "at", expireAfterSeconds=7200, name="at_ttl_2h"
+        )
+    except Exception:
+        logger.exception("No pude crear TTL index en avs_ia_resolution_trace")
     if _auto_healer_task and not _auto_healer_task.done():
         return
     _auto_healer_task = asyncio.create_task(_identity_auto_healer_loop(db))
@@ -2074,6 +2110,7 @@ async def avs_ia_debug_identity_resolve_open(
         "peer_lookup_match": peer_match.get("terminal_id") if peer_match else None,
         # DIAGNÓSTICO DE DEPLOY
         "deploy_info": {
+            "handler_version": HANDLER_VERSION,
             "handler_has_fallback": has_new_fallback,
             "auto_healer_running": has_auto_healer,
             "code_file_last_modified_utc": file_mtime,

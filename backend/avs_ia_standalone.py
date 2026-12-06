@@ -221,12 +221,14 @@ async def _heartbeat_loop(db) -> None:
 
     # Capturar versión del código: commit git + fallback flags del handler
     try:
-        from avs_ia_server import _handle_frame as _hf
+        from avs_ia_server import _handle_frame as _hf, HANDLER_VERSION as _HV
         has_fallback_var = "all_canonical" in _hf.__code__.co_varnames
         has_peer_cache = "_peer_ip_to_canonical" in _hf.__code__.co_names
         has_new_handler = has_fallback_var or has_peer_cache
+        handler_version = _HV
     except Exception:
         has_new_handler = False
+        handler_version = "unknown"
     try:
         _commit = _sp.check_output(
             ["git", "rev-parse", "--short", "HEAD"],
@@ -257,6 +259,7 @@ async def _heartbeat_loop(db) -> None:
                     "count": len(active_connections),
                     "active_terminals": list(active_connections.keys()),
                     "version_info": {
+                        "handler_version": handler_version,
                         "git_commit_short": _commit,
                         "handler_has_fallback": has_new_handler,
                         "standalone_file_mtime_utc": _mtime,
