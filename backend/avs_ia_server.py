@@ -1615,6 +1615,136 @@ async def avs_ia_debug_kick_all(
     }
 
 
+@avs_ia_router.post("/debug/healer-run-once")
+async def avs_ia_debug_healer_run_once(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Ejecuta UNA iteración del auto-healer AHORA MISMO y devuelve el
+    detalle exacto de qué encontró y qué intentó hacer. Pensado para
+    diagnosticar por qué el loop en background no está limpiando.
+    """
+    import re as _re
+    db = request.app.state.db
+    trace: Dict[str, Any] = {"steps": []}
+
+    try:
+        canonicals = [
+            c async for c in db.avs_ia_terminals.find(
+                {
+                    "superseded_by": {"$exists": False},
+                    "terminal_id": {"$not": {"$regex": "^(unknown-|000000)"}},
+                },
+                {"terminal_id": 1, "peer_ip": 1, "last_peer": 1, "_id": 0},
+            )
+        ]
+        canonicals = [
+            c for c in canonicals
+            if c.get("terminal_id") and len(c["terminal_id"]) >= 10
+        ]
+        trace["canonicals_found"] = canonicals
+        trace["steps"].append(f"canonicals: {len(canonicals)}")
+
+        unknowns = [
+            u async for u in db.avs_ia_terminals.find(
+                {
+                    "terminal_id": {"$regex": "^(unknown-|000000)"},
+                    "superseded_by": {"$exists": False},
+                },
+                {"terminal_id": 1, "last_peer": 1, "peer_ip": 1, "_id": 0},
+            )
+        ]
+        trace["unknowns_found"] = len(unknowns)
+        trace["unknowns_sample"] = unknowns[:5]
+        trace["steps"].append(f"unknowns: {len(unknowns)}")
+
+        if not canonicals:
+            trace["result"] = "ABORT: no canonicals"
+            return trace
+        if not unknowns:
+            trace["result"] = "nothing to heal"
+            return trace
+
+        migrations = []
+        for u in unknowns:
+            u_id = u["terminal_id"]
+            u_peer_ip = u.get("peer_ip")
+            if not u_peer_ip:
+                m = _re.match(r"^unknown-([^-]+)-\d+$", u_id)
+                if m:
+                    u_peer_ip = m.group(1)
+                elif u.get("last_peer"):
+                    u_peer_ip = u["last_peer"].split(":")[0]
+            target = None
+            if len(canonicals) == 1:
+                target = canonicals[0]["terminal_id"]
+                reason = "single_canonical"
+            else:
+                for c in canonicals:
+                    c_ip = c.get("peer_ip") or (c.get("last_peer") or "").split(":")[0]
+                    if c_ip and c_ip == u_peer_ip:
+                        target = c["terminal_id"]
+                        reason = "peer_ip_match"
+                        break
+                else:
+                    reason = "no_peer_match_multi"
+            if not target:
+                migrations.append({"u_id": u_id, "target": None, "reason": reason})
+                continue
+            try:
+                res_al = await db.avs_ia_alertas.update_many(
+                    {"terminal_id": u_id},
+                    {"$set": {"terminal_id": target, "auto_healed": True}},
+                )
+                res_tm = await db.telemetry.update_many(
+                    {"terminal_id": u_id},
+                    {"$set": {"terminal_id": target, "auto_healed": True}},
+                )
+                res_sup = await db.avs_ia_terminals.update_one(
+                    {"terminal_id": u_id},
+                    {"$set": {"superseded_by": target, "connection_status": "offline"}},
+                )
+                migrations.append({
+                    "u_id": u_id,
+                    "target": target,
+                    "reason": reason,
+                    "alerts": res_al.modified_count,
+                    "telemetry": res_tm.modified_count,
+                    "superseded_matched": res_sup.matched_count,
+                    "superseded_modified": res_sup.modified_count,
+                })
+            except Exception as e:
+                migrations.append({"u_id": u_id, "target": target, "error": str(e)})
+        trace["migrations"] = migrations
+        trace["result"] = f"processed {len(migrations)} unknowns"
+    except Exception as e:
+        trace["fatal_error"] = str(e)
+        import traceback as _tb
+        trace["traceback"] = _tb.format_exc().splitlines()[-10:]
+    return trace
+
+
+@avs_ia_router.get("/debug/db-identity")
+async def avs_ia_debug_db_identity(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Devuelve identidad única de la DB para confirmar que backend HTTP
+    y standalone están sobre la MISMA base.
+    """
+    db = request.app.state.db
+    srv = await db.command("buildInfo")
+    stats = await db.command("dbStats")
+    return {
+        "db_name": db.name,
+        "mongo_version": srv.get("version"),
+        "collections_count": stats.get("collections"),
+        "data_size_bytes": stats.get("dataSize"),
+        "storage_size_bytes": stats.get("storageSize"),
+        "indexes": stats.get("indexes"),
+    }
+
+
 @avs_ia_router.get("/debug/alert-samples")
 async def avs_ia_debug_alert_samples(
     request: Request,

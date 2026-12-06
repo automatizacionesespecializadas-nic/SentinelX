@@ -380,6 +380,55 @@ export function AvsIaPanel() {
     }
   };
 
+  const healerRunOnce = async () => {
+    pushDbg("🩺 Healer manual → POST /api/avs-ia/debug/healer-run-once …");
+    try {
+      const token = await getToken();
+      const r: any = await apiPost("/api/avs-ia/debug/healer-run-once", token, {});
+      const migs = r?.migrations || [];
+      const migrated = migs.filter((m: any) => m.alerts !== undefined && m.target);
+      pushDbg(
+        `✓ Healer manual → canon=${(r?.canonicals_found || []).length} ` +
+        `unk=${r?.unknowns_found} migrated=${migrated.length}`,
+      );
+      const summary = [
+        `Canónicas: ${(r?.canonicals_found || []).length}`,
+        `Unknowns: ${r?.unknowns_found}`,
+        `Migraciones ejecutadas: ${migrated.length}`,
+        "",
+        ...migrated.slice(0, 10).map(
+          (m: any) =>
+            `• ${m.u_id?.slice(-20)} → ${m.target?.slice(-10)}  ` +
+            `al=${m.alerts} tel=${m.telemetry} sup=${m.superseded_modified}`,
+        ),
+        migs.length > migrated.length
+          ? `\n${migs.length - migrated.length} sin destino (ver consola)`
+          : "",
+      ].filter(Boolean).join("\n");
+      Alert.alert("Healer: resultado", summary);
+      console.log("[AVS IA] healer-run-once:", JSON.stringify(r, null, 2));
+      await load();
+    } catch (e: any) {
+      pushDbg(`✗ Healer ERROR — ${e?.message || String(e)}`);
+      Alert.alert("Error", e?.message || String(e));
+    }
+  };
+
+  const dbIdentity = async () => {
+    pushDbg("🗄️ DB identity → GET /api/avs-ia/debug/db-identity …");
+    try {
+      const token = await getToken();
+      const r: any = await apiGet("/api/avs-ia/debug/db-identity", token);
+      pushDbg(`✓ DB: ${r?.db_name} · collections=${r?.collections_count}`);
+      Alert.alert(
+        "Identidad de la DB",
+        `Nombre: ${r?.db_name}\nMongoDB: ${r?.mongo_version}\nColecciones: ${r?.collections_count}\nDatos: ${Math.round((r?.data_size_bytes || 0) / 1024)} KB`,
+      );
+    } catch (e: any) {
+      pushDbg(`✗ DB ERROR — ${e?.message || String(e)}`);
+    }
+  };
+
   const alertSamples = async () => {
     pushDbg("🔬 Muestras alertas → GET /api/avs-ia/debug/alert-samples …");
     try {
@@ -734,6 +783,12 @@ export function AvsIaPanel() {
           <TouchableOpacity onPress={alertSamples} style={styles.btnGhost} testID="avs-ia-alert-samples">
             <Text style={styles.btnGhostText}>🔬 Ver payloads</Text>
           </TouchableOpacity>
+          <TouchableOpacity onPress={healerRunOnce} style={styles.btnGhost} testID="avs-ia-healer-run">
+            <Text style={styles.btnGhostText}>🩺 Healer ahora</Text>
+          </TouchableOpacity>
+          <TouchableOpacity onPress={dbIdentity} style={styles.btnGhost} testID="avs-ia-db-identity">
+            <Text style={styles.btnGhostText}>🗄️ DB info</Text>
+          </TouchableOpacity>
           <TouchableOpacity
             onPress={() => {
               Alert.alert(
@@ -786,7 +841,7 @@ export function AvsIaPanel() {
           testID="avs-ia-dbg-panel"
         >
           <Text style={[styles.metaTxt, { marginBottom: 4 }]}>
-            AVS IA Panel · build v4.2 · tz={tenantTz || "browser"} · auto-healer + online-proxy · BACKEND_URL={BACKEND_URL || "(vacío!)"}
+            AVS IA Panel · build v4.3 · tz={tenantTz || "browser"} · diag-tools · BACKEND_URL={BACKEND_URL || "(vacío!)"}
           </Text>
           {dbgLines.length === 0 ? (
             <Text style={[styles.empty, { fontSize: 11 }]}>
