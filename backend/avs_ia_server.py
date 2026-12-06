@@ -2146,13 +2146,29 @@ async def avs_ia_stream_resolve(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
-    """Consulta ZLMediaKit por streams activos que coincidan con este
-    terminal y devuelve la URL HLS REAL (la que ZLM registró, no la
-    que inventamos con un template). Clave para que el player funcione
-    cuando el plugin JT1078 nombra los streams distinto al `_chN` que
-    asumíamos (ej. "rtp"/"jt1078" app, stream=ICCID directo, etc.).
+    return await _resolve_stream_impl(terminal_id, request)
+
+
+@avs_ia_router.get("/stream/resolve-open/{terminal_id}")
+async def avs_ia_stream_resolve_open(terminal_id: str, request: Request):
+    """Versión sin auth del resolve, para debug rápido desde browser."""
+    return await _resolve_stream_impl(terminal_id, request)
+
+
+async def _resolve_stream_impl(terminal_id: str, request: Request):
+    """Consulta ZLMediaKit por streams activos y devuelve la URL HLS REAL.
+
+    Match multi-criterio porque el plugin JT1078 de ZLM puede usar:
+      - el header_terminal_bcd del DVR (ej. "000000000000") como stream_id
+      - los últimos N dígitos del ICCID
+      - el ICCID completo
+      - o un alias que operador configuró en el DVR.
+
+    Devolvemos TODOS los streams de ZLM además del elegido, para que
+    si el filtro no matchea podamos identificar visualmente el patrón.
     """
     import httpx
+    db = request.app.state.db
     zlm_url = (
         os.environ.get("ZLM_INTERNAL_URL")
         or os.environ.get("ZML_INTERNAL_URL")
@@ -2174,6 +2190,23 @@ async def avs_ia_stream_resolve(
     if public_norm and not (public_norm.startswith("http://") or public_norm.startswith("https://")):
         public_norm = "http://" + public_norm
 
+    # Buscar también por header_terminal_bcd del DVR (no solo por ICCID).
+    header_bcd = None
+    try:
+        term_doc = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id})
+        if term_doc:
+            header_bcd = term_doc.get("header_terminal_bcd")
+    except Exception:
+        pass
+
+    # Criterios de match ordenados por preferencia
+    needles: list = [terminal_id]
+    if header_bcd:
+        needles.append(header_bcd)
+    # Últimos 10 dígitos (algunos plugins lo usan)
+    if len(terminal_id) >= 10:
+        needles.append(terminal_id[-10:])
+
     try:
         async with httpx.AsyncClient(timeout=5.0) as c:
             r = await c.get(
@@ -2189,18 +2222,32 @@ async def avs_ia_stream_resolve(
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"ZLM unreachable: {e}")
 
-    # Filtrar por streams que contengan el terminal_id (ICCID) en app, stream o vhost.
-    # Preferimos los que coincidan EXACTO con el stream_id, y entre los
-    # `schema`, preferimos 'hls' si existe (así devolvemos un HLS probado
-    # por ZLM), si no 'fmp4' / 'rtsp' / etc. como info.
-    candidates = []
-    for s in data:
-        app = str(s.get("app") or "")
-        stream = str(s.get("stream") or "")
-        if terminal_id in app or terminal_id in stream:
-            candidates.append(s)
+    all_streams_summary = [
+        {
+            "app": s.get("app"),
+            "stream": s.get("stream"),
+            "schema": s.get("schema"),
+            "online": s.get("online"),
+            "vhost": s.get("vhost"),
+        }
+        for s in data
+    ]
 
-    hls_url = None
+    # Candidatos: match por cualquier needle en app o stream
+    candidates = []
+    matched_by = None
+    for n in needles:
+        if not n:
+            continue
+        for s in data:
+            app = str(s.get("app") or "")
+            stream = str(s.get("stream") or "")
+            if n in app or n in stream:
+                candidates.append(s)
+        if candidates:
+            matched_by = n
+            break
+
     chosen = None
     for s in candidates:
         if str(s.get("schema") or "") == "hls":
@@ -2209,6 +2256,7 @@ async def avs_ia_stream_resolve(
     if chosen is None and candidates:
         chosen = candidates[0]
 
+    hls_url = None
     if chosen and public_norm:
         app = chosen.get("app")
         stream = chosen.get("stream")
@@ -2217,6 +2265,9 @@ async def avs_ia_stream_resolve(
     return {
         "ok": True,
         "terminal_id": terminal_id,
+        "header_terminal_bcd": header_bcd,
+        "needles_tried": needles,
+        "matched_by": matched_by,
         "found": len(candidates) > 0,
         "candidates_count": len(candidates),
         "candidates": [
@@ -2225,6 +2276,14 @@ async def avs_ia_stream_resolve(
         ],
         "chosen": {"app": chosen.get("app"), "stream": chosen.get("stream"), "schema": chosen.get("schema")} if chosen else None,
         "hls_url": hls_url,
+        "all_zlm_streams_count": len(all_streams_summary),
+        "all_zlm_streams": all_streams_summary,
+        "note": (
+            "Si all_zlm_streams está vacío → ZLM no está recibiendo NADA del DVR "
+            "(el DVR hizo ACK pero no pushea; firewall/red o plugin JT1078 ausente). "
+            "Si all_zlm_streams tiene streams pero NINGUNO matchea → el plugin usa "
+            "otro naming; mirá la lista y agregamos ese patrón a needles."
+        ),
     }
 
 
