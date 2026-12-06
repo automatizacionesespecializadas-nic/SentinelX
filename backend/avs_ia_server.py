@@ -2553,6 +2553,145 @@ async def avs_ia_stream_resolve_open(terminal_id: str, request: Request):
     return await _resolve_stream_impl(terminal_id, request)
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# SIM mapping CRUD (producción multi-cámara)
+# ═══════════════════════════════════════════════════════════════════════
+# El SIM que anuncia el DVR en JT/T 1078 puede ser DIFERENTE al ICCID
+# del SIM físico (depende del firmware del DVR y cómo el operador lo
+# aprovisionó). Estos endpoints permiten que un operador fije de forma
+# definitiva la asociación ICCID ↔ SIM JT1078, para que el resolver
+# nunca dependa de fallback automáticos ambiguos.
+
+class SimMappingReq(BaseModel):
+    sim: str
+    note: Optional[str] = None
+
+
+@avs_ia_router.get("/terminals/{terminal_id}/sim-mapping")
+async def avs_ia_sim_mapping_get(
+    terminal_id: str,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Lee el mapping SIM JT1078 actual de un terminal."""
+    db = request.app.state.db
+    doc = await db.avs_ia_jt1078_sim.find_one(
+        {"terminal_id": terminal_id, "deleted_at": {"$exists": False}},
+        {"_id": 0},
+    )
+    return {"terminal_id": terminal_id, "mapping": doc}
+
+
+@avs_ia_router.put("/terminals/{terminal_id}/sim-mapping")
+async def avs_ia_sim_mapping_set(
+    terminal_id: str,
+    req: SimMappingReq,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Fija manualmente el mapping SIM JT1078 ↔ terminal.
+
+    A partir de ese momento el resolver usa este SIM EXCLUSIVAMENTE:
+    si el stream con ese SIM no está activo, devuelve ``found=false``
+    en lugar de caer a ``one-dvr-fallback``. Esto es lo que necesitamos
+    para operar con N cámaras sin confusiones.
+
+    Si el SIM ya estaba asignado a otro terminal, devolvemos 409.
+    """
+    sim = (req.sim or "").strip()
+    if not sim:
+        raise HTTPException(status_code=400, detail="sim es requerido")
+    db = request.app.state.db
+    # Conflicto: otro terminal ya usa este SIM manualmente
+    conflict = await db.avs_ia_jt1078_sim.find_one(
+        {
+            "sim": sim,
+            "terminal_id": {"$ne": terminal_id},
+            "source": "manual",
+            "deleted_at": {"$exists": False},
+        }
+    )
+    if conflict:
+        raise HTTPException(
+            status_code=409,
+            detail=f"SIM {sim} ya está asignado manualmente al terminal {conflict['terminal_id']}",
+        )
+    now = datetime.now(timezone.utc)
+    await db.avs_ia_jt1078_sim.update_one(
+        {"terminal_id": terminal_id},
+        {
+            "$set": {
+                "terminal_id": terminal_id,
+                "sim": sim,
+                "updated_at": now,
+                "source": "manual",
+                "needs_confirmation": False,
+                "note": req.note,
+                "assigned_by": getattr(user, "user_id", None),
+            },
+            # Si había soft-delete previo, lo "revivimos" al reasignar
+            "$unset": {"deleted_at": "", "deleted_by": ""},
+        },
+        upsert=True,
+    )
+    logger.info(f"[lkm-resolve] ✍  mapping MANUAL: terminal={terminal_id} → sim={sim}")
+    return {"ok": True, "terminal_id": terminal_id, "sim": sim, "source": "manual"}
+
+
+@avs_ia_router.post("/terminals/{terminal_id}/sim-mapping/confirm")
+async def avs_ia_sim_mapping_confirm(
+    terminal_id: str,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Confirma el mapping auto-detectado y lo promueve a manual.
+
+    Útil cuando el resolver detectó el SIM por correlación temporal
+    (``source="auto-temporal"``) y el operador quiere fijarlo sin
+    tener que escribir el valor.
+    """
+    db = request.app.state.db
+    doc = await db.avs_ia_jt1078_sim.find_one({"terminal_id": terminal_id})
+    if not doc or not doc.get("sim"):
+        raise HTTPException(status_code=404, detail="No hay mapping para confirmar")
+    await db.avs_ia_jt1078_sim.update_one(
+        {"terminal_id": terminal_id},
+        {"$set": {
+            "source": "manual",
+            "needs_confirmation": False,
+            "confirmed_by": getattr(user, "user_id", None),
+            "confirmed_at": datetime.now(timezone.utc),
+        }},
+    )
+    return {"ok": True, "terminal_id": terminal_id, "sim": doc["sim"], "source": "manual"}
+
+
+@avs_ia_router.delete("/terminals/{terminal_id}/sim-mapping")
+async def avs_ia_sim_mapping_delete(
+    terminal_id: str,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Soft-delete del mapping SIM (vuelve a modo autodetección).
+
+    Marcamos ``deleted_at`` + ``deleted_by`` en vez de borrar. El
+    resolver ignora docs con ``deleted_at`` seteado, pero mantenemos
+    la fila por auditoría y para que, si el operador vuelve a asignar
+    el mismo SIM, haya historial del cambio.
+    """
+    db = request.app.state.db
+    now = datetime.now(timezone.utc)
+    res = await db.avs_ia_jt1078_sim.update_one(
+        {"terminal_id": terminal_id, "deleted_at": {"$exists": False}},
+        {"$set": {
+            "deleted_at": now,
+            "deleted_by": getattr(user, "user_id", None),
+            "needs_confirmation": False,
+        }},
+    )
+    return {"ok": True, "soft_deleted": res.modified_count}
+
+
 async def _try_lkm_resolve(
     terminal_id: str,
     needles: list,
@@ -2649,39 +2788,222 @@ async def _try_lkm_resolve(
 
     chosen: Optional[dict] = None
     matched_by: Optional[str] = None
+    needs_confirmation: bool = False
 
-    # Match por needle: ICCID, BCD, últimos N dígitos, SIM mapping persistido
-    for n in needles:
-        if not n:
-            continue
+    # ╔══════════════════════════════════════════════════════════════════╗
+    # ║ JERARQUÍA DE MATCH (producción, múltiples cámaras)                ║
+    # ╠══════════════════════════════════════════════════════════════════╣
+    # ║ 1. MANUAL — operador fijó el SIM en avs_ia_jt1078_sim con        ║
+    # ║    source="manual". Match EXCLUSIVO por ese sim. Si no está      ║
+    # ║    activo en LKM, found=false (NO caemos a fallback).             ║
+    # ║                                                                   ║
+    # ║ 2. CORRELACIÓN TEMPORAL — el backend pidió /stream/start para    ║
+    # ║    este terminal en los últimos 60s Y hay UN stream nuevo en     ║
+    # ║    LKM con time >= requested_at - 5s que NO está mapeado a otro  ║
+    # ║    terminal. Confianza media, needs_confirmation=true.           ║
+    # ║                                                                   ║
+    # ║ 3. NEEDLES — match por ICCID / BCD / últimos N dígitos.          ║
+    # ║                                                                   ║
+    # ║ 4. ONE-DVR FALLBACK — solo si hay UN stream jt1078 vivo Y no     ║
+    # ║    hay otros terminales que lo estén esperando. Baja confianza,  ║
+    # ║    needs_confirmation=true.                                      ║
+    # ╚══════════════════════════════════════════════════════════════════╝
+
+    # Buscamos el mapping persistido para saber su "source"
+    existing_mapping = None
+    try:
+        existing_mapping = await db.avs_ia_jt1078_sim.find_one(
+            {"terminal_id": terminal_id, "deleted_at": {"$exists": False}}
+        )
+    except Exception:
+        pass
+    mapping_source = (existing_mapping or {}).get("source", "")
+    mapped_sim = (existing_mapping or {}).get("sim")
+
+    # ── Paso 1: MANUAL
+    if mapping_source == "manual" and mapped_sim:
         for s in jt_streams:
-            sid = s["id"]  # "{sim}/{channel}"
-            sim_part = sid.split("/", 1)[0]
-            # Match estricto por sim_part O match por substring del id completo
-            if sim_part == str(n) or str(n) in sid:
+            if s["id"].split("/", 1)[0] == str(mapped_sim):
                 chosen = s
-                matched_by = f"needle:{n}"
+                matched_by = "manual-mapping"
                 break
-        if chosen:
-            break
+        if not chosen:
+            logger.info(
+                f"[lkm-resolve] terminal={terminal_id} tiene mapping manual sim={mapped_sim} "
+                f"pero NO está activo en LKM → found=false (NO caemos a otros pasos)"
+            )
+            # Short-circuit: respetar la decisión del operador.
+            # Si fijaste manualmente SIM=X para este terminal y X no
+            # está publicando, NO adoptamos otra cámara. Devolvemos
+            # found=false para que el operador vea que esa cámara
+            # específica está offline.
+            return {
+                "ok": True,
+                "terminal_id": terminal_id,
+                "needles_tried": needles,
+                "matched_by": None,
+                "found": False,
+                "needs_confirmation": False,
+                "mapping_source": "manual",
+                "mapped_sim": mapped_sim,
+                # Flag interno: dice al caller que NO caiga a fallback
+                # porque la decisión es intencional del operador.
+                "short_circuit_manual": True,
+                "candidates_count": len(jt_streams),
+                "candidates": [
+                    {"streamPath": s.get("id"), "protocol": s.get("protocol"),
+                     "tracks": s.get("tracks"), "bitrate": s.get("bitrate")}
+                    for s in jt_streams
+                ],
+                "chosen_stream_path": None,
+                "hls_url": None,
+                "flv_url": None,
+                "api_used": "lkm",
+                "api_error": None,
+                "note": (
+                    f"La cámara tiene SIM {mapped_sim} asignado manualmente, "
+                    f"pero ese stream no está activo en LKM en este momento. "
+                    f"Verificá que la cámara esté encendida y que el DVR haya "
+                    f"recibido el comando 0x9101."
+                ),
+                "all_zlm_streams_count": len(data),
+                "all_zlm_streams": [
+                    {"streamPath": s.get("id"), "protocol": s.get("protocol")}
+                    for s in data if isinstance(s, dict)
+                ],
+            }
 
-    # FALLBACK one-dvr: si hay UN solo stream jt1078 activo, adoptarlo
-    # y persistir el SIM mapping para futuras resoluciones.
-    if not chosen and len(jt_streams) == 1:
-        chosen = jt_streams[0]
-        matched_by = "one-dvr-fallback"
-    elif not chosen and len(jt_streams) > 1:
-        # Varios DVRs activos pero ninguno matchea → elegir el MÁS RECIENTE
-        # por 'time' ISO-8601. Mejor que m7s que no tenía campo temporal.
+    # ── Paso 2: CORRELACIÓN TEMPORAL (solo si no hay match manual)
+    if not chosen and mapping_source != "manual":
         try:
-            jt_streams.sort(key=lambda s: s.get("time") or "", reverse=True)
-            chosen = jt_streams[0]
-            matched_by = "most-recent-jt1078"
+            term_doc = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id})
+            requested_at = (term_doc or {}).get("stream_start_requested_at")
+            if requested_at and isinstance(requested_at, datetime):
+                if requested_at.tzinfo is None:
+                    requested_at = requested_at.replace(tzinfo=timezone.utc)
+                age_s = (datetime.now(timezone.utc) - requested_at).total_seconds()
+                if 0 <= age_s <= 60:
+                    # SIMs que ya están mapeados a OTROS terminales (para excluir)
+                    excluded_sims = set()
+                    async for m in db.avs_ia_jt1078_sim.find(
+                        {
+                            "terminal_id": {"$ne": terminal_id},
+                            "sim": {"$exists": True},
+                            "deleted_at": {"$exists": False},
+                        },
+                        {"sim": 1, "_id": 0},
+                    ):
+                        if m.get("sim"):
+                            excluded_sims.add(str(m["sim"]))
+                    # Candidatos: streams con time posterior al requested_at - 5s
+                    # y sim NO ocupado por otro terminal
+                    temporal_candidates: list = []
+                    threshold = requested_at - timedelta(seconds=5)
+                    for s in jt_streams:
+                        sim_part = s["id"].split("/", 1)[0]
+                        if sim_part in excluded_sims:
+                            continue
+                        t_raw = s.get("time") or ""
+                        try:
+                            # LKM time ISO-8601 con tz: "2026-12-07T05:05:25.690904422+08:00"
+                            # dateutil-compatible parse
+                            from datetime import datetime as _dt
+                            t_parsed = _dt.fromisoformat(t_raw.replace("Z", "+00:00"))
+                            if t_parsed.tzinfo is None:
+                                t_parsed = t_parsed.replace(tzinfo=timezone.utc)
+                        except Exception:
+                            continue
+                        if t_parsed >= threshold:
+                            temporal_candidates.append((t_parsed, s))
+                    if len(temporal_candidates) == 1:
+                        chosen = temporal_candidates[0][1]
+                        matched_by = "auto-temporal"
+                        needs_confirmation = True
+                        logger.info(
+                            f"[lkm-resolve] terminal={terminal_id} auto-correlación: "
+                            f"stream={chosen['id']} apareció {age_s:.1f}s después del start → confianza media"
+                        )
+                    elif len(temporal_candidates) > 1:
+                        # Varios streams nuevos tras el start: no podemos elegir
+                        # con certeza. Elegimos el MÁS CERCANO al requested_at,
+                        # pero marcamos low-confidence.
+                        temporal_candidates.sort(key=lambda x: abs((x[0] - requested_at).total_seconds()))
+                        chosen = temporal_candidates[0][1]
+                        matched_by = "auto-temporal-ambiguous"
+                        needs_confirmation = True
+                        logger.warning(
+                            f"[lkm-resolve] terminal={terminal_id} AMBIGÜEDAD: {len(temporal_candidates)} "
+                            f"streams aparecieron tras /stream/start → elegido más cercano {chosen['id']}"
+                        )
         except Exception:
-            pass
+            logger.exception("[lkm-resolve] auto-temporal falló; continúo con needles")
 
-    # Persistir SIM mapping si matcheamos por fallback
-    if chosen and matched_by in ("one-dvr-fallback", "most-recent-jt1078"):
+    # ── Paso 3: NEEDLES (match clásico, ESTRICTO para evitar falsos positivos)
+    if not chosen:
+        for n in needles:
+            if not n or len(str(n)) < 4:
+                # Needles muy cortos (<4 chars) rechazados: "5" matchearía
+                # "f5/1" o "5089/1" con un falso positivo trivial.
+                continue
+            n_str = str(n)
+            for s in jt_streams:
+                sid = s["id"]
+                sim_part = sid.split("/", 1)[0]
+                # Match estricto: sim_part == needle (SIM completo) o
+                # needle == sid completo. Nunca substring fuzzy.
+                if sim_part == n_str or n_str == sid:
+                    chosen = s
+                    matched_by = f"needle:{n}"
+                    break
+            if chosen:
+                break
+
+    # ── Paso 4: ONE-DVR FALLBACK (último recurso, muy baja confianza)
+    # Se aplica también cuando hay varios streams → elegimos el más
+    # reciente pero descartando SIMs reservados manualmente a otros
+    # terminales.
+    if not chosen:
+        reserved_sims: set = set()
+        try:
+            async for m in db.avs_ia_jt1078_sim.find(
+                {
+                    "terminal_id": {"$ne": terminal_id},
+                    "source": "manual",
+                    "deleted_at": {"$exists": False},
+                },
+                {"sim": 1, "_id": 0},
+            ):
+                if m.get("sim"):
+                    reserved_sims.add(str(m["sim"]))
+        except Exception:
+            logger.exception("[lkm-resolve] no pude leer reserved_sims")
+        free_streams = [
+            s for s in jt_streams
+            if s["id"].split("/", 1)[0] not in reserved_sims
+        ]
+        if len(free_streams) == 1:
+            chosen = free_streams[0]
+            matched_by = "one-dvr-fallback"
+            needs_confirmation = True
+        elif len(free_streams) > 1:
+            try:
+                free_streams.sort(key=lambda s: s.get("time") or "", reverse=True)
+                chosen = free_streams[0]
+                matched_by = "most-recent-jt1078"
+                needs_confirmation = True
+            except Exception:
+                pass
+        elif len(jt_streams) > 0 and not free_streams:
+            logger.info(
+                f"[lkm-resolve] terminal={terminal_id}: todos los streams activos "
+                f"({len(jt_streams)}) están reservados manualmente a otros terminales → found=false"
+            )
+
+    # Persistir SIM mapping si matcheamos por auto-detección (NO para manual
+    # que ya existía, NO para one-dvr-fallback ambiguo con confianza baja
+    # — solo persistimos la auto-temporal que es la más confiable de las
+    # automáticas).
+    if chosen and matched_by == "auto-temporal":
         try:
             sim_detected = chosen["id"].split("/", 1)[0]
             await db.avs_ia_jt1078_sim.update_one(
@@ -2692,12 +3014,13 @@ async def _try_lkm_resolve(
                     "updated_at": datetime.now(timezone.utc),
                     "streamPath": chosen["id"],
                     "matched_by": matched_by,
-                    "source": "lkm",
+                    "source": "auto-temporal",
+                    "needs_confirmation": True,
                 }},
                 upsert=True,
             )
             logger.info(
-                f"[lkm-resolve] 🔗 SIM mapping persistido: terminal={terminal_id} → sim={sim_detected} (via {matched_by})"
+                f"[lkm-resolve] 🔗 SIM mapping persistido (auto-temporal): terminal={terminal_id} → sim={sim_detected}"
             )
         except Exception:
             logger.exception("[lkm-resolve] no pude persistir SIM mapping")
@@ -2724,6 +3047,8 @@ async def _try_lkm_resolve(
         "needles_tried": needles,
         "matched_by": matched_by,
         "found": chosen is not None,
+        "needs_confirmation": needs_confirmation,
+        "mapping_source": mapping_source or None,
         "candidates_count": len(jt_streams),
         "candidates": [
             {"streamPath": s.get("id"), "protocol": s.get("protocol"),
@@ -2833,6 +3158,12 @@ async def _resolve_stream_impl(terminal_id: str, request: Request):
                     await _c.get(lkm_result["hls_url"])
             except Exception:
                 pass
+            return lkm_result
+        # Short-circuit manual: si LKM tiene mapping manual configurado
+        # pero ese SIM no está publicando, el operador quiere SABER que
+        # está offline, no ver otra cámara por accidente. No caemos a
+        # fallback.
+        if lkm_result and lkm_result.get("short_circuit_manual"):
             return lkm_result
         # Si LKM está configurado pero no encontró y tampoco hay ZLM,
         # devolvemos el resultado honest (found=False) en vez de 400.
@@ -4059,6 +4390,22 @@ async def avs_ia_stream_start(
             "id_resolution": reason,
         }
         res = await db["avs_ia_commands_pending"].insert_one(doc)
+        # Correlación temporal para auto-asociación de SIM JT1078.
+        # Guardamos cuándo pedimos el stream para este terminal. El
+        # resolver LKM usa este timestamp: si aparece un stream nuevo
+        # en LKM con ``time >= requested_at - 5s``, se auto-asocia a
+        # este terminal con confianza media (hasta que un operador lo
+        # confirme manualmente).
+        try:
+            await db.avs_ia_terminals.update_one(
+                {"terminal_id": req.terminal_id},
+                {"$set": {
+                    "stream_start_requested_at": datetime.now(timezone.utc),
+                    "stream_start_channel": req.channel,
+                }},
+            )
+        except Exception:
+            logger.exception("No pude marcar stream_start_requested_at")
         # Buscar el header_bcd del terminal para construir la URL del nuevo media server
         phone_bcd = None
         try:
@@ -4316,44 +4663,68 @@ async def avs_ia_talkback_stop(
 
 
 def _build_talkback_ingest_url(terminal_id: str, channel: int) -> Dict[str, Any]:
-    """Construye las URLs de ingest WHIP para el audio del micrófono.
+    """Construye URLs de ingest de audio para talkback bidireccional.
 
-    ZLMediaKit expone WebRTC/WHIP en varias formas según la build.
-    Devolvemos TODAS las candidatas y el frontend prueba una por una
-    hasta encontrar la que acepta el SDP. Formato preferido es el
-    nativo ZLM: /index/api/webrtc?... porque es el documentado
-    oficialmente.
+    Estado actual (post-Etapa 2 LKM):
+      • LKM (``lkmio/lkm``) implementa **ingest JT/T 1078** (puerto 1078)
+        pero NO expone ningún endpoint WHIP/WebRTC/RTMP para publicar
+        audio DEL navegador HACIA el DVR. El audio downlink de JT/T 1078
+        (data_type=3 "talkback", 4 "listen", 5 "broadcast") requiere
+        un ``signaling server`` adicional (gb-cms de lkmio) o un
+        componente propio que abra la conexión TCP downlink al DVR.
+      • ZLMediaKit sí exponía WHIP (``/index/api/whip?...``), por eso
+        las URLs legacy están abajo como compatibilidad.
+      • Si ``LKM_PUBLIC_URL`` está seteada, devolvemos vacío con una
+        razón clara. El frontend muestra ese mensaje en vez de
+        intentar hacer fetch y recibir ``Failed to fetch``.
     """
+    lkm_public = (os.environ.get("LKM_PUBLIC_URL") or "").strip().rstrip("/")
+    if lkm_public:
+        return {
+            "talkback_ingest_url": None,
+            "talkback_stream_id": f"{terminal_id}_tb{channel}",
+            "talkback_whip_url": None,
+            "talkback_whip_candidates": [],
+            "talkback_supported": False,
+            "talkback_not_supported_reason": (
+                "LKM solo implementa ingest JT/T 1078; no expone un "
+                "endpoint para publicar audio DEL navegador HACIA el DVR. "
+                "El talkback bidireccional (JT/T 1078 data_type=3) requiere "
+                "un componente adicional (gb-cms de lkmio como signaling, "
+                "o un proxy JT/T 1078 downlink propio). Pendiente de Etapa 3."
+            ),
+        }
+
+    # Comportamiento legacy (ZLMediaKit WHIP) — se mantiene para
+    # retrocompatibilidad hasta que terminemos de migrar todo a LKM.
     base = (os.environ.get("ZLM_PUBLIC_URL") or "").rstrip("/")
     if not base:
         return {
             "talkback_ingest_url": None,
             "talkback_stream_id": None,
             "talkback_whip_candidates": [],
+            "talkback_supported": False,
+            "talkback_not_supported_reason": (
+                "Ningún media server configurado para talkback "
+                "(ni LKM_PUBLIC_URL ni ZLM_PUBLIC_URL)."
+            ),
         }
     http_base = base if base.startswith(("http://", "https://")) else f"https://{base}"
     stream_id = f"{terminal_id}_tb{channel}"
     app = os.environ.get("ZLM_APP", "live")
     secret = os.environ.get("ZLM_API_SECRET") or os.environ.get("ZLM_SECRET") or ""
-
-    # Lista ordenada de endpoints WHIP soportados por versiones distintas
-    # de ZLMediaKit (de más probable a menos probable).
     candidates = [
-        # 1) WHIP nativo con secret como query (ZLM 2023+)
         f"{http_base}/index/api/whip?app={app}&stream={stream_id}" + (f"&secret={secret}" if secret else ""),
-        # 2) WebRTC endpoint tipo push (API clásica de ZLM)
         f"{http_base}/index/api/webrtc?app={app}&stream={stream_id}&type=push" + (f"&secret={secret}" if secret else ""),
-        # 3) WHIP path-style /rtc/{app}/{stream} (algunas builds)
         f"{http_base}/rtc/{app}/{stream_id}",
-        # 4) WHIP flat /{app}/{stream}.whip (MediaMTX-style — por si alguien reemplazó ZLM)
         f"{http_base}/{app}/{stream_id}.whip",
     ]
     return {
         "talkback_stream_id": stream_id,
-        # Mantenemos la primera para compatibilidad con clientes viejos
         "talkback_whip_url": candidates[0],
         "talkback_ingest_url": candidates[1],
         "talkback_whip_candidates": candidates,
+        "talkback_supported": True,
     }
 
 
