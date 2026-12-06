@@ -2253,7 +2253,8 @@ async def avs_ia_debug_env_open(request: Request):
     }
     # Env vars del standalone (lo que realmente le llega al DVR dentro del 0x9101)
     standalone_env: Dict[str, Any] = {"available": False}
-    mismatch = False
+    critical_mismatch = False
+    cosmetic_mismatch_keys: list = []
     try:
         hb = await db["avs_ia_server_health"].find_one(
             {"service": "avs_ia_tcp"},
@@ -2261,24 +2262,33 @@ async def avs_ia_debug_env_open(request: Request):
         )
         if hb and hb.get("zlm_env"):
             standalone_env = {"available": True, **hb.get("zlm_env", {})}
-            # Comparar las claves críticas
-            for k in ("ZLM_TCP_HOST", "ZLM_TCP_PORT", "ZLM_PUBLIC_URL"):
+            # CRÍTICAS (afectan el 0x9101 que llega al DVR)
+            for k in ("ZLM_TCP_HOST", "ZLM_TCP_PORT"):
                 if standalone_env.get(k) != backend_env.get(k):
-                    mismatch = True
-                    break
+                    critical_mismatch = True
+            # COSMÉTICAS (no afectan al DVR, solo a las URLs HLS que arma el backend)
+            for k in ("ZLM_PUBLIC_URL", "ZLM_APP"):
+                if standalone_env.get(k) != backend_env.get(k):
+                    cosmetic_mismatch_keys.append(k)
     except Exception as e:
         standalone_env = {"available": False, "error": str(e)}
 
     verdict = ""
     if not standalone_env.get("available"):
-        verdict = "⚠️ El standalone no reporta sus env vars todavía (heartbeat viejo). Después del próximo redeploy, este endpoint mostrará su config."
-    elif mismatch:
+        verdict = "⚠️ El standalone no reporta sus env vars todavía (heartbeat viejo). Después del próximo redeploy del standalone, este endpoint mostrará su config."
+    elif critical_mismatch:
         verdict = (
-            "❌ MISMATCH: el backend HTTP y el standalone tienen env vars DISTINTAS. "
-            "El 0x9101 se arma en el standalone, así que el DVR está recibiendo "
-            f"ZLM_TCP_HOST={standalone_env.get('ZLM_TCP_HOST')}:{standalone_env.get('ZLM_TCP_PORT')}, "
-            f"no el {backend_env.get('ZLM_TCP_HOST')}:{backend_env.get('ZLM_TCP_PORT')} que ves en el backend. "
-            "Actualizar las mismas env vars también en el servicio AVS-IA-TCP."
+            "❌ MISMATCH CRÍTICO: standalone y backend tienen DISTINTOS "
+            f"ZLM_TCP_HOST/PORT. El DVR está recibiendo "
+            f"{standalone_env.get('ZLM_TCP_HOST')}:{standalone_env.get('ZLM_TCP_PORT')} "
+            f"del standalone, no {backend_env.get('ZLM_TCP_HOST')}:{backend_env.get('ZLM_TCP_PORT')} "
+            "que ves en el backend HTTP. Actualizar en el servicio AVS-IA-TCP de Railway."
+        )
+    elif cosmetic_mismatch_keys:
+        verdict = (
+            "✅ Env vars críticas (ZLM_TCP_HOST/PORT) COINCIDEN — el DVR va a recibir el IP correcto. "
+            f"Mismatch cosmético en {cosmetic_mismatch_keys} (no afecta funcionalidad del DVR; solo "
+            "lo usa el backend para armar URLs HLS). Podés sincronizarlas cuando quieras, no urge."
         )
     else:
         verdict = "✅ Backend y standalone tienen las mismas env vars críticas."
