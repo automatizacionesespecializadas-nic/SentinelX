@@ -119,14 +119,14 @@ export function AvsIaStreamView({
       if (r?.queued) {
         setStatus(
           `Comando encolado (cmd=${r?.command_id?.slice(-6) ?? "?"}). ` +
-          `Buscando el stream real en ZLMediaKit…`,
+          `Esperando que el DVR publique en LKM…`,
         );
       } else {
-        setStatus("Comando enviado. Buscando el stream real en ZLMediaKit…");
+        setStatus("Comando enviado. Esperando que el DVR publique en LKM…");
       }
 
       // Pollear /stream/resolve hasta 20s. Si encontramos el stream real,
-      // actualizamos la URL para que apunte al nombre que ZLM le dio.
+      // actualizamos la URL para que apunte al stream que LKM le dio.
       let found = false;
       for (let i = 0; i < 20; i++) {
         await new Promise((res) => setTimeout(res, 1000));
@@ -146,19 +146,19 @@ export function AvsIaStreamView({
             }));
             const sp = String(rr?.chosen_stream_path || "");
             setStatus(
-              `🎯 Stream encontrado: ${sp.slice(-24)} (${rr?.matched_by}). Cargando reproductor…`,
+              `🎯 Stream encontrado: ${sp} (${rr?.matched_by}). Cargando reproductor…`,
             );
             found = true;
             break;
           }
-          setStatus(`Esperando que ZLM reciba el stream del DVR… (${i + 1}/20s)`);
+          setStatus(`Esperando que el DVR publique en LKM… (${i + 1}/20s)`);
         } catch {
           // Reintentar silenciosamente
         }
       }
       if (!found) {
         setStatus(
-          "⚠️ El DVR no pusheó stream a ZLM en 20s. Verificá el diagnóstico 🎥 Diag video del panel.",
+          "⚠️ El DVR no publicó stream en LKM en 20s. Verificá el diagnóstico 🎥 Diag video del panel.",
         );
       }
     } catch (e: any) {
@@ -186,11 +186,19 @@ export function AvsIaStreamView({
     const tryPlay = (attempt: number) => {
       if (cancelled) return;
       setStatus(`Conectando HLS… (intento ${attempt})`);
+      // Detectores de reproducción REAL. ``onplaying`` dispara cuando
+      // el <video> arranca a decodificar frames; ``onstalled`` cuando
+      // se queda esperando buffer. Así el status refleja lo que el
+      // operador ve, no promesas.
+      video.onplaying = () => setStatus("🔴 En vivo · reproduciendo");
+      video.onwaiting = () => setStatus("⏳ Buffering…");
+      video.onstalled = () => setStatus("⚠️ Stream pausado (no llega buffer)");
+      video.onerror = () => setStatus("⚠️ Error del reproductor");
       const canNative = video.canPlayType && video.canPlayType("application/vnd.apple.mpegurl");
       if (canNative) {
         video.src = hlsUrl;
         video.play().catch(() => {});
-        setStatus("🔴 Stream en vivo (HLS nativo)");
+        setStatus("Cargando HLS nativo…");
         return;
       }
       const w = window as any;

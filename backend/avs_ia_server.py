@@ -4764,6 +4764,30 @@ def _build_hls_urls(terminal_id: str, channel: int, phone_bcd: Optional[str] = N
     phone_bcd debería ser el header_terminal_bcd del DVR (lo que el DVR
     usa realmente en los paquetes JT1078 como sim_number).
     """
+    # ── Preview para el panel. LKM (Etapa 2) tiene prioridad total:
+    # el formato real es /{sim}/{channel}.m3u8, pero como todavía NO
+    # conocemos el SIM que el DVR va a anunciar en JT1078 (solo lo
+    # sabremos cuando el DVR publique), devolvemos NULL y el panel debe
+    # mostrar "Encolando / esperando publish…" y pollear al resolver
+    # para la URL real. Devolver una URL /live/{terminal_id}_1/hls.m3u8
+    # inventada es engañoso porque esa ruta NO existe en LKM.
+    lkm_public = (os.environ.get("LKM_PUBLIC_URL") or "").strip().rstrip("/")
+    if lkm_public:
+        return {
+            "stream_id": f"{terminal_id}_{channel}",
+            "hls_url": None,
+            "flv_url": None,
+            "rtsp_url": None,
+            "rtmp_url": None,
+            "hls_url_alt": None,
+            "flv_url_alt": None,
+            "hls_url_alt2": None,
+            "preview_is_guess": True,
+            "preview_note": (
+                "URL definitiva la devuelve /stream/resolve cuando el DVR "
+                "publique en LKM (típicamente 10-30 s después del 0x9101)."
+            ),
+        }
     base = (os.environ.get("ZLM_PUBLIC_URL") or "").rstrip("/")
     if not base:
         return {
