@@ -48,12 +48,14 @@ export function AvsIaStreamView({
 
   // ───── Modo "Escuchar" (audio one-way: cámara → operador) ─────
   // El DVR publica audio como stream SEPARADO en LKM (ej. PCMA) con
-  // SIM distinto pero mismo canal que el video. Un <audio> independiente
-  // con hls.js lo reproduce. NO es talkback — es solo escuchar.
+  // SIM distinto pero mismo canal que el video. Un decoder PCMA client-side
+  // procesa el FLV con Web Audio API (los browsers NO decodifican PCMA
+  // nativo). NO es talkback — es solo escuchar.
   const [listenState, setListenState] = useState<"off" | "loading" | "live" | "unavailable" | "error">("off");
   const [listenErr, setListenErr] = useState<string | null>(null);
   const audioRef = React.useRef<any>(null);
   const audioHlsRef = React.useRef<any>(null);
+  const pcmaHandleRef = React.useRef<any>(null);
 
   const getToken = async (): Promise<string> =>
     (await storage.secureGet<string>(TOKEN_KEY, "")) || "";
@@ -429,6 +431,12 @@ export function AvsIaStreamView({
   // ───── Modo "Escuchar" (one-way audio cámara → operador) ─────
   const stopListen = useCallback(() => {
     try {
+      pcmaHandleRef.current?.stop?.();
+    } catch {
+      /* noop */
+    }
+    pcmaHandleRef.current = null;
+    try {
       audioHlsRef.current?.destroy?.();
     } catch {
       /* noop */
@@ -460,7 +468,7 @@ export function AvsIaStreamView({
       const rr: any = await apiGet(
         `/api/avs-ia/stream/audio/${encodeURIComponent(terminalId)}?channel=${channel}`,
       );
-      if (!rr?.found || !rr?.hls_url) {
+      if (!rr?.found) {
         setListenState("unavailable");
         setListenErr(
           rr?.note ||
@@ -468,7 +476,45 @@ export function AvsIaStreamView({
         );
         return;
       }
-      // Reproducir con hls.js. Soporta audio-only (track PCMA en TS).
+      const tracks: string[] = Array.isArray(rr.chosen_tracks) ? rr.chosen_tracks : [];
+      const upper = tracks.map((t) => String(t).toUpperCase());
+      const isPcma = upper.includes("PCMA") || upper.includes("G711A");
+      const isPcmu = upper.includes("PCMU") || upper.includes("G711U");
+
+      // ── Caso A: PCMA/PCMU — decoder client-side ──
+      // Browsers no reproducen G.711 en HLS ni FLV. Usamos el decoder
+      // propio que parsea el FLV y feedea Web Audio API.
+      if ((isPcma || isPcmu) && rr.flv_url) {
+        if (isPcmu) {
+          // El decoder actual soporta solo PCMA (a-law). PCMU (μ-law) es
+          // telefonía americana y requeriría otra LUT. No lo vimos en tu
+          // DVR, así que lo reportamos honesto en vez de inventar audio.
+          setListenState("error");
+          setListenErr("Codec PCMU aún no soportado; tu DVR típicamente usa PCMA");
+          return;
+        }
+        const { startPcmaFlvPlayer } = await import("@/src/utils/pcma-flv-player");
+        try {
+          pcmaHandleRef.current?.stop?.();
+        } catch {
+          /* noop */
+        }
+        pcmaHandleRef.current = startPcmaFlvPlayer(rr.flv_url, 8000, {
+          onLive: () => setListenState("live"),
+          onError: (msg) => {
+            setListenState("error");
+            setListenErr(msg);
+          },
+        });
+        return;
+      }
+
+      // ── Caso B: AAC/MP3/OPUS — hls.js estándar ──
+      if (!rr.hls_url) {
+        setListenState("unavailable");
+        setListenErr("Audio sin URL HLS");
+        return;
+      }
       const w = window as any;
       if (!w.Hls) {
         await new Promise<void>((res, rej) => {
@@ -479,7 +525,6 @@ export function AvsIaStreamView({
           document.head.appendChild(s);
         });
       }
-      // Reusar audio element si existe, sino crearlo on-demand (lo hace el JSX)
       const a = audioRef.current;
       if (!a) {
         setListenState("error");
@@ -657,41 +702,85 @@ export function AvsIaStreamView({
           ))}
         </View>
 
-        {/* Modo Escuchar — audio one-way (cámara → operador) */}
+        {/* Audio de la cámara — Escuchar (one-way) + Talkback (bidireccional) */}
         <View style={styles.listenCard}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-            <TouchableOpacity
-              onPress={listenState === "live" || listenState === "loading" ? stopListen : startListen}
-              disabled={Platform.OS !== "web"}
-              style={[
-                styles.listenBtn,
-                {
-                  backgroundColor:
-                    listenState === "live"
-                      ? colors.tactical.telemetry
-                      : listenState === "loading"
-                      ? colors.tactical.warning
-                      : "#2a2d3a",
-                  opacity: Platform.OS !== "web" ? 0.5 : 1,
-                },
-              ]}
-              testID="avs-ia-listen-btn"
-            >
-              <Text style={styles.listenBtnTxt}>
-                {listenState === "live"
-                  ? "🔊 Escuchando — tocá para silenciar"
-                  : listenState === "loading"
-                  ? "⏳ Conectando audio…"
-                  : "🔊 Escuchar cámara"}
-              </Text>
-            </TouchableOpacity>
-          </View>
+          <Text style={styles.talkTitle}>🎧 Audio de la cámara</Text>
+          <Text style={styles.talkHelp}>
+            Escuchar transmite el micrófono del canal {channel} al operador.
+            Hablar manda tu voz al parlante del vehículo (mantené presionado).
+          </Text>
+
+          {/* Fila 1: Escuchar */}
+          <TouchableOpacity
+            onPress={listenState === "live" || listenState === "loading" ? stopListen : startListen}
+            disabled={Platform.OS !== "web"}
+            style={[
+              styles.listenBtn,
+              {
+                backgroundColor:
+                  listenState === "live"
+                    ? colors.tactical.telemetry
+                    : listenState === "loading"
+                    ? colors.tactical.warning
+                    : "#2a2d3a",
+                opacity: Platform.OS !== "web" ? 0.5 : 1,
+                marginBottom: spacing.sm,
+              },
+            ]}
+            testID="avs-ia-listen-btn"
+          >
+            <Text style={styles.listenBtnTxt}>
+              {listenState === "live"
+                ? "🔊 Escuchando — tocá para silenciar"
+                : listenState === "loading"
+                ? "⏳ Conectando audio…"
+                : "🔊 Escuchar cámara"}
+            </Text>
+          </TouchableOpacity>
           {listenState === "unavailable" && listenErr && (
             <Text style={styles.hintTxt}>🔇 {listenErr}</Text>
           )}
           {listenState === "error" && listenErr && (
             <Text style={styles.errTxt}>✗ {listenErr}</Text>
           )}
+
+          {/* Fila 2: Hablar (talkback) */}
+          <TouchableOpacity
+            onPressIn={startTalkback}
+            onPressOut={stopTalkback}
+            disabled={Platform.OS !== "web"}
+            style={[
+              styles.listenBtn,
+              {
+                backgroundColor:
+                  talkback === "live"
+                    ? colors.tactical.panic
+                    : talkback === "connecting"
+                    ? colors.tactical.warning
+                    : "#1a3a5c",
+                opacity: Platform.OS !== "web" ? 0.5 : 1,
+                flexDirection: "row",
+                gap: 8,
+              },
+            ]}
+            testID="talkback-btn"
+          >
+            <Mic size={16} color="#fff" />
+            <Text style={styles.listenBtnTxt}>
+              {talkback === "live"
+                ? "🔴 Transmitiendo — soltá para cortar"
+                : talkback === "connecting"
+                ? "⏳ Conectando mic…"
+                : "🎤 Mantené presionado para hablar"}
+            </Text>
+          </TouchableOpacity>
+          {talkbackErr && <Text style={styles.errTxt}>✗ Talkback: {talkbackErr}</Text>}
+          {Platform.OS !== "web" && (
+            <Text style={styles.hintTxt}>
+              Audio bidireccional disponible solo en el panel web por ahora.
+            </Text>
+          )}
+
           {Platform.OS === "web" &&
             React.createElement("audio", {
               ref: audioRef,
@@ -714,47 +803,6 @@ export function AvsIaStreamView({
           {streamData?.hls_url && (
             <Text selectable style={styles.urlTxt}>
               {streamData.hls_url}
-            </Text>
-          )}
-        </View>
-
-        {/* Talkback */}
-        <View style={styles.talkCard}>
-          <Text style={styles.talkTitle}>🎤 Audio bidireccional (talkback)</Text>
-          <Text style={styles.talkHelp}>
-            Mantené el botón presionado para hablar. Tu voz llega al parlante del vehículo.
-          </Text>
-          <TouchableOpacity
-            onPressIn={startTalkback}
-            onPressOut={stopTalkback}
-            disabled={Platform.OS !== "web"}
-            style={[
-              styles.talkBtn,
-              {
-                backgroundColor:
-                  talkback === "live"
-                    ? colors.tactical.panic
-                    : talkback === "connecting"
-                    ? colors.tactical.warning
-                    : colors.tactical.telemetry,
-                opacity: Platform.OS !== "web" ? 0.5 : 1,
-              },
-            ]}
-            testID="talkback-btn"
-          >
-            <Mic size={18} color="#fff" />
-            <Text style={styles.talkBtnTxt}>
-              {talkback === "live"
-                ? "🔴 Transmitiendo — soltá para cortar"
-                : talkback === "connecting"
-                ? "⏳ Conectando mic…"
-                : "Mantené presionado para hablar"}
-            </Text>
-          </TouchableOpacity>
-          {talkbackErr && <Text style={styles.errTxt}>✗ Talkback: {talkbackErr}</Text>}
-          {Platform.OS !== "web" && (
-            <Text style={styles.hintTxt}>
-              Audio bidireccional disponible solo en el panel web por ahora.
             </Text>
           )}
         </View>
