@@ -2814,6 +2814,9 @@ async def _try_lkm_resolve(
     # coincide con desired_channel. Necesario porque LKM mantiene vivos
     # streams viejos (ej. al pasar de CH1 a CH2, SIM/1 sigue en la lista
     # unos segundos y el resolver lo prefería por ser el primero).
+    # CRÍTICO: si desired_channel está especificado y NO existe stream
+    # para ese canal, devolvemos None — nunca otro canal "por las dudas".
+    # Ese era el bug de "al volver de CH3 a CH2 seguía CH3".
     def _prefer_channel(candidates_for_sim: list) -> Optional[dict]:
         if not candidates_for_sim:
             return None
@@ -2823,7 +2826,9 @@ async def _try_lkm_resolve(
                 parts = s["id"].split("/", 1)
                 if len(parts) == 2 and parts[1] == ch_str:
                     return s
-        # Sin desired_channel o sin match exacto: el más reciente por time
+            # Pidieron canal X y no existe → NO servir otro canal.
+            return None
+        # Sin desired_channel: el más reciente por time
         try:
             return sorted(
                 candidates_for_sim,
@@ -3051,36 +3056,33 @@ async def _try_lkm_resolve(
             s for s in jt_streams
             if s["id"].split("/", 1)[0] not in reserved_sims
         ]
+        # CRÍTICO: si el usuario pidió un canal específico, filtrar ANTES
+        # de elegir "único" o "más reciente". Si no hay stream para ese
+        # canal, NO servimos otro canal (ese era el bug de CH3→CH2).
+        if desired_channel is not None:
+            ch_str = str(desired_channel)
+            free_streams = [
+                s for s in free_streams
+                if s["id"].split("/", 1)[-1] == ch_str
+            ]
         if len(free_streams) == 1:
             chosen = free_streams[0]
-            matched_by = "one-dvr-fallback"
+            matched_by = (
+                "fallback-channel" if desired_channel is not None
+                else "one-dvr-fallback"
+            )
             needs_confirmation = True
         elif len(free_streams) > 1:
-            # Si el usuario pidió un canal, preferir SIM/<canal>
-            if desired_channel is not None:
-                ch_str = str(desired_channel)
-                ch_matches = [
-                    s for s in free_streams
-                    if s["id"].split("/", 1)[-1] == ch_str
-                ]
-                if ch_matches:
-                    try:
-                        ch_matches.sort(key=lambda s: s.get("time") or "", reverse=True)
-                        chosen = ch_matches[0]
-                        matched_by = "fallback-channel"
-                        needs_confirmation = True
-                    except Exception:
-                        chosen = ch_matches[0]
-                        matched_by = "fallback-channel"
-                        needs_confirmation = True
-            if not chosen:
-                try:
-                    free_streams.sort(key=lambda s: s.get("time") or "", reverse=True)
-                    chosen = free_streams[0]
-                    matched_by = "most-recent-jt1078"
-                    needs_confirmation = True
-                except Exception:
-                    pass
+            try:
+                free_streams.sort(key=lambda s: s.get("time") or "", reverse=True)
+                chosen = free_streams[0]
+                matched_by = (
+                    "fallback-channel" if desired_channel is not None
+                    else "most-recent-jt1078"
+                )
+                needs_confirmation = True
+            except Exception:
+                pass
         elif len(jt_streams) > 0 and not free_streams:
             logger.info(
                 f"[lkm-resolve] terminal={terminal_id}: todos los streams activos "

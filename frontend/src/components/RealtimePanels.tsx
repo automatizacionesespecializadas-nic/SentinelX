@@ -38,7 +38,8 @@ import {
   Alert,
 } from "react-native";
 import { Siren, MapPin, RefreshCw, CheckCircle2, XCircle, Volume2, VolumeX } from "lucide-react-native";
-import { api } from "@/src/api/client";
+import { api, getBaseUrl, TOKEN_KEY } from "@/src/api/client";
+import { storage } from "@/src/utils/storage";
 import { useAuth } from "@/src/context/AuthContext";
 import { formatDateTime, formatTime } from "@/src/utils/datetime";
 import { getMapCenter } from "@/src/utils/mapCenters";
@@ -166,12 +167,24 @@ export function GpsMapPanel() {
   // AVS IA — Cámaras DVR con GPS para pintar en el mismo mapa.
   // Endpoint dedicado /api/avs-ia/live-map combina avs_ia_terminals +
   // última fila de telemetry. Filtra GPS inválidos y >24h de silencio.
+  //
+  // CRÍTICO: el cliente `api.get` del módulo client.ts inyecta el prefijo
+  // `/api/v1`, pero este endpoint vive en `/api/avs-ia` (sin v1). Si
+  // usáramos `api.get("/avs-ia/live-map")` el request iría a
+  // `/api/v1/avs-ia/live-map` y nunca cargaría cámaras. Por eso acá
+  // hacemos fetch directo con el baseUrl y el prefijo correcto.
   const [avsCameras, setAvsCameras] = useState<any[]>([]);
   const loadCameras = useCallback(async () => {
     try {
-      const resp = await api.get<{ cameras: any[] }>("/avs-ia/live-map");
-      if (resp.ok && Array.isArray(resp.data?.cameras)) {
-        setAvsCameras(resp.data.cameras);
+      const base = getBaseUrl() || "";
+      const token = await storage.secureGet<string>(TOKEN_KEY, "");
+      const r = await fetch(`${base}/api/avs-ia/live-map`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!r.ok) return;
+      const js = await r.json().catch(() => null);
+      if (Array.isArray(js?.cameras)) {
+        setAvsCameras(js.cameras);
       }
     } catch {
       // Falla silenciosa: si el endpoint AVS IA no está, el mapa sigue
