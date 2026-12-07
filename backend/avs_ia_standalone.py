@@ -155,7 +155,7 @@ async def _process_pending_doc(coll, doc) -> None:
         log.warning(f"🔌 KICK_ALL ejecutado — sockets cerrados={kicked}")
         return
 
-    if cmd != "start_stream":
+    if cmd not in ("start_stream", "stop_stream"):
         await coll.update_one(
             {"_id": doc["_id"]},
             {"$set": {"status": "unknown_cmd", "errored_at": _utcnow()}},
@@ -164,6 +164,40 @@ async def _process_pending_doc(coll, doc) -> None:
         return
 
     params = doc.get("params", {}) or {}
+
+    # ---------- stop_stream (0x9102) ----------
+    # Necesario para que el DVR cambie de main→sub (o viceversa). Según
+    # JT/T 1078 el DVR no renegocia stream_type si recibe otro 0x9101
+    # sobre un canal ya activo; hay que cerrar primero.
+    if cmd == "stop_stream":
+        try:
+            from avs_ia_server import send_stream_stop_cmd  # type: ignore
+            res = await send_stream_stop_cmd(
+                terminal_id=tid,
+                channel=int(params.get("channel", 1)),
+                close_type=int(params.get("close_type", 0)),
+                stream_type=int(params.get("stream_type", 0)),
+                data_type=int(params.get("data_type", 0)),
+            )
+            await coll.update_one(
+                {"_id": doc["_id"]},
+                {"$set": {"status": "sent", "sent_at": _utcnow(), "result": res}},
+            )
+            log.info(f"→ 0x9102 enviado a terminal {tid}")
+        except TerminalNotConnectedError:
+            await coll.update_one(
+                {"_id": doc["_id"]},
+                {"$set": {"last_try_no_conn_at": _utcnow()}},
+            )
+        except Exception as e:
+            await coll.update_one(
+                {"_id": doc["_id"]},
+                {"$set": {"status": "error", "error": str(e), "errored_at": _utcnow()}},
+            )
+            log.exception(f"Error enviando 0x9102 a {tid}")
+        return
+
+    # ---------- start_stream (0x9101) ----------
     try:
         res = await send_stream_start_cmd(
             terminal_id=tid,

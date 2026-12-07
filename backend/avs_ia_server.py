@@ -2565,6 +2565,45 @@ async def avs_ia_stream_resolve(
     return await _resolve_stream_impl(terminal_id, request, desired_channel=channel)
 
 
+@avs_ia_router.post("/stream/stop")
+async def avs_ia_stream_stop(
+    body: dict,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Encola 0x9102 para cerrar el stream activo del DVR.
+
+    Necesario antes de cambiar stream_type (main↔sub): JT/T 1078 define
+    que un nuevo 0x9101 sobre un canal activo no renegocia el stream,
+    hay que cerrarlo primero.
+
+    Body: {terminal_id, channel, data_type (opcional), stream_type (opcional)}
+    """
+    terminal_id = (body.get("terminal_id") or "").strip()
+    channel = int(body.get("channel") or 1)
+    data_type = int(body.get("data_type") or 0)  # 0=A+V, 1=V, 2=A
+    stream_type = int(body.get("stream_type") or 0)
+    if not terminal_id:
+        return {"ok": False, "error": "terminal_id requerido"}
+    db = get_db()
+    try:
+        await db.avs_ia_commands_pending.insert_one({
+            "terminal_id": terminal_id,
+            "cmd": "stop_stream",
+            "params": {
+                "channel": channel,
+                "close_type": 0,   # 0=close stream
+                "stream_type": stream_type,
+                "data_type": data_type,
+            },
+            "status": "pending",
+            "created_at": datetime.now(timezone.utc),
+            "source": "ui-quality-switch",
+        })
+    except Exception as e:
+        return {"ok": False, "error": f"no se pudo encolar: {e}"}
+    return {"ok": True, "queued": True}
+
+
 @avs_ia_router.post("/stream/audio/start")
 async def avs_ia_stream_audio_start(
     body: dict,
@@ -2585,15 +2624,22 @@ async def avs_ia_stream_audio_start(
     db = get_db()
     # Insertamos un comando pending que el TCP standalone va a drenar
     # al próximo heartbeat 0x0002 de la cámara. data_type=2 = SOLO AUDIO.
+    # IMPORTANTE: el dispatcher lee desde doc["params"], así que TODOS
+    # los parámetros del 0x9101 van dentro de "params". Si se ponen en
+    # top-level se ignoran y se usan los defaults (0,0) → audio nunca
+    # llega.
     try:
         await db.avs_ia_commands_pending.insert_one({
             "terminal_id": terminal_id,
             "cmd": "start_stream",
-            "channel": channel,
-            "data_type": 2,      # ← SOLO AUDIO
-            "stream_type": 0,    # main (único relevante para audio)
+            "params": {
+                "channel": channel,
+                "data_type": 2,      # ← SOLO AUDIO
+                "stream_type": 0,    # main (único relevante para audio)
+                "udp_port": 0,
+            },
             "status": "pending",
-            "requested_at": datetime.now(timezone.utc),
+            "created_at": datetime.now(timezone.utc),
             "source": "audio-listen",
         })
     except Exception as e:

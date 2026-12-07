@@ -96,10 +96,15 @@ export function AvsIaStreamView({
   };
 
   // ───── Calidad de video (sub stream vs. main stream) ─────
-  // Default: Baja (sub stream, perfil liviano). "Alta" usa el main
-  // stream del DVR; su calidad real la define la configuración del
-  // DVR en Veyes (resolución y bitrate del main stream).
-  const [hiQuality, setHiQuality] = useState(false);
+  // Default: ALTA (main stream, HD). Antes se había cambiado a baja
+  // por LTE, pero el usuario necesita HD por defecto. "Baja" sigue
+  // disponible con un tap.
+  const [hiQuality, setHiQuality] = useState(true);
+  // Trackeamos la última calidad para la que sí mandamos start_stream.
+  // Si el usuario cambia Alta↔Baja, el DVR NO renegocia el stream solo
+  // con mandar otro 0x9101; hay que cerrar primero con 0x9102 (ver
+  // POST /stream/stop + 0x9102). Sin esto Alta y Baja mostraban igual.
+  const lastSentQualityRef = React.useRef<boolean | null>(null);
 
   // ───── Canal físico del DVR (1-4 cámaras de la unidad) ─────
   // Los DVRs Streamax AD Plus típicamente exponen 1-4 canales según
@@ -127,6 +132,26 @@ export function AvsIaStreamView({
   const startStream = useCallback(async () => {
     setStarting(true);
     setErr(null);
+    // Si ya habíamos iniciado un stream con otra calidad, hay que
+    // cerrarlo primero (0x9102). Sin esto, el DVR sigue pusheando con
+    // el stream_type anterior y el usuario ve lo mismo.
+    const prevQuality = lastSentQualityRef.current;
+    if (prevQuality !== null && prevQuality !== hiQuality) {
+      setStatus("Cerrando stream anterior (0x9102)…");
+      try {
+        await apiPost("/api/avs-ia/stream/stop", {
+          terminal_id: terminalId,
+          channel,
+          data_type: 1,
+          stream_type: prevQuality ? 0 : 1,
+        });
+      } catch {
+        /* noop: si falla el stop, seguimos; el DVR a veces acepta
+           el nuevo 0x9101 sin close previo. */
+      }
+      // Darle al DVR ~1.5s para procesar el close + que LKM libere el stream
+      await new Promise((res) => setTimeout(res, 1500));
+    }
     setStatus("Enviando comando 0x9101 a la cámara…");
     try {
       const r: any = await apiPost("/api/avs-ia/stream/start", {
@@ -135,15 +160,18 @@ export function AvsIaStreamView({
         // Solo video: los DVR Streamax envían audio con PT propietarios
         // que LKM no decodifica. Pedir solo video reduce bitrate.
         data_type: 1,
-        // 0=main (alta), 1=sub (baja, menos bitrate)
+        // 0=main (alta/HD), 1=sub (baja, menos bitrate)
         stream_type: hiQuality ? 0 : 1,
       });
-      // Primera URL: la "optimista" construida por el backend con template.
-      // Después polleamos /stream/resolve hasta que ZLM confirme el stream
-      // REAL y usamos ESA URL (puede diferir en app o stream_id).
+      lastSentQualityRef.current = hiQuality;
+      // Primera respuesta del backend: trae una URL "optimista" construida
+      // con template ANTES de que el DVR efectivamente publique. Si la
+      // seteamos en streamData, el <video> intenta cargar una URL que no
+      // existe → error en pantalla la primera vez. Dejamos hls_url=null
+      // hasta que /stream/resolve confirme con un stream real.
       setStreamData({
-        hls_url: r?.hls_url ?? null,
-        flv_url: r?.flv_url ?? null,
+        hls_url: null,       // ← no mostrar URL hasta que LKM confirme
+        flv_url: null,
         stream_id: r?.stream_id ?? null,
         queued: r?.queued === true,
         effective_terminal_id: r?.effective_terminal_id ?? null,
