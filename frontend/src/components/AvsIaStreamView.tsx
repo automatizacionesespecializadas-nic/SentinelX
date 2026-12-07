@@ -590,7 +590,7 @@ export function AvsIaStreamView({
           /* noop — si el pedido falla, igual intentamos resolver */
         }
         // El comando se entrega en el próximo heartbeat del DVR (hasta ~30s).
-        for (let i = 0; i < 18; i++) {
+        for (let i = 0; i < 12; i++) {
           if (listenAbortRef.current) return;
           rr = await apiGet(
             `/api/avs-ia/stream/audio/${encodeURIComponent(terminalId)}?channel=${channel}`,
