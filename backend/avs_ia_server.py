@@ -1654,17 +1654,34 @@ async def avs_ia_terminals(request: Request, user: CurrentUser = Depends(get_cur
             cam_ip = r.get("peer_ip") or (r.get("last_peer") or "").split(":")[0]
             if cam_ip and cam_ip in unknown_ips:
                 proxy_online = True
-        r["online"] = directly_online or proxy_online
-        r["online_via_proxy"] = proxy_online
+        # CRÍTICO: "online" debe exigir también haber recibido una trama
+        # JT/T 808 REAL en los últimos 120 s. Las cámaras JT/T 808
+        # envían heartbeat ``0x0002`` cada ~60 s; si no hay trama fresca,
+        # el socket que dice el standalone está en "active_terminals" es
+        # un zombie (quedó medio abierto después de cortar energía al
+        # DVR) y la cámara está APAGADA. Reportar "online" en ese caso
+        # engañaría al operador y comprometería las decisiones de
+        # monitoreo.
+        ls_raw = r.get("last_seen_at")
+        ls_fresh = False
+        age_s_check: Optional[float] = None
+        if isinstance(ls_raw, datetime):
+            _ls = ls_raw if ls_raw.tzinfo else ls_raw.replace(tzinfo=timezone.utc)
+            age_s_check = (now - _ls).total_seconds()
+            ls_fresh = age_s_check < 120
+        candidate_online = directly_online or proxy_online
+        r["online"] = bool(candidate_online and ls_fresh)
+        r["online_via_proxy"] = bool(proxy_online and ls_fresh)
+        # Diagnóstico para el frontend: si el socket figura abierto
+        # pero no hay trama fresca, dejamos un flag explícito.
+        r["socket_open_but_silent"] = bool(
+            candidate_online and not ls_fresh
+        )
         # recently_active: trama en los últimos 2 min aunque el socket
         # ya esté cerrado. Útil para cámaras que abren TCP corto.
-        ls = r.get("last_seen_at")
-        if isinstance(ls, datetime):
-            if ls.tzinfo is None:
-                ls = ls.replace(tzinfo=timezone.utc)
-            age = (now - ls).total_seconds()
-            r["seconds_since_last_frame"] = int(age)
-            r["recently_active"] = (age < 120) and not r["online"]
+        if age_s_check is not None:
+            r["seconds_since_last_frame"] = int(age_s_check)
+            r["recently_active"] = (age_s_check < 120) and not r["online"]
         else:
             r["seconds_since_last_frame"] = None
             r["recently_active"] = False

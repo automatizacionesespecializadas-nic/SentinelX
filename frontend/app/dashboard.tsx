@@ -90,6 +90,7 @@ import DbAdminPanel from "@/src/components/DbAdminPanel";
 import DashboardNotifications from "@/src/components/DashboardNotifications";
 import { GpsSharingCard } from "@/src/components/GpsSharingCard";
 import PanicNotifier, { isPanicNotifMuted, setPanicNotifMuted } from "@/src/components/PanicNotifier";
+import AvsIaAlertNotifier from "@/src/components/AvsIaAlertNotifier";
 
 const isWeb = Platform.OS === "web";
 
@@ -437,9 +438,11 @@ const ADMIN_TABS: TabDef[] = [
   { key: "nylon", label: "Nylon", icon: Package, group: "activos", roles: _FULL_ADMIN },
   { key: "traslados", label: "Traslados", icon: Truck, group: "activos", roles: _ADMIN_WRITE },
   { key: "camaras", label: "Cámaras", icon: Camera, group: "activos", roles: _ADMIN_WRITE },
-  // Iter 78 (follow-up) — Módulo AVS IA JT808 aislado. Lista de
-  // terminales conectados + alertas IA/ADAS/DMS/FR + telemetry.
-  { key: "avs_ia", label: "AVS IA", icon: Camera, group: "activos", roles: ["super_admin", "admin_empresa"] },
+  // Iter 78 (follow-up) — Módulo AVS IA JT808. Vive en Operaciones
+  // porque las cámaras AVS IA son parte del flujo en vivo del Centro
+  // de Monitoreo (alertas en tiempo real, video en vivo, GPS),
+  // no un recurso de custodia/inventario.
+  { key: "avs_ia", label: "AVS IA", icon: Camera, group: "operaciones", roles: ["super_admin", "admin_empresa"] },
   // Reportes (analytics / read-only). Cliente can see (scoped to cliente_id).
   { key: "ejecutivo", label: "Ejecutivo", icon: BarChart3, group: "reportes", roles: _REPORTS_VIEW },
   { key: "horas-trabajadas", label: "Horas Trabajadas", icon: Clock, group: "reportes", roles: _REPORTS_VIEW },
@@ -566,6 +569,16 @@ function AdminTabsView({ role }: { role: string }) {
           setPresetFilter(null);
           setGroup("operaciones");
           setTab("panico");
+        }}
+      />
+      {/* Aviso emergente de alertas IA/ADAS/DMS/FR. Mismo gating que
+          pánico (notif_panico.view). Click "Ver cámara" → abre el panel
+          AVS IA en Operaciones, igual que pánico abre la lista. */}
+      <AvsIaAlertNotifier
+        onOpen={() => {
+          setPresetFilter(null);
+          setGroup("operaciones");
+          setTab("avs_ia");
         }}
       />
       {/* Top-level group nav */}
