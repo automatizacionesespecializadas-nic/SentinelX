@@ -85,10 +85,16 @@ export function AvsIaStreamView({
   };
 
   // ───── Calidad de video (sub stream vs. main stream) ─────
-  // Default: sub stream (perfil liviano, optimizado para LTE). El usuario
-  // puede cambiar a main stream (alta resolución) si está en WiFi o
-  // tiene ancho de banda suficiente.
+  // Default: Baja (sub stream, perfil liviano). "Alta" usa el main
+  // stream del DVR; su calidad real la define la configuración del
+  // DVR en Veyes (resolución y bitrate del main stream).
   const [hiQuality, setHiQuality] = useState(false);
+
+  // ───── Canal físico del DVR (1-4 cámaras de la unidad) ─────
+  // Los DVRs Streamax AD Plus típicamente exponen 1-4 canales según
+  // el modelo. Cambiar de canal re-envía el 0x9101 con channel=N para
+  // que el DVR cambie la cámara que está publicando en LKM.
+  const [channel, setChannel] = useState(1);
 
   const startStream = useCallback(async () => {
     setStarting(true);
@@ -97,11 +103,11 @@ export function AvsIaStreamView({
     try {
       const r: any = await apiPost("/api/avs-ia/stream/start", {
         terminal_id: terminalId,
-        channel: 1,
+        channel,
         // Solo video: los DVR Streamax envían audio con PT propietarios
         // que LKM no decodifica. Pedir solo video reduce bitrate.
         data_type: 1,
-        // 0=main (alta, satura LTE), 1=sub (baja, fluido en LTE)
+        // 0=main (alta), 1=sub (baja, menos bitrate)
         stream_type: hiQuality ? 0 : 1,
       });
       // Primera URL: la "optimista" construida por el backend con template.
@@ -167,7 +173,7 @@ export function AvsIaStreamView({
     } finally {
       setStarting(false);
     }
-  }, [terminalId, hiQuality]);
+  }, [terminalId, hiQuality, channel]);
 
   // Arranca el stream automáticamente al entrar a la página
   React.useEffect(() => {
@@ -212,7 +218,20 @@ export function AvsIaStreamView({
       }
       try {
         if (hlsRef.current) hlsRef.current.destroy();
-        const hls = new w.Hls({ liveSyncDurationCount: 2, lowLatencyMode: true });
+        // Low-latency tight config: HLS por naturaleza arrastra 3-4
+        // segmentos antes de empezar a reproducir. Para live con poca
+        // latencia bajamos la ventana de sync a 2 segmentos y
+        // mantenemos un buffer máximo chico. LKM genera segmentos de
+        // 2 s según su config.json → latencia real esperada ~4-6 s en
+        // lugar de 15-20 s.
+        const hls = new w.Hls({
+          liveSyncDurationCount: 2,
+          liveMaxLatencyDurationCount: 4,
+          maxBufferLength: 6,
+          maxLiveSyncPlaybackRate: 1.25, // acelera 25% si se atrasa
+          lowLatencyMode: true,
+          backBufferLength: 0,
+        });
         hlsRef.current = hls;
         hls.loadSource(hlsUrl);
         hls.attachMedia(video);
@@ -440,33 +459,51 @@ export function AvsIaStreamView({
           )}
         </View>
 
-        {/* Toggle calidad (sub stream por default para LTE) */}
+        {/* Toggle calidad (Alta / Baja) + Selector canal (1-4) */}
         <View style={styles.qualityRow}>
           <Text style={styles.qualityLabel}>Calidad</Text>
           <TouchableOpacity
             onPress={() => setHiQuality(false)}
             disabled={starting}
-            style={[
-              styles.qualityPill,
-              !hiQuality && styles.qualityPillActive,
-            ]}
+            style={[styles.qualityPill, !hiQuality && styles.qualityPillActive]}
           >
             <Text style={[styles.qualityPillTxt, !hiQuality && styles.qualityPillTxtActive]}>
-              Baja · LTE
+              Baja
             </Text>
           </TouchableOpacity>
           <TouchableOpacity
             onPress={() => setHiQuality(true)}
             disabled={starting}
-            style={[
-              styles.qualityPill,
-              hiQuality && styles.qualityPillActive,
-            ]}
+            style={[styles.qualityPill, hiQuality && styles.qualityPillActive]}
           >
             <Text style={[styles.qualityPillTxt, hiQuality && styles.qualityPillTxtActive]}>
-              Alta · WiFi
+              Alta
             </Text>
           </TouchableOpacity>
+        </View>
+        <View style={styles.qualityRow}>
+          <Text style={styles.qualityLabel}>Cámara</Text>
+          {[1, 2, 3, 4].map((ch) => (
+            <TouchableOpacity
+              key={ch}
+              onPress={() => setChannel(ch)}
+              disabled={starting}
+              style={[
+                styles.qualityPill,
+                channel === ch && styles.qualityPillActive,
+              ]}
+              testID={`avs-ia-channel-${ch}`}
+            >
+              <Text
+                style={[
+                  styles.qualityPillTxt,
+                  channel === ch && styles.qualityPillTxtActive,
+                ]}
+              >
+                CH {ch}
+              </Text>
+            </TouchableOpacity>
+          ))}
         </View>
 
         {/* Status + URLs */}
