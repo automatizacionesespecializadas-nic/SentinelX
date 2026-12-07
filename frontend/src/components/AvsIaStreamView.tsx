@@ -46,6 +46,15 @@ export function AvsIaStreamView({
   const pcRef = React.useRef<any>(null);
   const micStreamRef = React.useRef<any>(null);
 
+  // ───── Modo "Escuchar" (audio one-way: cámara → operador) ─────
+  // El DVR publica audio como stream SEPARADO en LKM (ej. PCMA) con
+  // SIM distinto pero mismo canal que el video. Un <audio> independiente
+  // con hls.js lo reproduce. NO es talkback — es solo escuchar.
+  const [listenState, setListenState] = useState<"off" | "loading" | "live" | "unavailable" | "error">("off");
+  const [listenErr, setListenErr] = useState<string | null>(null);
+  const audioRef = React.useRef<any>(null);
+  const audioHlsRef = React.useRef<any>(null);
+
   const getToken = async (): Promise<string> =>
     (await storage.secureGet<string>(TOKEN_KEY, "")) || "";
 
@@ -417,6 +426,122 @@ export function AvsIaStreamView({
     }
   };
 
+  // ───── Modo "Escuchar" (one-way audio cámara → operador) ─────
+  const stopListen = useCallback(() => {
+    try {
+      audioHlsRef.current?.destroy?.();
+    } catch {
+      /* noop */
+    }
+    audioHlsRef.current = null;
+    try {
+      const a = audioRef.current;
+      if (a) {
+        a.pause();
+        a.removeAttribute("src");
+        a.load();
+      }
+    } catch {
+      /* noop */
+    }
+    setListenState("off");
+    setListenErr(null);
+  }, []);
+
+  const startListen = useCallback(async () => {
+    if (Platform.OS !== "web") {
+      setListenErr("Escuchar solo soportado en el panel web por ahora");
+      setListenState("error");
+      return;
+    }
+    setListenState("loading");
+    setListenErr(null);
+    try {
+      const rr: any = await apiGet(
+        `/api/avs-ia/stream/audio/${encodeURIComponent(terminalId)}?channel=${channel}`,
+      );
+      if (!rr?.found || !rr?.hls_url) {
+        setListenState("unavailable");
+        setListenErr(
+          rr?.note ||
+          "Esta cámara no está enviando audio en este canal.",
+        );
+        return;
+      }
+      // Reproducir con hls.js. Soporta audio-only (track PCMA en TS).
+      const w = window as any;
+      if (!w.Hls) {
+        await new Promise<void>((res, rej) => {
+          const s = document.createElement("script");
+          s.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js";
+          s.onload = () => res();
+          s.onerror = () => rej(new Error("No se pudo cargar hls.js"));
+          document.head.appendChild(s);
+        });
+      }
+      // Reusar audio element si existe, sino crearlo on-demand (lo hace el JSX)
+      const a = audioRef.current;
+      if (!a) {
+        setListenState("error");
+        setListenErr("Elemento <audio> no inicializado");
+        return;
+      }
+      try {
+        audioHlsRef.current?.destroy?.();
+      } catch {
+        /* noop */
+      }
+      if (w.Hls && w.Hls.isSupported()) {
+        const hls = new w.Hls({
+          lowLatencyMode: true,
+          liveSyncDurationCount: 2,
+          maxBufferLength: 4,
+          backBufferLength: 0,
+        });
+        audioHlsRef.current = hls;
+        hls.loadSource(rr.hls_url);
+        hls.attachMedia(a);
+        hls.on(w.Hls.Events.MANIFEST_PARSED, () => {
+          a.play().catch(() => {});
+          setListenState("live");
+        });
+        hls.on(w.Hls.Events.ERROR, (_e: any, data: any) => {
+          if (data?.fatal) {
+            setListenState("error");
+            setListenErr(`Error de audio: ${data?.details || data?.type}`);
+          }
+        });
+      } else if (a.canPlayType && a.canPlayType("application/vnd.apple.mpegurl")) {
+        a.src = rr.hls_url;
+        a.play().catch(() => {});
+        setListenState("live");
+      } else {
+        setListenState("error");
+        setListenErr("Tu navegador no soporta HLS para audio");
+      }
+    } catch (e: any) {
+      setListenState("error");
+      setListenErr(e?.message || String(e));
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [terminalId, channel]);
+
+  // Si cambia el canal mientras escuchamos, cortamos y auto-reconectamos
+  // al audio del canal nuevo. Si el canal nuevo no tiene audio, el estado
+  // queda en "unavailable" con mensaje honesto.
+  React.useEffect(() => {
+    if (listenState === "live" || listenState === "loading") {
+      stopListen();
+      // reintento diferido para que el DVR termine de publicar el audio
+      // del canal nuevo (LKM tarda 2-5s en registrarlo).
+      const t = setTimeout(() => {
+        startListen();
+      }, 2500);
+      return () => clearTimeout(t);
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [channel]);
+
   // Cleanup al desmontar
   React.useEffect(() => {
     return () => {
@@ -427,6 +552,11 @@ export function AvsIaStreamView({
       }
       try {
         pcRef.current?.close?.();
+      } catch {
+        /* noop */
+      }
+      try {
+        audioHlsRef.current?.destroy?.();
       } catch {
         /* noop */
       }
@@ -525,6 +655,49 @@ export function AvsIaStreamView({
               </Text>
             </TouchableOpacity>
           ))}
+        </View>
+
+        {/* Modo Escuchar — audio one-way (cámara → operador) */}
+        <View style={styles.listenCard}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+            <TouchableOpacity
+              onPress={listenState === "live" || listenState === "loading" ? stopListen : startListen}
+              disabled={Platform.OS !== "web"}
+              style={[
+                styles.listenBtn,
+                {
+                  backgroundColor:
+                    listenState === "live"
+                      ? colors.tactical.telemetry
+                      : listenState === "loading"
+                      ? colors.tactical.warning
+                      : "#2a2d3a",
+                  opacity: Platform.OS !== "web" ? 0.5 : 1,
+                },
+              ]}
+              testID="avs-ia-listen-btn"
+            >
+              <Text style={styles.listenBtnTxt}>
+                {listenState === "live"
+                  ? "🔊 Escuchando — tocá para silenciar"
+                  : listenState === "loading"
+                  ? "⏳ Conectando audio…"
+                  : "🔊 Escuchar cámara"}
+              </Text>
+            </TouchableOpacity>
+          </View>
+          {listenState === "unavailable" && listenErr && (
+            <Text style={styles.hintTxt}>🔇 {listenErr}</Text>
+          )}
+          {listenState === "error" && listenErr && (
+            <Text style={styles.errTxt}>✗ {listenErr}</Text>
+          )}
+          {Platform.OS === "web" &&
+            React.createElement("audio", {
+              ref: audioRef,
+              style: { display: "none" },
+              playsInline: true,
+            })}
         </View>
 
         {/* Status + URLs */}
@@ -684,6 +857,25 @@ const styles = StyleSheet.create({
     borderRadius: 28,
   },
   talkBtnTxt: { color: "#fff", fontWeight: "700", fontSize: 14 },
+  listenCard: {
+    marginTop: spacing.md,
+    backgroundColor: colors.surface.card,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    borderRadius: 10,
+    padding: spacing.md,
+  },
+  listenBtn: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 12,
+    paddingHorizontal: spacing.lg,
+    borderRadius: 24,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+  },
+  listenBtnTxt: { color: "#fff", fontWeight: "700", fontSize: 14 },
   errTxt: { color: colors.tactical.panic, fontSize: 11, marginTop: spacing.sm },
   retryBtn: {
     marginTop: spacing.md,

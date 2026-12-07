@@ -2576,6 +2576,138 @@ async def avs_ia_stream_resolve_open(
 
 
 # ═══════════════════════════════════════════════════════════════════════
+# Resolve AUDIO stream (modo "Escuchar")
+# ═══════════════════════════════════════════════════════════════════════
+# El DVR Streamax publica audio y video como streams SEPARADOS en LKM:
+#   {sim_video}/{ch}  tracks=[H264]  ← el player video usa ESTE
+#   {sim_audio}/{ch}  tracks=[PCMA]  ← lo que queremos para escuchar
+# Ambos tienen el MISMO channel pero SIMs distintos (LKM los identifica
+# por la conexión JT1078 entrante, no por un ID conjunto).
+#
+# Este endpoint busca específicamente streams con codec de audio puro
+# (PCMA, PCMU, G711A, G711U, AAC, OPUS) para el canal pedido, y devuelve
+# HLS url para reproducir en un <audio> independiente.
+_AUDIO_CODECS = {"PCMA", "PCMU", "G711A", "G711U", "AAC", "OPUS", "MP3"}
+
+
+@avs_ia_router.get("/stream/audio/{terminal_id}")
+async def avs_ia_stream_audio_resolve(
+    terminal_id: str,
+    request: Request,
+    channel: int = 1,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Resolve HLS del stream de AUDIO de una cámara en un canal dado.
+
+    Retorna ``found=False`` si LKM no tiene stream de audio para ese
+    canal — eso es honesto: la cámara puede no estar enviando audio
+    (ej. micrófono deshabilitado en la config del DVR, o DVR sin
+    soporte). El operador ve "sin audio disponible" en vez de
+    silencio engañoso.
+    """
+    import httpx as _httpx
+
+    lkm_public = (os.environ.get("LKM_PUBLIC_URL") or "").strip().rstrip("/")
+    lkm_internal = (os.environ.get("LKM_INTERNAL_URL") or "").strip().rstrip("/")
+    if not lkm_public:
+        return {
+            "ok": True, "terminal_id": terminal_id, "channel": channel,
+            "found": False, "hls_url": None, "flv_url": None,
+            "api_error": "LKM_PUBLIC_URL no configurado",
+            "candidates": [],
+        }
+    query_base = (lkm_internal or lkm_public).rstrip("/")
+    if not (query_base.startswith("http://") or query_base.startswith("https://")):
+        query_base = "https://" + query_base
+    public_norm = lkm_public
+    if not (public_norm.startswith("http://") or public_norm.startswith("https://")):
+        public_norm = "https://" + public_norm
+
+    data: list = []
+    api_error: Optional[str] = None
+    try:
+        async with _httpx.AsyncClient(timeout=5.0, follow_redirects=True) as c:
+            r = await c.get(f"{query_base}/api/v1/source/list")
+            if r.status_code == 200:
+                try:
+                    js = r.json()
+                    if isinstance(js, dict):
+                        data = js.get("data") or []
+                    elif isinstance(js, list):
+                        data = js
+                except Exception as e:
+                    api_error = f"respuesta no-JSON: {e}"
+            else:
+                api_error = f"HTTP {r.status_code}"
+    except Exception as e:
+        api_error = f"exc: {e}"
+
+    # Filtrar: jt1078 + canal correcto + codec de AUDIO
+    ch_str = str(channel)
+    audio_streams = []
+    for s in data:
+        if not isinstance(s, dict):
+            continue
+        if str(s.get("protocol", "")).lower() not in ("jt1078", "1078"):
+            continue
+        sid = s.get("id")
+        if not isinstance(sid, str) or "/" not in sid:
+            continue
+        parts = sid.split("/", 1)
+        if len(parts) != 2 or parts[1] != ch_str:
+            continue
+        tracks = s.get("tracks") or []
+        if any(str(t).upper() in _AUDIO_CODECS for t in tracks):
+            audio_streams.append(s)
+
+    logger.info(
+        f"[audio-resolve] terminal={terminal_id} ch={channel} "
+        f"audio_candidates={len(audio_streams)} "
+        f"ids={[s['id'] for s in audio_streams]}"
+    )
+
+    if not audio_streams:
+        return {
+            "ok": True, "terminal_id": terminal_id, "channel": channel,
+            "found": False, "hls_url": None, "flv_url": None,
+            "api_error": api_error,
+            "note": "Esta cámara no está enviando audio en este canal. "
+                    "Verificá que el DVR tenga el micrófono habilitado "
+                    "para ese canal en la config de Veyes.",
+            "candidates": [
+                {"streamPath": s.get("id"), "tracks": s.get("tracks"),
+                 "bitrate": s.get("bitrate")}
+                for s in audio_streams
+            ],
+        }
+
+    # Preferir el más reciente (last published)
+    try:
+        audio_streams.sort(key=lambda s: s.get("time") or "", reverse=True)
+    except Exception:
+        pass
+    chosen = audio_streams[0]
+    sid = chosen["id"]
+    return {
+        "ok": True,
+        "terminal_id": terminal_id,
+        "channel": channel,
+        "found": True,
+        "chosen_stream_path": sid,
+        "chosen_tracks": chosen.get("tracks"),
+        "chosen_bitrate": chosen.get("bitrate"),
+        "hls_url": f"{public_norm}/{sid}.m3u8",
+        "flv_url": f"{public_norm}/{sid}.flv",
+        "api_error": None,
+        "candidates": [
+            {"streamPath": s.get("id"), "tracks": s.get("tracks"),
+             "bitrate": s.get("bitrate")}
+            for s in audio_streams
+        ],
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════
 # SIM mapping CRUD (producción multi-cámara)
 # ═══════════════════════════════════════════════════════════════════════
 # El SIM que anuncia el DVR en JT/T 1078 puede ser DIFERENTE al ICCID
@@ -2796,7 +2928,7 @@ async def _try_lkm_resolve(
 
     # Solo streams jt1078 activos (filtramos otros protocolos para no
     # confundirnos con RTMP/GB28181 que LKM también lista).
-    jt_streams = [
+    jt_streams_all = [
         s for s in data
         if isinstance(s, dict)
         and str(s.get("protocol", "")).lower() in ("jt1078", "1078")
@@ -2804,10 +2936,28 @@ async def _try_lkm_resolve(
         and "/" in s["id"]
     ]
 
+    # CRÍTICO: filtrar streams con codec de VIDEO. El DVR Streamax publica
+    # DOS streams por canal: uno de video (H264) y OTRO de audio (PCMA)
+    # con SIMs diferentes. Si el matching agarraba el stream de audio por
+    # "más reciente" o por canal, el <video> del browser no podía
+    # decodificar y daba error. Ej. típico:
+    #   20f6/1  tracks=[H264]  ← video ch1  ✅
+    #   b02b/1  tracks=[PCMA]  ← audio ch1  ❌ (lo elegía por time)
+    #   408a/2  tracks=[H264]  ← video ch2  ✅
+    _VIDEO_CODECS = {"H264", "H265", "AVC", "HEVC"}
+    def _has_video(s: dict) -> bool:
+        tracks = s.get("tracks") or []
+        return any(str(t).upper() in _VIDEO_CODECS for t in tracks)
+    video_streams = [s for s in jt_streams_all if _has_video(s)]
+    # Si no hay streams de video (DVR recién arrancando, por ejemplo),
+    # caemos a todos para no bloquear el resolve — el player igual va a
+    # fallar, pero al menos reportamos found con honestidad.
+    jt_streams = video_streams if video_streams else jt_streams_all
+
     logger.info(
         f"[lkm-resolve] terminal={terminal_id} total_streams={len(data)} "
-        f"jt1078_streams={len(jt_streams)} needles={needles[:5]} "
-        f"desired_channel={desired_channel}"
+        f"jt1078={len(jt_streams_all)} jt1078_video={len(video_streams)} "
+        f"needles={needles[:5]} desired_channel={desired_channel}"
     )
 
     # ── Helper: desempata entre streams del MISMO SIM eligiendo el que
