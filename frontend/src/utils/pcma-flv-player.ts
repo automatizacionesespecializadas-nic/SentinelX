@@ -70,26 +70,47 @@ export function startPcmaFlvPlayer(
   // re-samplee al pasar el buffer, para evitar glitches.
   const Ctx = (window as any).AudioContext || (window as any).webkitAudioContext;
   const audioCtx = new Ctx();
-  let nextStartAt = audioCtx.currentTime + 0.1; // pequeño prebuffer
 
-  const scheduleSamples = (samples: Int16Array) => {
-    if (stopped || samples.length === 0) return;
-    const buf = audioCtx.createBuffer(1, samples.length, sampleRate);
+  // Jitter buffer: acumulamos samples en chunks cortos y los disparamos
+  // en bloques de ~200 ms. Esto evita los crackles que aparecían cuando
+  // un solo tag FLV pequeño (160 samples = 20 ms) se scheduleaba suelto
+  // y el siguiente tenía desalineación de pocos ms respecto a nextStartAt.
+  const BATCH_SAMPLES = Math.round(sampleRate * 0.2); // 200 ms
+  let pendingBuf: number[] = [];
+  let nextStartAt = audioCtx.currentTime + 0.25; // 250 ms de prebuffer
+
+  const flushBatch = () => {
+    if (stopped || pendingBuf.length < BATCH_SAMPLES) return;
+    const takeN = pendingBuf.length; // tomamos todo lo acumulado
+    const buf = audioCtx.createBuffer(1, takeN, sampleRate);
     const ch0 = buf.getChannelData(0);
-    for (let i = 0; i < samples.length; i++) ch0[i] = samples[i] / 32768;
+    for (let i = 0; i < takeN; i++) ch0[i] = pendingBuf[i] / 32768;
+    pendingBuf = [];
     const src = audioCtx.createBufferSource();
     src.buffer = buf;
     src.connect(audioCtx.destination);
-    // Si el tiempo "ideal" ya pasó (jitter de red), re-sincronizamos para
-    // no acumular lag: arrancamos "ahora + 20ms" descartando el gap.
+    // Si el tiempo ideal ya pasó por jitter de red, re-sincronizamos
+    // SOLO cuando el gap es grande (>80 ms). Para gaps chicos dejamos
+    // que el browser haga un micro-stretch imperceptible — mucho mejor
+    // que un click audible.
     const now = audioCtx.currentTime;
-    if (nextStartAt < now) nextStartAt = now + 0.02;
+    if (nextStartAt < now - 0.08) {
+      nextStartAt = now + 0.02;
+    } else if (nextStartAt < now) {
+      nextStartAt = now;
+    }
     src.start(nextStartAt);
-    nextStartAt += samples.length / sampleRate;
+    nextStartAt += takeN / sampleRate;
     if (!liveNotified) {
       liveNotified = true;
       cb.onLive?.();
     }
+  };
+
+  const feedSamples = (samples: Int16Array) => {
+    if (stopped) return;
+    for (let i = 0; i < samples.length; i++) pendingBuf.push(samples[i]);
+    while (pendingBuf.length >= BATCH_SAMPLES) flushBatch();
   };
 
   // ── Parser FLV progresivo ─────────────────────────────────────────────
@@ -142,7 +163,7 @@ export function startPcmaFlvPlayer(
           for (let i = 0; i < payload.length; i++) {
             out[i] = ALAW_TABLE[payload[i]];
           }
-          scheduleSamples(out);
+          feedSamples(out);
         }
         // Otros formatos (10=AAC, 2=MP3, 8=G.711 μ-law) los ignoramos acá:
         // este player está específicamente para PCMA. Para AAC/MP3 el

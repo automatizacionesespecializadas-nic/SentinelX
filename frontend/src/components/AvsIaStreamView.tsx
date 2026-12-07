@@ -465,14 +465,35 @@ export function AvsIaStreamView({
     setListenState("loading");
     setListenErr(null);
     try {
-      const rr: any = await apiGet(
-        `/api/avs-ia/stream/audio/${encodeURIComponent(terminalId)}?channel=${channel}`,
-      );
+      // Paso 0: pedir al DVR que publique audio del canal actual.
+      // JT/T 1078 obliga a mandar 0x9101 con data_type=2 para que el
+      // DVR empiece a pushear el stream de audio. El /stream/start del
+      // video manda data_type=1 (solo video) — por eso CH2 nunca tenía
+      // audio aunque el micrófono estuviese habilitado.
+      try {
+        await apiPost("/api/avs-ia/stream/audio/start", {
+          terminal_id: terminalId,
+          channel: channel,
+        });
+      } catch {
+        /* noop — si el pedido falla, igual intentamos resolver */
+      }
+
+      // Paso 1: polling hasta 15s a que LKM registre el stream de audio.
+      let rr: any = null;
+      for (let i = 0; i < 15; i++) {
+        rr = await apiGet(
+          `/api/avs-ia/stream/audio/${encodeURIComponent(terminalId)}?channel=${channel}`,
+        );
+        if (rr?.found) break;
+        await new Promise((res) => setTimeout(res, 1000));
+      }
       if (!rr?.found) {
         setListenState("unavailable");
         setListenErr(
           rr?.note ||
-          "Esta cámara no está enviando audio en este canal.",
+          "El DVR no empezó a publicar audio para este canal en 15s. " +
+          "Verificá que el micrófono del canal esté habilitado en Veyes.",
         );
         return;
       }
@@ -486,9 +507,6 @@ export function AvsIaStreamView({
       // propio que parsea el FLV y feedea Web Audio API.
       if ((isPcma || isPcmu) && rr.flv_url) {
         if (isPcmu) {
-          // El decoder actual soporta solo PCMA (a-law). PCMU (μ-law) es
-          // telefonía americana y requeriría otra LUT. No lo vimos en tu
-          // DVR, así que lo reportamos honesto en vez de inventar audio.
           setListenState("error");
           setListenErr("Codec PCMU aún no soportado; tu DVR típicamente usa PCMA");
           return;

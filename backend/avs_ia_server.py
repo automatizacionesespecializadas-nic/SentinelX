@@ -2565,6 +2565,44 @@ async def avs_ia_stream_resolve(
     return await _resolve_stream_impl(terminal_id, request, desired_channel=channel)
 
 
+@avs_ia_router.post("/stream/audio/start")
+async def avs_ia_stream_audio_start(
+    body: dict,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Pide al DVR que empiece a publicar AUDIO (data_type=2) para un canal.
+
+    JT/T 1078: el DVR NO publica audio por defecto. El 0x9101 se envía
+    con data_type=2 (audio solamente) para que el DVR empiece a pushear
+    el stream de audio del canal pedido a LKM.
+
+    Body: {terminal_id, channel}
+    """
+    terminal_id = (body.get("terminal_id") or "").strip()
+    channel = int(body.get("channel") or 1)
+    if not terminal_id:
+        return {"ok": False, "error": "terminal_id requerido"}
+    db = get_db()
+    # Insertamos un comando pending que el TCP standalone va a drenar
+    # al próximo heartbeat 0x0002 de la cámara. data_type=2 = SOLO AUDIO.
+    try:
+        await db.avs_ia_commands_pending.insert_one({
+            "terminal_id": terminal_id,
+            "cmd": "start_stream",
+            "channel": channel,
+            "data_type": 2,      # ← SOLO AUDIO
+            "stream_type": 0,    # main (único relevante para audio)
+            "status": "pending",
+            "requested_at": datetime.now(timezone.utc),
+            "source": "audio-listen",
+        })
+    except Exception as e:
+        return {"ok": False, "error": f"no se pudo encolar: {e}"}
+    return {"ok": True, "queued": True, "note":
+            "Comando 0x9101 data_type=2 encolado. El DVR comenzará a "
+            "publicar audio en 3-10s. Pollear /stream/audio después."}
+
+
 @avs_ia_router.get("/stream/resolve-open/{terminal_id}")
 async def avs_ia_stream_resolve_open(
     terminal_id: str,
@@ -4552,12 +4590,15 @@ class StreamStartReq(BaseModel):
     terminal_id: str  # 12 dígitos hex-BCD
     channel: int = 1
     data_type: int = 1  # 0=A+V, 1=V, 2=A, 3=talkback, 4=listen, 5=broadcast, 6=pass-thru
-    # CRÍTICO LTE: default sub stream (perfil liviano del DVR). El main
-    # stream a 1280x720 satura la subida LTE y causa congelamiento.
-    # El sub stream suele configurarse en el DVR a 640x360 con bitrate
-    # bajo (~150-300 Kbps) — más fluido sobre redes móviles. El cliente
-    # puede pedir ``stream_type=0`` si quiere alta calidad en WiFi.
-    stream_type: int = 1  # 0=main, 1=sub (DEFAULT sub por LTE)
+    # Default MAIN stream (stream_type=0). Antes se había cambiado a sub
+    # (=1) con la hipótesis de ahorrar bitrate en LTE, pero eso degradó
+    # la calidad visual que antes funcionaba bien en HD. Volvemos al
+    # comportamiento original. El selector "Alta/Baja" del player es el
+    # que explícitamente manda 0 ó 1 según la elección del operador.
+    stream_type: int = 0  # 0=main (HD), 1=sub (perfil liviano del DVR)
+    server_ip: Optional[str] = None
+    tcp_port: Optional[int] = None
+    udp_port: int = 0
     server_ip: Optional[str] = None
     tcp_port: Optional[int] = None
     udp_port: int = 0
