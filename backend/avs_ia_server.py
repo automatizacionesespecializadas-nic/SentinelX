@@ -2559,15 +2559,20 @@ async def _zlm_tcp_probe_impl():
 async def avs_ia_stream_resolve(
     terminal_id: str,
     request: Request,
+    channel: Optional[int] = None,
     user: CurrentUser = Depends(get_current_user),
 ):
-    return await _resolve_stream_impl(terminal_id, request)
+    return await _resolve_stream_impl(terminal_id, request, desired_channel=channel)
 
 
 @avs_ia_router.get("/stream/resolve-open/{terminal_id}")
-async def avs_ia_stream_resolve_open(terminal_id: str, request: Request):
+async def avs_ia_stream_resolve_open(
+    terminal_id: str,
+    request: Request,
+    channel: Optional[int] = None,
+):
     """Versión sin auth del resolve, para debug rápido desde browser."""
-    return await _resolve_stream_impl(terminal_id, request)
+    return await _resolve_stream_impl(terminal_id, request, desired_channel=channel)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -2715,6 +2720,7 @@ async def _try_lkm_resolve(
     db,
     lkm_public: str,
     lkm_internal: Optional[str] = None,
+    desired_channel: Optional[int] = None,
 ) -> Optional[dict]:
     """ETAPA 2 — Cliente HTTP para LKM (``lkmio/lkm``).
 
@@ -2800,8 +2806,32 @@ async def _try_lkm_resolve(
 
     logger.info(
         f"[lkm-resolve] terminal={terminal_id} total_streams={len(data)} "
-        f"jt1078_streams={len(jt_streams)} needles={needles[:5]}"
+        f"jt1078_streams={len(jt_streams)} needles={needles[:5]} "
+        f"desired_channel={desired_channel}"
     )
+
+    # ── Helper: desempata entre streams del MISMO SIM eligiendo el que
+    # coincide con desired_channel. Necesario porque LKM mantiene vivos
+    # streams viejos (ej. al pasar de CH1 a CH2, SIM/1 sigue en la lista
+    # unos segundos y el resolver lo prefería por ser el primero).
+    def _prefer_channel(candidates_for_sim: list) -> Optional[dict]:
+        if not candidates_for_sim:
+            return None
+        if desired_channel is not None:
+            ch_str = str(desired_channel)
+            for s in candidates_for_sim:
+                parts = s["id"].split("/", 1)
+                if len(parts) == 2 and parts[1] == ch_str:
+                    return s
+        # Sin desired_channel o sin match exacto: el más reciente por time
+        try:
+            return sorted(
+                candidates_for_sim,
+                key=lambda s: s.get("time") or "",
+                reverse=True,
+            )[0]
+        except Exception:
+            return candidates_for_sim[0]
 
     chosen: Optional[dict] = None
     matched_by: Optional[str] = None
@@ -2839,11 +2869,13 @@ async def _try_lkm_resolve(
 
     # ── Paso 1: MANUAL
     if mapping_source == "manual" and mapped_sim:
-        for s in jt_streams:
-            if s["id"].split("/", 1)[0] == str(mapped_sim):
-                chosen = s
-                matched_by = "manual-mapping"
-                break
+        matches_same_sim = [
+            s for s in jt_streams
+            if s["id"].split("/", 1)[0] == str(mapped_sim)
+        ]
+        chosen = _prefer_channel(matches_same_sim)
+        if chosen:
+            matched_by = "manual-mapping"
         if not chosen:
             logger.info(
                 f"[lkm-resolve] terminal={terminal_id} tiene mapping manual sim={mapped_sim} "
@@ -2941,17 +2973,35 @@ async def _try_lkm_resolve(
                             f"stream={chosen['id']} apareció {age_s:.1f}s después del start → confianza media"
                         )
                     elif len(temporal_candidates) > 1:
-                        # Varios streams nuevos tras el start: no podemos elegir
-                        # con certeza. Elegimos el MÁS CERCANO al requested_at,
-                        # pero marcamos low-confidence.
-                        temporal_candidates.sort(key=lambda x: abs((x[0] - requested_at).total_seconds()))
-                        chosen = temporal_candidates[0][1]
-                        matched_by = "auto-temporal-ambiguous"
-                        needs_confirmation = True
-                        logger.warning(
-                            f"[lkm-resolve] terminal={terminal_id} AMBIGÜEDAD: {len(temporal_candidates)} "
-                            f"streams aparecieron tras /stream/start → elegido más cercano {chosen['id']}"
-                        )
+                        # Varios streams nuevos tras el start: si el usuario
+                        # pidió un canal específico, preferimos ESE canal
+                        # (caso típico al cambiar CH1→CH2). Si no, el más
+                        # cercano al requested_at.
+                        preferred = None
+                        if desired_channel is not None:
+                            ch_str = str(desired_channel)
+                            for _t, s in temporal_candidates:
+                                parts = s["id"].split("/", 1)
+                                if len(parts) == 2 and parts[1] == ch_str:
+                                    preferred = s
+                                    break
+                        if preferred is not None:
+                            chosen = preferred
+                            matched_by = "auto-temporal-channel"
+                            needs_confirmation = True
+                            logger.info(
+                                f"[lkm-resolve] terminal={terminal_id} auto-temporal canal-aware: "
+                                f"stream={chosen['id']} (pedido ch={desired_channel})"
+                            )
+                        else:
+                            temporal_candidates.sort(key=lambda x: abs((x[0] - requested_at).total_seconds()))
+                            chosen = temporal_candidates[0][1]
+                            matched_by = "auto-temporal-ambiguous"
+                            needs_confirmation = True
+                            logger.warning(
+                                f"[lkm-resolve] terminal={terminal_id} AMBIGÜEDAD: {len(temporal_candidates)} "
+                                f"streams aparecieron tras /stream/start → elegido más cercano {chosen['id']}"
+                            )
         except Exception:
             logger.exception("[lkm-resolve] auto-temporal falló; continúo con needles")
 
@@ -2963,16 +3013,19 @@ async def _try_lkm_resolve(
                 # "f5/1" o "5089/1" con un falso positivo trivial.
                 continue
             n_str = str(n)
+            # Recolectar TODOS los streams del mismo SIM y luego elegir
+            # el canal correcto. Antes se tomaba el primero y se ignoraba
+            # el canal pedido por el usuario, por eso al cambiar de CH2 a
+            # CH3 veía el mismo video del CH1.
+            same_sim: list = []
             for s in jt_streams:
                 sid = s["id"]
                 sim_part = sid.split("/", 1)[0]
-                # Match estricto: sim_part == needle (SIM completo) o
-                # needle == sid completo. Nunca substring fuzzy.
                 if sim_part == n_str or n_str == sid:
-                    chosen = s
-                    matched_by = f"needle:{n}"
-                    break
-            if chosen:
+                    same_sim.append(s)
+            if same_sim:
+                chosen = _prefer_channel(same_sim)
+                matched_by = f"needle:{n}"
                 break
 
     # ── Paso 4: ONE-DVR FALLBACK (último recurso, muy baja confianza)
@@ -3003,13 +3056,31 @@ async def _try_lkm_resolve(
             matched_by = "one-dvr-fallback"
             needs_confirmation = True
         elif len(free_streams) > 1:
-            try:
-                free_streams.sort(key=lambda s: s.get("time") or "", reverse=True)
-                chosen = free_streams[0]
-                matched_by = "most-recent-jt1078"
-                needs_confirmation = True
-            except Exception:
-                pass
+            # Si el usuario pidió un canal, preferir SIM/<canal>
+            if desired_channel is not None:
+                ch_str = str(desired_channel)
+                ch_matches = [
+                    s for s in free_streams
+                    if s["id"].split("/", 1)[-1] == ch_str
+                ]
+                if ch_matches:
+                    try:
+                        ch_matches.sort(key=lambda s: s.get("time") or "", reverse=True)
+                        chosen = ch_matches[0]
+                        matched_by = "fallback-channel"
+                        needs_confirmation = True
+                    except Exception:
+                        chosen = ch_matches[0]
+                        matched_by = "fallback-channel"
+                        needs_confirmation = True
+            if not chosen:
+                try:
+                    free_streams.sort(key=lambda s: s.get("time") or "", reverse=True)
+                    chosen = free_streams[0]
+                    matched_by = "most-recent-jt1078"
+                    needs_confirmation = True
+                except Exception:
+                    pass
         elif len(jt_streams) > 0 and not free_streams:
             logger.info(
                 f"[lkm-resolve] terminal={terminal_id}: todos los streams activos "
@@ -3088,7 +3159,7 @@ async def _try_lkm_resolve(
     }
 
 
-async def _resolve_stream_impl(terminal_id: str, request: Request):
+async def _resolve_stream_impl(terminal_id: str, request: Request, desired_channel: Optional[int] = None):
     """Consulta el media server (ZLM o Monibuca m7s) por streams activos y
     devuelve la URL HLS REAL.
 
@@ -3165,7 +3236,8 @@ async def _resolve_stream_impl(terminal_id: str, request: Request):
     # ── Rama LKM primero (si está configurado)
     if lkm_public:
         lkm_result = await _try_lkm_resolve(
-            terminal_id, needles, db, lkm_public, lkm_internal or None
+            terminal_id, needles, db, lkm_public, lkm_internal or None,
+            desired_channel=desired_channel,
         )
         if lkm_result and lkm_result.get("found"):
             # Keep-alive: pedimos HLS para que LKM empiece a cortar segmentos

@@ -96,6 +96,23 @@ export function AvsIaStreamView({
   // que el DVR cambie la cámara que está publicando en LKM.
   const [channel, setChannel] = useState(1);
 
+  // Handler de cambio de canal: limpia el player INMEDIATAMENTE para
+  // que no quede mostrando el canal viejo mientras el DVR cambia y
+  // LKM republica. Sin esto, el usuario veía la misma imagen porque
+  // el <video> seguía reproduciendo el m3u8 del canal anterior.
+  const changeChannel = useCallback((ch: number) => {
+    if (ch === channel || starting) return;
+    try {
+      hlsRef.current?.destroy?.();
+    } catch {
+      /* noop */
+    }
+    hlsRef.current = null;
+    setStreamData(null);
+    setStatus(`Cambiando a CH ${ch}…`);
+    setChannel(ch);
+  }, [channel, starting]);
+
   const startStream = useCallback(async () => {
     setStarting(true);
     setErr(null);
@@ -133,12 +150,16 @@ export function AvsIaStreamView({
 
       // Pollear /stream/resolve hasta 20s. Si encontramos el stream real,
       // actualizamos la URL para que apunte al stream que LKM le dio.
+      // IMPORTANTE: pasamos ?channel=N para que el resolver prefiera el
+      // stream del canal pedido. Sin esto, si LKM aún tiene vivo el
+      // stream del canal anterior, el resolver devolvería ese y
+      // veríamos el mismo video que antes.
       let found = false;
       for (let i = 0; i < 20; i++) {
         await new Promise((res) => setTimeout(res, 1000));
         try {
           const rr: any = await apiGet(
-            `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}`,
+            `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${channel}`,
           );
           if (rr?.found && rr?.hls_url) {
             setStreamData((prev) => ({
@@ -247,7 +268,7 @@ export function AvsIaStreamView({
               (async () => {
                 try {
                   const rr: any = await apiGet(
-                    `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}`,
+                    `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${channel}`,
                   );
                   if (rr?.found && rr?.hls_url && rr.hls_url !== hlsUrl) {
                     setStatus(`🔄 Stream republicado: ${String(rr?.chosen_stream_path || "").slice(-24)}`);
@@ -486,7 +507,7 @@ export function AvsIaStreamView({
           {[1, 2, 3, 4].map((ch) => (
             <TouchableOpacity
               key={ch}
-              onPress={() => setChannel(ch)}
+              onPress={() => changeChannel(ch)}
               disabled={starting}
               style={[
                 styles.qualityPill,
