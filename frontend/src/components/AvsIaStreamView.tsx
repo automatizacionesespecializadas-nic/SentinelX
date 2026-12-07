@@ -572,13 +572,12 @@ export function AvsIaStreamView({
       // DVR empiece a pushear el stream de audio. El /stream/start del
       // video manda data_type=1 (solo video) — por eso CH2 nunca tenía
       // audio aunque el micrófono estuviese habilitado.
-      // JT/T 1078 (0x9101): data_type 3 = monitoreo/escucha (el 2 es
-      // intercomunicador bidireccional → el DVR no publica audio para el
-      // operador). Si el DVR no responde a 3, probamos 0 (audio+video en el
-      // mismo stream): el resolver de audio acepta cualquier stream del
+      // Orden de intentos: 2 (el valor original, con el que el audio ya
+      // funcionó en este DVR), 3 (monitoreo JT/T 1078) y 0 (audio+video en
+      // el mismo stream). El resolver de audio acepta cualquier stream del
       // canal que traiga pista de audio.
       let rr: any = null;
-      for (const dt of [3, 0]) {
+      for (const dt of [2, 3, 0]) {
         try {
           await apiPost("/api/avs-ia/stream/audio/start", {
             terminal_id: terminalId,
@@ -591,7 +590,7 @@ export function AvsIaStreamView({
           /* noop — si el pedido falla, igual intentamos resolver */
         }
         // El comando se entrega en el próximo heartbeat del DVR (hasta ~30s).
-        for (let i = 0; i < 25; i++) {
+        for (let i = 0; i < 18; i++) {
           if (listenAbortRef.current) return;
           rr = await apiGet(
             `/api/avs-ia/stream/audio/${encodeURIComponent(terminalId)}?channel=${channel}`,

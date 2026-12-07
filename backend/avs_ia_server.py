@@ -2568,6 +2568,7 @@ async def avs_ia_stream_resolve(
 @avs_ia_router.post("/stream/stop")
 async def avs_ia_stream_stop(
     body: dict,
+    request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
     """Encola 0x9102 para cerrar el stream activo del DVR.
@@ -2584,7 +2585,15 @@ async def avs_ia_stream_stop(
     stream_type = int(body.get("stream_type") or 0)
     if not terminal_id:
         return {"ok": False, "error": "terminal_id requerido"}
-    db = get_db()
+    # BUG FIX: get_db() NO existe en este módulo (NameError → HTTP 500 en cada
+    # cambio de calidad, y el frontend lo ignoraba). Usar el mismo db que
+    # /stream/start.
+    db = request.app.state.db
+    # JT/T 1078 0x9102 = [canal, control, tipo A/V a cerrar, tipo de stream].
+    # send_stream_stop_cmd arma [canal, close_type, stream_type, data_type],
+    # así que para cerrar AUDIO+VIDEO (byte 3 = 0) ponemos stream_type=0 y
+    # pasamos el stream_type pedido en la última posición. Antes, Baja→Alta
+    # mandaba byte 3 = 1 ("cerrar solo audio") y el video nunca se cerraba.
     try:
         await db.avs_ia_commands_pending.insert_one({
             "terminal_id": terminal_id,
@@ -2592,8 +2601,8 @@ async def avs_ia_stream_stop(
             "params": {
                 "channel": channel,
                 "close_type": 0,   # 0=close stream
-                "stream_type": stream_type,
-                "data_type": data_type,
+                "stream_type": 0,  # byte A/V a cerrar: 0 = audio+video
+                "data_type": stream_type,  # último byte: tipo de stream
             },
             "status": "pending",
             "created_at": datetime.now(timezone.utc),
@@ -2607,6 +2616,7 @@ async def avs_ia_stream_stop(
 @avs_ia_router.post("/stream/audio/start")
 async def avs_ia_stream_audio_start(
     body: dict,
+    request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
     """Pide al DVR que empiece a publicar AUDIO (data_type=2) para un canal.
@@ -2621,12 +2631,14 @@ async def avs_ia_stream_audio_start(
     channel = int(body.get("channel") or 1)
     if not terminal_id:
         return {"ok": False, "error": "terminal_id requerido"}
-    # data_type JT/T 1078: 3=monitoreo (escucha), 0=audio+video. El 2 es
-    # intercom bidireccional y el DVR no publica audio al operador.
+    # data_type: 2 = el valor original (con el que el audio funcionaba en este
+    # DVR), 3 = monitoreo según JT/T 1078, 0 = audio+video. El frontend los
+    # prueba en ese orden.
     _dt = body.get("data_type")
-    audio_data_type = int(_dt) if _dt is not None else 3
+    audio_data_type = int(_dt) if _dt is not None else 2
     audio_stream_type = int(body.get("stream_type") or 0)
-    db = get_db()
+    # BUG FIX: get_db() no existe (NameError → 500 → nunca se encolaba el comando).
+    db = request.app.state.db
     # Insertamos un comando pending que el TCP standalone va a drenar
     # al próximo heartbeat 0x0002 de la cámara. data_type=2 = SOLO AUDIO.
     # IMPORTANTE: el dispatcher lee desde doc["params"], así que TODOS
