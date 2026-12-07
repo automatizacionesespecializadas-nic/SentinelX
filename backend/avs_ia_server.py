@@ -2621,6 +2621,11 @@ async def avs_ia_stream_audio_start(
     channel = int(body.get("channel") or 1)
     if not terminal_id:
         return {"ok": False, "error": "terminal_id requerido"}
+    # data_type JT/T 1078: 3=monitoreo (escucha), 0=audio+video. El 2 es
+    # intercom bidireccional y el DVR no publica audio al operador.
+    _dt = body.get("data_type")
+    audio_data_type = int(_dt) if _dt is not None else 3
+    audio_stream_type = int(body.get("stream_type") or 0)
     db = get_db()
     # Insertamos un comando pending que el TCP standalone va a drenar
     # al próximo heartbeat 0x0002 de la cámara. data_type=2 = SOLO AUDIO.
@@ -2634,8 +2639,8 @@ async def avs_ia_stream_audio_start(
             "cmd": "start_stream",
             "params": {
                 "channel": channel,
-                "data_type": 2,      # ← SOLO AUDIO
-                "stream_type": 0,    # main (único relevante para audio)
+                "data_type": audio_data_type,
+                "stream_type": audio_stream_type,
                 "udp_port": 0,
             },
             "status": "pending",

@@ -56,6 +56,7 @@ export function AvsIaStreamView({
   const audioRef = React.useRef<any>(null);
   const audioHlsRef = React.useRef<any>(null);
   const pcmaHandleRef = React.useRef<any>(null);
+  const listenAbortRef = React.useRef(false);
 
   const getToken = async (): Promise<string> =>
     (await storage.secureGet<string>(TOKEN_KEY, "")) || "";
@@ -92,6 +93,21 @@ export function AvsIaStreamView({
       return JSON.parse(text);
     } catch {
       return {};
+    }
+  };
+
+  // Un stream "encontrado" en LKM NO significa que ya se pueda reproducir:
+  // el m3u8 puede existir sin segmentos (DVR todavía conectando) o ser un
+  // stream viejo. Solo mostramos el player cuando el playlist ya tiene
+  // segmentos (#EXTINF) — así el primer click no queda en 0:00.
+  const isPlaylistReady = async (url: string): Promise<boolean> => {
+    try {
+      const r = await fetch(url, { cache: "no-store" });
+      if (!r.ok) return false;
+      const t = await r.text();
+      return t.includes("#EXTINF") || t.includes("#EXT-X-STREAM-INF");
+    } catch {
+      return false;
     }
   };
 
@@ -137,6 +153,11 @@ export function AvsIaStreamView({
     // el stream_type anterior y el usuario ve lo mismo.
     const prevQuality = lastSentQualityRef.current;
     if (prevQuality !== null && prevQuality !== hiQuality) {
+      // Limpiar el player YA: si no, sigue mostrando el stream viejo (HD)
+      // y parece que Baja/Alta no hacen nada.
+      try { hlsRef.current?.destroy?.(); } catch { /* noop */ }
+      hlsRef.current = null;
+      setStreamData(null);
       setStatus("Cerrando stream anterior (0x9102)…");
       try {
         await apiPost("/api/avs-ia/stream/stop", {
@@ -151,6 +172,20 @@ export function AvsIaStreamView({
       }
       // Darle al DVR ~1.5s para procesar el close + que LKM libere el stream
       await new Promise((res) => setTimeout(res, 1500));
+      // Esperar (máx 12s) a que LKM suelte el stream viejo. Si el resolver
+      // lo sigue encontrando, el player se pegaría al stream anterior.
+      for (let i = 0; i < 12; i++) {
+        try {
+          const gone: any = await apiGet(
+            `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${channel}`,
+          );
+          if (!gone?.found) break;
+        } catch {
+          break;
+        }
+        setStatus(`Esperando que el stream anterior se cierre… (${i + 1}/12s)`);
+        await new Promise((res) => setTimeout(res, 1000));
+      }
     }
     setStatus("Enviando comando 0x9101 a la cámara…");
     try {
@@ -194,13 +229,13 @@ export function AvsIaStreamView({
       // stream del canal anterior, el resolver devolvería ese y
       // veríamos el mismo video que antes.
       let found = false;
-      for (let i = 0; i < 20; i++) {
+      for (let i = 0; i < 45; i++) {
         await new Promise((res) => setTimeout(res, 1000));
         try {
           const rr: any = await apiGet(
             `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${channel}`,
           );
-          if (rr?.found && rr?.hls_url) {
+          if (rr?.found && rr?.hls_url && (await isPlaylistReady(rr.hls_url))) {
             setStreamData((prev) => ({
               ...(prev || {
                 hls_url: null, flv_url: null, stream_id: null,
@@ -217,14 +252,14 @@ export function AvsIaStreamView({
             found = true;
             break;
           }
-          setStatus(`Esperando que el DVR publique en LKM… (${i + 1}/20s)`);
+          setStatus(`Esperando que el DVR publique en LKM… (${i + 1}/45s)`);
         } catch {
           // Reintentar silenciosamente
         }
       }
       if (!found) {
         setStatus(
-          "⚠️ El DVR no publicó stream en LKM en 20s. Verificá el diagnóstico 🎥 Diag video del panel.",
+          "⚠️ El DVR no publicó stream listo en LKM en 45s. Verificá el diagnóstico 🎥 Diag video del panel.",
         );
       }
     } catch (e: any) {
@@ -243,39 +278,67 @@ export function AvsIaStreamView({
   // Cuando tenemos hls_url, cargamos el player
   React.useEffect(() => {
     if (Platform.OS !== "web" || !streamData?.hls_url) return;
-    const video = videoRef.current;
-    if (!video) return;
     let cancelled = false;
     let retryTimer: any = null;
+    let watchdog: any = null;
+    let mediaRetries = 0;
     const hlsUrl = streamData.hls_url;
 
     const tryPlay = (attempt: number) => {
       if (cancelled) return;
+      // El <video> puede no estar montado todavía: reintentar en vez de salir.
+      const video = videoRef.current;
+      if (!video) {
+        retryTimer = setTimeout(() => tryPlay(attempt), 300);
+        return;
+      }
+      if (watchdog) clearTimeout(watchdog);
       setStatus(`Conectando HLS… (intento ${attempt})`);
       // Detectores de reproducción REAL. ``onplaying`` dispara cuando
       // el <video> arranca a decodificar frames; ``onstalled`` cuando
       // se queda esperando buffer. Así el status refleja lo que el
       // operador ve, no promesas.
-      video.onplaying = () => setStatus("🔴 En vivo · reproduciendo");
+      video.onplaying = () => {
+        if (watchdog) clearTimeout(watchdog);
+        setStatus("🔴 En vivo · reproduciendo");
+      };
       video.onwaiting = () => setStatus("⏳ Buffering…");
       video.onstalled = () => setStatus("⚠️ Stream pausado (no llega buffer)");
       video.onerror = () => setStatus("⚠️ Error del reproductor");
-      const canNative = video.canPlayType && video.canPlayType("application/vnd.apple.mpegurl");
-      if (canNative) {
+      // hls.js (MSE) PRIMERO. El HLS nativo de Chrome/Edge de escritorio
+      // se queda en 0:00 en live o arranca a mitad de GOP (mitad de imagen
+      // con basura). Nativo solo como fallback (Safari/iOS).
+      const canNative = !!(video.canPlayType && video.canPlayType("application/vnd.apple.mpegurl"));
+      const playNative = () => {
         video.src = hlsUrl;
         video.play().catch(() => {});
         setStatus("Cargando HLS nativo…");
-        return;
-      }
+      };
       const w = window as any;
       if (!w.Hls) {
-        const s = w.document.createElement("script");
-        s.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js";
-        s.onload = () => tryPlay(attempt);
-        s.onerror = () => setErr("No se pudo cargar hls.js desde CDN");
-        w.document.head.appendChild(s);
+        const sc = w.document.createElement("script");
+        sc.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js";
+        sc.onload = () => tryPlay(attempt);
+        sc.onerror = () => {
+          if (canNative) playNative();
+          else setErr("No se pudo cargar hls.js desde CDN");
+        };
+        w.document.head.appendChild(sc);
         return;
       }
+      if (!w.Hls.isSupported()) {
+        if (canNative) playNative();
+        else setErr("Este navegador no soporta reproducción HLS");
+        return;
+      }
+      // Watchdog: si en 12s no hay frames, recrear el player (equivale al
+      // "refrescar" manual que hacía el usuario).
+      watchdog = setTimeout(() => {
+        if (!cancelled && attempt < 20) {
+          setStatus(`Reintentando reproducción… (intento ${attempt + 1})`);
+          tryPlay(attempt + 1);
+        }
+      }, 12000);
       try {
         if (hlsRef.current) hlsRef.current.destroy();
         // Low-latency tight config: HLS por naturaleza arrastra 3-4
@@ -300,6 +363,12 @@ export function AvsIaStreamView({
           video.play().catch(() => {});
         });
         hls.on(w.Hls.Events.ERROR, (_e: any, data: any) => {
+          if (data?.fatal && data?.type === w.Hls.ErrorTypes.MEDIA_ERROR && mediaRetries++ < 2) {
+            try {
+              hls.recoverMediaError();
+              return;
+            } catch { /* sigue al retry normal */ }
+          }
           if (data?.fatal) {
             // Intento 1-5: reintentar la misma URL (puede ser transitorio)
             // Intento 6+: re-resolver por si el DVR republicó con otro streamPath
@@ -348,6 +417,7 @@ export function AvsIaStreamView({
     return () => {
       cancelled = true;
       if (retryTimer) clearTimeout(retryTimer);
+      if (watchdog) clearTimeout(watchdog);
       try {
         hlsRef.current?.destroy();
       } catch {
@@ -458,6 +528,7 @@ export function AvsIaStreamView({
 
   // ───── Modo "Escuchar" (one-way audio cámara → operador) ─────
   const stopListen = useCallback(() => {
+    listenAbortRef.current = true;
     try {
       pcmaHandleRef.current?.stop?.();
     } catch {
@@ -490,6 +561,7 @@ export function AvsIaStreamView({
       setListenState("error");
       return;
     }
+    listenAbortRef.current = false;
     setListenState("loading");
     setListenErr(null);
     try {
@@ -498,24 +570,35 @@ export function AvsIaStreamView({
       // DVR empiece a pushear el stream de audio. El /stream/start del
       // video manda data_type=1 (solo video) — por eso CH2 nunca tenía
       // audio aunque el micrófono estuviese habilitado.
-      try {
-        await apiPost("/api/avs-ia/stream/audio/start", {
-          terminal_id: terminalId,
-          channel: channel,
-        });
-      } catch {
-        /* noop — si el pedido falla, igual intentamos resolver */
-      }
-
-      // Paso 1: polling hasta 15s a que LKM registre el stream de audio.
+      // JT/T 1078 (0x9101): data_type 3 = monitoreo/escucha (el 2 es
+      // intercomunicador bidireccional → el DVR no publica audio para el
+      // operador). Si el DVR no responde a 3, probamos 0 (audio+video en el
+      // mismo stream): el resolver de audio acepta cualquier stream del
+      // canal que traiga pista de audio.
       let rr: any = null;
-      for (let i = 0; i < 15; i++) {
-        rr = await apiGet(
-          `/api/avs-ia/stream/audio/${encodeURIComponent(terminalId)}?channel=${channel}`,
-        );
+      for (const dt of [3, 0]) {
+        try {
+          await apiPost("/api/avs-ia/stream/audio/start", {
+            terminal_id: terminalId,
+            channel: channel,
+            data_type: dt,
+            stream_type: 0,
+          });
+        } catch {
+          /* noop — si el pedido falla, igual intentamos resolver */
+        }
+        // El comando se entrega en el próximo heartbeat del DVR (hasta ~30s).
+        for (let i = 0; i < 25; i++) {
+          if (listenAbortRef.current) return;
+          rr = await apiGet(
+            `/api/avs-ia/stream/audio/${encodeURIComponent(terminalId)}?channel=${channel}`,
+          );
+          if (rr?.found) break;
+          await new Promise((res) => setTimeout(res, 1000));
+        }
         if (rr?.found) break;
-        await new Promise((res) => setTimeout(res, 1000));
       }
+      if (listenAbortRef.current) return;
       if (!rr?.found) {
         setListenState("unavailable");
         setListenErr(
