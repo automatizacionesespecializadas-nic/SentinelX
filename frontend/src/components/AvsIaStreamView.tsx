@@ -84,6 +84,12 @@ export function AvsIaStreamView({
     }
   };
 
+  // ───── Calidad de video (sub stream vs. main stream) ─────
+  // Default: sub stream (perfil liviano, optimizado para LTE). El usuario
+  // puede cambiar a main stream (alta resolución) si está en WiFi o
+  // tiene ancho de banda suficiente.
+  const [hiQuality, setHiQuality] = useState(false);
+
   const startStream = useCallback(async () => {
     setStarting(true);
     setErr(null);
@@ -92,8 +98,11 @@ export function AvsIaStreamView({
       const r: any = await apiPost("/api/avs-ia/stream/start", {
         terminal_id: terminalId,
         channel: 1,
-        data_type: 0,
-        stream_type: 0,
+        // Solo video: los DVR Streamax envían audio con PT propietarios
+        // que LKM no decodifica. Pedir solo video reduce bitrate.
+        data_type: 1,
+        // 0=main (alta, satura LTE), 1=sub (baja, fluido en LTE)
+        stream_type: hiQuality ? 0 : 1,
       });
       // Primera URL: la "optimista" construida por el backend con template.
       // Después polleamos /stream/resolve hasta que ZLM confirme el stream
@@ -158,7 +167,7 @@ export function AvsIaStreamView({
     } finally {
       setStarting(false);
     }
-  }, [terminalId]);
+  }, [terminalId, hiQuality]);
 
   // Arranca el stream automáticamente al entrar a la página
   React.useEffect(() => {
@@ -423,6 +432,35 @@ export function AvsIaStreamView({
           )}
         </View>
 
+        {/* Toggle calidad (sub stream por default para LTE) */}
+        <View style={styles.qualityRow}>
+          <Text style={styles.qualityLabel}>Calidad</Text>
+          <TouchableOpacity
+            onPress={() => setHiQuality(false)}
+            disabled={starting}
+            style={[
+              styles.qualityPill,
+              !hiQuality && styles.qualityPillActive,
+            ]}
+          >
+            <Text style={[styles.qualityPillTxt, !hiQuality && styles.qualityPillTxtActive]}>
+              Baja · LTE
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => setHiQuality(true)}
+            disabled={starting}
+            style={[
+              styles.qualityPill,
+              hiQuality && styles.qualityPillActive,
+            ]}
+          >
+            <Text style={[styles.qualityPillTxt, hiQuality && styles.qualityPillTxtActive]}>
+              Alta · WiFi
+            </Text>
+          </TouchableOpacity>
+        </View>
+
         {/* Status + URLs */}
         <View style={styles.statusCard}>
           <Text style={[styles.statusTxt, err && { color: colors.tactical.panic }]}>
@@ -522,6 +560,33 @@ const styles = StyleSheet.create({
     minHeight: 220,
   },
   center: { flex: 1, padding: spacing.lg, alignItems: "center", justifyContent: "center", gap: spacing.sm },
+  qualityRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    marginTop: spacing.md,
+  },
+  qualityLabel: {
+    color: colors.text.muted,
+    fontSize: 11,
+    textTransform: "uppercase",
+    letterSpacing: 0.5,
+    marginRight: spacing.xs,
+  },
+  qualityPill: {
+    paddingHorizontal: spacing.md,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+    backgroundColor: colors.surface.card,
+  },
+  qualityPillActive: {
+    backgroundColor: colors.tactical.telemetry + "22",
+    borderColor: colors.tactical.telemetry,
+  },
+  qualityPillTxt: { color: colors.text.secondary, fontSize: 12 },
+  qualityPillTxtActive: { color: colors.tactical.telemetry, fontWeight: "700" },
   statusCard: {
     marginTop: spacing.md,
     backgroundColor: colors.surface.card,

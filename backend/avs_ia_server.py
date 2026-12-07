@@ -4310,8 +4310,13 @@ async def avs_ia_close_alert(
 class StreamStartReq(BaseModel):
     terminal_id: str  # 12 dígitos hex-BCD
     channel: int = 1
-    data_type: int = 0  # 0=A+V, 1=V, 2=A, 3=talkback, 4=listen, 5=broadcast, 6=pass-thru
-    stream_type: int = 0  # 0=main, 1=sub
+    data_type: int = 1  # 0=A+V, 1=V, 2=A, 3=talkback, 4=listen, 5=broadcast, 6=pass-thru
+    # CRÍTICO LTE: default sub stream (perfil liviano del DVR). El main
+    # stream a 1280x720 satura la subida LTE y causa congelamiento.
+    # El sub stream suele configurarse en el DVR a 640x360 con bitrate
+    # bajo (~150-300 Kbps) — más fluido sobre redes móviles. El cliente
+    # puede pedir ``stream_type=0`` si quiere alta calidad en WiFi.
+    stream_type: int = 1  # 0=main, 1=sub (DEFAULT sub por LTE)
     server_ip: Optional[str] = None
     tcp_port: Optional[int] = None
     udp_port: int = 0
