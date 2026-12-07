@@ -42,6 +42,16 @@ const ALAW_TABLE: Int16Array = (() => {
   return t;
 })();
 
+// ── Reducción de ruido (todo en el navegador, no toca la cámara) ──
+// G.711 es audio de telefonía (voz 300–3400 Hz). Lo que queda fuera de esa
+// banda es casi siempre ruido: motor/vibración abajo, siseo del micrófono
+// arriba. Además, una compuerta suave baja el volumen cuando solo hay ruido
+// de fondo y lo sube cuando alguien habla.
+const HIGHPASS_HZ = 150;      // corta rumble / motor
+const LOWPASS_HZ = 3400;      // corta siseo (fuera de la banda de voz)
+const NOISE_GATE_RMS = 0.01;  // ~ -40 dBFS: por debajo = solo ruido de fondo
+const GATE_ATTENUATION = 0.3; // volumen mientras solo hay ruido (1 = sin compuerta)
+
 export interface PcmaPlayerHandle {
   stop: () => void;
   isPlaying: () => boolean;
@@ -71,6 +81,30 @@ export function startPcmaFlvPlayer(
   const Ctx = (window as any).AudioContext || (window as any).webkitAudioContext;
   const audioCtx = new Ctx();
 
+  // Cadena: fuente → pasa-altos → pasa-bajos → ganancia (compuerta) → salida.
+  // Si algo falla al crearla, se conecta directo (comportamiento anterior).
+  let outNode: any = audioCtx.destination;
+  let gateGain: any = null;
+  try {
+    const hp = audioCtx.createBiquadFilter();
+    hp.type = "highpass";
+    hp.frequency.value = HIGHPASS_HZ;
+    hp.Q.value = 0.707;
+    const lp = audioCtx.createBiquadFilter();
+    lp.type = "lowpass";
+    lp.frequency.value = LOWPASS_HZ;
+    lp.Q.value = 0.707;
+    gateGain = audioCtx.createGain();
+    gateGain.gain.value = 1;
+    hp.connect(lp);
+    lp.connect(gateGain);
+    gateGain.connect(audioCtx.destination);
+    outNode = hp;
+  } catch {
+    outNode = audioCtx.destination;
+    gateGain = null;
+  }
+
   // Jitter buffer: acumulamos samples en chunks cortos y los disparamos
   // en bloques de ~200 ms. Esto evita los crackles que aparecían cuando
   // un solo tag FLV pequeño (160 samples = 20 ms) se scheduleaba suelto
@@ -84,11 +118,17 @@ export function startPcmaFlvPlayer(
     const takeN = pendingBuf.length; // tomamos todo lo acumulado
     const buf = audioCtx.createBuffer(1, takeN, sampleRate);
     const ch0 = buf.getChannelData(0);
-    for (let i = 0; i < takeN; i++) ch0[i] = pendingBuf[i] / 32768;
+    let sumSq = 0;
+    for (let i = 0; i < takeN; i++) {
+      const v = pendingBuf[i] / 32768;
+      ch0[i] = v;
+      sumSq += v * v;
+    }
+    const rms = Math.sqrt(sumSq / takeN);
     pendingBuf = [];
     const src = audioCtx.createBufferSource();
     src.buffer = buf;
-    src.connect(audioCtx.destination);
+    src.connect(outNode);
     // Si el tiempo ideal ya pasó por jitter de red, re-sincronizamos
     // SOLO cuando el gap es grande (>80 ms). Para gaps chicos dejamos
     // que el browser haga un micro-stretch imperceptible — mucho mejor
@@ -98,6 +138,16 @@ export function startPcmaFlvPlayer(
       nextStartAt = now + 0.02;
     } else if (nextStartAt < now) {
       nextStartAt = now;
+    }
+    if (gateGain) {
+      try {
+        // Transición suave (60 ms) para que la compuerta no "chasquee".
+        gateGain.gain.setTargetAtTime(
+          rms < NOISE_GATE_RMS ? GATE_ATTENUATION : 1,
+          nextStartAt,
+          0.06,
+        );
+      } catch { /* noop */ }
     }
     src.start(nextStartAt);
     nextStartAt += takeN / sampleRate;
