@@ -112,10 +112,12 @@ export function AvsIaStreamView({
   };
 
   // ───── Calidad de video (sub stream vs. main stream) ─────
-  // Default: ALTA (main stream, HD). Antes se había cambiado a baja
-  // por LTE, pero el usuario necesita HD por defecto. "Baja" sigue
-  // disponible con un tap.
-  const [hiQuality, setHiQuality] = useState(true);
+  // Default: BAJA (sub stream, menos bitrate, arranca más rápido por LTE).
+  // "Alta" (main stream, HD) disponible con un tap.
+  const [hiQuality, setHiQuality] = useState(false);
+  // Ref para leer la calidad actual dentro de callbacks memoizados (Escuchar).
+  const hiQualityRef = React.useRef(false);
+  hiQualityRef.current = hiQuality;
   // Trackeamos la última calidad para la que sí mandamos start_stream.
   // Si el usuario cambia Alta↔Baja, el DVR NO renegocia el stream solo
   // con mandar otro 0x9101; hay que cerrar primero con 0x9102 (ver
@@ -582,7 +584,8 @@ export function AvsIaStreamView({
             terminal_id: terminalId,
             channel: channel,
             data_type: dt,
-            stream_type: 0,
+            // Mantener la calidad actual para no cambiar el stream de video.
+            stream_type: hiQualityRef.current ? 0 : 1,
           });
         } catch {
           /* noop — si el pedido falla, igual intentamos resolver */
