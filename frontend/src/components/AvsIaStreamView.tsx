@@ -45,6 +45,11 @@ export function AvsIaStreamView({
   const hlsRef = React.useRef<any>(null);
   const pcRef = React.useRef<any>(null);
   const micStreamRef = React.useRef<any>(null);
+  // Refs específicos del talkback LKM-WS (PCM16 8k mono):
+  const tbWsRef = React.useRef<any>(null);
+  const tbAudioCtxRef = React.useRef<any>(null);
+  const tbProcessorRef = React.useRef<any>(null);
+  const tbSourceNodeRef = React.useRef<any>(null);
 
   // ───── Modo "Escuchar" (audio one-way: cámara → operador) ─────
   // El DVR publica audio como stream SEPARADO en LKM (ej. PCMA) con
@@ -428,7 +433,16 @@ export function AvsIaStreamView({
     };
   }, [streamData?.hls_url]);
 
-  // Talkback — WHIP publish mic → ZLM → JT1078 → DVR
+  // ── Talkback LKM-WS ─────────────────────────────────────────────
+  // Flujo: getUserMedia → AudioContext → ScriptProcessor (2048) →
+  //        downsample a 8000 Hz mono → PCM16 LE → WebSocket binario →
+  //        LKM /ws/v1/jt1078/talk → JT/T 1078 downlink → parlante DVR.
+  //
+  // ScriptProcessorNode está deprecado pero sigue siendo el camino más
+  // directo para capturar PCM crudo en cualquier browser moderno sin
+  // tener que compilar un AudioWorklet. Para talkback donde la calidad
+  // es telefonía (8 kHz) y el micro-bloqueo de ~43 ms es irrelevante,
+  // es la elección pragmática correcta hoy.
   const startTalkback = async () => {
     setTalkbackErr(null);
     if (Platform.OS !== "web") {
@@ -438,90 +452,189 @@ export function AvsIaStreamView({
     if (talkback === "live" || talkback === "connecting") return;
     setTalkback("connecting");
     try {
+      // 1) Pedir al backend la URL WebSocket LKM. El backend consulta
+      //    LKM source/list, encuentra el stream activo del canal y arma
+      //    wss://.../ws/v1/jt1078/talk?source={sim/ch}&format=pcm&codec=pcma.
       const r: any = await apiPost("/api/avs-ia/talkback/start", {
         terminal_id: terminalId,
-        channel: 1,
+        channel,
+        data_type: 2,
+        codec: "pcma",
       });
-      // ZLMediaKit expone WHIP en distintos paths según la build. El
-      // backend nos devuelve una lista de candidatos; probamos uno a uno.
-      const candidates: string[] = r?.talkback_whip_candidates
-        || (r?.talkback_whip_url ? [r.talkback_whip_url] : []);
-      if (candidates.length === 0) {
+      const wsUrl: string | null = r?.talkback_ws_url || r?.talkback_ingest_url || null;
+      const isLkmWs = r?.talkback_protocol === "lkm-ws" || /\/ws\/v1\/jt1078\/talk/i.test(wsUrl || "");
+      if (!wsUrl || !isLkmWs) {
         setTalkback("error");
-        setTalkbackErr("Backend no devolvió URLs WHIP (¿ZLM_PUBLIC_URL configurada?)");
+        setTalkbackErr(
+          r?.talkback_not_supported_reason ||
+          "Backend no devolvió una URL WS de LKM para talkback.",
+        );
         return;
       }
+
+      // 2) Capturar micrófono con AGC/NS/EC activos: evita feedback
+      //    cuando el operador también está escuchando a la cámara.
       const w = window as any;
-      const stream = await w.navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      const stream = await w.navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+        video: false,
+      });
       micStreamRef.current = stream;
-      const pc = new w.RTCPeerConnection();
-      pcRef.current = pc;
-      stream.getAudioTracks().forEach((t: any) => pc.addTrack(t, stream));
-      const offer = await pc.createOffer({ offerToReceiveAudio: false, offerToReceiveVideo: false });
-      await pc.setLocalDescription(offer);
-      // Probar candidatos secuencialmente
-      let lastErr: string | null = null;
-      let answerSdp: string | null = null;
-      for (const url of candidates) {
-        try {
-          const resp = await fetch(url, {
-            method: "POST",
-            headers: { "Content-Type": "application/sdp" },
-            body: offer.sdp,
-          });
-          if (resp.ok) {
-            answerSdp = await resp.text();
-            break;
+
+      // 3) Abrir el WebSocket. El binaryType arraybuffer permite mandar
+      //    directamente el ArrayBuffer del Int16Array sin conversión.
+      const ws: WebSocket = new w.WebSocket(wsUrl);
+      ws.binaryType = "arraybuffer";
+      tbWsRef.current = ws;
+
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve();
+        ws.onerror = () => reject(new Error("No se pudo abrir el WebSocket a LKM"));
+      });
+
+      ws.onclose = (ev: any) => {
+        // Si el WS cierra inesperadamente mientras estamos "live",
+        // reflejamos el estado pero NO tiramos un error visible:
+        // el DVR puede cerrar el canal al cerrar sesión JT/T 1078.
+        if (tbWsRef.current === ws) {
+          tbWsRef.current = null;
+          if (talkback !== "idle") {
+            setTalkback("idle");
+            if (ev?.code && ev.code !== 1000 && ev.code !== 1005) {
+              setTalkbackErr(`WS cerrado (code ${ev.code})`);
+            }
           }
-          const t = await resp.text();
-          lastErr = `HTTP ${resp.status} en ${url.split("?")[0]} — ${t.slice(0, 80)}`;
-        } catch (e: any) {
-          lastErr = `${e?.message} en ${url.split("?")[0]}`;
         }
-      }
-      if (!answerSdp) {
-        throw new Error(
-          lastErr ||
-          "Ningún endpoint WHIP de ZLM aceptó el push. Revisá que ZLM tenga WebRTC habilitado.",
-        );
-      }
-      await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+      };
+
+      // 4) Pipeline Web Audio: source → processor → (destino muteado).
+      //    El browser requiere que el nodo esté conectado a destination
+      //    aunque no suene, para que el processor realmente procese.
+      const AudioCtx = w.AudioContext || w.webkitAudioContext;
+      const audioCtx: any = new AudioCtx();
+      tbAudioCtxRef.current = audioCtx;
+      const srcSampleRate: number = audioCtx.sampleRate; // típicamente 48000
+      const TARGET = 8000;
+      const bufferSize = 2048;
+      const src = audioCtx.createMediaStreamSource(stream);
+      tbSourceNodeRef.current = src;
+      const processor = audioCtx.createScriptProcessor(bufferSize, 1, 1);
+      tbProcessorRef.current = processor;
+
+      // Para evitar que el browser oiga su propio micro, ruteamos el
+      // processor a un gain=0 → destination. Alternativamente a un
+      // ChannelMergerNode descartado. Lo más portable es gain=0.
+      const muted = audioCtx.createGain();
+      muted.gain.value = 0;
+
+      // Downsampler lineal: suficiente para voz a 8 kHz y mucho más
+      // barato que un filtro FIR. Para telefonía el aliasing es tolerable
+      // y de todos modos el DVR aplica su propio LPF.
+      const ratio = srcSampleRate / TARGET; // ej. 48000/8000 = 6
+      let carry: Float32Array = new Float32Array(0);
+
+      processor.onaudioprocess = (ev: any) => {
+        if (tbWsRef.current?.readyState !== 1 /* OPEN */) return;
+        const inBuf: Float32Array = ev.inputBuffer.getChannelData(0);
+        // Concatenar con el carry del anterior para no perder samples
+        // en el borde (crucial cuando ratio no es entero).
+        const combined = new Float32Array(carry.length + inBuf.length);
+        combined.set(carry, 0);
+        combined.set(inBuf, carry.length);
+
+        // Cuántas muestras de salida podemos emitir en este bloque
+        const outLen = Math.floor(combined.length / ratio);
+        const pcm16 = new Int16Array(outLen);
+        for (let i = 0; i < outLen; i++) {
+          // Interpolación lineal entre el sample floor y el siguiente
+          const t = i * ratio;
+          const i0 = Math.floor(t);
+          const i1 = Math.min(i0 + 1, combined.length - 1);
+          const frac = t - i0;
+          const sample = combined[i0] * (1 - frac) + combined[i1] * frac;
+          // Clamp a [-1, 1] y escalar a int16
+          const s = Math.max(-1, Math.min(1, sample));
+          pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+        }
+        // Guardar el resto como carry para el próximo bloque
+        const consumed = outLen * ratio;
+        if (consumed < combined.length) {
+          carry = combined.slice(Math.floor(consumed));
+        } else {
+          carry = new Float32Array(0);
+        }
+        try {
+          tbWsRef.current.send(pcm16.buffer);
+        } catch {
+          /* WS cerrado entre el check y el send */
+        }
+      };
+
+      src.connect(processor);
+      processor.connect(muted);
+      muted.connect(audioCtx.destination);
+
       setTalkback("live");
     } catch (e: any) {
       setTalkback("error");
       setTalkbackErr(e?.message || String(e));
-      try {
-        micStreamRef.current?.getTracks?.().forEach((t: any) => t.stop());
-      } catch {
-        /* noop */
-      }
-      try {
-        pcRef.current?.close?.();
-      } catch {
-        /* noop */
-      }
-      micStreamRef.current = null;
-      pcRef.current = null;
+      await _cleanupTalkback();
     }
   };
-  const stopTalkback = async () => {
+
+  const _cleanupTalkback = async () => {
+    try {
+      tbProcessorRef.current?.disconnect?.();
+    } catch {
+      /* noop */
+    }
+    tbProcessorRef.current = null;
+    try {
+      tbSourceNodeRef.current?.disconnect?.();
+    } catch {
+      /* noop */
+    }
+    tbSourceNodeRef.current = null;
+    try {
+      await tbAudioCtxRef.current?.close?.();
+    } catch {
+      /* noop */
+    }
+    tbAudioCtxRef.current = null;
+    try {
+      if (tbWsRef.current) {
+        tbWsRef.current.onclose = null;
+        tbWsRef.current.close();
+      }
+    } catch {
+      /* noop */
+    }
+    tbWsRef.current = null;
     try {
       micStreamRef.current?.getTracks?.().forEach((t: any) => t.stop());
     } catch {
       /* noop */
     }
+    micStreamRef.current = null;
     try {
       pcRef.current?.close?.();
     } catch {
       /* noop */
     }
-    micStreamRef.current = null;
     pcRef.current = null;
+  };
+
+  const stopTalkback = async () => {
+    await _cleanupTalkback();
     setTalkback("idle");
     try {
       await apiPost("/api/avs-ia/talkback/stop", {
         terminal_id: terminalId,
-        channel: 1,
+        channel,
       });
     } catch {
       /* noop */
@@ -733,6 +846,30 @@ export function AvsIaStreamView({
       }
       try {
         audioHlsRef.current?.destroy?.();
+      } catch {
+        /* noop */
+      }
+      // Talkback LKM-WS
+      try {
+        tbProcessorRef.current?.disconnect?.();
+      } catch {
+        /* noop */
+      }
+      try {
+        tbSourceNodeRef.current?.disconnect?.();
+      } catch {
+        /* noop */
+      }
+      try {
+        tbAudioCtxRef.current?.close?.();
+      } catch {
+        /* noop */
+      }
+      try {
+        if (tbWsRef.current) {
+          tbWsRef.current.onclose = null;
+          tbWsRef.current.close();
+        }
       } catch {
         /* noop */
       }

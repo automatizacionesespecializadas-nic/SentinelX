@@ -4913,7 +4913,7 @@ async def avs_ia_talkback_start(
             "command_id": str(res.inserted_id),
             "effective_terminal_id": effective_id,
             "id_resolution": reason,
-            **_build_talkback_ingest_url(req.terminal_id, req.channel),
+            **(await _build_talkback_ingest_url(req.terminal_id, req.channel)),
         }
 
     try:
@@ -4952,11 +4952,11 @@ async def avs_ia_talkback_start(
             "queued": True,
             "command_id": str(res_fb.inserted_id),
             "note": "Terminal no tenía socket activo — comando encolado para delivery en la próxima conexión.",
-            **_build_talkback_ingest_url(req.terminal_id, req.channel),
+            **(await _build_talkback_ingest_url(req.terminal_id, req.channel)),
         }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return {**result, **_build_talkback_ingest_url(req.terminal_id, req.channel)}
+    return {**result, **(await _build_talkback_ingest_url(req.terminal_id, req.channel))}
 
 
 @avs_ia_router.post("/talkback/stop")
@@ -4987,17 +4987,33 @@ async def avs_ia_talkback_stop(
 
     if distributed_mode:
         db = request.app.state.db
+        # Resolver effective_terminal_id para encolar el 0x9102 contra el
+        # ID canónico (igual que /talkback/start). Sin esto, si el frontend
+        # mandó un terminal_id viejo, el stop quedaba contra un terminal
+        # fantasma y el DVR real nunca cerraba la sesión de audio.
+        effective_id, reason = await _resolve_active_terminal_id(db, req.terminal_id)
+        logger.info(
+            f"[avs-ia] talkback/stop: requested={req.terminal_id} effective={effective_id} reason={reason}"
+        )
         doc = {
-            "terminal_id": req.terminal_id,
+            "terminal_id": effective_id,
             "cmd": "stop_stream",
             "params": {"channel": req.channel, "data_type": 2, "close_type": 0, "stream_type": 0},
             "status": "pending",
             "created_at": datetime.now(timezone.utc),
             "created_by": getattr(user, "user_id", None),
             "is_talkback": True,
+            "requested_terminal_id": req.terminal_id,
+            "id_resolution": reason,
         }
         res = await db["avs_ia_commands_pending"].insert_one(doc)
-        return {"ok": True, "queued": True, "command_id": str(res.inserted_id)}
+        return {
+            "ok": True,
+            "queued": True,
+            "command_id": str(res.inserted_id),
+            "effective_terminal_id": effective_id,
+            "id_resolution": reason,
+        }
 
     try:
         result = await send_stream_stop_cmd(
@@ -5012,37 +5028,99 @@ async def avs_ia_talkback_stop(
     return result
 
 
-def _build_talkback_ingest_url(terminal_id: str, channel: int) -> Dict[str, Any]:
+async def _build_talkback_ingest_url(terminal_id: str, channel: int) -> Dict[str, Any]:
     """Construye URLs de ingest de audio para talkback bidireccional.
 
-    Estado actual (post-Etapa 2 LKM):
-      • LKM (``lkmio/lkm``) implementa **ingest JT/T 1078** (puerto 1078)
-        pero NO expone ningún endpoint WHIP/WebRTC/RTMP para publicar
-        audio DEL navegador HACIA el DVR. El audio downlink de JT/T 1078
-        (data_type=3 "talkback", 4 "listen", 5 "broadcast") requiere
-        un ``signaling server`` adicional (gb-cms de lkmio) o un
-        componente propio que abra la conexión TCP downlink al DVR.
-      • ZLMediaKit sí exponía WHIP (``/index/api/whip?...``), por eso
-        las URLs legacy están abajo como compatibilidad.
-      • Si ``LKM_PUBLIC_URL`` está seteada, devolvemos vacío con una
-        razón clara. El frontend muestra ese mensaje en vez de
-        intentar hacer fetch y recibir ``Failed to fetch``.
+    Estado actual (LKM con endpoint JT1078 Talk expuesto):
+      • LKM expone ``/ws/v1/jt1078/talk?source=<stream_id>&format=pcm&codec=pcma``
+        que acepta frames PCM16 mono 8000 Hz LE desde el navegador y los
+        empaqueta hacia el DVR por JT/T 1078 downlink. Es el camino que
+        finalmente funciona para hablarle al vehículo.
+      • Antes se intentó WHIP/WebRTC contra LKM sin éxito porque ese
+        endpoint no existe en el fork lkmio/lkm. Removido ese código.
+      • El ``stream_id`` LKM es la forma ``{sim}/{channel}`` que publica
+        el DVR en ``/api/v1/source/list``. Como el video y el audio
+        downlink comparten la MISMA sesión JT1078 en la cámara, basta
+        encontrar cualquier stream activo con el canal pedido y usar
+        su id como source del talkback.
     """
+    import httpx as _httpx
+
     lkm_public = (os.environ.get("LKM_PUBLIC_URL") or "").strip().rstrip("/")
+    lkm_internal = (os.environ.get("LKM_INTERNAL_URL") or "").strip().rstrip("/")
     if lkm_public:
+        query_base = (lkm_internal or lkm_public).rstrip("/")
+        if not (query_base.startswith("http://") or query_base.startswith("https://")):
+            query_base = "https://" + query_base
+        public_norm = lkm_public
+        if not (public_norm.startswith("http://") or public_norm.startswith("https://")):
+            public_norm = "https://" + public_norm
+
+        # Encontrar stream_id activo para el canal pedido
+        ch_str = str(channel)
+        stream_id: Optional[str] = None
+        api_error: Optional[str] = None
+        try:
+            async with _httpx.AsyncClient(timeout=5.0, follow_redirects=True) as c:
+                r = await c.get(f"{query_base}/api/v1/source/list")
+                if r.status_code == 200:
+                    js = r.json()
+                    data = js.get("data") if isinstance(js, dict) else js
+                    if isinstance(data, list):
+                        # Preferir el stream más reciente del canal pedido
+                        candidates = []
+                        for s in data:
+                            if not isinstance(s, dict):
+                                continue
+                            if str(s.get("protocol", "")).lower() not in ("jt1078", "1078"):
+                                continue
+                            sid = s.get("id")
+                            if not isinstance(sid, str) or "/" not in sid:
+                                continue
+                            parts = sid.split("/", 1)
+                            if len(parts) == 2 and parts[1] == ch_str:
+                                candidates.append(s)
+                        if candidates:
+                            try:
+                                candidates.sort(key=lambda s: s.get("time") or "", reverse=True)
+                            except Exception:
+                                pass
+                            stream_id = candidates[0].get("id")
+                else:
+                    api_error = f"HTTP {r.status_code}"
+        except Exception as e:
+            api_error = f"exc: {e}"
+
+        if not stream_id:
+            return {
+                "talkback_ingest_url": None,
+                "talkback_ws_url": None,
+                "talkback_stream_id": None,
+                "talkback_whip_candidates": [],
+                "talkback_supported": False,
+                "talkback_not_supported_reason": (
+                    f"No hay stream JT1078 activo del canal {channel} en LKM "
+                    f"(api_error={api_error}). El DVR tiene que estar "
+                    f"pusheando video o audio del canal antes de abrir talkback."
+                ),
+            }
+
+        # Construir WebSocket URL. wss:// si LKM es https, ws:// si http.
+        if public_norm.startswith("https://"):
+            ws_base = "wss://" + public_norm[len("https://"):]
+        elif public_norm.startswith("http://"):
+            ws_base = "ws://" + public_norm[len("http://"):]
+        else:
+            ws_base = "wss://" + public_norm
+        ws_url = f"{ws_base}/ws/v1/jt1078/talk?source={stream_id}&format=pcm&codec=pcma"
         return {
-            "talkback_ingest_url": None,
-            "talkback_stream_id": f"{terminal_id}_tb{channel}",
-            "talkback_whip_url": None,
-            "talkback_whip_candidates": [],
-            "talkback_supported": False,
-            "talkback_not_supported_reason": (
-                "LKM solo implementa ingest JT/T 1078; no expone un "
-                "endpoint para publicar audio DEL navegador HACIA el DVR. "
-                "El talkback bidireccional (JT/T 1078 data_type=3) requiere "
-                "un componente adicional (gb-cms de lkmio como signaling, "
-                "o un proxy JT/T 1078 downlink propio). Pendiente de Etapa 3."
-            ),
+            "talkback_ingest_url": ws_url,
+            "talkback_ws_url": ws_url,
+            "talkback_stream_id": stream_id,
+            "talkback_protocol": "lkm-ws",
+            "talkback_codec": "pcma",
+            "talkback_sample_rate": 8000,
+            "talkback_supported": True,
         }
 
     # Comportamiento legacy (ZLMediaKit WHIP) — se mantiene para
