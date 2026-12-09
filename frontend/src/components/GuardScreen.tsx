@@ -203,6 +203,17 @@ const ZOMBIE_RESET_COOLDOWN_MS = 5 * 60_000;
 export default function GuardScreen() {
   const [tab, setTab] = useState<"home" | "bitacora" | "incidencias" | "rondines" | "produccion" | "mortandad">("home");
   const [turno, setTurno] = useState<Turno | null>(null);
+
+  // Si el guardia estaba en una tab operativa y terminó el turno (o la
+  // asignación quedó fuera de horario tras un refresh), volvemos
+  // automáticamente a Home para que vea el estado "Sin asignación
+  // activa" y no una tab vacía/erroneada.
+  const hasAsignacionFlag = !!turno?.asignacion;
+  useEffect(() => {
+    if (!hasAsignacionFlag && tab !== "home") {
+      setTab("home");
+    }
+  }, [hasAsignacionFlag, tab]);
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState(0);
   const [online, setOnline] = useState(true);
@@ -1497,20 +1508,27 @@ export default function GuardScreen() {
         showRondin={showRondinQr}
         showProduccion={showProduccion}
         showMortandad={showMortandad}
+        hasAsignacion={!!turno?.asignacion}
       />
     </View>
   );
 }
 
 // ============== Bottom Tabs ==============
-function BottomTabs({ tab, setTab, showRondin, showProduccion, showMortandad }: any) {
+function BottomTabs({ tab, setTab, showRondin, showProduccion, showMortandad, hasAsignacion }: any) {
+  // Las tabs operativas (bitácora / incidencias / rondines / producción /
+  // mortandad) solo se muestran cuando el guardia tiene una asignación
+  // vigente para la fecha+hora actual. El backend evalúa esto en
+  // /oficial/turno-actual respetando hora_inicio/hora_fin del turno;
+  // acá seguimos ese contrato para no mostrar pestañas que, de todas
+  // formas, el backend rechazaría con 400 ("Sin asignación activa").
   const items: any[] = [
     { key: "home", label: "Inicio", icon: Home, enabled: true },
-    { key: "bitacora", label: "Bitácora", icon: ClipboardList, enabled: true },
-    { key: "incidencias", label: "Incidencia", icon: AlertTriangle, enabled: true },
-    { key: "rondines", label: "Rondín", icon: QrCode, enabled: !!showRondin },
-    { key: "produccion", label: "Producción", icon: Egg, enabled: !!showProduccion },
-    { key: "mortandad", label: "Mortandad", icon: Skull, enabled: !!showMortandad },
+    { key: "bitacora", label: "Bitácora", icon: ClipboardList, enabled: !!hasAsignacion },
+    { key: "incidencias", label: "Incidencia", icon: AlertTriangle, enabled: !!hasAsignacion },
+    { key: "rondines", label: "Rondín", icon: QrCode, enabled: !!hasAsignacion && !!showRondin },
+    { key: "produccion", label: "Producción", icon: Egg, enabled: !!hasAsignacion && !!showProduccion },
+    { key: "mortandad", label: "Mortandad", icon: Skull, enabled: !!hasAsignacion && !!showMortandad },
   ];
 
   return (

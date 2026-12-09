@@ -96,9 +96,34 @@ function BootSplash() {
 }
 
 function RouterTree() {
-  const { loading } = useAuth();
+  const { loading, user } = useAuth();
   const { isDark, colors: c } = useTheme();
   useTenantBranding();
+
+  // Al terminar de hidratar, si NO hay sesión válida, apagar el FGS
+  // nativo. Causa real del drenaje de batería reportado por el usuario:
+  // la app arrancaba sin sesión pero el flag `sentinelx_gps_should_run`
+  // seguía en SQLite de una sesión anterior (crash, OS matando la app,
+  // token expirado silencioso), y el BootReceiver resucitaba el FGS
+  // en cada reinicio mostrando "Ubicación protegida (modo nativo)".
+  // Sin sesión no hay a quién mandar pings → no tiene sentido mantener
+  // el FGS vivo. Esto respeta el contrato normal: logout limpio sigue
+  // funcionando igual; este fix cubre el caso borde "sin logout".
+  useEffect(() => {
+    if (loading) return;
+    if (user) return; // hay sesión activa → no tocamos nada
+    if (Platform.OS !== "android") return;
+    (async () => {
+      try {
+        const bg = await import("@/src/gps/backgroundTask");
+        await bg.commandNativeStop().catch(() => {});
+        await bg.stopBackgroundGps().catch(() => {});
+      } catch {
+        /* noop — fail-safe: si no podemos apagar, al menos no crash. */
+      }
+    })();
+  }, [loading, user]);
+
   if (loading) return <BootSplash />;
   return (
     <Stack

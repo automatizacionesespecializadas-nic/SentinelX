@@ -1724,11 +1724,14 @@ async def avs_ia_live_map(
       • última fila de ``telemetry`` por terminal.
 
     Devuelve sólo cámaras con lat/lon válidos (no 0,0 ni NaN) y cuya
-    última telemetría tenga <24h — evita marcadores "fantasma" en el
-    mapa cuando la cámara llevaba días apagada.
+    última telemetría tenga <15 min — si una cámara dejó de reportar GPS
+    por más de ese tiempo (unidad apagada, fuera de cobertura, DVR
+    reiniciando) desaparece del mapa para que el operador no actúe
+    sobre una posición vieja que ya no refleja dónde está el vehículo.
     """
     db = request.app.state.db
     now = datetime.now(timezone.utc)
+    STALE_AFTER_S = 15 * 60  # 15 minutos sin ping GPS → cámara se oculta
 
     # 1) Terminales canónicos vivos (excluyendo superseded/unknown-*)
     terminals_cursor = db.avs_ia_terminals.find(
@@ -1781,8 +1784,10 @@ async def avs_ia_live_map(
             if received.tzinfo is None:
                 received = received.replace(tzinfo=timezone.utc)
             age_s = (now - received).total_seconds()
-            # >24h de silencio → no lo pintamos (ruido para el operador)
-            if age_s > 86400:
+            # Umbral configurable arriba (15 min por default). Durante
+            # ese intervalo la cámara sigue visible aunque no haya
+            # llegado un ping nuevo, para absorber jitter de red LTE.
+            if age_s > STALE_AFTER_S:
                 continue
             received_iso = received.isoformat()
         else:
