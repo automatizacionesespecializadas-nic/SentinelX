@@ -5106,13 +5106,23 @@ async def _build_talkback_ingest_url(terminal_id: str, channel: int) -> Dict[str
             }
 
         # Construir WebSocket URL. wss:// si LKM es https, ws:// si http.
+        # IMPORTANTE: URL-encodear el stream_id. LKM usa IDs tipo "1024/1"
+        # con slash — algunos reverse proxies (incluido el de Railway en
+        # ciertos paths) truncan o mal-rutean query strings con `/` sin
+        # encodear, y el WS falla con 400/404 sin motivo visible en el
+        # browser (onerror es opaco por diseño).
         if public_norm.startswith("https://"):
             ws_base = "wss://" + public_norm[len("https://"):]
         elif public_norm.startswith("http://"):
             ws_base = "ws://" + public_norm[len("http://"):]
         else:
             ws_base = "wss://" + public_norm
-        ws_url = f"{ws_base}/ws/v1/jt1078/talk?source={stream_id}&format=pcm&codec=pcma"
+        from urllib.parse import quote as _urlquote
+        src_encoded = _urlquote(stream_id, safe="")
+        ws_url = (
+            f"{ws_base}/ws/v1/jt1078/talk"
+            f"?source={src_encoded}&format=pcm&codec=pcma"
+        )
         return {
             "talkback_ingest_url": ws_url,
             "talkback_ws_url": ws_url,

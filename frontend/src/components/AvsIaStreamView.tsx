@@ -487,13 +487,51 @@ export function AvsIaStreamView({
 
       // 3) Abrir el WebSocket. El binaryType arraybuffer permite mandar
       //    directamente el ArrayBuffer del Int16Array sin conversión.
+      //    `onerror` del WebSocket es opaco por diseño (seguridad), así
+      //    que reconstruimos el motivo real a partir del `close code`:
+      //    1006 = sin respuesta / handshake falló, 1008/1011 = server
+      //    rechazó, etc.
+      console.info("[talkback] abriendo WS →", wsUrl);
       const ws: WebSocket = new w.WebSocket(wsUrl);
       ws.binaryType = "arraybuffer";
       tbWsRef.current = ws;
 
       await new Promise<void>((resolve, reject) => {
-        ws.onopen = () => resolve();
-        ws.onerror = () => reject(new Error("No se pudo abrir el WebSocket a LKM"));
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            try { ws.close(); } catch { /* noop */ }
+            reject(new Error("Timeout de 7s esperando WS open a LKM — el server no respondió al handshake"));
+          }
+        }, 7000);
+        ws.onopen = () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve();
+          }
+        };
+        ws.onclose = (ev: any) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            const code = ev?.code;
+            const map: Record<number, string> = {
+              1006: "sin conexión / handshake falló (¿URL mala, ingress bloqueado, mixed content?)",
+              1008: "server rechazó por política",
+              1011: "error interno del server LKM",
+              4000: "stream no encontrado en LKM (código custom)",
+              4004: "canal no activo en el DVR",
+            };
+            const hint = code != null ? ` (code ${code}${map[code] ? " — " + map[code] : ""})` : "";
+            reject(new Error(`WS cerró antes de abrir${hint}\nURL: ${wsUrl}`));
+          }
+        };
+        ws.onerror = () => {
+          // Dejamos que onclose dispare el reject con el code real.
+          // Si onclose no llega, el timeout de 7s rescata.
+        };
       });
 
       ws.onclose = (ev: any) => {
