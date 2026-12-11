@@ -52,16 +52,10 @@ const LOWPASS_HZ = 3400;      // corta siseo (fuera de la banda de voz)
 const NOISE_GATE_RMS = 0.01;  // ~ -40 dBFS: por debajo = solo ruido de fondo
 const GATE_ATTENUATION = 0.3; // volumen mientras solo hay ruido (1 = sin compuerta)
 
-// Slew rate limiter: si entre dos samples consecutivos el delta excede
-// SLEW_LIMIT (unidades int16), recortamos el movimiento. Elimina los
-// "spikes" eléctricos del micrófono (interferencia RF o cableado del
-// vehículo) que suenan como chasquidos/zumbido.
-//
-// Evidencia: capturé 5s de CH1 y CH2 directo desde LKM. Jump máximo entre
-// samples consecutivos: CH1=27520 (ruidoso) vs CH2=440 (limpio). La voz
-// humana a 8 kHz tiene deltas típicos <2000. Limit=4000 preserva voz y
-// recorta todo spike que no puede ser orgánico.
-const SLEW_LIMIT = 4000;
+// Supresión de impulsos de una sola muestra.
+// Corrige picos aislados sin aplastar transitorios ni consonantes de la voz.
+const SPIKE_DELTA_THRESHOLD = 6000;
+const NEIGHBOR_DELTA_MAX = 2500;
 
 export interface PcmaPlayerHandle {
   stop: () => void;
@@ -123,11 +117,6 @@ export function startPcmaFlvPlayer(
   const BATCH_SAMPLES = Math.round(sampleRate * 0.2); // 200 ms
   let pendingBuf: number[] = [];
   let nextStartAt = audioCtx.currentTime + 0.25; // 250 ms de prebuffer
-  // Estado persistente entre feedSamples() para el slew rate limiter.
-  // Lo guardamos como objeto porque JS `let` en closure no permite
-  // mutación directa fuera del scope de la función interna cuando
-  // hacemos reasignación en el loop.
-  const slewLastRef = { v: 0 };
 
   const flushBatch = () => {
     if (stopped || pendingBuf.length < BATCH_SAMPLES) return;
@@ -175,20 +164,25 @@ export function startPcmaFlvPlayer(
 
   const feedSamples = (samples: Int16Array) => {
     if (stopped) return;
-    // Slew rate limit: recorta los spikes aislados (ruido eléctrico) sin
-    // afectar la voz, que tiene deltas suaves entre samples a 8 kHz.
-    // Mantenemos `lastSample` cruzando llamadas para no romper en los
-    // bordes de tag FLV (donde la voz continúa).
-    let last = slewLastRef.v;
+    // Solo corrige impulsos aislados: el pico supera 6.000 unidades respecto
+    // a ambos vecinos, pero los vecinos difieren entre sí menos de 2.500.
+    // No limita la pendiente de toda la voz ni aplasta consonantes.
     for (let i = 0; i < samples.length; i++) {
-      let s = samples[i];
-      const delta = s - last;
-      if (delta > SLEW_LIMIT) s = last + SLEW_LIMIT;
-      else if (delta < -SLEW_LIMIT) s = last - SLEW_LIMIT;
-      pendingBuf.push(s);
-      last = s;
+      const current = samples[i];
+      let cleaned = current;
+      if (i > 0 && i + 1 < samples.length) {
+        const previous = samples[i - 1];
+        const next = samples[i + 1];
+        if (
+          Math.abs(current - previous) > SPIKE_DELTA_THRESHOLD &&
+          Math.abs(current - next) > SPIKE_DELTA_THRESHOLD &&
+          Math.abs(next - previous) < NEIGHBOR_DELTA_MAX
+        ) {
+          cleaned = Math.round((previous + next) / 2);
+        }
+      }
+      pendingBuf.push(cleaned);
     }
-    slewLastRef.v = last;
     while (pendingBuf.length >= BATCH_SAMPLES) flushBatch();
   };
 
