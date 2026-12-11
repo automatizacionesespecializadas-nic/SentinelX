@@ -1048,38 +1048,44 @@ export function AvsIaStreamView({
             Escuchar cámara queda como modo independiente.
           </Text>
 
-          {/* Fila 1: Escuchar */}
-          <TouchableOpacity
-            onPress={listenState === "live" || listenState === "loading" ? stopListen : startListen}
-            disabled={Platform.OS !== "web" || talkback === "connecting" || talkback === "live"}
-            style={[
-              styles.listenBtn,
-              {
-                backgroundColor:
-                  listenState === "live"
-                    ? colors.tactical.telemetry
+          {/* El modo de escucha individual solo aparece cuando NO hay
+              una sesión bidireccional. Durante ella, la recepción DVR → PC
+              queda integrada y no se presenta como un segundo botón activo. */}
+          {talkback !== "connecting" && talkback !== "live" && (
+            <>
+              <TouchableOpacity
+                onPress={listenState === "live" || listenState === "loading" ? stopListen : startListen}
+                style={[
+                  styles.listenBtn,
+                  {
+                    backgroundColor:
+                      listenState === "live"
+                        ? colors.tactical.telemetry
+                        : listenState === "loading"
+                        ? colors.tactical.warning
+                        : "#2a2d3a",
+                    opacity: Platform.OS !== "web" ? 0.5 : 1,
+                    marginBottom: spacing.sm,
+                  },
+                ]}
+                testID="avs-ia-listen-btn"
+                disabled={Platform.OS !== "web"}
+              >
+                <Text style={styles.listenBtnTxt}>
+                  {listenState === "live"
+                    ? "🔊 Escuchando — tocá para silenciar"
                     : listenState === "loading"
-                    ? colors.tactical.warning
-                    : "#2a2d3a",
-                opacity: Platform.OS !== "web" ? 0.5 : 1,
-                marginBottom: spacing.sm,
-              },
-            ]}
-            testID="avs-ia-listen-btn"
-          >
-            <Text style={styles.listenBtnTxt}>
-              {listenState === "live"
-                ? "🔊 Escuchando — tocá para silenciar"
-                : listenState === "loading"
-                ? "⏳ Conectando audio…"
-                : "🔊 Escuchar cámara"}
-            </Text>
-          </TouchableOpacity>
-          {listenState === "unavailable" && listenErr && (
-            <Text style={styles.hintTxt}>🔇 {listenErr}</Text>
-          )}
-          {listenState === "error" && listenErr && (
-            <Text style={styles.errTxt}>✗ {listenErr}</Text>
+                    ? "⏳ Conectando audio…"
+                    : "🔊 Escuchar cámara"}
+                </Text>
+              </TouchableOpacity>
+              {listenState === "unavailable" && listenErr && (
+                <Text style={styles.hintTxt}>🔇 {listenErr}</Text>
+              )}
+              {listenState === "error" && listenErr && (
+                <Text style={styles.errTxt}>✗ {listenErr}</Text>
+              )}
+            </>
           )}
 
           {/* Fila 2: Hablar (talkback) */}
