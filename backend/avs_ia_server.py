@@ -2748,9 +2748,19 @@ async def avs_ia_stream_audio_resolve(
     except Exception as e:
         api_error = f"exc: {e}"
 
-    # Filtrar: jt1078 + canal correcto + codec de AUDIO
+    # Filtrar: jt1078 + canal correcto + codec de AUDIO.
+    # Discriminamos dos sub-tipos porque LKM puede publicar simultáneamente:
+    #   - `e00e/1`         tracks=[PCMA]            audio-only (ideal)
+    #   - `98c7...6020/1`  tracks=[H264, PCMA]      muxed con video
+    # El decoder PCMA del navegador parsea cualquiera de los dos, pero el
+    # muxed trae video H.264 intercalado que el parser tiene que saltar.
+    # En throughput alto eso introduce jitter en el scheduling de Web
+    # Audio y aparece "interferencia" audible. Preferimos SIEMPRE el
+    # audio-only si existe.
     ch_str = str(channel)
-    audio_streams = []
+    audio_only_streams: list = []
+    muxed_audio_streams: list = []
+    _VIDEO_CODECS_LOCAL = {"H264", "H265", "AVC", "HEVC"}
     for s in data:
         if not isinstance(s, dict):
             continue
@@ -2763,12 +2773,21 @@ async def avs_ia_stream_audio_resolve(
         if len(parts) != 2 or parts[1] != ch_str:
             continue
         tracks = s.get("tracks") or []
-        if any(str(t).upper() in _AUDIO_CODECS for t in tracks):
-            audio_streams.append(s)
+        has_audio = any(str(t).upper() in _AUDIO_CODECS for t in tracks)
+        if not has_audio:
+            continue
+        has_video = any(str(t).upper() in _VIDEO_CODECS_LOCAL for t in tracks)
+        if has_video:
+            muxed_audio_streams.append(s)
+        else:
+            audio_only_streams.append(s)
+    # Preferir audio-only; si no hay, caer al muxed.
+    audio_streams = audio_only_streams or muxed_audio_streams
 
     logger.info(
         f"[audio-resolve] terminal={terminal_id} ch={channel} "
-        f"audio_candidates={len(audio_streams)} "
+        f"audio_only={len(audio_only_streams)} muxed={len(muxed_audio_streams)} "
+        f"chosen_pool={'audio-only' if audio_only_streams else 'muxed'} "
         f"ids={[s['id'] for s in audio_streams]}"
     )
 
@@ -4862,10 +4881,13 @@ async def avs_ia_talkback_start(
 ):
     """Inicia audio bidireccional server → cámara (talkback / intercom).
 
-    Envía 0x9101 con data_type=2 (solo audio), stream_type=0. El DVR
-    abre un canal TCP hacia el server de audio y se queda esperando RTP
-    con muestras G.711A / G.726. Devolvemos el `ingest_url` a donde el
-    frontend debe pushear el audio del micrófono (vía WebRTC a ZLM).
+    Envía 0x9101 con **data_type=3 (talkback bidireccional)**, stream_type=0.
+    JT/T 1078 define data_type=3 como talkback: el DVR abre UN canal
+    de audio downlink para recibir el stream desde el server y
+    reproducirlo en el parlante del vehículo. Con data_type=2 (solo
+    audio uplink) el DVR NO abre ese canal y LKM recibe los bytes del
+    navegador pero no los puede entregar al DVR. Ese era el bug real
+    del talkback no funcionando.
     """
     use_queue = os.environ.get("AVS_IA_USE_PENDING_QUEUE", "").strip().lower() in ("true", "1", "yes", "on")
     tcp_enabled = os.environ.get("AVS_IA_TCP_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
@@ -4901,7 +4923,7 @@ async def avs_ia_talkback_start(
                 "tcp_port": req.tcp_port,
                 "udp_port": 0,
                 "channel": req.channel,
-                "data_type": 2,   # 2 = solo audio
+                "data_type": 3,   # 3 = talkback (bidireccional). Antes 2 = uplink solo → DVR no abría downlink.
                 "stream_type": 0,
             },
             "status": "pending",
@@ -4928,7 +4950,7 @@ async def avs_ia_talkback_start(
             tcp_port=req.tcp_port,
             udp_port=0,
             channel=req.channel,
-            data_type=2,
+            data_type=3,  # talkback (bidireccional)
             stream_type=0,
         )
     except TerminalNotConnectedError:
@@ -4942,7 +4964,7 @@ async def avs_ia_talkback_start(
                 "tcp_port": req.tcp_port,
                 "udp_port": 0,
                 "channel": req.channel,
-                "data_type": 2,
+                "data_type": 3,  # talkback (bidireccional)
                 "stream_type": 0,
             },
             "status": "pending",
@@ -5003,7 +5025,7 @@ async def avs_ia_talkback_stop(
         doc = {
             "terminal_id": effective_id,
             "cmd": "stop_stream",
-            "params": {"channel": req.channel, "data_type": 2, "close_type": 0, "stream_type": 0},
+            "params": {"channel": req.channel, "data_type": 3, "close_type": 0, "stream_type": 0},
             "status": "pending",
             "created_at": datetime.now(timezone.utc),
             "created_by": getattr(user, "user_id", None),
@@ -5025,7 +5047,7 @@ async def avs_ia_talkback_stop(
             terminal_id=req.terminal_id,
             channel=req.channel,
             close_type=0,
-            data_type=2,
+            data_type=3,  # cerrar la sesión de talkback abierta con data_type=3
         )
     except TerminalNotConnectedError:
         # Si ya no está conectada, considerarlo "stop ok" implícito.
@@ -5061,7 +5083,14 @@ async def _build_talkback_ingest_url(terminal_id: str, channel: int) -> Dict[str
         if not (public_norm.startswith("http://") or public_norm.startswith("https://")):
             public_norm = "https://" + public_norm
 
-        # Encontrar stream_id activo para el canal pedido
+        # Encontrar stream_id activo para el canal pedido.
+        # Para TALKBACK preferimos el stream MUXED (video+audio) sobre
+        # un stream audio-only. Razón: LKM puede tener varias conexiones
+        # JT1078 del mismo DVR (ej. una "principal" que publica video+
+        # audio y otra "sólo audio" de algún comando anterior). El
+        # muxed es la conexión JT1078 principal y es más probable que
+        # LKM lo use correctamente para enrutar el downlink de audio
+        # al DVR correcto.
         ch_str = str(channel)
         stream_id: Optional[str] = None
         api_error: Optional[str] = None
@@ -5072,8 +5101,9 @@ async def _build_talkback_ingest_url(terminal_id: str, channel: int) -> Dict[str
                     js = r.json()
                     data = js.get("data") if isinstance(js, dict) else js
                     if isinstance(data, list):
-                        # Preferir el stream más reciente del canal pedido
-                        candidates = []
+                        muxed: list = []
+                        audio_only: list = []
+                        _VIDEO = {"H264", "H265", "AVC", "HEVC"}
                         for s in data:
                             if not isinstance(s, dict):
                                 continue
@@ -5083,14 +5113,21 @@ async def _build_talkback_ingest_url(terminal_id: str, channel: int) -> Dict[str
                             if not isinstance(sid, str) or "/" not in sid:
                                 continue
                             parts = sid.split("/", 1)
-                            if len(parts) == 2 and parts[1] == ch_str:
-                                candidates.append(s)
-                        if candidates:
+                            if len(parts) != 2 or parts[1] != ch_str:
+                                continue
+                            tracks = s.get("tracks") or []
+                            if any(str(t).upper() in _VIDEO for t in tracks):
+                                muxed.append(s)
+                            else:
+                                audio_only.append(s)
+                        # Preferir muxed; si no hay, audio-only es el fallback
+                        pool = muxed if muxed else audio_only
+                        if pool:
                             try:
-                                candidates.sort(key=lambda s: s.get("time") or "", reverse=True)
+                                pool.sort(key=lambda s: s.get("time") or "", reverse=True)
                             except Exception:
                                 pass
-                            stream_id = candidates[0].get("id")
+                            stream_id = pool[0].get("id")
                 else:
                     api_error = f"HTTP {r.status_code}"
         except Exception as e:
