@@ -452,6 +452,13 @@ export function AvsIaStreamView({
     if (talkback === "live" || talkback === "connecting") return;
     setTalkback("connecting");
     try {
+      // Iniciar primero el retorno DVR → PC con el stream de audio validado.
+      if (listenState !== "live") {
+        const receiveReady = await startListen();
+        if (!receiveReady) {
+          throw new Error("No se pudo establecer el audio DVR → PC. Verificá que el micrófono del canal esté habilitado y que el DVR publique audio.");
+        }
+      }
       // 1) Pedir al backend la URL WebSocket LKM. El backend consulta
       //    LKM source/list, encuentra el stream activo del canal y arma
       //    wss://.../ws/v1/jt1078/talk?source={sim/ch}&format=pcm&codec=pcma.
@@ -621,6 +628,7 @@ export function AvsIaStreamView({
       setTalkback("error");
       setTalkbackErr(e?.message || String(e));
       await _cleanupTalkback();
+      stopListen();
     }
   };
 
@@ -668,6 +676,7 @@ export function AvsIaStreamView({
 
   const stopTalkback = async () => {
     await _cleanupTalkback();
+    stopListen();
     setTalkback("idle");
     try {
       await apiPost("/api/avs-ia/talkback/stop", {
@@ -708,11 +717,11 @@ export function AvsIaStreamView({
     setListenErr(null);
   }, []);
 
-  const startListen = useCallback(async () => {
+  const startListen = useCallback(async (): Promise<boolean> => {
     if (Platform.OS !== "web") {
       setListenErr("Escuchar solo soportado en el panel web por ahora");
       setListenState("error");
-      return;
+      return false;
     }
     listenAbortRef.current = false;
     setListenState("loading");
@@ -742,7 +751,7 @@ export function AvsIaStreamView({
         }
         // El comando se entrega en el próximo heartbeat del DVR (hasta ~30s).
         for (let i = 0; i < 12; i++) {
-          if (listenAbortRef.current) return;
+          if (listenAbortRef.current) return false;
           rr = await apiGet(
             `/api/avs-ia/stream/audio/${encodeURIComponent(terminalId)}?channel=${channel}`,
           );
@@ -759,7 +768,7 @@ export function AvsIaStreamView({
           "El DVR no empezó a publicar audio para este canal en 15s. " +
           "Verificá que el micrófono del canal esté habilitado en Veyes.",
         );
-        return;
+        return false;
       }
       const tracks: string[] = Array.isArray(rr.chosen_tracks) ? rr.chosen_tracks : [];
       const upper = tracks.map((t) => String(t).toUpperCase());
@@ -781,21 +790,40 @@ export function AvsIaStreamView({
         } catch {
           /* noop */
         }
+        let resolveReady: (ready: boolean) => void = () => {};
+        const readyPromise = new Promise<boolean>((resolve) => { resolveReady = resolve; });
         pcmaHandleRef.current = startPcmaFlvPlayer(rr.flv_url, 8000, {
-          onLive: () => setListenState("live"),
+          onLive: () => {
+            setListenState("live");
+            resolveReady(true);
+          },
           onError: (msg) => {
             setListenState("error");
             setListenErr(msg);
+            resolveReady(false);
           },
         });
-        return;
+        let readyTimer: any;
+        const ready = await Promise.race([
+          readyPromise,
+          new Promise<boolean>((resolve) => { readyTimer = setTimeout(() => resolve(false), 8000); }),
+        ]);
+        clearTimeout(readyTimer);
+        if (!ready) {
+          pcmaHandleRef.current?.stop?.();
+          pcmaHandleRef.current = null;
+          setListenState("error");
+          setListenErr("El DVR no entregó audio PCMA reproducible en 8 segundos.");
+          return false;
+        }
+        return true;
       }
 
       // ── Caso B: AAC/MP3/OPUS — hls.js estándar ──
       if (!rr.hls_url) {
         setListenState("unavailable");
         setListenErr("Audio sin URL HLS");
-        return;
+        return false;
       }
       const w = window as any;
       if (!w.Hls) {
@@ -811,7 +839,7 @@ export function AvsIaStreamView({
       if (!a) {
         setListenState("error");
         setListenErr("Elemento <audio> no inicializado");
-        return;
+        return false;
       }
       try {
         audioHlsRef.current?.destroy?.();
@@ -845,10 +873,13 @@ export function AvsIaStreamView({
       } else {
         setListenState("error");
         setListenErr("Tu navegador no soporta HLS para audio");
+        return false;
       }
+      return true;
     } catch (e: any) {
       setListenState("error");
       setListenErr(e?.message || String(e));
+      return false;
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [terminalId, channel]);
@@ -1012,14 +1043,14 @@ export function AvsIaStreamView({
         <View style={styles.listenCard}>
           <Text style={styles.talkTitle}>🎧 Audio de la cámara</Text>
           <Text style={styles.talkHelp}>
-            Escuchar transmite el micrófono del canal {channel} al operador.
-            Hablar manda tu voz al parlante del vehículo (mantené presionado).
+            Audio bidireccional abre ambos sentidos con un solo botón: cámara → PC y PC → parlante del DVR.
+            Escuchar cámara queda como modo independiente.
           </Text>
 
           {/* Fila 1: Escuchar */}
           <TouchableOpacity
             onPress={listenState === "live" || listenState === "loading" ? stopListen : startListen}
-            disabled={Platform.OS !== "web"}
+            disabled={Platform.OS !== "web" || talkback === "connecting" || talkback === "live"}
             style={[
               styles.listenBtn,
               {
@@ -1052,9 +1083,8 @@ export function AvsIaStreamView({
 
           {/* Fila 2: Hablar (talkback) */}
           <TouchableOpacity
-            onPressIn={startTalkback}
-            onPressOut={stopTalkback}
-            disabled={Platform.OS !== "web"}
+            onPress={() => talkback === "live" ? stopTalkback() : startTalkback()}
+            disabled={Platform.OS !== "web" || talkback === "connecting"}
             style={[
               styles.listenBtn,
               {
@@ -1074,10 +1104,10 @@ export function AvsIaStreamView({
             <Mic size={16} color="#fff" />
             <Text style={styles.listenBtnTxt}>
               {talkback === "live"
-                ? "🔴 Transmitiendo — soltá para cortar"
+                ? "🔴 Audio bidireccional activo — tocar para detener"
                 : talkback === "connecting"
-                ? "⏳ Conectando mic…"
-                : "🎤 Mantené presionado para hablar"}
+                ? "⏳ Conectando audio en ambos sentidos…"
+                : "🎤 Activar audio bidireccional"}
             </Text>
           </TouchableOpacity>
           {talkbackErr && <Text style={styles.errTxt}>✗ Talkback: {talkbackErr}</Text>}
