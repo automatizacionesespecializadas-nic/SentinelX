@@ -140,7 +140,7 @@ export function AvsIaStreamView({
   // LKM republica. Sin esto, el usuario veía la misma imagen porque
   // el <video> seguía reproduciendo el m3u8 del canal anterior.
   const changeChannel = useCallback((ch: number) => {
-    if (ch === channel || starting) return;
+    if (ch === channel || starting || talkback === "connecting" || talkback === "live") return;
     try {
       hlsRef.current?.destroy?.();
     } catch {
@@ -150,7 +150,7 @@ export function AvsIaStreamView({
     setStreamData(null);
     setStatus(`Cambiando a CH ${ch}…`);
     setChannel(ch);
-  }, [channel, starting]);
+  }, [channel, starting, talkback]);
 
   const startStream = useCallback(async () => {
     setStarting(true);
@@ -890,7 +890,12 @@ export function AvsIaStreamView({
   // al audio del canal nuevo. Si el canal nuevo no tiene audio, el estado
   // queda en "unavailable" con mensaje honesto.
   React.useEffect(() => {
-    if (listenState === "live" || listenState === "loading") {
+    // No reiniciar un stream independiente durante la sesión JT1078 duplex.
+    if (
+      talkback !== "connecting" &&
+      talkback !== "live" &&
+      (listenState === "live" || listenState === "loading")
+    ) {
       stopListen();
       // reintento diferido para que el DVR termine de publicar el audio
       // del canal nuevo (LKM tarda 2-5s en registrarlo).
@@ -999,7 +1004,7 @@ export function AvsIaStreamView({
           <Text style={styles.qualityLabel}>Calidad</Text>
           <TouchableOpacity
             onPress={() => setHiQuality(false)}
-            disabled={starting}
+            disabled={starting || talkback === "connecting" || talkback === "live"}
             style={[styles.qualityPill, !hiQuality && styles.qualityPillActive]}
           >
             <Text style={[styles.qualityPillTxt, !hiQuality && styles.qualityPillTxtActive]}>
@@ -1008,7 +1013,7 @@ export function AvsIaStreamView({
           </TouchableOpacity>
           <TouchableOpacity
             onPress={() => setHiQuality(true)}
-            disabled={starting}
+            disabled={starting || talkback === "connecting" || talkback === "live"}
             style={[styles.qualityPill, hiQuality && styles.qualityPillActive]}
           >
             <Text style={[styles.qualityPillTxt, hiQuality && styles.qualityPillTxtActive]}>
@@ -1022,7 +1027,7 @@ export function AvsIaStreamView({
             <TouchableOpacity
               key={ch}
               onPress={() => changeChannel(ch)}
-              disabled={starting}
+              disabled={starting || talkback === "connecting" || talkback === "live"}
               style={[
                 styles.qualityPill,
                 channel === ch && styles.qualityPillActive,
