@@ -451,15 +451,13 @@ export function AvsIaStreamView({
     }
     if (talkback === "live" || talkback === "connecting") return;
     setTalkback("connecting");
+    // Arrancar la recepción DVR → PC inmediatamente, sin bloquear el
+    // inicio de la transmisión PC → DVR. Son dos transportes independientes.
+    const receiveReadyPromise: Promise<boolean> =
+      listenState === "live" ? Promise.resolve(true) : startListen();
     try {
-      // Iniciar primero el retorno DVR → PC con el stream de audio validado.
-      if (listenState !== "live") {
-        const receiveReady = await startListen();
-        if (!receiveReady) {
-          throw new Error("No se pudo establecer el audio DVR → PC. Verificá que el micrófono del canal esté habilitado y que el DVR publique audio.");
-        }
-      }
-      // 1) Pedir al backend la URL WebSocket LKM. El backend consulta
+      // 1) En paralelo con startListen(), pedir al backend la URL WebSocket LKM.
+      // El backend consulta
       //    LKM source/list, encuentra el stream activo del canal y arma
       //    wss://.../ws/v1/jt1078/talk?source={sim/ch}&format=pcm&codec=pcma.
       const r: any = await apiPost("/api/avs-ia/talkback/start", {
@@ -471,12 +469,10 @@ export function AvsIaStreamView({
       const wsUrl: string | null = r?.talkback_ws_url || r?.talkback_ingest_url || null;
       const isLkmWs = r?.talkback_protocol === "lkm-ws" || /\/ws\/v1\/jt1078\/talk/i.test(wsUrl || "");
       if (!wsUrl || !isLkmWs) {
-        setTalkback("error");
-        setTalkbackErr(
+        throw new Error(
           r?.talkback_not_supported_reason ||
           "Backend no devolvió una URL WS de LKM para talkback.",
         );
-        return;
       }
 
       // 2) Capturar micrófono con AGC/NS/EC activos: evita feedback
@@ -623,6 +619,11 @@ export function AvsIaStreamView({
       processor.connect(muted);
       muted.connect(audioCtx.destination);
 
+      // Confirmar que ambos sentidos ya están activos antes de marcar LIVE.
+      const receiveReady = await receiveReadyPromise;
+      if (!receiveReady) {
+        throw new Error("No se pudo establecer el retorno DVR → PC. La transmisión PC → DVR se canceló para no dejar una sesión incompleta.");
+      }
       setTalkback("live");
     } catch (e: any) {
       setTalkback("error");
