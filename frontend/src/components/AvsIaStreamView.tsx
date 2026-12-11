@@ -760,7 +760,7 @@ export function AvsIaStreamView({
         }
         if (rr?.found) break;
       }
-      if (listenAbortRef.current) return;
+      if (listenAbortRef.current) return false;
       if (!rr?.found) {
         setListenState("unavailable");
         setListenErr(
@@ -782,7 +782,7 @@ export function AvsIaStreamView({
         if (isPcmu) {
           setListenState("error");
           setListenErr("Codec PCMU aún no soportado; tu DVR típicamente usa PCMA");
-          return;
+          return false;
         }
         const { startPcmaFlvPlayer } = await import("@/src/utils/pcma-flv-player");
         try {
