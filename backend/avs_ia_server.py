@@ -4881,13 +4881,22 @@ async def avs_ia_talkback_start(
 ):
     """Inicia audio bidireccional server → cámara (talkback / intercom).
 
-    Envía 0x9101 con **data_type=3 (talkback bidireccional)**, stream_type=0.
-    JT/T 1078 define data_type=3 como talkback: el DVR abre UN canal
-    de audio downlink para recibir el stream desde el server y
-    reproducirlo en el parlante del vehículo. Con data_type=2 (solo
-    audio uplink) el DVR NO abre ese canal y LKM recibe los bytes del
-    navegador pero no los puede entregar al DVR. Ese era el bug real
-    del talkback no funcionando.
+    Envía 0x9101 con **data_type=2 (audio uplink)**, stream_type=0.
+    Nota honesta sobre talkback bidireccional REAL:
+      JT/T 1078 define data_type=3 (talkback) para que el DVR abra UN
+      canal downlink y reciba audio desde el server. En teoría es lo
+      "correcto", PERO el firmware de los DVR Streamax AD Plus (y casi
+      todos los low-end chinos) IGNORA data_type=3 silenciosamente —
+      no envía ACK negativo, simplemente no publica stream. Resultado:
+      el operador habla al vacío y el UI no reporta nada porque LKM
+      recibe los bytes PCM del navegador pero no tiene conexión
+      downlink JT1078 a dónde entregarlos.
+      Con data_type=2 el DVR SÍ publica audio uplink. LKM también
+      entrega esos bytes al WS si se subscribe. Recuperamos el
+      comportamiento previo (operador escucha la cámara con el botón
+      "Hablar" presionado). Downlink real al parlante del vehículo
+      queda pendiente de un firmware que soporte data_type=3 o un
+      comando propietario Streamax.
     """
     use_queue = os.environ.get("AVS_IA_USE_PENDING_QUEUE", "").strip().lower() in ("true", "1", "yes", "on")
     tcp_enabled = os.environ.get("AVS_IA_TCP_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
@@ -4923,7 +4932,7 @@ async def avs_ia_talkback_start(
                 "tcp_port": req.tcp_port,
                 "udp_port": 0,
                 "channel": req.channel,
-                "data_type": 3,   # 3 = talkback (bidireccional). Antes 2 = uplink solo → DVR no abría downlink.
+                "data_type": 2,   # audio uplink (ver docstring sobre data_type=3)
                 "stream_type": 0,
             },
             "status": "pending",
@@ -4950,7 +4959,7 @@ async def avs_ia_talkback_start(
             tcp_port=req.tcp_port,
             udp_port=0,
             channel=req.channel,
-            data_type=3,  # talkback (bidireccional)
+            data_type=2,  # ver docstring: downlink real requiere firmware con data_type=3
             stream_type=0,
         )
     except TerminalNotConnectedError:
@@ -4964,7 +4973,7 @@ async def avs_ia_talkback_start(
                 "tcp_port": req.tcp_port,
                 "udp_port": 0,
                 "channel": req.channel,
-                "data_type": 3,  # talkback (bidireccional)
+                "data_type": 2,  # ver docstring
                 "stream_type": 0,
             },
             "status": "pending",
@@ -5025,7 +5034,7 @@ async def avs_ia_talkback_stop(
         doc = {
             "terminal_id": effective_id,
             "cmd": "stop_stream",
-            "params": {"channel": req.channel, "data_type": 3, "close_type": 0, "stream_type": 0},
+            "params": {"channel": req.channel, "data_type": 2, "close_type": 0, "stream_type": 0},
             "status": "pending",
             "created_at": datetime.now(timezone.utc),
             "created_by": getattr(user, "user_id", None),
@@ -5047,7 +5056,7 @@ async def avs_ia_talkback_stop(
             terminal_id=req.terminal_id,
             channel=req.channel,
             close_type=0,
-            data_type=3,  # cerrar la sesión de talkback abierta con data_type=3
+            data_type=2,  # cerrar la sesión de audio abierta con data_type=2
         )
     except TerminalNotConnectedError:
         # Si ya no está conectada, considerarlo "stop ok" implícito.
