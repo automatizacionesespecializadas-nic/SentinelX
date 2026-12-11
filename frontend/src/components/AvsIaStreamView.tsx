@@ -451,12 +451,11 @@ export function AvsIaStreamView({
     }
     if (talkback === "live" || talkback === "connecting") return;
     setTalkback("connecting");
-    // Arrancar la recepción DVR → PC inmediatamente, sin bloquear el
-    // inicio de la transmisión PC → DVR. Son dos transportes independientes.
-    const receiveReadyPromise: Promise<boolean> =
-      listenState === "live" ? Promise.resolve(true) : startListen();
     try {
-      // 1) En paralelo con startListen(), pedir al backend la URL WebSocket LKM.
+      // Un único 0x9101 data_type=2 abre la sesión JT1078 de intercom.
+      // NO llamar /stream/audio/start aquí: generaría otro 0x9101 y podría
+      // abrir/reemplazar otra sesión en el DVR. El retorno se descubre
+      // leyendo el stream que nace de ESTE mismo comando.
       // El backend consulta
       //    LKM source/list, encuentra el stream activo del canal y arma
       //    wss://.../ws/v1/jt1078/talk?source={sim/ch}&format=pcm&codec=pcma.
@@ -474,6 +473,13 @@ export function AvsIaStreamView({
           "Backend no devolvió una URL WS de LKM para talkback.",
         );
       }
+
+      // El backend ya envió/encoló el único 0x9101 de intercom. Esperar en
+      // paralelo a la captura del micrófono hasta que LKM publique audio
+      // PCMA del mismo canal. Esta función SOLO resuelve/escucha; no manda
+      // un segundo 0x9101 ni prueba data_type 3/0 durante la sesión.
+      const receiveReadyPromise: Promise<boolean> =
+        listenState === "live" ? Promise.resolve(true) : startListen(false);
 
       // 2) Capturar micrófono con AGC/NS/EC activos: evita feedback
       //    cuando el operador también está escuchando a la cámara.
@@ -719,7 +725,7 @@ export function AvsIaStreamView({
     setListenErr(null);
   }, []);
 
-  const startListen = useCallback(async (): Promise<boolean> => {
+  const startListen = useCallback(async (requestStream = true): Promise<boolean> => {
     if (Platform.OS !== "web") {
       setListenErr("Escuchar solo soportado en el panel web por ahora");
       setListenState("error");
@@ -729,38 +735,32 @@ export function AvsIaStreamView({
     setListenState("loading");
     setListenErr(null);
     try {
-      // Paso 0: pedir al DVR que publique audio del canal actual.
-      // JT/T 1078 obliga a mandar 0x9101 con data_type=2 para que el
-      // DVR empiece a pushear el stream de audio. El /stream/start del
-      // video manda data_type=1 (solo video) — por eso CH2 nunca tenía
-      // audio aunque el micrófono estuviese habilitado.
-      // Orden de intentos: 2 (el valor original, con el que el audio ya
-      // funcionó en este DVR), 3 (monitoreo JT/T 1078) y 0 (audio+video en
-      // el mismo stream). El resolver de audio acepta cualquier stream del
-      // canal que traiga pista de audio.
+      // En modo duplex, /talkback/start ya envió el 0x9101 data_type=2.
+      // No duplicar comandos: solo buscar el audio que llega por esa sesión.
+      // El modo standalone (si se reutiliza en el futuro) solicita una sola
+      // vez data_type=3, que JT/T 1078 define como monitoreo unidireccional.
       let rr: any = null;
-      for (const dt of [2, 3, 0]) {
+      if (requestStream) {
         try {
           await apiPost("/api/avs-ia/stream/audio/start", {
             terminal_id: terminalId,
-            channel: channel,
-            data_type: dt,
-            // Mantener la calidad actual para no cambiar el stream de video.
+            channel,
+            data_type: 3,
             stream_type: hiQualityRef.current ? 0 : 1,
           });
         } catch {
-          /* noop — si el pedido falla, igual intentamos resolver */
+          /* El resolver confirma si el stream quedó disponible. */
         }
-        // El comando se entrega en el próximo heartbeat del DVR (hasta ~30s).
-        for (let i = 0; i < 12; i++) {
-          if (listenAbortRef.current) return false;
-          rr = await apiGet(
-            `/api/avs-ia/stream/audio/${encodeURIComponent(terminalId)}?channel=${channel}`,
-          );
-          if (rr?.found) break;
-          await new Promise((res) => setTimeout(res, 1000));
-        }
+      }
+      // 0x9101 puede quedar en cola hasta el siguiente heartbeat. En duplex
+      // no se reenvía nada: esperamos hasta 35 s por audio PCMA en LKM.
+      for (let i = 0; i < 35; i++) {
+        if (listenAbortRef.current) return false;
+        rr = await apiGet(
+          `/api/avs-ia/stream/audio/${encodeURIComponent(terminalId)}?channel=${channel}`,
+        );
         if (rr?.found) break;
+        await new Promise((res) => setTimeout(res, 1000));
       }
       if (listenAbortRef.current) return false;
       if (!rr?.found) {
