@@ -543,11 +543,12 @@ export function AvsIaStreamView({
         // el DVR puede cerrar el canal al cerrar sesión JT/T 1078.
         if (tbWsRef.current === ws) {
           tbWsRef.current = null;
-          if (talkback !== "idle") {
-            setTalkback("idle");
-            if (ev?.code && ev.code !== 1000 && ev.code !== 1005) {
-              setTalkbackErr(`WS cerrado (code ${ev.code})`);
-            }
+          // No consultar el estado capturado por el render que abrió el WS:
+          // sería "idle" obsoleto. Si el socket cae inesperadamente, cerrar
+          // visualmente la sesión duplex y notificarlo.
+          setTalkback("idle");
+          if (ev?.code && ev.code !== 1000 && ev.code !== 1005) {
+            setTalkbackErr(`WS cerrado (code ${ev.code})`);
           }
         }
       };
@@ -1044,51 +1045,20 @@ export function AvsIaStreamView({
         <View style={styles.listenCard}>
           <Text style={styles.talkTitle}>🎧 Audio de la cámara</Text>
           <Text style={styles.talkHelp}>
-            Audio bidireccional abre ambos sentidos con un solo botón: cámara → PC y PC → parlante del DVR.
-            Escuchar cámara queda como modo independiente.
+            Un solo botón mantiene simultáneamente el audio de la cámara hacia la PC y tu voz hacia el parlante del DVR.
           </Text>
 
-          {/* El modo de escucha individual solo aparece cuando NO hay
-              una sesión bidireccional. Durante ella, la recepción DVR → PC
-              queda integrada y no se presenta como un segundo botón activo. */}
-          {talkback !== "connecting" && talkback !== "live" && (
-            <>
-              <TouchableOpacity
-                onPress={listenState === "live" || listenState === "loading" ? stopListen : startListen}
-                style={[
-                  styles.listenBtn,
-                  {
-                    backgroundColor:
-                      listenState === "live"
-                        ? colors.tactical.telemetry
-                        : listenState === "loading"
-                        ? colors.tactical.warning
-                        : "#2a2d3a",
-                    opacity: Platform.OS !== "web" ? 0.5 : 1,
-                    marginBottom: spacing.sm,
-                  },
-                ]}
-                testID="avs-ia-listen-btn"
-                disabled={Platform.OS !== "web"}
-              >
-                <Text style={styles.listenBtnTxt}>
-                  {listenState === "live"
-                    ? "🔊 Escuchando — tocá para silenciar"
-                    : listenState === "loading"
-                    ? "⏳ Conectando audio…"
-                    : "🔊 Escuchar cámara"}
-                </Text>
-              </TouchableOpacity>
-              {listenState === "unavailable" && listenErr && (
-                <Text style={styles.hintTxt}>🔇 {listenErr}</Text>
-              )}
-              {listenState === "error" && listenErr && (
-                <Text style={styles.errTxt}>✗ {listenErr}</Text>
-              )}
-            </>
+          {/* Un solo control público. La recepción DVR → PC se inicia
+              internamente junto con el micrófono PC → DVR; nunca se pide
+              activar un segundo botón ni se deja un modo half-duplex visible. */}
+          {listenState === "unavailable" && listenErr && (
+            <Text style={styles.hintTxt}>Recepción DVR → PC: {listenErr}</Text>
+          )}
+          {listenState === "error" && listenErr && (
+            <Text style={styles.errTxt}>Recepción DVR → PC: {listenErr}</Text>
           )}
 
-          {/* Fila 2: Hablar (talkback) */}
+          {/* ÚNICO control de audio: full-duplex */}
           <TouchableOpacity
             onPress={() => talkback === "live" ? stopTalkback() : startTalkback()}
             disabled={Platform.OS !== "web" || talkback === "connecting"}
