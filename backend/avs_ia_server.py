@@ -5945,6 +5945,23 @@ def _media_time_to_bcd6(value: str) -> bytes:
     fields = [parsed.year % 100, parsed.month, parsed.day, parsed.hour, parsed.minute, parsed.second]
     return bytes([((v // 10) << 4) | (v % 10) for v in fields])
 
+async def send_camera_capture_cmd(*, terminal_id: str, channel: int = 1) -> dict:
+    """Send JT/T 808 0x8801 for one immediate photo, real-time upload."""
+    writer = active_connections.get(terminal_id)
+    if not writer:
+        raise TerminalNotConnectedError(terminal_id)
+    if not 1 <= int(channel) <= 255:
+        raise ValueError("channel must be between 1 and 255")
+    term_bcd = getattr(writer, "_avs_ia_header_bcd", None)
+    if term_bcd is None:
+        raise ValueError("Original terminal BCD header is unavailable")
+    # channel, photo count=1, interval=0, save=0 (upload now), max resolution, quality=1.
+    body = bytes([int(channel)]) + struct.pack(">HHBBBBBBB", 1, 0, 0, 0xFF, 1, 128, 64, 64, 128)
+    server_seq = _next_server_seq(terminal_id)
+    writer.write(build_packet(0x8801, term_bcd, server_seq, body))
+    await writer.drain()
+    logger.info("[avs-ia] -> JT808 0x8801 photo capture terminal=%s seq=%s channel=%s", terminal_id, server_seq, channel)
+    return {"ok": True, "seq": server_seq, "jt_msg_id": "0x8801", "channel": int(channel)}
 async def send_media_resource_query_cmd(*, terminal_id: str, channel: int, start_time: str, end_time: str) -> dict:
     """Send JT/T 1078 0x9205 to query historical recordings."""
     writer = active_connections.get(terminal_id)
