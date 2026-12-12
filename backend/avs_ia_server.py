@@ -5141,8 +5141,43 @@ async def avs_ia_talkback_stop(
             data_type=2,  # cerrar la sesión de audio abierta con data_type=2
         )
     except TerminalNotConnectedError:
-        # Si ya no está conectada, no existe una sesión TCP a la cual enviar stop.
-        return {"ok": True, "queued": False, "note": "Terminal ya no estaba conectado"}
+        # El backend HTTP puede no tener el socket: la cámara está conectada
+        # al proceso avs_ia_standalone. En ese caso NO declarar el stop exitoso
+        # ni descartarlo: encolar el 0x9102 para el dispatcher TCP, igual que
+        # hacemos con el start. El start posterior esperará el ACK correlacionado.
+        db = request.app.state.db
+        effective_id, reason = await _resolve_active_terminal_id(db, req.terminal_id)
+        queued_doc = {
+            "terminal_id": effective_id,
+            "cmd": "stop_stream",
+            "params": {
+                "channel": req.channel,
+                "data_type": 2,
+                "close_type": 0,
+                "stream_type": 0,
+            },
+            "status": "pending",
+            "created_at": datetime.now(timezone.utc),
+            "created_by": getattr(user, "user_id", None),
+            "is_talkback": True,
+            "requested_terminal_id": req.terminal_id,
+            "id_resolution": reason,
+            "queued_fallback": True,
+        }
+        queued = await db["avs_ia_commands_pending"].insert_one(queued_doc)
+        logger.warning(
+            "[talkback] backend sin socket local; 0x9102 encolado al TCP standalone "
+            "terminal=%s effective=%s channel=%s command_id=%s",
+            req.terminal_id, effective_id, req.channel, queued.inserted_id,
+        )
+        return {
+            "ok": True,
+            "queued": True,
+            "command_id": str(queued.inserted_id),
+            "effective_terminal_id": effective_id,
+            "id_resolution": reason,
+            "note": "Cierre 0x9102 encolado; la siguiente apertura esperará el ACK del DVR.",
+        }
 
     # Registrar el seq exacto para correlacionar el ACK 0x0001 del DVR.
     # El siguiente /talkback/start no podrá enviar 0x9101 hasta confirmarlo.
