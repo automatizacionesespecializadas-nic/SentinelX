@@ -16,7 +16,7 @@
  *   - Prefijo "ALERTA IA" en el título.
  */
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { View, Text, TouchableOpacity, StyleSheet, Platform } from "react-native";
+import { View, Text, TouchableOpacity, StyleSheet, Platform, Linking } from "react-native";
 import { AlertTriangle, X, ExternalLink, Video } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
@@ -42,6 +42,7 @@ type AvsAlert = {
   received_at?: string | null;
   device_time?: string | null;
   source?: string | null;
+  evidence_status?: "pending" | "uploaded" | "failed" | null;
 };
 
 // ----- helpers de persistencia -----
@@ -202,10 +203,29 @@ export default function AvsIaAlertNotifier({ onOpen }: { onOpen?: (alert: AvsAle
                   <ExternalLink size={12} color="#FFFFFF" />
                   <Text style={styles.openBtnText}>Ver cámara</Text>
                 </TouchableOpacity>
-                <View style={styles.ghostBtn}>
-                  <Video size={11} color={colors.text.muted} />
-                  <Text style={styles.ghostBtnText}>Clip pendiente</Text>
-                </View>
+                {a.evidence_status === "uploaded" ? (
+                  <TouchableOpacity
+                    style={styles.videoBtn}
+                    onPress={async () => {
+                      try {
+                        const r = await api.get<{ url: string }>(
+                          `/api/avs-ia/alerts/${encodeURIComponent(a.id)}/evidence-url`
+                        );
+                        if (r.ok && r.data?.url) await Linking.openURL(r.data.url);
+                      } catch (e) {
+                        console.warn("[AVS IA] No se pudo abrir evidencia", e);
+                      }
+                    }}
+                  >
+                    <Video size={11} color="#FFFFFF" />
+                    <Text style={styles.videoBtnText}>Ver video</Text>
+                  </TouchableOpacity>
+                ) : (
+                  <View style={styles.ghostBtn}>
+                    <Video size={11} color={colors.text.muted} />
+                    <Text style={styles.ghostBtnText}>Evidencia pendiente</Text>
+                  </View>
+                )}
               </View>
             </View>
             <TouchableOpacity
@@ -309,5 +329,7 @@ const styles = createThemedStyles(() => StyleSheet.create({
     opacity: 0.6,
   },
   ghostBtnText: { color: colors.text.muted, fontSize: 10, fontWeight: "600" },
+  videoBtn: { flexDirection: "row", alignItems: "center", backgroundColor: "#2563EB", paddingHorizontal: 10, paddingVertical: 4, borderRadius: radius.sm, gap: 4 },
+  videoBtnText: { color: "#FFFFFF", fontSize: 11, fontWeight: "700" },
   closeBtn: { padding: 4, marginLeft: 4 },
 }));
