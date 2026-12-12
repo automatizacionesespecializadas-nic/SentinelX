@@ -60,6 +60,8 @@ from avs_ia_server import (  # noqa: E402
     send_stream_start_cmd,
     send_media_resource_query_cmd,
     send_camera_capture_cmd,
+    send_media_file_upload_cmd,
+    decrypt_ftp_password,
     start_avs_ia_server,
     stop_avs_ia_server,
     TerminalNotConnectedError,
@@ -176,6 +178,50 @@ async def _process_pending_doc(coll, doc) -> None:
         except Exception as e:
             await coll.update_one({"_id": doc["_id"]}, {"$set": {"status": "error", "error": str(e), "errored_at": _utcnow()}})
             log.exception("Error sending 0x8801 photo capture to %s", tid)
+        return
+
+    if cmd == "download_video":
+        try:
+            ftp_host = str(os.environ.get("AVS_IA_FTP_HOST", "")).strip()
+            ftp_port = int(os.environ.get("AVS_IA_FTP_PORT", "21"))
+            if not ftp_host:
+                raise ValueError("AVS_IA_FTP_HOST is not configured on AVS-IA-TCP")
+            terminal_doc = await coll.database["avs_ia_terminals"].find_one({
+                "terminal_id": tid, "ftp_ingest_enabled": True,
+                "assignment_status": "assigned",
+            })
+            if not terminal_doc or not terminal_doc.get("ftp_ingest_password_encrypted"):
+                raise ValueError("Terminal FTP credentials are not configured")
+            ftp_password = decrypt_ftp_password(terminal_doc["ftp_ingest_password_encrypted"])
+            res = await send_media_file_upload_cmd(
+                terminal_id=tid,
+                server_host=ftp_host,
+                server_port=ftp_port,
+                username=tid,
+                password=ftp_password,
+                file_path=str(params["file_path"]),
+                channel=int(params.get("channel", 1)),
+                start_time=str(params["start_time"]),
+                end_time=str(params["end_time"]),
+                alarm_flag=int(params.get("alarm_flag", 0)),
+                resource_type=int(params.get("resource_type", 2)),
+                stream_type=int(params.get("stream_type", 1)),
+                storage_location=int(params.get("storage_location", 1)),
+            )
+            await coll.update_one({"_id": doc["_id"]}, {"$set": {
+                "status": "sent", "sent_at": _utcnow(), "result": res,
+                "jt_msg_id": "0x9206", "jt_seq": int(res["seq"]),
+                "ack_status": "pending", "ack_deadline_at": _utcnow(),
+            }})
+            log.info("JT1078 0x9206 sent terminal=%s alert_id=%s seq=%s",
+                     tid, params.get("alert_id"), res.get("seq"))
+        except TerminalNotConnectedError:
+            await coll.update_one({"_id": doc["_id"]}, {"$set": {"last_try_no_conn_at": _utcnow()}})
+        except Exception as e:
+            await coll.update_one({"_id": doc["_id"]}, {"$set": {
+                "status": "error", "error": str(e), "errored_at": _utcnow(),
+            }})
+            log.exception("Error sending JT1078 0x9206 to %s", tid)
         return
     if cmd == "query_media":
         try:
