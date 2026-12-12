@@ -393,7 +393,6 @@ export function AvsIaStreamView({
     video.onplaying = () => {
       flvPlaying = true;
       if (watchdog) clearTimeout(watchdog);
-      if (recoveryWatchdog) clearInterval(recoveryWatchdog);
       setStatus("🔴 En vivo · reproduciendo");
       catchUpToLive();
     };
@@ -570,6 +569,7 @@ export function AvsIaStreamView({
       cancelled = true;
       if (retryTimer) clearTimeout(retryTimer);
       if (watchdog) clearTimeout(watchdog);
+      if (recoveryWatchdog) clearInterval(recoveryWatchdog);
       try { hlsRef.current?.destroy?.(); } catch { /* noop */ }
       hlsRef.current = null;
       try { flvRef.current?.destroy?.(); } catch { /* noop */ }
