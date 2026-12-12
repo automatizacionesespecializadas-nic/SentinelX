@@ -4722,7 +4722,7 @@ async def avs_ia_alerts(
     rows = []
     async for r in db.avs_ia_alertas.find(q).sort("received_at", -1).limit(min(max(limit, 1), 500)):
         r["id"] = str(r.pop("_id"))
-        for dt_field in ("received_at", "device_time", "created_at", "closed_at"):
+        for dt_field in ("received_at", "device_time", "created_at", "closed_at", "evidence_uploaded_at"):
             v = r.get(dt_field)
             if isinstance(v, datetime):
                 if v.tzinfo is None:
