@@ -613,6 +613,75 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
     except Exception:
         logger.exception("No pude escribir resolution_trace")
 
+    # JT/T 1078 0x1205: inventory of historical recordings.
+    if msg_id == 0x1205:
+        body = parsed.get("body", b"") or b""
+        if len(body) < 6:
+            logger.warning("[avs-ia] 0x1205 too short terminal=%s len=%s", terminal_id, len(body))
+            return
+        query_seq = int.from_bytes(body[0:2], "big")
+        total = int.from_bytes(body[2:6], "big")
+        item_size = 28
+        available = body[6:]
+        resources = []
+        for idx in range(len(available) // item_size):
+            item = available[idx * item_size:(idx + 1) * item_size]
+            def _bcd_dt(raw):
+                digits = "".join(f"{(b >> 4) & 0x0F}{b & 0x0F}" for b in raw)
+                try:
+                    return datetime.strptime(digits, "%y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+                except Exception:
+                    return None
+            resources.append({
+                "channel": item[0],
+                "start_time": _bcd_dt(item[1:7]),
+                "end_time": _bcd_dt(item[7:13]),
+                "alarm_mark": int.from_bytes(item[13:21], "big"),
+                "resource_type": item[21],
+                "stream_type": item[22],
+                "memory_type": item[23],
+                "file_size": int.from_bytes(item[24:28], "big"),
+            })
+        try:
+            writer.write(build_general_ack(term_bcd, server_seq, client_seq, msg_id))
+            await writer.drain()
+        except Exception:
+            logger.exception("[avs-ia] Could not ACK 0x1205 terminal=%s", terminal_id)
+        query = await db["avs_ia_commands_pending"].find_one({
+            "terminal_id": terminal_id, "cmd": "query_media",
+            "jt_msg_id": "0x9205", "jt_seq": query_seq,
+        })
+        now = datetime.now(timezone.utc)
+        if query:
+            for resource in resources:
+                resource_doc = {**resource, "terminal_id": terminal_id,
+                                "query_command_id": str(query.get("_id")),
+                                "alert_id": (query.get("params") or {}).get("alert_id"),
+                                "received_at": now}
+                await db["avs_ia_media_resources"].update_one({
+                    "terminal_id": terminal_id, "channel": resource["channel"],
+                    "start_time": resource["start_time"], "end_time": resource["end_time"],
+                    "file_size": resource["file_size"],
+                }, {"$set": resource_doc}, upsert=True)
+            await db["avs_ia_commands_pending"].update_one({"_id": query["_id"]}, {"$set": {
+                "status": "completed", "completed_at": now, "resources_total": total,
+                "resources_received": len(resources),
+                "resources_truncated": len(available) % item_size != 0,
+            }})
+            alert_id = (query.get("params") or {}).get("alert_id")
+            if alert_id:
+                try:
+                    from bson import ObjectId
+                    await db.avs_ia_alertas.update_one({"_id": ObjectId(str(alert_id))}, {
+                        "$set": {"video_status": "resource_found" if resources else "no_recording",
+                                 "video_resources_count": total, "video_resource_query_at": now},
+                        "$push": {"video_resources": {"$each": resources}},
+                    })
+                except Exception:
+                    logger.exception("[avs-ia] Could not attach media inventory to alert %s", alert_id)
+        logger.info("[avs-ia] <- JT1078 0x1205 terminal=%s query_seq=%s total=%s parsed=%s",
+                    terminal_id, query_seq, total, len(resources))
+        return
     # ── 0x0001 — Respuesta General del Terminal (ACK del DVR a NUESTROS
     # comandos 0x9101/0x9102/0x8107/etc.). Clave para saber si el DVR
     # recibió el comando y si lo aceptó o lo rechazó.
