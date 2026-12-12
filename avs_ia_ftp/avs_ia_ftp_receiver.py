@@ -79,12 +79,16 @@ class SentinelXAuthorizer:
         return "SentinelX AVS-IA secure evidence gateway"
 
 
-def forward_to_sentinelx(local_path: str) -> None:
+def forward_to_sentinelx(local_path: str, ftp_username: str) -> None:
     file_path = pathlib.Path(local_path).resolve()
     try:
         relative = file_path.relative_to(FTP_ROOT).as_posix()
     except ValueError:
         raise ValueError("FTP upload path escaped FTP_ROOT")
+
+    parts = relative.split("/")
+    if len(parts) != 7 or parts[2] != "AVS_IA" or parts[3] != ftp_username:
+        raise ValueError("FTP user does not match the terminal ID in the upload path")
 
     size = file_path.stat().st_size
     if size <= 0 or size > MAX_UPLOAD_BYTES:
@@ -98,7 +102,7 @@ def forward_to_sentinelx(local_path: str) -> None:
                 response = httpx.post(
                     INGEST_URL,
                     params={"remote_path": relative},
-                    headers=HEADERS,
+                    headers={**HEADERS, "X-AVS-IA-FTP-USER": ftp_username},
                     files={"file": (file_path.name, stream, mime)},
                     timeout=httpx.Timeout(connect=15.0, read=600.0, write=600.0, pool=15.0),
                 )
@@ -129,7 +133,7 @@ class SentinelXFTPHandler(FTPHandler):
 
     def on_file_received(self, file):
         try:
-            forward_to_sentinelx(file)
+            forward_to_sentinelx(file, self.username)
         except Exception:
             LOG.exception("FTP upload rejected or could not be forwarded: %s", file)
 
