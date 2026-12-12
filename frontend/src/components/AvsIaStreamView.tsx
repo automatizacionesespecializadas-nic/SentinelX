@@ -488,12 +488,11 @@ export function AvsIaStreamView({
       const w = window as any;
       const stream = await w.navigator.mediaDevices.getUserMedia({
         audio: {
-          // Recuperar la captura procesada que estaba presente en la versión
-          // anterior con transmisión PC → DVR funcional. La cancelación de
-          // eco ayuda a evitar realimentación cuando el retorno DVR → PC está activo.
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
+          // En full-duplex, EC/NS/AGC pueden suprimir la voz del operador cuando
+          // el retorno del DVR está activo. Se desactivan para preservar la voz.
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
           channelCount: 1,
         },
         video: false,
