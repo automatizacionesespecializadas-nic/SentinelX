@@ -37,9 +37,6 @@ export function AvsIaStreamView({
     command_id?: string | null;
   } | null>(null);
   const [starting, setStarting] = useState(false);
-  // Recuperación acotada de HTTP-FLV para CH1 y CH2; no cambia comandos JT1078 ni audio.
-  const [streamRecoveryKey, setStreamRecoveryKey] = useState(0);
-  const flvRecoveryCountRef = React.useRef(0);
   const [status, setStatus] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const [talkback, setTalkback] = useState<"idle" | "connecting" | "stopping" | "live" | "error">("idle");
@@ -310,11 +307,6 @@ export function AvsIaStreamView({
     let mediaRetries = 0;
     let hlsFallbackStarted = false;
     let flvPlaying = false;
-    let lastMediaProgressAt = Date.now();
-    let lastMediaTime = videoRef.current?.currentTime ?? 0;
-    let stableProgressSince = Date.now();
-    let recoveryInProgress = false;
-    let recoveryWatchdog: any = null;
     const flvUrl = streamData?.flv_url;
     const hlsUrl = streamData?.hls_url;
     const video = videoRef.current;
@@ -337,58 +329,6 @@ export function AvsIaStreamView({
       } catch { /* el rango puede cambiar mientras MSE actualiza */ }
     };
 
-    const noteMediaProgress = () => {
-      const nowTime = video.currentTime;
-      if (Number.isFinite(nowTime) && nowTime > lastMediaTime + 0.12) {
-        lastMediaTime = nowTime;
-        lastMediaProgressAt = Date.now();
-        if (Date.now() - stableProgressSince >= 30000) {
-          flvRecoveryCountRef.current = 0;
-          stableProgressSince = Date.now();
-        }
-      }
-    };
-
-    const recoverStalledFlv = async (reason = "sin avance de video", force = false) => {
-      if (cancelled || !flvUrl || !flvPlaying || video.ended || recoveryInProgress ||
-          (!force && (video.paused || Date.now() - lastMediaProgressAt < 8000))) return;
-
-      if (flvRecoveryCountRef.current >= 4) {
-        setStatus(`⚠️ CH${channel} perdió continuidad FLV. Se agotaron 4 reconexiones automáticas; cambia de canal o vuelve a iniciar el stream.`);
-        if (recoveryWatchdog) clearInterval(recoveryWatchdog);
-        return;
-      }
-
-      recoveryInProgress = true;
-      flvRecoveryCountRef.current += 1;
-      const attempt = flvRecoveryCountRef.current;
-      setStatus(`🔄 CH${channel} ${reason}; reconectando HTTP-FLV (${attempt}/4)…`);
-
-      try {
-        const rr: any = await apiGet(
-          `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${channel}`,
-        );
-        if (cancelled) return;
-        if (rr?.found && rr?.flv_url) {
-          setStreamData((prev) => ({
-            ...(prev || { hls_url: null, flv_url: null, stream_id: null, queued: false, effective_terminal_id: null, id_resolution: null, command_id: null }),
-            hls_url: rr?.hls_url ?? prev?.hls_url ?? null,
-            flv_url: rr.flv_url,
-            stream_id: rr?.chosen_stream_path ?? prev?.stream_id ?? null,
-          }));
-        }
-        // Fuerza un teardown + nueva conexión TCP incluso si la URL no cambió.
-        setStreamRecoveryKey((value) => value + 1);
-      } catch {
-        if (!cancelled) setStreamRecoveryKey((value) => value + 1);
-      } finally {
-        recoveryInProgress = false;
-        lastMediaProgressAt = Date.now();
-        lastMediaTime = video.currentTime;
-        stableProgressSince = Date.now();
-      }
-    };
-
     video.onplaying = () => {
       flvPlaying = true;
       if (watchdog) clearTimeout(watchdog);
@@ -398,12 +338,10 @@ export function AvsIaStreamView({
     video.onwaiting = () => setStatus("⏳ Buffering…");
     video.onstalled = () => setStatus("⚠️ Stream pausado (no llega buffer)");
     video.onerror = () => setStatus("⚠️ Error del reproductor");
-    video.addEventListener("timeupdate", noteMediaProgress);
     video.addEventListener("progress", catchUpToLive);
     video.addEventListener("loadeddata", catchUpToLive);
     video.addEventListener("canplay", catchUpToLive);
     video.addEventListener("timeupdate", catchUpToLive);
-    if (flvUrl) recoveryWatchdog = setInterval(() => { void recoverStalledFlv(); }, 2000);
 
     const clearMediaSource = () => {
       try { video.pause(); } catch { /* noop */ }
@@ -543,9 +481,7 @@ export function AvsIaStreamView({
         );
         flvRef.current = player;
         player.on(w.flvjs.Events.ERROR, (_type: any, detail: any) => {
-          // Un error FLV aislado no debe desmontar inmediatamente MSE y
-          // pausar el elemento: primero renovar la conexión HTTP-FLV.
-          void recoverStalledFlv(`error FLV: ${String(detail || "desconocido")}`, true);
+          fallbackToHls(String(detail || "error FLV"));
         });
         player.attachMediaElement(video);
         player.load();
@@ -570,12 +506,10 @@ export function AvsIaStreamView({
       cancelled = true;
       if (retryTimer) clearTimeout(retryTimer);
       if (watchdog) clearTimeout(watchdog);
-      if (recoveryWatchdog) clearInterval(recoveryWatchdog);
       try { hlsRef.current?.destroy?.(); } catch { /* noop */ }
       hlsRef.current = null;
       try { flvRef.current?.destroy?.(); } catch { /* noop */ }
       flvRef.current = null;
-      video.removeEventListener("timeupdate", noteMediaProgress);
       video.removeEventListener("progress", catchUpToLive);
       video.removeEventListener("loadeddata", catchUpToLive);
       video.removeEventListener("canplay", catchUpToLive);
@@ -585,7 +519,7 @@ export function AvsIaStreamView({
       video.onstalled = null;
       video.onerror = null;
     };
-  }, [streamData?.flv_url, streamData?.hls_url, streamRecoveryKey, channel, terminalId]);
+  }, [streamData?.flv_url, streamData?.hls_url]);
 
   // ── Talkback LKM-WS ─────────────────────────────────────────────
   // Flujo: getUserMedia → AudioContext → ScriptProcessor (2048) →
