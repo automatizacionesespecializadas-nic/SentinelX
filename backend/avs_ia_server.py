@@ -5133,7 +5133,7 @@ async def avs_ia_terminal_ftp_credentials(
 async def avs_ia_list_drivers(
     request: Request,
     tenant_id: Optional[str] = None,
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(require_roles("admin_empresa", "super_admin")),
 ):
     """Empleados activos cuyo rol o cargo laboral corresponde a Conductor."""
     tenant = str(tenant_id or user.empresa_id or "").strip()
