@@ -58,6 +58,7 @@ from mongo_config import (  # noqa: E402
 from avs_ia_server import (  # noqa: E402
     active_connections,
     send_stream_start_cmd,
+    send_media_resource_query_cmd,
     start_avs_ia_server,
     stop_avs_ia_server,
     TerminalNotConnectedError,
@@ -96,7 +97,7 @@ async def _dispatch_pending_commands(db) -> None:
 
     while True:
         try:
-            cursor = coll.find({"status": "pending"}).sort("created_at", 1).limit(32)
+            cursor = coll.find({"status": "pending", "$or": [{"not_before": {"$exists": False}}, {"not_before": {"$lte": _utcnow()}}]}).sort("created_at", 1).limit(32)
             async for doc in cursor:
                 try:
                     await _process_pending_doc(coll, doc)
@@ -155,6 +156,26 @@ async def _process_pending_doc(coll, doc) -> None:
         log.warning(f"🔌 KICK_ALL ejecutado — sockets cerrados={kicked}")
         return
 
+    if cmd == "query_media":
+        try:
+            res = await send_media_resource_query_cmd(
+                terminal_id=tid,
+                channel=int(params.get("channel", 1)),
+                start_time=str(params["start_time"]),
+                end_time=str(params["end_time"]),
+            )
+            await coll.update_one({"_id": doc["_id"]}, {"$set": {
+                "status": "sent", "sent_at": _utcnow(), "result": res,
+                "jt_msg_id": "0x9205", "jt_seq": int(res["seq"]),
+                "ack_status": "pending", "ack_deadline_at": _utcnow(),
+            }})
+            log.info("JT1078 0x9205 sent terminal=%s command_id=%s seq=%s", tid, doc["_id"], res.get("seq"))
+        except TerminalNotConnectedError:
+            await coll.update_one({"_id": doc["_id"]}, {"$set": {"last_try_no_conn_at": _utcnow()}})
+        except Exception as e:
+            await coll.update_one({"_id": doc["_id"]}, {"$set": {"status": "error", "error": str(e), "errored_at": _utcnow()}})
+            log.exception("Error sending 0x9205 media query to %s", tid)
+        return
     if cmd not in ("start_stream", "stop_stream"):
         await coll.update_one(
             {"_id": doc["_id"]},
