@@ -2261,12 +2261,20 @@ async def avs_ia_live_map(
     STALE_AFTER_S = 15 * 60  # 15 minutos sin ping GPS → cámara se oculta
 
     # 1) Terminales canónicos vivos (excluyendo superseded/unknown-*)
+    terminal_query = {
+        "superseded_by": {"$exists": False},
+        "deleted_at": None,
+        "enabled": {"$ne": False},
+        "assignment_status": "assigned",
+        "terminal_id": {"$not": {"$regex": r"^unknown-"}},
+    }
+    if user.role != "super_admin":
+        terminal_query["tenant_id"] = str(user.empresa_id)
     terminals_cursor = db.avs_ia_terminals.find(
-        {
-            "superseded_by": {"$exists": False},
-            "terminal_id": {"$not": {"$regex": r"^unknown-"}},
-        },
-        {"_id": 0, "terminal_id": 1, "alias": 1, "placa": 1, "last_seen_at": 1},
+        terminal_query,
+        {"_id": 0, "terminal_id": 1, "alias": 1, "placa": 1,
+         "vehicle_plate": 1, "vin": 1, "driver_id": 1, "driver_name": 1,
+         "driver_code": 1, "last_seen_at": 1},
     )
     terminals = {t["terminal_id"]: t async for t in terminals_cursor}
     if not terminals:
@@ -2323,8 +2331,14 @@ async def avs_ia_live_map(
         t = terminals.get(tid, {})
         cameras.append({
             "terminal_id": tid,
+            "terminal_suffix": str(tid)[-6:],
             "alias": t.get("alias") or None,
-            "placa": t.get("placa") or None,
+            "placa": t.get("vehicle_plate") or t.get("placa") or None,
+            "vehicle_plate": t.get("vehicle_plate") or t.get("placa") or None,
+            "vin": t.get("vin") or None,
+            "driver_id": t.get("driver_id") or None,
+            "driver_name": t.get("driver_name") or None,
+            "driver_code": t.get("driver_code") or None,
             "lat": lat_f,
             "lng": lon_f,  # el frontend usa lng
             "speed_kmh": row.get("speed_kmh"),
@@ -5024,6 +5038,8 @@ async def avs_ia_terminal_assignment(
     company_id = str((payload or {}).get("empresa_id") or tenant_id).strip()
     vehicle_plate = str((payload or {}).get("vehicle_plate") or "").strip().upper()
     vehicle_vin = str((payload or {}).get("vin") or "").strip().upper()
+    alias = str((payload or {}).get("alias") or "").strip()[:80]
+    driver_id = str((payload or {}).get("driver_id") or "").strip()
     if user.role != "super_admin" and requested_tenant_id and requested_tenant_id != tenant_id:
         raise HTTPException(status_code=403, detail="No puede asignar cámaras a otro tenant")
     if not tenant_id:
@@ -5032,6 +5048,10 @@ async def avs_ia_terminal_assignment(
         raise HTTPException(status_code=400, detail="Los identificadores del tenant no son válidos")
     if len(vehicle_plate) > 20 or len(vehicle_vin) > 32:
         raise HTTPException(status_code=400, detail="La placa o el VIN exceden la longitud permitida")
+    if not alias:
+        raise HTTPException(status_code=400, detail="El nombre del DVR es obligatorio")
+    if len(alias) > 80:
+        raise HTTPException(status_code=400, detail="El nombre del DVR no puede superar 80 caracteres")
     db = request.app.state.db
     if not await db.empresas.find_one({"id": tenant_id, "deleted_at": None}, {"_id": 1}):
         raise HTTPException(status_code=404, detail="Tenant no encontrado")
@@ -5045,11 +5065,36 @@ async def avs_ia_terminal_assignment(
     assignment_fields = {
         "tenant_id": tenant_id, "empresa_id": company_id, "assignment_status": "assigned",
         "assignment_updated_at": now, "assignment_updated_by": user.user_id,
+        "alias": alias, "enabled": True, "deleted_at": None,
     }
     if vehicle_plate:
         assignment_fields["vehicle_plate"] = vehicle_plate
+    else:
+        assignment_fields["vehicle_plate"] = None
     if vehicle_vin:
         assignment_fields["vin"] = vehicle_vin
+    else:
+        assignment_fields["vin"] = None
+    if driver_id:
+        driver = await db.usuarios.find_one(
+            {"id": driver_id, "empresa_id": tenant_id, "deleted_at": None, "is_active": {"$ne": False}},
+            {"_id": 0, "id": 1, "nombre": 1, "codigo_empleado": 1, "role": 1, "cargo_id": 1},
+        )
+        if not driver:
+            raise HTTPException(status_code=404, detail="El conductor seleccionado no existe o está inactivo")
+        cargo = await db.cargos.find_one(
+            {"id": driver.get("cargo_id"), "empresa_id": tenant_id, "deleted_at": None},
+            {"_id": 0, "nombre": 1},
+        ) if driver.get("cargo_id") else None
+        is_driver = "conductor" in str(driver.get("role") or "").lower() or "conductor" in str((cargo or {}).get("nombre") or "").lower()
+        if not is_driver:
+            raise HTTPException(status_code=422, detail="El empleado debe tener rol o cargo Conductor")
+        assignment_fields.update({
+            "driver_id": driver["id"], "driver_name": driver.get("nombre"),
+            "driver_code": driver.get("codigo_empleado"),
+        })
+    else:
+        assignment_fields.update({"driver_id": None, "driver_name": None, "driver_code": None})
     await db.avs_ia_terminals.update_one({"terminal_id": terminal_id}, {"$set": assignment_fields})
     async for old_alert in db.avs_ia_alertas.find(
         {"terminal_id": terminal_id}, {"_id": 1, "tenant_id": 1, "empresa_id": 1}
@@ -5067,8 +5112,9 @@ async def avs_ia_terminal_assignment(
         if scope_patch:
             await db.avs_ia_alertas.update_one({"_id": old_alert["_id"]}, {"$set": scope_patch})
     return {"ok": True, "message": "DVR vinculado correctamente al tenant", "terminal_id": terminal_id,
-            "tenant_id": tenant_id, "empresa_id": company_id, "vehicle_plate": vehicle_plate,
-            "vin": vehicle_vin, "assignment_status": "assigned"}
+            "tenant_id": tenant_id, "empresa_id": company_id, "alias": alias,
+            "vehicle_plate": vehicle_plate, "vin": vehicle_vin,
+            "driver_id": driver_id or None, "assignment_status": "assigned"}
 
 
 @avs_ia_router.post("/terminals/{terminal_id}/ftp-credentials")
@@ -5081,6 +5127,145 @@ async def avs_ia_terminal_ftp_credentials(
         status_code=410,
         detail="FTP ahora se configura una sola vez por tenant: POST /api/avs-ia/tenants/{tenant_id}/ftp-credentials",
     )
+
+
+@avs_ia_router.get("/drivers")
+async def avs_ia_list_drivers(
+    request: Request,
+    tenant_id: Optional[str] = None,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Empleados activos cuyo rol o cargo laboral corresponde a Conductor."""
+    tenant = str(tenant_id or user.empresa_id or "").strip()
+    if user.role != "super_admin" and tenant != str(user.empresa_id):
+        raise HTTPException(status_code=403, detail="No puede consultar conductores de otro tenant")
+    if not tenant:
+        raise HTTPException(status_code=400, detail="Seleccione un tenant para consultar conductores")
+    db = request.app.state.db
+    driver_cargos = [
+        c["id"] async for c in db.cargos.find(
+            {"empresa_id": tenant, "deleted_at": None, "habilitado": {"$ne": False},
+             "nombre": {"$regex": "conductor", "$options": "i"}},
+            {"_id": 0, "id": 1},
+        )
+    ]
+    driver_query = {
+        "empresa_id": tenant, "deleted_at": None, "is_active": {"$ne": False},
+        "$or": [
+            {"role": {"$regex": "conductor", "$options": "i"}},
+            {"cargo_id": {"$in": driver_cargos}} if driver_cargos else {"cargo_id": "__no_matching_cargo__"},
+        ],
+    }
+    rows = [
+        e async for e in db.usuarios.find(
+            driver_query,
+            {"_id": 0, "id": 1, "nombre": 1, "codigo_empleado": 1, "role": 1, "cargo_id": 1},
+        ).sort("nombre", 1)
+    ]
+    cargo_by_id = {
+        c["id"]: c.get("nombre", "")
+        async for c in db.cargos.find(
+            {"id": {"$in": driver_cargos}}, {"_id": 0, "id": 1, "nombre": 1}
+        )
+    } if driver_cargos else {}
+    return [{
+        "id": e["id"], "nombre": e.get("nombre") or "Sin nombre",
+        "codigo_empleado": e.get("codigo_empleado"),
+        "role": e.get("role"), "cargo": cargo_by_id.get(e.get("cargo_id")) or "Conductor",
+    } for e in rows]
+
+
+@avs_ia_router.put("/terminals/{terminal_id}/details")
+async def avs_ia_terminal_details(
+    terminal_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("admin_empresa", "super_admin")),
+):
+    """Actualiza nombre, datos del vehículo y conductor asignado al DVR."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    db = request.app.state.db
+    q = {"terminal_id": terminal_id, "superseded_by": {"$exists": False}, "deleted_at": None}
+    if user.role != "super_admin":
+        q["tenant_id"] = str(user.empresa_id)
+    terminal = await db.avs_ia_terminals.find_one(q, {"_id": 0, "tenant_id": 1, "empresa_id": 1})
+    if not terminal:
+        raise HTTPException(status_code=404, detail="DVR no encontrado en este tenant")
+    tenant = str(terminal.get("tenant_id") or "")
+    alias = str((body or {}).get("alias") or "").strip()[:80]
+    plate = str((body or {}).get("vehicle_plate") or "").strip().upper()[:20]
+    vin = str((body or {}).get("vin") or "").strip().upper()[:32]
+    driver_id = str((body or {}).get("driver_id") or "").strip()
+    if not alias:
+        raise HTTPException(status_code=400, detail="El nombre del DVR es obligatorio")
+    fields = {"alias": alias, "vehicle_plate": plate or None, "vin": vin or None,
+              "details_updated_at": datetime.now(timezone.utc), "details_updated_by": user.user_id}
+    if driver_id:
+        driver = await db.usuarios.find_one(
+            {"id": driver_id, "empresa_id": tenant, "deleted_at": None, "is_active": {"$ne": False}},
+            {"_id": 0, "id": 1, "nombre": 1, "codigo_empleado": 1, "role": 1, "cargo_id": 1},
+        )
+        if not driver:
+            raise HTTPException(status_code=404, detail="El conductor seleccionado no existe o está inactivo")
+        cargo = await db.cargos.find_one(
+            {"id": driver.get("cargo_id"), "empresa_id": tenant, "deleted_at": None},
+            {"_id": 0, "nombre": 1},
+        ) if driver.get("cargo_id") else None
+        if "conductor" not in str(driver.get("role") or "").lower() and "conductor" not in str((cargo or {}).get("nombre") or "").lower():
+            raise HTTPException(status_code=422, detail="El empleado debe tener rol o cargo Conductor")
+        fields.update({"driver_id": driver["id"], "driver_name": driver.get("nombre"),
+                       "driver_code": driver.get("codigo_empleado")})
+    else:
+        fields.update({"driver_id": None, "driver_name": None, "driver_code": None})
+    await db.avs_ia_terminals.update_one(q, {"$set": fields})
+    return {"ok": True, "terminal_id": terminal_id, **fields}
+
+
+@avs_ia_router.patch("/terminals/{terminal_id}/status")
+async def avs_ia_terminal_status(
+    terminal_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("admin_empresa", "super_admin")),
+):
+    """Inhabilita o rehabilita un DVR sin borrar sus datos históricos."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance((body or {}).get("enabled"), bool):
+        raise HTTPException(status_code=400, detail="enabled debe ser true o false")
+    q = {"terminal_id": terminal_id, "superseded_by": {"$exists": False}, "deleted_at": None}
+    if user.role != "super_admin":
+        q["tenant_id"] = str(user.empresa_id)
+    res = await request.app.state.db.avs_ia_terminals.update_one(
+        q, {"$set": {"enabled": body["enabled"], "enabled_updated_at": datetime.now(timezone.utc),
+                     "enabled_updated_by": user.user_id}},
+    )
+    if not res.matched_count:
+        raise HTTPException(status_code=404, detail="DVR no encontrado en este tenant")
+    return {"ok": True, "terminal_id": terminal_id, "enabled": body["enabled"]}
+
+
+@avs_ia_router.delete("/terminals/{terminal_id}")
+async def avs_ia_terminal_delete(
+    terminal_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("admin_empresa", "super_admin")),
+):
+    """Baja lógica: oculta el DVR, conserva telemetría y alertas para auditoría."""
+    q = {"terminal_id": terminal_id, "superseded_by": {"$exists": False}, "deleted_at": None}
+    if user.role != "super_admin":
+        q["tenant_id"] = str(user.empresa_id)
+    now = datetime.now(timezone.utc)
+    res = await request.app.state.db.avs_ia_terminals.update_one(
+        q, {"$set": {"deleted_at": now, "deleted_by": user.user_id,
+                     "enabled": False, "assignment_status": "deleted"}},
+    )
+    if not res.matched_count:
+        raise HTTPException(status_code=404, detail="DVR no encontrado en este tenant")
+    return {"ok": True, "terminal_id": terminal_id, "deleted": True, "soft_delete": True}
 
 
 @avs_ia_router.post("/terminals/{terminal_id}/rename")
@@ -5103,7 +5288,7 @@ async def avs_ia_terminal_rename(
         return {"ok": False, "error": "alias_must_be_string"}
     alias = alias.strip()[:80]
     db = request.app.state.db
-    terminal_query = {"terminal_id": terminal_id, "superseded_by": {"$exists": False}}
+    terminal_query = {"terminal_id": terminal_id, "superseded_by": {"$exists": False}, "deleted_at": None}
     if user.role != "super_admin":
         terminal_query["tenant_id"] = str(user.empresa_id)
     res = await db.avs_ia_terminals.update_one(
