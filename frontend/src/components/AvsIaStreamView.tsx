@@ -41,6 +41,9 @@ export function AvsIaStreamView({
   const [err, setErr] = useState<string | null>(null);
   const [talkback, setTalkback] = useState<"idle" | "connecting" | "stopping" | "live" | "error">("idle");
   const [talkbackErr, setTalkbackErr] = useState<string | null>(null);
+  const [micDevices, setMicDevices] = useState<Array<{ deviceId: string; label: string }>>([]);
+  const [selectedMicId, setSelectedMicId] = useState("");
+  const [micLevel, setMicLevel] = useState(0);
   const videoRef = React.useRef<any>(null);
   const hlsRef = React.useRef<any>(null);
   const pcRef = React.useRef<any>(null);
@@ -83,6 +86,24 @@ export function AvsIaStreamView({
       return JSON.parse(text);
     } catch {
       return {};
+    }
+  };
+
+  const refreshMicDevices = async () => {
+    if (Platform.OS !== "web" || !((window as any).navigator?.mediaDevices?.enumerateDevices)) return;
+    try {
+      const devices = await (window as any).navigator.mediaDevices.enumerateDevices();
+      const inputs = devices
+        .filter((d: any) => d.kind === "audioinput")
+        .map((d: any, i: number) => ({
+          deviceId: String(d.deviceId || ""),
+          label: String(d.label || `Micrófono ${i + 1}`),
+        }))
+        .filter((d: any) => d.deviceId);
+      setMicDevices(inputs);
+      setSelectedMicId((current) => current || inputs[0]?.deviceId || "");
+    } catch (e) {
+      console.warn("[talkback] no se pudieron enumerar micrófonos", e);
     }
   };
 
@@ -501,6 +522,7 @@ export function AvsIaStreamView({
       //    cuando el operador también está escuchando a la cámara.
       const stream = await w.navigator.mediaDevices.getUserMedia({
         audio: {
+          ...(selectedMicId ? { deviceId: { ideal: selectedMicId } } : {}),
           // En full-duplex, EC/NS/AGC pueden suprimir la voz del operador cuando
           // el retorno del DVR está activo. Se desactivan para preservar la voz.
           echoCancellation: false,
@@ -511,6 +533,7 @@ export function AvsIaStreamView({
         video: false,
       });
       micStreamRef.current = stream;
+      void refreshMicDevices();
       const micTrack = stream.getAudioTracks?.()[0];
       const micSettings = micTrack?.getSettings?.() || {};
       console.info("[talkback-diag] mic track", {
@@ -691,6 +714,7 @@ export function AvsIaStreamView({
             outputSumSquares += v * v;
           }
           const outputRms = Math.sqrt(outputSumSquares / Math.max(1, pcm16.length));
+          setMicLevel(Math.round(outputRms));
           console.info("[talkback-diag] PCM", {
             block: tbDiagBlocks,
             contextState: audioCtx.state,
@@ -1147,6 +1171,33 @@ export function AvsIaStreamView({
           <Text style={styles.talkHelp}>
             Un solo botón mantiene simultáneamente el audio de la cámara hacia la PC y tu voz hacia el parlante del DVR.
           </Text>
+
+          {Platform.OS === "web" && React.createElement("div", {
+            style: { display: "flex", flexDirection: "column", gap: 6, marginTop: 8, marginBottom: 10 },
+          }, [
+            React.createElement("label", { key: "mic-label", style: { color: "#aebdca", fontSize: 12 } }, "Micrófono de entrada (PC)"),
+            React.createElement("select", {
+              key: "mic-select",
+              value: selectedMicId,
+              disabled: talkback === "connecting" || talkback === "live" || talkback === "stopping",
+              onFocus: () => { void refreshMicDevices(); },
+              onChange: (e: any) => setSelectedMicId(e.target.value),
+              style: { width: "100%", padding: "9px 10px", borderRadius: 8, background: "#152536", color: "#fff", border: "1px solid #52677b", fontSize: 12 },
+            }, [
+              React.createElement("option", { key: "default", value: "" }, "Micrófono predeterminado del sistema"),
+              ...micDevices.map((d, i) => React.createElement("option", { key: d.deviceId, value: d.deviceId }, d.label || `Micrófono ${i + 1}`)),
+            ]),
+            React.createElement("button", {
+              key: "mic-refresh",
+              type: "button",
+              onClick: () => { void refreshMicDevices(); },
+              style: { alignSelf: "flex-start", padding: "6px 10px", borderRadius: 7, background: "#263b50", color: "#fff", border: "1px solid #52677b", cursor: "pointer", fontSize: 11 },
+            }, "Actualizar lista de micrófonos"),
+            React.createElement("div", {
+              key: "mic-level",
+              style: { color: micLevel < 100 ? "#f0b45b" : "#8fd6a7", fontSize: 11 },
+            }, `Nivel PCM de entrada: ${micLevel} RMS${micLevel < 100 ? " — señal muy baja; verifica el micrófono seleccionado" : " — señal detectada"}`),
+          ])}
 
           {/* Un solo control público. La recepción DVR → PC se inicia
               internamente junto con el micrófono PC → DVR; nunca se pide
