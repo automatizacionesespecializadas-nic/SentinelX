@@ -82,6 +82,9 @@ export function startPcmaFlvPlayer(
 ): PcmaPlayerHandle {
   let stopped = false;
   let liveNotified = false;
+  const abortController = new AbortController();
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  const activeSources = new Set<any>();
 
   // AudioContext — usa el sampleRate del hardware; dejamos que el navegador
   // re-samplee al pasar el buffer, para evitar glitches.
@@ -134,6 +137,8 @@ export function startPcmaFlvPlayer(
     const rms = Math.sqrt(sumSq / takeN);
     pendingBuf = [];
     const src = audioCtx.createBufferSource();
+    activeSources.add(src);
+    src.onended = () => activeSources.delete(src);
     src.buffer = buf;
     src.connect(outNode);
     // Si el tiempo ideal ya pasó por jitter de red, re-sincronizamos
@@ -252,15 +257,15 @@ export function startPcmaFlvPlayer(
   // ── Fetch progresivo ──────────────────────────────────────────────────
   (async () => {
     try {
-      const resp = await fetch(flvUrl, { credentials: "omit" });
+      const resp = await fetch(flvUrl, { credentials: "omit", signal: abortController.signal });
       if (!resp.ok || !resp.body) {
         cb.onError?.(`FLV HTTP ${resp.status}`);
         return;
       }
-      const reader = resp.body.getReader();
+      reader = resp.body.getReader();
       // Resume AudioContext si vino en estado "suspended" (autoplay policy)
       try { await audioCtx.resume(); } catch { /* noop */ }
-      while (!stopped) {
+      while (!stopped && !abortController.signal.aborted) {
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.byteLength > 0) {
@@ -272,14 +277,29 @@ export function startPcmaFlvPlayer(
         }
       }
     } catch (e: any) {
-      if (!stopped) cb.onError?.(e?.message || String(e));
+      if (!stopped && e?.name !== "AbortError") cb.onError?.(e?.message || String(e));
+    } finally {
+      try { await reader?.cancel(); } catch { /* reader may already be closed */ }
+      reader = null;
     }
   })();
 
   return {
     stop: () => {
+      if (stopped) return;
       stopped = true;
-      try { audioCtx.close(); } catch { /* noop */ }
+      // Cerrar la conexión FLV HTTP en LKM; cerrar solo AudioContext no basta.
+      try { abortController.abort(); } catch { /* noop */ }
+      try { void reader?.cancel(); } catch { /* noop */ }
+      reader = null;
+      pendingBuf = [];
+      // Detener audio ya programado para que no se filtre a la sesión siguiente.
+      for (const source of activeSources) {
+        try { source.stop(); } catch { /* source may have ended */ }
+        try { source.disconnect(); } catch { /* noop */ }
+      }
+      activeSources.clear();
+      try { void audioCtx.close(); } catch { /* noop */ }
     },
     isPlaying: () => !stopped,
   };
