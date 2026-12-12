@@ -637,6 +637,16 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                 "ack_result_code": result_code, "media_ids": media_ids, "ack_received_at": now,
                 "status": "acknowledged" if result_code == 0 else "rejected",
             }})
+            capture_alert_id = (capture.get("params") or {}).get("alert_id")
+            if capture_alert_id and result_code != 0:
+                try:
+                    from bson import ObjectId
+                    await db.avs_ia_alertas.update_one(
+                        {"_id": ObjectId(str(capture_alert_id))},
+                        {"$set": {"photo_status": "failed", "photo_error_code": result_code}},
+                    )
+                except Exception:
+                    logger.exception("[avs-ia] Could not mark failed photo capture for alert=%s", capture_alert_id)
             for media_id in media_ids:
                 await db["avs_ia_media_pending"].update_one(
                     {"terminal_id": terminal_id, "media_id": media_id},
@@ -685,6 +695,25 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         content_type = mime_map.get(media_format, "application/octet-stream")
         media_kind = "photo" if media_type == 0 else ("video" if media_type == 2 else "other")
         pending = await db["avs_ia_media_pending"].find_one({"terminal_id": terminal_id, "media_id": media_id})
+        if not pending:
+            recent_capture = await db["avs_ia_commands_pending"].find_one(
+                {"terminal_id": terminal_id, "cmd": "capture_photo",
+                 "status": {"$in": ["sent", "acknowledged"]},
+                 "created_at": {"$gte": datetime.now(timezone.utc) - timedelta(minutes=5)}},
+                sort=[("created_at", -1)],
+            )
+            if recent_capture:
+                pending = {
+                    "terminal_id": terminal_id,
+                    "media_id": media_id,
+                    "alert_id": (recent_capture.get("params") or {}).get("alert_id"),
+                    "capture_command_id": str(recent_capture.get("_id")),
+                }
+                await db["avs_ia_media_pending"].update_one(
+                    {"terminal_id": terminal_id, "media_id": media_id},
+                    {"$set": {**pending, "status": "upload_received"}},
+                    upsert=True,
+                )
         alert_id = (pending or {}).get("alert_id")
         alert = None
         if alert_id:
@@ -1039,7 +1068,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         })
                         await db.avs_ia_alertas.update_one(
                             {"_id": ObjectId(event_alert_id)},
-                            {"$set": {"video_status": "query_pending", "video_query_requested_at": now}},
+                            {"$set": {"video_status": "query_pending", "video_query_requested_at": now, "photo_status": "capture_pending"}},
                         )
                         logger.info("[avs-ia] queued historical-media query alert=%s terminal=%s",
                                     event_alert_id, terminal_id)
