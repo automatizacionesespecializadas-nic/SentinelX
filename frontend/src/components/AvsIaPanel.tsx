@@ -28,6 +28,7 @@ import {
   StyleSheet,
   Alert,
   Platform,
+  Linking,
 } from "react-native";
 import { Camera, Wifi, WifiOff, Play, AlertTriangle, RefreshCw, CheckCircle2, XCircle } from "lucide-react-native";
 import { colors, spacing, radius, typography } from "@/src/theme";
@@ -81,6 +82,8 @@ interface AvsIaAlert {
   alarm_type_label?: string | null;  // "DMS (fatiga/distracción)" etc.
   alarm_level?: number | null;       // 1=baja 2=media 3=alta
   raw_hex?: string | null;
+  evidence_status?: "pending" | "uploaded" | "failed" | null;
+  evidence_content_type?: string | null;
 }
 
 interface StatusRes {
@@ -687,6 +690,20 @@ export function AvsIaPanel() {
   };
 
   const router = useRouter();
+  const openAlertEvidence = async (alertId: string) => {
+    try {
+      const token = await getToken();
+      const result: any = await apiGet(
+        `/api/avs-ia/alerts/${encodeURIComponent(alertId)}/evidence-url`,
+        token,
+      );
+      if (!result?.url) throw new Error("El servidor no devolvió el enlace del video");
+      await Linking.openURL(result.url);
+    } catch (e: any) {
+      Alert.alert("Evidencia de alerta", e?.message || "El video todavía no está disponible");
+    }
+  };
+
   const startStream = (terminal_id: string) => {
     // Navegamos a la página dedicada /avs-ia/stream/[terminalId] en vez de
     // abrir un modal. La página se encarga de llamar al endpoint, mostrar
@@ -1238,6 +1255,8 @@ export function AvsIaPanel() {
                               color={typeInfo.color}
                               fmtDateTime={fmtDateTime}
                               termLabel={display}
+                              onViewVideo={() => a.id && openAlertEvidence(a.id)}
+                              onViewCamera={() => startStream(t.terminal_id)}
                             />
                           )}
                         </View>
@@ -1267,11 +1286,15 @@ function AlertInlineDetail({
   color,
   fmtDateTime,
   termLabel,
+  onViewVideo,
+  onViewCamera,
 }: {
   alert: AvsIaAlert;
   color: string;
   fmtDateTime: (iso: string | null | undefined) => string;
   termLabel: string;
+  onViewVideo: () => void;
+  onViewCamera: () => void;
 }) {
   const rows: [string, string][] = [];
   const addRow = (k: string, v: string | number | null | undefined) => {
@@ -1320,6 +1343,26 @@ function AlertInlineDetail({
           </Text>
         </View>
       ))}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: spacing.sm }}>
+        <TouchableOpacity
+          onPress={onViewCamera}
+          style={{ backgroundColor: "#D97706", borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8 }}
+        >
+          <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver cámara</Text>
+        </TouchableOpacity>
+        {alert.evidence_status === "uploaded" ? (
+          <TouchableOpacity
+            onPress={onViewVideo}
+            style={{ backgroundColor: "#2563EB", borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8 }}
+          >
+            <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver video</Text>
+          </TouchableOpacity>
+        ) : (
+          <View style={{ borderWidth: 1, borderColor: colors.surface.border, borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8 }}>
+            <Text style={{ color: colors.text.muted, fontSize: 12 }}>Evidencia pendiente</Text>
+          </View>
+        )}
+      </View>
       {alert.raw_hex && (
         <>
           <Text style={{ color: colors.text.muted, fontSize: 10, marginTop: 6, marginBottom: 2 }}>
