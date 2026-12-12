@@ -613,6 +613,136 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
     except Exception:
         logger.exception("No pude escribir resolution_trace")
 
+    # JT/T 808 0x0805: response to the immediate camera capture command.
+    if msg_id == 0x0805:
+        body = parsed.get("body", b"") or b""
+        if len(body) < 5:
+            logger.warning("[avs-ia] 0x0805 too short terminal=%s", terminal_id)
+            return
+        command_seq = int.from_bytes(body[0:2], "big")
+        result_code = body[2]
+        media_count = int.from_bytes(body[3:5], "big")
+        ids_raw = body[5:5 + media_count * 4]
+        media_ids = [int.from_bytes(ids_raw[i:i + 4], "big") for i in range(0, len(ids_raw) - 3, 4)]
+        writer.write(build_general_ack(term_bcd, server_seq, client_seq, msg_id))
+        await writer.drain()
+        capture = await db["avs_ia_commands_pending"].find_one({
+            "terminal_id": terminal_id, "cmd": "capture_photo",
+            "jt_msg_id": "0x8801", "jt_seq": command_seq,
+        })
+        now = datetime.now(timezone.utc)
+        if capture:
+            await db["avs_ia_commands_pending"].update_one({"_id": capture["_id"]}, {"$set": {
+                "ack_status": "acknowledged" if result_code == 0 else "rejected",
+                "ack_result_code": result_code, "media_ids": media_ids, "ack_received_at": now,
+                "status": "acknowledged" if result_code == 0 else "rejected",
+            }})
+            for media_id in media_ids:
+                await db["avs_ia_media_pending"].update_one(
+                    {"terminal_id": terminal_id, "media_id": media_id},
+                    {"$set": {"terminal_id": terminal_id, "media_id": media_id,
+                              "alert_id": (capture.get("params") or {}).get("alert_id"),
+                              "capture_command_id": str(capture.get("_id")),
+                              "status": "awaiting_upload", "created_at": now}},
+                    upsert=True,
+                )
+        logger.info("[avs-ia] <- 0x0805 terminal=%s request_seq=%s result=%s media_ids=%s",
+                    terminal_id, command_seq, result_code, media_ids)
+        return
+
+    # JT/T 808 0x0800: multimedia metadata announcement.
+    if msg_id == 0x0800:
+        body = parsed.get("body", b"") or b""
+        if len(body) < 8:
+            logger.warning("[avs-ia] 0x0800 too short terminal=%s", terminal_id)
+            return
+        media_id = int.from_bytes(body[0:4], "big")
+        meta = {"media_type": body[4], "media_format": body[5],
+                "event_code": body[6], "channel": body[7],
+                "metadata_received_at": datetime.now(timezone.utc)}
+        await db["avs_ia_media_pending"].update_one(
+            {"terminal_id": terminal_id, "media_id": media_id},
+            {"$set": {"terminal_id": terminal_id, "media_id": media_id, **meta},
+             "$setOnInsert": {"status": "metadata_received"}},
+            upsert=True,
+        )
+        writer.write(build_general_ack(term_bcd, server_seq, client_seq, msg_id))
+        await writer.drain()
+        logger.info("[avs-ia] <- 0x0800 terminal=%s media_id=%s type=%s format=%s channel=%s",
+                    terminal_id, media_id, body[4], body[5], body[7])
+        return
+
+    # JT/T 808 0x0801: media bytes. The connection-level reassembler runs before this handler.
+    if msg_id == 0x0801:
+        body = parsed.get("body", b"") or b""
+        if len(body) <= 36:
+            logger.warning("[avs-ia] 0x0801 has no media payload terminal=%s len=%s", terminal_id, len(body))
+            return
+        media_id = int.from_bytes(body[0:4], "big")
+        media_type, media_format, event_code, channel = body[4:8]
+        payload = body[36:]
+        mime_map = {0: "image/jpeg", 1: "image/tiff", 2: "audio/mpeg", 3: "audio/wav", 4: "video/x-ms-wmv"}
+        content_type = mime_map.get(media_format, "application/octet-stream")
+        media_kind = "photo" if media_type == 0 else ("video" if media_type == 2 else "other")
+        pending = await db["avs_ia_media_pending"].find_one({"terminal_id": terminal_id, "media_id": media_id})
+        alert_id = (pending or {}).get("alert_id")
+        alert = None
+        if alert_id:
+            try:
+                from bson import ObjectId
+                alert = await db.avs_ia_alertas.find_one({"_id": ObjectId(str(alert_id))})
+            except Exception:
+                alert = None
+        terminal_doc = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id}) or {}
+        company_id = str((alert or {}).get("empresa_id") or terminal_doc.get("empresa_id") or "sin-empresa")
+        tenant_id = str((alert or {}).get("tenant_id") or terminal_doc.get("tenant_id") or company_id)
+        safe = lambda value: re.sub(r"[^A-Za-z0-9_.-]+", "-", str(value or "x")).strip("-") or "x"
+        now = datetime.now(timezone.utc)
+        try:
+            device_dt = datetime.strptime("".join(f"{(b >> 4) & 15}{b & 15}" for b in body[30:36]), "%y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+        except Exception:
+            device_dt = now
+        date_part = device_dt.strftime("%Y-%m-%d")
+        ext = {"image/jpeg": "jpg", "image/tiff": "tif", "video/x-ms-wmv": "wmv"}.get(content_type, "bin")
+        filename = ("photo_" if media_kind == "photo" else "video_") + str(media_id) + "." + ext
+        alert_folder = safe(alert_id or ("unassigned-" + str(media_id)))
+        key = (f"SentinelX/{safe(tenant_id)}/{safe(company_id)}/AVS_IA/{safe(terminal_id)}/"
+               f"{date_part}/{alert_folder}/{filename}")
+        try:
+            stored = await avs_storage.put_bytes(key, payload, content_type=content_type, metadata={
+                "tenant_id": tenant_id, "empresa_id": company_id, "terminal_id": terminal_id,
+                "alert_id": alert_id or "", "media_id": media_id, "source": "jt808_0x0801",
+            })
+            evidence_entry = {"kind": media_kind, "key": stored["key"],
+                              "content_type": content_type, "size": stored["size"],
+                              "media_id": media_id, "uploaded_at": now, "source": "jt808_0x0801"}
+            if alert_id and alert:
+                update = {"evidence_status": "uploaded", "evidence_updated_at": now}
+                if media_kind == "photo":
+                    update.update({"photo_key": stored["key"], "photo_content_type": content_type,
+                                   "photo_size": stored["size"], "photo_uploaded_at": now,
+                                   "photo_status": "uploaded"})
+                elif media_kind == "video":
+                    update.update({"evidence_key": stored["key"], "evidence_content_type": content_type,
+                                   "evidence_size": stored["size"], "evidence_uploaded_at": now,
+                                   "video_status": "uploaded"})
+                await db.avs_ia_alertas.update_one(
+                    {"_id": alert["_id"]},
+                    {"$set": update, "$push": {"evidence_files": evidence_entry}},
+                )
+            await db["avs_ia_media_pending"].update_one(
+                {"terminal_id": terminal_id, "media_id": media_id},
+                {"$set": {"status": "uploaded", "storage_key": stored["key"],
+                          "size": stored["size"], "content_type": content_type, "uploaded_at": now}},
+                upsert=True,
+            )
+            logger.info("[avs-ia] media stored terminal=%s media_id=%s kind=%s bytes=%s key=%s",
+                        terminal_id, media_id, media_kind, len(payload), stored["key"])
+        except Exception:
+            logger.exception("[avs-ia] Could not store JT808 media terminal=%s media_id=%s", terminal_id, media_id)
+        writer.write(build_packet(0x8800, term_bcd, server_seq, media_id.to_bytes(4, "big")))
+        await writer.drain()
+        return
     # JT/T 1078 0x1205: inventory of historical recordings.
     if msg_id == 0x1205:
         body = parsed.get("body", b"") or b""
