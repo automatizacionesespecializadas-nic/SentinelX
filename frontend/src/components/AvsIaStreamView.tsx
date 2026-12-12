@@ -170,7 +170,7 @@ export function AvsIaStreamView({
         await apiPost("/api/avs-ia/stream/stop", {
           terminal_id: terminalId,
           channel,
-          data_type: 1,
+          data_type: 0,
           stream_type: prevQuality ? 0 : 1,
         });
       } catch {
@@ -199,9 +199,11 @@ export function AvsIaStreamView({
       const r: any = await apiPost("/api/avs-ia/stream/start", {
         terminal_id: terminalId,
         channel,
-        // Solo video: los DVR Streamax envían audio con PT propietarios
-        // que LKM no decodifica. Pedir solo video reduce bitrate.
-        data_type: 1,
+        // Streamax AD Plus: solicitar A+V. Las pruebas JT808 muestran
+        // rechazo de data_type=1 (solo video); A+V permite que el DVR
+        // abra la sesión JT1078 y LKM descarte/transcodifique el audio
+        // según el muxer sin perder el track de video.
+        data_type: 0,
         // 0=main (alta/HD), 1=sub (baja, menos bitrate)
         stream_type: hiQuality ? 0 : 1,
       });
