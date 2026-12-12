@@ -692,9 +692,12 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         media_id = int.from_bytes(body[0:4], "big")
         media_type, media_format, event_code, channel = body[4:8]
         payload = body[36:]
-        mime_map = {0: "image/jpeg", 1: "image/tiff", 2: "audio/mpeg", 3: "audio/wav", 4: "video/x-ms-wmv"}
+        mime_map = {
+            0: "image/jpeg", 1: "image/tiff", 2: "audio/mpeg", 3: "audio/wav",
+            4: "video/x-ms-wmv", 5: "video/x-msvideo", 6: "video/mp4",
+        }
         content_type = mime_map.get(media_format, "application/octet-stream")
-        media_kind = "photo" if media_type == 0 else ("video" if media_type == 2 else "other")
+        media_kind = "photo" if media_type == 0 else ("video" if media_type in (2, 3) else "other")
         pending = await db["avs_ia_media_pending"].find_one({"terminal_id": terminal_id, "media_id": media_id})
         if not pending:
             recent_capture = await db["avs_ia_commands_pending"].find_one(
@@ -743,8 +746,12 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         except Exception:
             device_dt = now
         date_part = device_dt.strftime("%Y-%m-%d")
-        ext = {"image/jpeg": "jpg", "image/tiff": "tif", "video/x-ms-wmv": "wmv"}.get(content_type, "bin")
-        filename = ("photo_" if media_kind == "photo" else "video_") + str(media_id) + "." + ext
+        ext = {
+            "image/jpeg": "jpg", "image/tiff": "tif", "video/x-ms-wmv": "wmv",
+            "video/x-msvideo": "avi", "video/mp4": "mp4", "audio/mpeg": "mp3", "audio/wav": "wav",
+        }.get(content_type, "bin")
+        filename = ("foto." if media_kind == "photo" else
+                    "video_completo." if media_kind == "video" else "media_") + ext
         alert_folder = safe(alert_id or ("unassigned-" + str(media_id)))
         key = (f"SentinelX/{safe(tenant_id)}/{safe(company_id)}/AVS_IA/{safe(terminal_id)}/"
                f"{date_part}/{alert_folder}/{filename}")
@@ -763,7 +770,9 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                    "photo_size": stored["size"], "photo_uploaded_at": now,
                                    "photo_status": "uploaded"})
                 elif media_kind == "video":
-                    update.update({"evidence_key": stored["key"], "evidence_content_type": content_type,
+                    update.update({"video_completo_key": stored["key"], "video_completo_content_type": content_type,
+                                   "video_completo_size": stored["size"], "video_completo_uploaded_at": now,
+                                   "evidence_key": stored["key"], "evidence_content_type": content_type,
                                    "evidence_size": stored["size"], "evidence_uploaded_at": now,
                                    "video_status": "uploaded"})
                 await db.avs_ia_alertas.update_one(
@@ -5263,6 +5272,7 @@ async def avs_ia_alert_evidence_url(
     alert_id: str,
     request: Request,
     kind: str = "video",
+    slot: str = "completo",
     user: CurrentUser = Depends(get_current_user),
 ):
     """Entrega una URL firmada temporal para foto o video privado."""
@@ -5270,6 +5280,8 @@ async def avs_ia_alert_evidence_url(
 
     if kind not in ("photo", "video"):
         raise HTTPException(status_code=400, detail="kind debe ser photo o video")
+    if slot not in ("antes", "despues", "completo"):
+        raise HTTPException(status_code=400, detail="slot debe ser antes, despues o completo")
     try:
         oid = ObjectId(alert_id)
     except Exception:
@@ -5279,15 +5291,22 @@ async def avs_ia_alert_evidence_url(
     projection = {
         "evidence_key": 1, "evidence_content_type": 1,
         "photo_key": 1, "photo_content_type": 1,
-        "empresa_id": 1,
+        "video_antes_key": 1, "video_antes_content_type": 1,
+        "video_despues_key": 1, "video_despues_content_type": 1,
+        "video_completo_key": 1, "video_completo_content_type": 1,
+        "tenant_id": 1, "empresa_id": 1,
     }
     alert = await db.avs_ia_alertas.find_one({"_id": oid}, projection)
     if not alert:
         raise HTTPException(status_code=404, detail="Alerta no encontrada")
     if str(alert.get("empresa_id") or user.empresa_id) != str(user.empresa_id):
         raise HTTPException(status_code=404, detail="Alerta no encontrada")
-    key = alert.get("photo_key") if kind == "photo" else alert.get("evidence_key")
-    content_type = alert.get("photo_content_type") if kind == "photo" else alert.get("evidence_content_type")
+    if kind == "photo":
+        key = alert.get("photo_key")
+        content_type = alert.get("photo_content_type")
+    else:
+        key = alert.get(f"video_{slot}_key") or (alert.get("evidence_key") if slot == "completo" else None)
+        content_type = alert.get(f"video_{slot}_content_type") or (alert.get("evidence_content_type") if slot == "completo" else None)
     if not key:
         raise HTTPException(status_code=404, detail=f"{'La foto' if kind == 'photo' else 'El video'} todavía no está disponible")
     try:
