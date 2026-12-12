@@ -39,7 +39,7 @@ export function AvsIaStreamView({
   const [starting, setStarting] = useState(false);
   const [status, setStatus] = useState("");
   const [err, setErr] = useState<string | null>(null);
-  const [talkback, setTalkback] = useState<"idle" | "connecting" | "live" | "error">("idle");
+  const [talkback, setTalkback] = useState<"idle" | "connecting" | "stopping" | "live" | "error">("idle");
   const [talkbackErr, setTalkbackErr] = useState<string | null>(null);
   const videoRef = React.useRef<any>(null);
   const hlsRef = React.useRef<any>(null);
@@ -140,7 +140,7 @@ export function AvsIaStreamView({
   // LKM republica. Sin esto, el usuario veía la misma imagen porque
   // el <video> seguía reproduciendo el m3u8 del canal anterior.
   const changeChannel = useCallback((ch: number) => {
-    if (ch === channel || starting || talkback === "connecting" || talkback === "live") return;
+    if (ch === channel || starting || talkback === "connecting" || talkback === "stopping" || talkback === "live") return;
     try {
       hlsRef.current?.destroy?.();
     } catch {
@@ -451,7 +451,7 @@ export function AvsIaStreamView({
       setTalkbackErr("Solo web por ahora");
       return;
     }
-    if (talkback === "live" || talkback === "connecting") return;
+    if (talkback === "live" || talkback === "connecting" || talkback === "stopping") return;
     setTalkback("connecting");
     try {
       // Un único 0x9101 data_type=2 abre la sesión JT1078 de intercom.
@@ -689,16 +689,21 @@ export function AvsIaStreamView({
   };
 
   const stopTalkback = async () => {
+    if (talkback === "stopping") return;
+    // Bloquear reactivación hasta que el backend haya aceptado el cierre.
+    setTalkback("stopping");
+    setTalkbackErr(null);
     await _cleanupTalkback();
     stopListen();
-    setTalkback("idle");
     try {
       await apiPost("/api/avs-ia/talkback/stop", {
         terminal_id: terminalId,
         channel,
       });
-    } catch {
-      /* noop */
+      setTalkback("idle");
+    } catch (e: any) {
+      setTalkback("error");
+      setTalkbackErr(e?.message || String(e));
     }
   };
 
@@ -1072,14 +1077,14 @@ export function AvsIaStreamView({
           {/* ÚNICO control de audio: full-duplex */}
           <TouchableOpacity
             onPress={() => talkback === "live" ? stopTalkback() : startTalkback()}
-            disabled={Platform.OS !== "web" || talkback === "connecting"}
+            disabled={Platform.OS !== "web" || talkback === "connecting" || talkback === "stopping"}
             style={[
               styles.listenBtn,
               {
                 backgroundColor:
                   talkback === "live"
                     ? colors.tactical.panic
-                    : talkback === "connecting"
+                    : talkback === "connecting" || talkback === "stopping"
                     ? colors.tactical.warning
                     : "#1a3a5c",
                 opacity: Platform.OS !== "web" ? 0.5 : 1,
@@ -1095,6 +1100,8 @@ export function AvsIaStreamView({
                 ? "🔴 Audio bidireccional activo — tocar para detener"
                 : talkback === "connecting"
                 ? "⏳ Conectando audio en ambos sentidos…"
+                : talkback === "stopping"
+                ? "⏳ Cerrando sesión en el DVR…"
                 : "🎤 Activar audio bidireccional"}
             </Text>
           </TouchableOpacity>
