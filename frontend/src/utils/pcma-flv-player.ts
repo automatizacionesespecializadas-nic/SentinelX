@@ -118,6 +118,8 @@ export function startPcmaFlvPlayer(
   // y el siguiente tenía desalineación de pocos ms respecto a nextStartAt.
   const BATCH_SAMPLES = Math.round(sampleRate * 0.2); // 200 ms
   let pendingBuf: number[] = [];
+  // Última muestra cruda entre tags FLV, únicamente para diagnóstico.
+  let lastRawSample = 0;
   // Última muestra PCMA cruda: se usa solo para medir saltos entre tags,
   // nunca para modificar la forma de onda.
   // Diagnóstico RX no intrusivo: no altera los samples ni el procesamiento.
@@ -178,7 +180,6 @@ export function startPcmaFlvPlayer(
     if (stopped) return;
     // Conserva la forma de onda PCMA original. Solo elimina impulsos
     // aislados de una muestra, sin limitar pendientes ni transiciones de voz.
-    let lastRawSample = (feedSamples as any)._lastRawSample || 0;
     for (let i = 0; i < samples.length; i++) {
       const current = samples[i];
       const delta = current - lastRawSample;
@@ -203,7 +204,6 @@ export function startPcmaFlvPlayer(
       diagCleanSumSq += cleaned * cleaned;
       pendingBuf.push(cleaned);
     }
-    (feedSamples as any)._lastRawSample = lastRawSample;
     const diagNow = Date.now();
     if (diagSamples > 0 && diagNow - diagStartedAt >= 1000) {
       console.info("[pcma-rx]", {
