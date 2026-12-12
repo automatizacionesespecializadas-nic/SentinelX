@@ -2148,9 +2148,12 @@ async def avs_ia_terminals(request: Request, user: CurrentUser = Depends(get_cur
 
     # Filtramos terminales "superseded" (unknown-* reemplazados por ICCID
     # real) para que el panel no muestre duplicados fantasma.
+    terminal_query = {"superseded_by": {"$exists": False}}
+    if user.role != "super_admin":
+        terminal_query["tenant_id"] = str(user.empresa_id)
     rows = [
         r async for r in db.avs_ia_terminals.find(
-            {"superseded_by": {"$exists": False}},
+            terminal_query,
             {"_id": 0},
         ).sort("last_seen_at", -1)
     ]
@@ -5001,8 +5004,8 @@ async def avs_ia_terminal_assignment(
     terminal = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id, "superseded_by": {"$exists": False}})
     if not terminal:
         raise HTTPException(status_code=404, detail="Terminal no encontrado")
-    if user.role != "super_admin" and terminal.get("tenant_id") not in (None, "", tenant_id):
-        raise HTTPException(status_code=403, detail="La cámara ya pertenece a otro tenant")
+    if user.role != "super_admin" and terminal.get("tenant_id") != tenant_id:
+        raise HTTPException(status_code=403, detail="Un super_admin debe asignar primero el terminal a este tenant")
     now = datetime.now(timezone.utc)
     await db.avs_ia_terminals.update_one({"terminal_id": terminal_id}, {"$set": {
         "tenant_id": tenant_id, "empresa_id": company_id, "assignment_status": "assigned",
@@ -5071,8 +5074,11 @@ async def avs_ia_terminal_rename(
         return {"ok": False, "error": "alias_must_be_string"}
     alias = alias.strip()[:80]
     db = request.app.state.db
+    terminal_query = {"terminal_id": terminal_id, "superseded_by": {"$exists": False}}
+    if user.role != "super_admin":
+        terminal_query["tenant_id"] = str(user.empresa_id)
     res = await db.avs_ia_terminals.update_one(
-        {"terminal_id": terminal_id, "superseded_by": {"$exists": False}},
+        terminal_query,
         {"$set": {"alias": alias, "alias_updated_at": datetime.now(timezone.utc)}},
     )
     return {"ok": True, "matched": res.matched_count, "modified": res.modified_count, "alias": alias}
@@ -5370,6 +5376,11 @@ async def avs_ia_alerts(
     q: Dict[str, Any] = {}
     if estado:
         q["estado"] = estado
+    if user.role != "super_admin":
+        q["$or"] = [
+            {"tenant_id": str(user.empresa_id)},
+            {"tenant_id": {"$in": [None, ""]}, "empresa_id": str(user.empresa_id)},
+        ]
     # Iter 78 (follow-up) — Incluimos el id string para que el frontend
     # pueda cerrar la alerta correcta. Convertimos ObjectId → str.
     # IMPORTANTE: PyMongo lee datetimes de Mongo como NAIVE (sin tz).
@@ -5412,8 +5423,8 @@ async def avs_ia_upload_alert_evidence(
 
     # Aislamiento por empresa: la alerta debe pertenecer a la empresa del JWT.
     empresa_id = str(getattr(user, "empresa_id", "") or "")
-    alert_empresa = str(alert.get("empresa_id") or alert.get("empresa") or "")
-    if not empresa_id or (alert_empresa and alert_empresa != empresa_id):
+    alert_tenant = str(alert.get("tenant_id") or alert.get("empresa_id") or alert.get("empresa") or "")
+    if user.role != "super_admin" and (not empresa_id or (alert_tenant and alert_tenant != empresa_id)):
         raise HTTPException(status_code=404, detail="Alerta no encontrada")
 
     allowed_types = {
@@ -5547,7 +5558,8 @@ async def avs_ia_alert_evidence_url(
     alert = await db.avs_ia_alertas.find_one({"_id": oid}, projection)
     if not alert:
         raise HTTPException(status_code=404, detail="Alerta no encontrada")
-    if str(alert.get("empresa_id") or user.empresa_id) != str(user.empresa_id):
+    alert_tenant = str(alert.get("tenant_id") or alert.get("empresa_id") or "")
+    if user.role != "super_admin" and alert_tenant != str(user.empresa_id):
         raise HTTPException(status_code=404, detail="Alerta no encontrada")
     if kind == "photo":
         key = alert.get("photo_key")
@@ -5593,8 +5605,14 @@ async def avs_ia_close_alert(
         oid = ObjectId(alert_id)
     except Exception:
         raise HTTPException(status_code=400, detail="alert_id inválido")
+    close_query = {"_id": oid, "estado": "activa"}
+    if user.role != "super_admin":
+        close_query["$or"] = [
+            {"tenant_id": str(user.empresa_id)},
+            {"tenant_id": {"$in": [None, ""]}, "empresa_id": str(user.empresa_id)},
+        ]
     r = await db.avs_ia_alertas.update_one(
-        {"_id": oid, "estado": "activa"},
+        close_query,
         {"$set": {
             "estado": "cerrada",
             "cerrada_at": datetime.now(timezone.utc),
