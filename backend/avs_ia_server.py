@@ -4785,6 +4785,7 @@ async def avs_ia_ftp_ingest(
     remote_path: str,
     file: UploadFile = File(...),
     ingest_token: Optional[str] = Header(default=None, alias="X-AVS-IA-FTP-TOKEN"),
+    ftp_username: Optional[str] = Header(default=None, alias="X-AVS-IA-FTP-USER"),
 ):
     """Recibe del gateway FTP un archivo ya transferido y lo guarda en S3."""
     _require_ftp_ingest_token(ingest_token)
@@ -4794,6 +4795,8 @@ async def avs_ia_ftp_ingest(
     if len(parts) != 7 or any(p in (".", "..") for p in parts) or parts[2] != "AVS_IA":
         raise HTTPException(status_code=400, detail="Ruta FTP inválida")
     tenant_id, company_id, _, terminal_id, date_part, alert_id, filename = parts
+    if not ftp_username or not secrets.compare_digest(str(ftp_username), terminal_id):
+        raise HTTPException(status_code=403, detail="El usuario FTP no coincide con el terminal de la ruta")
     try:
         datetime.strptime(date_part, "%Y-%m-%d")
         alert_oid = ObjectId(alert_id)
@@ -4820,7 +4823,7 @@ async def avs_ia_ftp_ingest(
         raise HTTPException(status_code=400, detail="Archivo vacío")
     if len(payload) > max_bytes:
         raise HTTPException(status_code=413, detail="Archivo supera el límite permitido")
-    if slot == "photo" and filename == "foto.jpg" and not payload.startswith(b"\\xff\\xd8\\xff"):
+    if slot == "photo" and filename == "foto.jpg" and not payload.startswith(bytes.fromhex("ffd8ff")):
         raise HTTPException(status_code=415, detail="El archivo no parece ser JPEG")
     if slot != "photo" and b"ftyp" not in payload[:64]:
         raise HTTPException(status_code=415, detail="El archivo no parece ser MP4")
@@ -4901,6 +4904,10 @@ async def avs_ia_terminal_assignment(
         "tenant_id": tenant_id, "empresa_id": company_id, "assignment_status": "assigned",
         "assignment_updated_at": now, "assignment_updated_by": user.user_id,
     }})
+    await db.avs_ia_alertas.update_many(
+        {"terminal_id": terminal_id, "tenant_id": {"$in": [None, ""]}, "empresa_id": {"$in": [None, ""]}},
+        {"$set": {"tenant_id": tenant_id, "empresa_id": company_id}},
+    )
     return {"ok": True, "terminal_id": terminal_id, "tenant_id": tenant_id,
             "empresa_id": company_id, "assignment_status": "assigned"}
 
