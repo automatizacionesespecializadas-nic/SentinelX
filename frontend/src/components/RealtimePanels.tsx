@@ -216,6 +216,8 @@ export function GpsMapPanel() {
   const center =
     items.length > 0
       ? { lat: items[0].lat, lng: items[0].lng, zoom: 13 }
+      : avsCameras.length > 0
+      ? { lat: avsCameras[0].lat, lng: avsCameras[0].lng, zoom: 13 }
       : tenantCenter;
 
   const activeCount = items.filter((it) => {
