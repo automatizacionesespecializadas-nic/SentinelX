@@ -179,11 +179,26 @@ async def _process_pending_doc(coll, doc) -> None:
                 stream_type=int(params.get("stream_type", 0)),
                 data_type=int(params.get("data_type", 0)),
             )
+            ack_fields = {
+                "jt_msg_id": "0x9102",
+                "jt_seq": int(res.get("seq")) if res.get("seq") is not None else None,
+                "channel": int(params.get("channel", 1)),
+                "data_type": int(params.get("data_type", 0)),
+                "close_type": int(params.get("close_type", 0)),
+                "stream_type": int(params.get("stream_type", 0)),
+                "ack_status": "pending",
+                "ack_deadline_at": _utcnow(),
+            }
             await coll.update_one(
                 {"_id": doc["_id"]},
-                {"$set": {"status": "sent", "sent_at": _utcnow(), "result": res}},
+                {"$set": {"status": "sent", "sent_at": _utcnow(), "result": res, **ack_fields}},
             )
-            log.info(f"→ 0x9102 enviado a terminal {tid}")
+            log.info(
+                f"→ 0x9102 enviado terminal={tid} command_id={doc['_id']} "
+                f"seq={res.get('seq')} ch={ack_fields['channel']} "
+                f"dt={ack_fields['data_type']} close={ack_fields['close_type']} "
+                f"st={ack_fields['stream_type']} ack_status=pending"
+            )
         except TerminalNotConnectedError:
             await coll.update_one(
                 {"_id": doc["_id"]},
@@ -208,15 +223,31 @@ async def _process_pending_doc(coll, doc) -> None:
             data_type=int(params.get("data_type", 0)),
             stream_type=int(params.get("stream_type", 0)),
         )
+        ack_fields = {
+            "jt_msg_id": "0x9101",
+            "jt_seq": int(res.get("seq")) if res.get("seq") is not None else None,
+            "channel": int(params.get("channel", 1)),
+            "data_type": int(params.get("data_type", 0)),
+            "close_type": None,
+            "stream_type": int(params.get("stream_type", 0)),
+            "ack_status": "pending",
+            "ack_deadline_at": _utcnow(),
+        }
         await coll.update_one(
             {"_id": doc["_id"]},
             {"$set": {
                 "status": "sent",
                 "sent_at": _utcnow(),
                 "result": res,
+                **ack_fields,
             }},
         )
-        log.info(f"→ 0x9101 enviado a terminal {tid}")
+        log.info(
+            f"→ 0x9101 enviado terminal={tid} command_id={doc['_id']} "
+            f"seq={res.get('seq')} ch={ack_fields['channel']} "
+            f"dt={ack_fields['data_type']} st={ack_fields['stream_type']} "
+            f"ack_status=pending"
+        )
     except TerminalNotConnectedError:
         await coll.update_one(
             {"_id": doc["_id"]},
