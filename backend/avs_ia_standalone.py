@@ -210,21 +210,27 @@ async def _process_pending_doc(coll, doc) -> None:
             if not ftp_host:
                 raise ValueError("AVS_IA_FTP_HOST is not configured on AVS-IA-TCP")
             terminal_doc = await coll.database["avs_ia_terminals"].find_one({
-                "terminal_id": tid, "ftp_ingest_enabled": True,
-                "assignment_status": "assigned",
+                "terminal_id": tid, "assignment_status": "assigned",
+                "superseded_by": {"$exists": False},
             })
-            if not terminal_doc or not terminal_doc.get("ftp_ingest_password_encrypted"):
-                raise ValueError("Terminal FTP credentials are not configured")
-            ftp_password = decrypt_ftp_password(terminal_doc["ftp_ingest_password_encrypted"])
+            if not terminal_doc or not terminal_doc.get("tenant_id") or not terminal_doc.get("empresa_id"):
+                raise ValueError("Terminal has no tenant/company assignment")
+            tenant_id = str(terminal_doc["tenant_id"])
+            tenant_ftp = await coll.database["avs_ia_tenant_ftp"].find_one({
+                "tenant_id": tenant_id, "enabled": True,
+            })
+            if not tenant_ftp or not tenant_ftp.get("password_encrypted"):
+                raise ValueError("Tenant FTP credentials are not configured")
+            ftp_password = decrypt_ftp_password(tenant_ftp["password_encrypted"])
             remote_path = str(params["file_path"])
             await asyncio.to_thread(
-                _prepare_ftp_directory, ftp_host, ftp_port, tid, ftp_password, remote_path
+                _prepare_ftp_directory, ftp_host, ftp_port, tenant_id, ftp_password, remote_path
             )
             res = await send_media_file_upload_cmd(
                 terminal_id=tid,
                 server_host=ftp_host,
                 server_port=ftp_port,
-                username=tid,
+                username=tenant_id,
                 password=ftp_password,
                 file_path=remote_path,
                 channel=int(params.get("channel", 1)),
