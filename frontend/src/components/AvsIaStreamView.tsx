@@ -62,6 +62,8 @@ export function AvsIaStreamView({
   const audioHlsRef = React.useRef<any>(null);
   const pcmaHandleRef = React.useRef<any>(null);
   const listenAbortRef = React.useRef(false);
+  // Token monotónico: una sesión vieja nunca puede reactivar ni mutar la nueva.
+  const listenGenerationRef = React.useRef(0);
 
   const getToken = async (): Promise<string> =>
     (await storage.secureGet<string>(TOKEN_KEY, "")) || "";
@@ -772,6 +774,8 @@ export function AvsIaStreamView({
 
   // ───── Modo "Escuchar" (one-way audio cámara → operador) ─────
   const stopListen = useCallback(() => {
+    // Invalidar primero cualquier startListen pendiente antes de liberar recursos.
+    listenGenerationRef.current += 1;
     listenAbortRef.current = true;
     try {
       pcmaHandleRef.current?.stop?.();
@@ -805,7 +809,12 @@ export function AvsIaStreamView({
       setListenState("error");
       return false;
     }
+    const generation = ++listenGenerationRef.current;
+    const isCurrent = () => generation === listenGenerationRef.current && !listenAbortRef.current;
     listenAbortRef.current = false;
+    // Nunca dejar un reproductor/lector anterior vivo al abrir una sesión nueva.
+    try { pcmaHandleRef.current?.stop?.(); } catch { /* noop */ }
+    pcmaHandleRef.current = null;
     setListenState("loading");
     setListenErr(null);
     try {
@@ -829,14 +838,15 @@ export function AvsIaStreamView({
       // 0x9101 puede quedar en cola hasta el siguiente heartbeat. En duplex
       // no se reenvía nada: esperamos hasta 35 s por audio PCMA en LKM.
       for (let i = 0; i < 35; i++) {
-        if (listenAbortRef.current) return false;
+        if (!isCurrent()) return false;
         rr = await apiGet(
           `/api/avs-ia/stream/audio/${encodeURIComponent(terminalId)}?channel=${channel}`,
         );
+        if (!isCurrent()) return false;
         if (rr?.found) break;
         await new Promise((res) => setTimeout(res, 1000));
       }
-      if (listenAbortRef.current) return false;
+      if (!isCurrent()) return false;
       if (!rr?.found) {
         setListenState("unavailable");
         setListenErr(
@@ -870,10 +880,12 @@ export function AvsIaStreamView({
         const readyPromise = new Promise<boolean>((resolve) => { resolveReady = resolve; });
         pcmaHandleRef.current = startPcmaFlvPlayer(rr.flv_url, 8000, {
           onLive: () => {
+            if (!isCurrent()) return;
             setListenState("live");
             resolveReady(true);
           },
           onError: (msg) => {
+            if (!isCurrent()) return;
             setListenState("error");
             setListenErr(msg);
             resolveReady(false);
