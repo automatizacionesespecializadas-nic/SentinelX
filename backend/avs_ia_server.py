@@ -28,6 +28,7 @@ import asyncio
 import logging
 import os
 import re
+import secrets
 import struct
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
@@ -40,7 +41,7 @@ from pydantic import BaseModel
 # → cualquiera podía leer GPS de las cámaras, cerrar alertas o iniciar
 # streaming de video. Ahora exige JWT válido de admin_empresa o
 # super_admin.
-from auth import CurrentUser, get_current_user, require_roles  # type: ignore
+from auth import CurrentUser, get_current_user, require_roles, hash_secret  # type: ignore
 import storage_service as avs_storage  # type: ignore
 
 from jt808 import (
@@ -723,8 +724,18 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             except Exception:
                 alert = None
         terminal_doc = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id}) or {}
-        company_id = str((alert or {}).get("empresa_id") or terminal_doc.get("empresa_id") or "sin-empresa")
-        tenant_id = str((alert or {}).get("tenant_id") or terminal_doc.get("tenant_id") or company_id)
+        company_id = str((alert or {}).get("empresa_id") or terminal_doc.get("empresa_id") or "")
+        tenant_id = str((alert or {}).get("tenant_id") or terminal_doc.get("tenant_id") or "")
+        if not tenant_id or not company_id:
+            await db["avs_ia_media_pending"].update_one(
+                {"terminal_id": terminal_id, "media_id": media_id},
+                {"$set": {"status": "awaiting_assignment",
+                          "last_error": "terminal_tenant_or_company_not_assigned",
+                          "last_received_at": datetime.now(timezone.utc)}},
+                upsert=True,
+            )
+            logger.error("[avs-ia] media withheld: terminal has no tenant/company assignment terminal=%s media_id=%s", terminal_id, media_id)
+            return
         safe = lambda value: re.sub(r"[^A-Za-z0-9_.-]+", "-", str(value or "x")).strip("-") or "x"
         now = datetime.now(timezone.utc)
         try:
@@ -1005,8 +1016,15 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                 event_label = streamax_dms_event_text.get(event_name, event_name)
                 event_key = {"terminal_id": terminal_id, "tlv_id": int(tlv_id), "alarm_id": int(alarm_id)}
                 now = datetime.now(timezone.utc)
+                terminal_scope = await db.avs_ia_terminals.find_one(
+                    {"terminal_id": terminal_id},
+                    {"_id": 0, "tenant_id": 1, "empresa_id": 1},
+                ) or {}
                 event_fields = {
-                    "terminal_id": terminal_id, "source": f"jt808_0x0200_tlv_0x{tlv_id:02X}",
+                    "terminal_id": terminal_id,
+                    "tenant_id": terminal_scope.get("tenant_id"),
+                    "empresa_id": terminal_scope.get("empresa_id"),
+                    "source": f"jt808_0x0200_tlv_0x{tlv_id:02X}",
                     "tlv_id": int(tlv_id), "alarm_id": int(alarm_id), "flag_status": int(flag_status),
                     "alarm_type": int(alarm_type), "alarm_type_code": event_name,
                     "alarm_type_label": event_label, "alarm_level": int(alarm_level),
@@ -4711,6 +4729,69 @@ async def avs_ia_terminal_merge(
         "telemetria_movida": res_tm.modified_count,
         "obsolete_marked": res_sup.modified_count,
     }
+
+
+
+@avs_ia_router.put("/terminals/{terminal_id}/assignment")
+async def avs_ia_terminal_assignment(
+    terminal_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("admin_empresa", "super_admin")),
+):
+    """Asigna una cámara a un tenant y una empresa operativa."""
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    company_id = str((payload or {}).get("empresa_id") or "").strip()
+    requested_tenant_id = str((payload or {}).get("tenant_id") or "").strip()
+    tenant_id = requested_tenant_id if user.role == "super_admin" else str(user.empresa_id or "")
+    if user.role != "super_admin" and requested_tenant_id and requested_tenant_id != tenant_id:
+        raise HTTPException(status_code=403, detail="No puede asignar cámaras a otro tenant")
+    if not tenant_id or not company_id:
+        raise HTTPException(status_code=400, detail="tenant_id y empresa_id operativa son obligatorios")
+    db = request.app.state.db
+    if not await db.empresas.find_one({"id": tenant_id, "deleted_at": None}, {"_id": 1}):
+        raise HTTPException(status_code=404, detail="Tenant no encontrado")
+    terminal = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id, "superseded_by": {"$exists": False}})
+    if not terminal:
+        raise HTTPException(status_code=404, detail="Terminal no encontrado")
+    if user.role != "super_admin" and terminal.get("tenant_id") not in (None, "", tenant_id):
+        raise HTTPException(status_code=403, detail="La cámara ya pertenece a otro tenant")
+    now = datetime.now(timezone.utc)
+    await db.avs_ia_terminals.update_one({"terminal_id": terminal_id}, {"$set": {
+        "tenant_id": tenant_id, "empresa_id": company_id, "assignment_status": "assigned",
+        "assignment_updated_at": now, "assignment_updated_by": user.user_id,
+    }})
+    return {"ok": True, "terminal_id": terminal_id, "tenant_id": tenant_id,
+            "empresa_id": company_id, "assignment_status": "assigned"}
+
+
+@avs_ia_router.post("/terminals/{terminal_id}/ftp-credentials")
+async def avs_ia_terminal_ftp_credentials(
+    terminal_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("admin_empresa", "super_admin")),
+):
+    """Genera una contraseña FTP exclusiva del terminal; se muestra una sola vez."""
+    db = request.app.state.db
+    terminal = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id, "superseded_by": {"$exists": False}})
+    if not terminal:
+        raise HTTPException(status_code=404, detail="Terminal no encontrado")
+    tenant_id = str(terminal.get("tenant_id") or "")
+    if not tenant_id or not terminal.get("empresa_id"):
+        raise HTTPException(status_code=409, detail="Primero asigne el terminal a un tenant y una empresa")
+    if user.role != "super_admin" and tenant_id != str(user.empresa_id):
+        raise HTTPException(status_code=404, detail="Terminal no encontrado")
+    password = secrets.token_urlsafe(32)
+    now = datetime.now(timezone.utc)
+    await db.avs_ia_terminals.update_one({"terminal_id": terminal_id}, {"$set": {
+        "ftp_ingest_password_hash": hash_secret(password), "ftp_ingest_enabled": True,
+        "ftp_credentials_rotated_at": now, "ftp_credentials_rotated_by": user.user_id,
+    }})
+    return {"ok": True, "ftp_username": terminal_id, "ftp_password": password,
+            "password_shown_once": True,
+            "note": "Guarde esta contraseña en la cámara; no se volverá a mostrar."}
 
 
 @avs_ia_router.post("/terminals/{terminal_id}/rename")
