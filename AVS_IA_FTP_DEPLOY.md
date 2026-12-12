@@ -90,8 +90,9 @@ Para el clip del evento, el terminal sube el archivo dentro de:
 {tenant_id}/{empresa_id}/AVS_IA/{terminal_id}/{YYYY-MM-DD}/{alert_id}/video_completo/{archivo-generado-por-la-camara}
 ```
 
-El gateway normaliza el nombre generado por el equipo y el backend guarda el
-objeto con esta clave final exacta:
+El gateway normaliza el nombre generado por el equipo y convierte AVI/WMV u
+otros formatos reconocidos a MP4 con FFmpeg cuando sea necesario. El backend
+guarda el objeto con esta clave final exacta:
 
 ```text
 SentinelX/{tenant_id}/{empresa_id}/AVS_IA/{terminal_id}/{YYYY-MM-DD}/{alert_id}/video_completo.mp4
