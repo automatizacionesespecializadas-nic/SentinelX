@@ -200,7 +200,7 @@ export function startPcmaFlvPlayer(
           cleaned = Math.round((previous + next) / 2);
         }
       }
-      if (cleaned !== limited) diagImpulsesRemoved++;
+      if (cleaned !== current) diagImpulsesRemoved++;
       diagCleanSumSq += cleaned * cleaned;
       pendingBuf.push(cleaned);
     }
