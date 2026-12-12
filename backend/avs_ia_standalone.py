@@ -35,6 +35,7 @@ Uso en Railway:
 from __future__ import annotations
 
 import asyncio
+import ftplib
 import logging
 import os
 import signal
@@ -76,6 +77,28 @@ log = logging.getLogger("avs-ia-standalone")
 
 def _utcnow():
     return datetime.now(timezone.utc)
+
+
+def _prepare_ftp_directory(host: str, port: int, username: str, password: str, remote_path: str) -> None:
+    """Create the remote directory tree before asking the camera to STOR into it."""
+    ftp = ftplib.FTP()
+    ftp.connect(host, int(port), timeout=15)
+    try:
+        ftp.login(username, password)
+        ftp.cwd("/")
+        for segment in [p for p in remote_path.replace("\\", "/").split("/") if p]:
+            try:
+                ftp.mkd(segment)
+            except ftplib.error_perm as exc:
+                # FTP 550 is also returned when a directory already exists.
+                if not str(exc).startswith("550"):
+                    raise
+            ftp.cwd(segment)
+    finally:
+        try:
+            ftp.quit()
+        except Exception:
+            ftp.close()
 
 
 async def _dispatch_pending_commands(db) -> None:
@@ -193,13 +216,17 @@ async def _process_pending_doc(coll, doc) -> None:
             if not terminal_doc or not terminal_doc.get("ftp_ingest_password_encrypted"):
                 raise ValueError("Terminal FTP credentials are not configured")
             ftp_password = decrypt_ftp_password(terminal_doc["ftp_ingest_password_encrypted"])
+            remote_path = str(params["file_path"])
+            await asyncio.to_thread(
+                _prepare_ftp_directory, ftp_host, ftp_port, tid, ftp_password, remote_path
+            )
             res = await send_media_file_upload_cmd(
                 terminal_id=tid,
                 server_host=ftp_host,
                 server_port=ftp_port,
                 username=tid,
                 password=ftp_password,
-                file_path=str(params["file_path"]),
+                file_path=remote_path,
                 channel=int(params.get("channel", 1)),
                 start_time=str(params["start_time"]),
                 end_time=str(params["end_time"]),
