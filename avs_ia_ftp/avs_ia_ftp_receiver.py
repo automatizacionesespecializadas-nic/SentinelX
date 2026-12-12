@@ -87,8 +87,22 @@ def forward_to_sentinelx(local_path: str, ftp_username: str) -> None:
         raise ValueError("FTP upload path escaped FTP_ROOT")
 
     parts = relative.split("/")
-    if len(parts) != 7 or parts[2] != "AVS_IA" or parts[3] != ftp_username:
+    if parts[2:3] != ["AVS_IA"] or len(parts) not in (7, 8) or parts[3] != ftp_username:
         raise ValueError("FTP user does not match the terminal ID in the upload path")
+    if len(parts) == 8:
+        slot_dir = parts[6].strip().lower()
+        slot_names = {
+            "foto": "foto.jpg",
+            "video_antes": "video_antes.mp4",
+            "video_despues": "video_despues.mp4",
+            "video_completo": "video_completo.mp4",
+        }
+        canonical_name = slot_names.get(slot_dir)
+        if not canonical_name:
+            raise ValueError("Unknown evidence folder in FTP upload path")
+        relative = "/".join(parts[:6] + [canonical_name])
+    elif parts[6] not in ("foto.jpg", "foto.tif", "video_antes.mp4", "video_despues.mp4", "video_completo.mp4"):
+        raise ValueError("Unsupported evidence filename in FTP upload path")
 
     size = file_path.stat().st_size
     if size <= 0 or size > MAX_UPLOAD_BYTES:
