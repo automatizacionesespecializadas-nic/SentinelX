@@ -72,6 +72,37 @@ def parse_packet(frame: bytes) -> dict | None:
             "timestamp": f"20{bcd_time[0:2]}-{bcd_time[2:4]}-{bcd_time[4:6]}T{bcd_time[6:8]}:{bcd_time[8:10]}:{bcd_time[10:12]}Z",
             "alarm_flag": alarm
         }
+        # JT/T 808 additional information starts after the fixed 28-byte body.
+        # Each item is [id:1][length:1][data]. Preserve unknown items as raw hex.
+        additional_items = []
+        offset = 28
+        while offset + 2 <= len(body):
+            item_id = body[offset]
+            item_len = body[offset + 1]
+            offset += 2
+            if offset + item_len > len(body):
+                result.setdefault("additional_items_errors", []).append({
+                    "item_id": item_id, "declared_length": item_len,
+                    "available_length": len(body) - offset,
+                })
+                break
+            item_data = body[offset:offset + item_len]
+            offset += item_len
+            item = {"id": item_id, "length": item_len, "raw_hex": item_data.hex()}
+            if item_id in (0x64, 0x65):
+                if item_len < 7:
+                    item["parse_error"] = "TLV too short for event header"
+                else:
+                    item["alarm_id"] = int.from_bytes(item_data[0:4], "big")
+                    item["flag_status"] = item_data[4]
+                    item["alarm_type"] = item_data[5]
+                    item["alarm_level"] = item_data[6]
+                    if item_id == 0x65 and item_len == 47:
+                        item["evidence_id_hex"] = item_data[31:47].hex()
+                    elif item_id == 0x65 and item_len < 47:
+                        item["parse_warning"] = "0x65 evidence field shorter than 16 bytes"
+            additional_items.append(item)
+        result["gps"]["additional_items"] = additional_items
     return result
 
 
