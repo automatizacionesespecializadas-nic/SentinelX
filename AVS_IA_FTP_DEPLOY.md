@@ -36,50 +36,43 @@ AVS_IA_INGEST_TOKEN=EL_SECRETO_GENERADO_EN_EL_PASO_2
    - `AVS_IA_FTP_HOST`: DNS o IP pública fija del VPS.
    - `AVS_IA_FTP_PORT`: `21`.
    - Confirmar que `JWT_SECRET_KEY` sea exactamente el mismo valor que usa
-     SentinelX Backend; el servicio TCP lo necesita para descifrar las
-     credenciales FTP por terminal.
+     SentinelX Backend; el servicio TCP lo necesita para descifrar la
+     contraseña FTP compartida por tenant.
 6. Abrir en el firewall del VPS TCP 21 y TCP 30000-30020.
 7. Ejecutar `docker compose up -d --build`.
 
-## Cuenta FTP por cámara
+## Cuenta FTP por tenant
 
 En SentinelX, primero se asigna el terminal a tenant y empresa operativa.
 Después se solicita una contraseña FTP exclusiva para ese terminal. El usuario
 FTP es el terminal ID y la contraseña se muestra una sola vez.
 
-### Asignar el terminal y generar sus credenciales
+### Agregar cámaras a un tenant y cuenta FTP compartida
 
-Primero se asigna el terminal. Para un administrador de tenant, el backend
-toma el tenant del JWT y el cuerpo contiene el ID de la empresa operativa:
+1. La cámara se conecta al TCP JT808 de AVS-IA. Su registro `0x0100`
+   hace que aparezca en el listado de terminales.
+2. Un `super_admin` vincula por primera vez la cámara al tenant y a la
+   empresa operativa:
 
 ```http
 PUT /api/avs-ia/terminals/{terminal_id}/assignment
 Content-Type: application/json
 
-{"empresa_id":"ID_EMPRESA_OPERATIVA"}
+{"tenant_id":"ID_TENANT_ULTRASEGURIDAD","empresa_id":"ID_EMPRESA_OPERATIVA"}
 ```
 
-El primer vínculo de un terminal a un tenant lo debe realizar un
-`super_admin`, enviando ambos IDs:
-
-```json
-{"tenant_id":"ID_TENANT","empresa_id":"ID_EMPRESA_OPERATIVA"}
-```
-
-Después se generan las credenciales FTP individuales:
+3. Una vez asignada, el administrador de ese tenant podrá verla y cambiar
+   su alias. No puede moverla a otro tenant.
+4. Se genera una sola cuenta FTP para el tenant:
 
 ```http
-POST /api/avs-ia/terminals/{terminal_id}/ftp-credentials
+POST /api/avs-ia/tenants/{tenant_id}/ftp-credentials
 ```
 
-La respuesta contiene `ftp_username` y `ftp_password`. La contraseña se
-muestra una sola vez; queda almacenada cifrada y con hash de verificación.
-Use esos valores en la configuración FTP de la Streamax.
-
-Nota: el catálogo de empresas operativas debe proporcionar el ID que se envía
-como `empresa_id`. La estructura actual de SentinelX ya tiene el tenant
-(`empresas.id`), pero no expone todavía un catálogo universal de empresas
-hijas para AVS-IA.
+La respuesta incluye `ftp_username` (el tenant_id) y `ftp_password`.
+La contraseña se muestra una sola vez. Se reutiliza en todas las cámaras
+del tenant; no se genera una cuenta por terminal. Cada cámara sigue teniendo
+su propio `terminal_id` en la ruta de subida, para separar sus evidencias.
 
 ## Ruta remota requerida
 
@@ -105,8 +98,8 @@ no puede elegir ni cambiar la ruta S3 final.
 
 ## Seguridad
 
-El FTP estándar transmite credenciales sin cifrado. Usar contraseñas aleatorias
-exclusivas por terminal, mantener cerrados todos los puertos no indicados y
+El FTP estándar transmite credenciales sin cifrado. Usar una contraseña aleatoria
+fuerte por tenant, rotarla si se comparte fuera del equipo autorizado, mantener cerrados todos los puertos no indicados y
 restringir el acceso administrativo al VPS. Si el firmware permite FTPS
 explícito, se debe habilitar TLS antes de producción; no asumir compatibilidad
 sin comprobarla en el menú FTP del Streamax.
