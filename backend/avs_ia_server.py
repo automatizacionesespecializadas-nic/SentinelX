@@ -4698,7 +4698,7 @@ async def avs_ia_close_alert(
 class StreamStartReq(BaseModel):
     terminal_id: str  # 12 dígitos hex-BCD
     channel: int = 1
-    data_type: int = 1  # 0=A+V, 1=V, 2=A, 3=talkback, 4=listen, 5=broadcast, 6=pass-thru
+    data_type: int = 0  # 0=A+V (Streamax AD Plus), 1=V, 2=A, 3=talkback, 4=listen, 5=broadcast, 6=pass-thru
     # Default MAIN stream (stream_type=0). Antes se había cambiado a sub
     # (=1) con la hipótesis de ahorrar bitrate en LTE, pero eso degradó
     # la calidad visual que antes funcionaba bien en HD. Volvemos al
