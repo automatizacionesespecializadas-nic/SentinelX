@@ -128,6 +128,15 @@ export function startPcmaFlvPlayer(
   // Estado persistente entre tags: los límites por tag dejan escapar picos
   // eléctricos justo en las fronteras de paquetes FLV.
   let lastSample = 0;
+  // Diagnóstico RX no intrusivo: no altera los samples ni el procesamiento.
+  let diagStartedAt = Date.now();
+  let diagSamples = 0;
+  let diagRawSumSq = 0;
+  let diagCleanSumSq = 0;
+  let diagRawPeak = 0;
+  let diagMaxDelta = 0;
+  let diagSlewLimited = 0;
+  let diagImpulsesRemoved = 0;
   let nextStartAt = audioCtx.currentTime + 0.25; // 250 ms de prebuffer
 
   const flushBatch = () => {
@@ -183,9 +192,14 @@ export function startPcmaFlvPlayer(
     for (let i = 0; i < samples.length; i++) {
       const current = samples[i];
       const delta = current - last;
+      diagRawSumSq += current * current;
+      diagRawPeak = Math.max(diagRawPeak, Math.abs(current));
+      diagMaxDelta = Math.max(diagMaxDelta, Math.abs(delta));
+      diagSamples++;
       let limited = current;
       if (delta > SLEW_LIMIT) limited = last + SLEW_LIMIT;
       else if (delta < -SLEW_LIMIT) limited = last - SLEW_LIMIT;
+      if (limited !== current) diagSlewLimited++;
 
       let cleaned = limited;
       if (i > 0 && i + 1 < samples.length) {
@@ -199,10 +213,34 @@ export function startPcmaFlvPlayer(
           cleaned = Math.round((previous + next) / 2);
         }
       }
+      if (cleaned !== limited) diagImpulsesRemoved++;
+      diagCleanSumSq += cleaned * cleaned;
       pendingBuf.push(cleaned);
       last = cleaned;
     }
     lastSample = last;
+    const diagNow = Date.now();
+    if (diagSamples > 0 && diagNow - diagStartedAt >= 1000) {
+      console.info("[pcma-rx]", {
+        rawRms: Math.round(Math.sqrt(diagRawSumSq / diagSamples)),
+        cleanedRms: Math.round(Math.sqrt(diagCleanSumSq / diagSamples)),
+        rawPeak: diagRawPeak,
+        maxDelta: diagMaxDelta,
+        slewLimited: diagSlewLimited,
+        impulsesRemoved: diagImpulsesRemoved,
+        samples: diagSamples,
+        queuedMs: Math.round((pendingBuf.length / sampleRate) * 1000),
+        scheduledAheadMs: Math.round((nextStartAt - audioCtx.currentTime) * 1000),
+      });
+      diagStartedAt = diagNow;
+      diagSamples = 0;
+      diagRawSumSq = 0;
+      diagCleanSumSq = 0;
+      diagRawPeak = 0;
+      diagMaxDelta = 0;
+      diagSlewLimited = 0;
+      diagImpulsesRemoved = 0;
+    }
     while (pendingBuf.length >= BATCH_SAMPLES) flushBatch();
   };
 

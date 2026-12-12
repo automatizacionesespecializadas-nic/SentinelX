@@ -43,6 +43,7 @@ export function AvsIaStreamView({
   const [talkbackErr, setTalkbackErr] = useState<string | null>(null);
   const videoRef = React.useRef<any>(null);
   const hlsRef = React.useRef<any>(null);
+  const flvRef = React.useRef<any>(null);
   const pcRef = React.useRef<any>(null);
   const micStreamRef = React.useRef<any>(null);
   // Refs específicos del talkback LKM-WS (PCM16 8k mono):
@@ -147,6 +148,8 @@ export function AvsIaStreamView({
       /* noop */
     }
     hlsRef.current = null;
+    try { flvRef.current?.destroy?.(); } catch { /* noop */ }
+    flvRef.current = null;
     setStreamData(null);
     setStatus(`Cambiando a CH ${ch}…`);
     setChannel(ch);
@@ -164,6 +167,8 @@ export function AvsIaStreamView({
       // y parece que Baja/Alta no hacen nada.
       try { hlsRef.current?.destroy?.(); } catch { /* noop */ }
       hlsRef.current = null;
+      try { flvRef.current?.destroy?.(); } catch { /* noop */ }
+      flvRef.current = null;
       setStreamData(null);
       setStatus("Cerrando stream anterior (0x9102)…");
       try {
@@ -244,20 +249,29 @@ export function AvsIaStreamView({
           const rr: any = await apiGet(
             `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${channel}`,
           );
-          if (rr?.found && rr?.hls_url && (await isPlaylistReady(rr.hls_url))) {
+          // HTTP-FLV inicia desde el GOP actual; no esperar a que HLS
+          // cierre dos segmentos completos antes de mostrar video.
+          if (rr?.found && rr?.flv_url) {
             setStreamData((prev) => ({
-              ...(prev || {
-                hls_url: null, flv_url: null, stream_id: null,
-                queued: false, effective_terminal_id: null,
-                id_resolution: null, command_id: null,
-              }),
-              hls_url: rr.hls_url,
+              ...(prev || { hls_url: null, flv_url: null, stream_id: null, queued: false, effective_terminal_id: null, id_resolution: null, command_id: null }),
+              hls_url: rr?.hls_url ?? null,
+              flv_url: rr.flv_url,
               stream_id: rr?.chosen_stream_path ?? prev?.stream_id ?? null,
             }));
             const sp = String(rr?.chosen_stream_path || "");
-            setStatus(
-              `🎯 Stream encontrado: ${sp} (${rr?.matched_by}). Cargando reproductor…`,
-            );
+            setStatus(`🎯 Stream encontrado: ${sp} (${rr?.matched_by}). Iniciando video de baja latencia…`);
+            found = true;
+            break;
+          }
+          if (rr?.found && rr?.hls_url && (await isPlaylistReady(rr.hls_url))) {
+            setStreamData((prev) => ({
+              ...(prev || { hls_url: null, flv_url: null, stream_id: null, queued: false, effective_terminal_id: null, id_resolution: null, command_id: null }),
+              hls_url: rr.hls_url,
+              flv_url: rr?.flv_url ?? null,
+              stream_id: rr?.chosen_stream_path ?? prev?.stream_id ?? null,
+            }));
+            const sp = String(rr?.chosen_stream_path || "");
+            setStatus(`🎯 Stream encontrado: ${sp} (${rr?.matched_by}). Cargando reproductor HLS…`);
             found = true;
             break;
           }
@@ -284,83 +298,95 @@ export function AvsIaStreamView({
     startStream();
   }, [startStream]);
 
-  // Cuando tenemos hls_url, cargamos el player
+  // HTTP-FLV primero para video en vivo; HLS queda como respaldo.
   React.useEffect(() => {
-    if (Platform.OS !== "web" || !streamData?.hls_url) return;
+    if (Platform.OS !== "web" || (!streamData?.flv_url && !streamData?.hls_url)) return;
     let cancelled = false;
     let retryTimer: any = null;
     let watchdog: any = null;
     let mediaRetries = 0;
-    const hlsUrl = streamData.hls_url;
+    let hlsFallbackStarted = false;
+    let flvPlaying = false;
+    const flvUrl = streamData?.flv_url;
+    const hlsUrl = streamData?.hls_url;
+    const video = videoRef.current;
+    if (!video) return;
+    const w = window as any;
+    video.muted = true;
 
-    const tryPlay = (attempt: number) => {
-      if (cancelled) return;
-      // El <video> puede no estar montado todavía: reintentar en vez de salir.
-      const video = videoRef.current;
-      if (!video) {
-        retryTimer = setTimeout(() => tryPlay(attempt), 300);
+    const catchUpToLive = () => {
+      try {
+        const ranges = video.buffered;
+        if (!ranges || ranges.length < 1) return;
+        const last = ranges.length - 1;
+        const edge = ranges.end(last);
+        const start = ranges.start(last);
+        // LKM puede entregar el GOP ya almacenado. Saltar ese atraso y
+        // mantener la reproducción cerca del borde vivo, sin tocar el DVR.
+        if (edge - video.currentTime > 4) {
+          video.currentTime = Math.max(start + 0.05, edge - 2);
+        }
+      } catch { /* el rango puede cambiar mientras MSE actualiza */ }
+    };
+
+    video.onplaying = () => {
+      flvPlaying = true;
+      if (watchdog) clearTimeout(watchdog);
+      setStatus("🔴 En vivo · reproduciendo");
+      catchUpToLive();
+    };
+    video.onwaiting = () => setStatus("⏳ Buffering…");
+    video.onstalled = () => setStatus("⚠️ Stream pausado (no llega buffer)");
+    video.onerror = () => setStatus("⚠️ Error del reproductor");
+    video.addEventListener("progress", catchUpToLive);
+    video.addEventListener("loadeddata", catchUpToLive);
+    video.addEventListener("canplay", catchUpToLive);
+    video.addEventListener("timeupdate", catchUpToLive);
+
+    const clearMediaSource = () => {
+      try { video.pause(); } catch { /* noop */ }
+      try { video.removeAttribute("src"); video.load(); } catch { /* noop */ }
+    };
+
+    const tryPlayHls = (attempt: number) => {
+      if (cancelled || !hlsUrl) {
+        if (!hlsUrl) setErr("No hay URL HLS disponible como respaldo del video.");
         return;
       }
       if (watchdog) clearTimeout(watchdog);
-      setStatus(`Conectando HLS… (intento ${attempt})`);
-      // Detectores de reproducción REAL. ``onplaying`` dispara cuando
-      // el <video> arranca a decodificar frames; ``onstalled`` cuando
-      // se queda esperando buffer. Así el status refleja lo que el
-      // operador ve, no promesas.
-      video.onplaying = () => {
-        if (watchdog) clearTimeout(watchdog);
-        setStatus("🔴 En vivo · reproduciendo");
-      };
-      video.onwaiting = () => setStatus("⏳ Buffering…");
-      video.onstalled = () => setStatus("⚠️ Stream pausado (no llega buffer)");
-      video.onerror = () => setStatus("⚠️ Error del reproductor");
-      // hls.js (MSE) PRIMERO. El HLS nativo de Chrome/Edge de escritorio
-      // se queda en 0:00 en live o arranca a mitad de GOP (mitad de imagen
-      // con basura). Nativo solo como fallback (Safari/iOS).
+      setStatus(`Conectando HLS de respaldo… (intento ${attempt})`);
       const canNative = !!(video.canPlayType && video.canPlayType("application/vnd.apple.mpegurl"));
       const playNative = () => {
         video.src = hlsUrl;
         video.play().catch(() => {});
-        setStatus("Cargando HLS nativo…");
+        setStatus("Cargando HLS nativo de respaldo…");
       };
-      const w = window as any;
       if (!w.Hls) {
         const sc = w.document.createElement("script");
         sc.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js";
-        sc.onload = () => tryPlay(attempt);
+        sc.onload = () => tryPlayHls(attempt);
         sc.onerror = () => {
           if (canNative) playNative();
-          else setErr("No se pudo cargar hls.js desde CDN");
+          else setErr("No se pudo cargar hls.js como respaldo");
         };
         w.document.head.appendChild(sc);
         return;
       }
       if (!w.Hls.isSupported()) {
         if (canNative) playNative();
-        else setErr("Este navegador no soporta reproducción HLS");
+        else setErr("Este navegador no soporta HLS ni HTTP-FLV");
         return;
       }
-      // Watchdog: si en 12s no hay frames, recrear el player (equivale al
-      // "refrescar" manual que hacía el usuario).
       watchdog = setTimeout(() => {
-        if (!cancelled && attempt < 20) {
-          setStatus(`Reintentando reproducción… (intento ${attempt + 1})`);
-          tryPlay(attempt + 1);
-        }
+        if (!cancelled && attempt < 10) tryPlayHls(attempt + 1);
       }, 12000);
       try {
-        if (hlsRef.current) hlsRef.current.destroy();
-        // Low-latency tight config: HLS por naturaleza arrastra 3-4
-        // segmentos antes de empezar a reproducir. Para live con poca
-        // latencia bajamos la ventana de sync a 2 segmentos y
-        // mantenemos un buffer máximo chico. LKM genera segmentos de
-        // 2 s según su config.json → latencia real esperada ~4-6 s en
-        // lugar de 15-20 s.
+        try { hlsRef.current?.destroy?.(); } catch { /* noop */ }
         const hls = new w.Hls({
-          liveSyncDurationCount: 2,
-          liveMaxLatencyDurationCount: 4,
+          liveSyncDuration: 3,
+          liveMaxLatencyDuration: 9,
           maxBufferLength: 6,
-          maxLiveSyncPlaybackRate: 1.25, // acelera 25% si se atrasa
+          maxLiveSyncPlaybackRate: 1.25,
           lowLatencyMode: true,
           backBufferLength: 0,
         });
@@ -368,72 +394,132 @@ export function AvsIaStreamView({
         hls.loadSource(hlsUrl);
         hls.attachMedia(video);
         hls.on(w.Hls.Events.MANIFEST_PARSED, () => {
-          setStatus("🔴 Stream en vivo");
+          setStatus("HLS de respaldo listo");
           video.play().catch(() => {});
         });
         hls.on(w.Hls.Events.ERROR, (_e: any, data: any) => {
           if (data?.fatal && data?.type === w.Hls.ErrorTypes.MEDIA_ERROR && mediaRetries++ < 2) {
-            try {
-              hls.recoverMediaError();
-              return;
-            } catch { /* sigue al retry normal */ }
+            try { hls.recoverMediaError(); return; } catch { /* retry below */ }
           }
-          if (data?.fatal) {
-            // Intento 1-5: reintentar la misma URL (puede ser transitorio)
-            // Intento 6+: re-resolver por si el DVR republicó con otro streamPath
-            if (attempt >= 6) {
-              (async () => {
-                try {
-                  const rr: any = await apiGet(
-                    `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${channel}`,
-                  );
-                  if (rr?.found && rr?.hls_url && rr.hls_url !== hlsUrl) {
-                    setStatus(`🔄 Stream republicado: ${String(rr?.chosen_stream_path || "").slice(-24)}`);
-                    setStreamData((prev) => ({
-                      ...(prev || { hls_url: null, flv_url: null, stream_id: null, queued: false, effective_terminal_id: null, id_resolution: null, command_id: null }),
-                      hls_url: rr.hls_url,
-                      stream_id: rr?.chosen_stream_path ?? prev?.stream_id ?? null,
-                    }));
-                    return; // El useEffect va a re-disparar con la URL nueva
-                  }
-                } catch { /* reintentamos la URL vieja */ }
-                if (attempt < 20) {
-                  retryTimer = setTimeout(() => tryPlay(attempt + 1), 2000);
-                } else {
-                  setErr(
-                    `Sin video después de ${attempt} intentos. ` +
-                      `El DVR no está pusheando frames decodificables (ver logs del gateway).`,
-                  );
+          if (data?.fatal && attempt >= 6) {
+            (async () => {
+              try {
+                const rr: any = await apiGet(
+                  `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${channel}`,
+                );
+                if (rr?.found && rr?.hls_url && rr.hls_url !== hlsUrl) {
+                  setStatus(`🔄 Stream republicado: ${String(rr?.chosen_stream_path || "").slice(-24)}`);
+                  setStreamData((prev) => ({
+                    ...(prev || { hls_url: null, flv_url: null, stream_id: null, queued: false, effective_terminal_id: null, id_resolution: null, command_id: null }),
+                    hls_url: rr.hls_url,
+                    flv_url: rr?.flv_url ?? prev?.flv_url ?? null,
+                    stream_id: rr?.chosen_stream_path ?? prev?.stream_id ?? null,
+                  }));
+                  return;
                 }
-              })();
-              return;
-            }
-            if (attempt < 20) {
-              retryTimer = setTimeout(() => tryPlay(attempt + 1), 2000);
-            } else {
-              setErr(
-                `HLS no responde después de ${attempt} intentos. ` +
-                  `Verificá que el gateway JT1078 esté recibiendo el push del DVR.`,
-              );
-            }
+              } catch { /* reintentar URL actual */ }
+              if (attempt < 10) retryTimer = setTimeout(() => tryPlayHls(attempt + 1), 2000);
+              else setErr("El respaldo HLS no pudo recuperar el video.");
+            })();
+            return;
+          }
+          if (data?.fatal && attempt < 10) {
+            retryTimer = setTimeout(() => tryPlayHls(attempt + 1), 2000);
+          } else if (data?.fatal) {
+            setErr("El respaldo HLS no pudo recuperar el video.");
           }
         });
       } catch (e: any) {
-        setErr(`hls.js init: ${e?.message}`);
+        setErr(`HLS fallback: ${e?.message || String(e)}`);
       }
     };
-    retryTimer = setTimeout(() => tryPlay(1), 2500);
+
+    const fallbackToHls = (reason: string) => {
+      if (cancelled || hlsFallbackStarted) return;
+      hlsFallbackStarted = true;
+      if (watchdog) clearTimeout(watchdog);
+      try { flvRef.current?.destroy?.(); } catch { /* noop */ }
+      flvRef.current = null;
+      clearMediaSource();
+      setStatus(`HTTP-FLV no disponible (${reason}); activando respaldo HLS…`);
+      tryPlayHls(1);
+    };
+
+    const startFlv = async () => {
+      if (!flvUrl) { fallbackToHls("sin URL FLV"); return; }
+      setStatus("Conectando HTTP-FLV de baja latencia…");
+      try {
+        if (!w.flvjs) {
+          await new Promise<void>((resolve, reject) => {
+            const existing = w.document.querySelector('script[data-sentinelx-flvjs="1"]');
+            if (existing?.dataset?.loaded === "1") { resolve(); return; }
+            if (existing) {
+              existing.addEventListener("load", () => resolve(), { once: true });
+              existing.addEventListener("error", () => reject(new Error("No se pudo cargar flv.js")), { once: true });
+              return;
+            }
+            const script = w.document.createElement("script");
+            script.src = "https://cdn.jsdelivr.net/npm/flv.js@1.6.2/dist/flv.min.js";
+            script.dataset.sentinelxFlvjs = "1";
+            script.onload = () => { script.dataset.loaded = "1"; resolve(); };
+            script.onerror = () => reject(new Error("No se pudo cargar flv.js"));
+            w.document.head.appendChild(script);
+          });
+        }
+        if (cancelled) return;
+        if (!w.flvjs?.isSupported?.()) { fallbackToHls("MSE no soportado"); return; }
+        const player = w.flvjs.createPlayer(
+          { type: "flv", url: flvUrl, isLive: true, hasAudio: false, hasVideo: true },
+          {
+            enableStashBuffer: false,
+            stashInitialSize: 64 * 1024,
+            lazyLoad: false,
+            autoCleanupSourceBuffer: true,
+            autoCleanupMaxBackwardDuration: 12,
+            autoCleanupMinBackwardDuration: 6,
+          },
+        );
+        flvRef.current = player;
+        player.on(w.flvjs.Events.ERROR, (_type: any, detail: any) => {
+          fallbackToHls(String(detail || "error FLV"));
+        });
+        player.attachMediaElement(video);
+        player.load();
+        const playResult = video.play();
+        if (playResult?.catch) playResult.catch(() => {});
+        watchdog = setTimeout(() => {
+          if (!cancelled && !flvPlaying) fallbackToHls("sin fotogramas en 10s");
+        }, 10000);
+      } catch (e: any) {
+        fallbackToHls(e?.message || String(e));
+      }
+    };
+
+    try { hlsRef.current?.destroy?.(); } catch { /* noop */ }
+    hlsRef.current = null;
+    try { flvRef.current?.destroy?.(); } catch { /* noop */ }
+    flvRef.current = null;
+    if (flvUrl) startFlv();
+    else tryPlayHls(1);
+
     return () => {
       cancelled = true;
       if (retryTimer) clearTimeout(retryTimer);
       if (watchdog) clearTimeout(watchdog);
-      try {
-        hlsRef.current?.destroy();
-      } catch {
-        /* noop */
-      }
+      try { hlsRef.current?.destroy?.(); } catch { /* noop */ }
+      hlsRef.current = null;
+      try { flvRef.current?.destroy?.(); } catch { /* noop */ }
+      flvRef.current = null;
+      video.removeEventListener("progress", catchUpToLive);
+      video.removeEventListener("loadeddata", catchUpToLive);
+      video.removeEventListener("canplay", catchUpToLive);
+      video.removeEventListener("timeupdate", catchUpToLive);
+      video.onplaying = null;
+      video.onwaiting = null;
+      video.onstalled = null;
+      video.onerror = null;
     };
-  }, [streamData?.hls_url]);
+  }, [streamData?.flv_url, streamData?.hls_url]);
 
   // ── Talkback LKM-WS ─────────────────────────────────────────────
   // Flujo: getUserMedia → AudioContext → ScriptProcessor (2048) →
@@ -1035,7 +1121,7 @@ export function AvsIaStreamView({
       <ScrollView contentContainerStyle={{ padding: spacing.md }}>
         {/* Player */}
         <View style={styles.playerBox}>
-          {Platform.OS === "web" && streamData?.hls_url ? (
+          {Platform.OS === "web" && (streamData?.flv_url || streamData?.hls_url) ? (
             React.createElement("video", {
               ref: videoRef,
               controls: true,
