@@ -2151,7 +2151,7 @@ async def avs_ia_terminals(request: Request, user: CurrentUser = Depends(get_cur
 
     # Filtramos terminales "superseded" (unknown-* reemplazados por ICCID
     # real) para que el panel no muestre duplicados fantasma.
-    terminal_query = {"superseded_by": {"$exists": False}}
+    terminal_query = {"superseded_by": {"$exists": False}, "deleted_at": None}
     if user.role != "super_admin":
         terminal_query["tenant_id"] = str(user.empresa_id)
     rows = [
