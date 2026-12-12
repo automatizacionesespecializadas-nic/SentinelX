@@ -47,6 +47,40 @@ En SentinelX, primero se asigna el terminal a tenant y empresa operativa.
 Después se solicita una contraseña FTP exclusiva para ese terminal. El usuario
 FTP es el terminal ID y la contraseña se muestra una sola vez.
 
+### Asignar el terminal y generar sus credenciales
+
+Primero se asigna el terminal. Para un administrador de tenant, el backend
+toma el tenant del JWT y el cuerpo contiene el ID de la empresa operativa:
+
+```http
+PUT /api/avs-ia/terminals/{terminal_id}/assignment
+Content-Type: application/json
+
+{"empresa_id":"ID_EMPRESA_OPERATIVA"}
+```
+
+El primer vínculo de un terminal a un tenant lo debe realizar un
+`super_admin`, enviando ambos IDs:
+
+```json
+{"tenant_id":"ID_TENANT","empresa_id":"ID_EMPRESA_OPERATIVA"}
+```
+
+Después se generan las credenciales FTP individuales:
+
+```http
+POST /api/avs-ia/terminals/{terminal_id}/ftp-credentials
+```
+
+La respuesta contiene `ftp_username` y `ftp_password`. La contraseña se
+muestra una sola vez; queda almacenada cifrada y con hash de verificación.
+Use esos valores en la configuración FTP de la Streamax.
+
+Nota: el catálogo de empresas operativas debe proporcionar el ID que se envía
+como `empresa_id`. La estructura actual de SentinelX ya tiene el tenant
+(`empresas.id`), pero no expone todavía un catálogo universal de empresas
+hijas para AVS-IA.
+
 ## Ruta remota requerida
 
 El comando JT/T 1078 0x9206 envía al terminal la ruta remota de una carpeta.
