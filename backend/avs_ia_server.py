@@ -870,6 +870,75 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     })
                 except Exception:
                     logger.exception("[avs-ia] Could not attach media inventory to alert %s", alert_id)
+
+                # If FTP is configured, request a short clip centered on the event.
+                # 0x9205 inventories a wider window; 0x9206 asks the device for
+                # the actual event window and sends it to the dedicated FTP gateway.
+                ftp_host = os.environ.get("AVS_IA_FTP_HOST", "").strip()
+                if ftp_host and resources:
+                    try:
+                        alert_doc = await db.avs_ia_alertas.find_one({"_id": ObjectId(str(alert_id))})
+                        terminal_doc = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id}) or {}
+                        if alert_doc and terminal_doc.get("tenant_id") and terminal_doc.get("empresa_id"):
+                            event_time = datetime.fromisoformat(
+                                str(alert_doc.get("device_time") or alert_doc.get("received_at")).replace("Z", "+00:00")
+                            )
+                            if event_time.tzinfo is None:
+                                event_time = event_time.replace(tzinfo=timezone.utc)
+                            desired_start = event_time - timedelta(seconds=5)
+                            desired_end = event_time + timedelta(seconds=5)
+                            candidates = [
+                                r for r in resources
+                                if r.get("start_time") and r.get("end_time")
+                                and r["start_time"] <= event_time <= r["end_time"]
+                            ]
+                            if candidates:
+                                chosen = min(candidates, key=lambda r: (r["end_time"] - r["start_time"]).total_seconds())
+                                clip_start = max(desired_start, chosen["start_time"])
+                                clip_end = min(desired_end, chosen["end_time"])
+                                safe_part = lambda v: re.sub(r"[^A-Za-z0-9_.-]+", "-", str(v or "x")).strip("-") or "x"
+                                date_part = event_time.strftime("%Y-%m-%d")
+                                ftp_path = (
+                                    f"/{safe_part(terminal_doc['tenant_id'])}/{safe_part(terminal_doc['empresa_id'])}/"
+                                    f"AVS_IA/{safe_part(terminal_id)}/{date_part}/{safe_part(alert_id)}/video_completo/"
+                                )
+                                existing_download = await db["avs_ia_commands_pending"].find_one({
+                                    "terminal_id": terminal_id, "cmd": "download_video",
+                                    "params.alert_id": str(alert_id),
+                                    "status": {"$in": ["pending", "sent", "completed"]},
+                                })
+                                if not existing_download and clip_end > clip_start:
+                                    await db["avs_ia_commands_pending"].insert_one({
+                                        "terminal_id": terminal_id,
+                                        "cmd": "download_video",
+                                        "params": {
+                                            "alert_id": str(alert_id), "channel": int(chosen["channel"]),
+                                            "file_path": ftp_path, "start_time": clip_start.isoformat(),
+                                            "end_time": clip_end.isoformat(), "resource_type": 2,
+                                            "stream_type": 1, "storage_location": int(chosen.get("memory_type") or 1),
+                                        },
+                                        "status": "pending", "created_at": now,
+                                        "created_by": "avs_ia_auto_video_recovery",
+                                    })
+                                    await db.avs_ia_alertas.update_one({"_id": ObjectId(str(alert_id)}, {
+                                        "$set": {"video_status": "download_queued",
+                                                 "video_requested_start": clip_start,
+                                                 "video_requested_end": clip_end,
+                                                 "video_ftp_path": ftp_path},
+                                    })
+                                    logger.info("[avs-ia] queued 10s FTP clip terminal=%s alert=%s", terminal_id, alert_id)
+                            else:
+                                await db.avs_ia_alertas.update_one(
+                                    {"_id": ObjectId(str(alert_id))},
+                                    {"$set": {"video_status": "no_recording_for_event_window"}},
+                                )
+                    except Exception:
+                        logger.exception("[avs-ia] Could not queue 0x9206 FTP download alert=%s", alert_id)
+                elif alert_id and not ftp_host:
+                    await db.avs_ia_alertas.update_one(
+                        {"_id": ObjectId(str(alert_id))},
+                        {"$set": {"video_status": "ftp_not_configured"}},
+                    )
         logger.info("[avs-ia] <- JT1078 0x1205 terminal=%s query_seq=%s total=%s parsed=%s",
                     terminal_id, query_seq, total, len(resources))
         return
