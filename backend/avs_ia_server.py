@@ -741,6 +741,16 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             )
             logger.error("[avs-ia] media withheld: terminal has no tenant/company assignment terminal=%s media_id=%s", terminal_id, media_id)
             return
+        if not alert_id or not alert:
+            await db["avs_ia_media_pending"].update_one(
+                {"terminal_id": terminal_id, "media_id": media_id},
+                {"$set": {"status": "awaiting_alert_link",
+                          "last_error": "media_not_correlated_to_an_alert",
+                          "last_received_at": datetime.now(timezone.utc)}},
+                upsert=True,
+            )
+            logger.error("[avs-ia] media withheld: no matching alert terminal=%s media_id=%s", terminal_id, media_id)
+            return
         safe = lambda value: re.sub(r"[^A-Za-z0-9_.-]+", "-", str(value or "x")).strip("-") or "x"
         now = datetime.now(timezone.utc)
         try:
@@ -766,7 +776,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                               "content_type": content_type, "size": stored["size"],
                               "media_id": media_id, "uploaded_at": now, "source": "jt808_0x0801"}
             if alert_id and alert:
-                update = {"evidence_status": "uploaded", "evidence_updated_at": now}
+                update = {"evidence_status": "uploaded", "evidence_updated_at": now,
+                          "tenant_id": tenant_id, "empresa_id": company_id}
                 if media_kind == "photo":
                     update.update({"photo_key": stored["key"], "photo_content_type": content_type,
                                    "photo_size": stored["size"], "photo_uploaded_at": now,
