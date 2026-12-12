@@ -5452,16 +5452,23 @@ async def avs_ia_upload_alert_evidence(
     company_id = safe(alert.get("empresa_id") or empresa_id)
     terminal_id = safe(alert.get("terminal_id"))
     alarm_id = safe(alert.get("alarm_id") or alert_id)
-    received = alert.get("received_at") or datetime.now(timezone.utc)
+    received = alert.get("device_time") or alert.get("received_at") or datetime.now(timezone.utc)
     if isinstance(received, datetime):
         if received.tzinfo is None:
             received = received.replace(tzinfo=timezone.utc)
         date_part = received.strftime("%Y-%m-%d")
     else:
-        date_part = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        try:
+            received = datetime.fromisoformat(str(received).replace("Z", "+00:00"))
+            if received.tzinfo is None:
+                received = received.replace(tzinfo=timezone.utc)
+            date_part = received.strftime("%Y-%m-%d")
+        except Exception:
+            date_part = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    canonical_filename = ("foto." if media_kind == "photo" else "video_completo.") + ext
     key = (
         f"SentinelX/{tenant_id}/{company_id}/AVS_IA/{terminal_id}/"
-        f"{date_part}/{safe(alert_id)}/{media_kind}_{alarm_id}.{ext}"
+        f"{date_part}/{safe(alert_id)}/{canonical_filename}"
     )
 
     try:
@@ -5485,7 +5492,7 @@ async def avs_ia_upload_alert_evidence(
             "key": stored["key"],
             "content_type": content_type,
             "size": stored["size"],
-            "filename": file.filename or f"{media_kind}.{ext}",
+            "filename": canonical_filename,
             "uploaded_at": now,
             "source": "device_or_platform",
         }
@@ -5502,6 +5509,10 @@ async def avs_ia_upload_alert_evidence(
             })
         else:
             update.update({
+                "video_completo_key": stored["key"],
+                "video_completo_content_type": content_type,
+                "video_completo_size": stored["size"],
+                "video_completo_uploaded_at": now,
                 "evidence_key": stored["key"],
                 "evidence_content_type": content_type,
                 "evidence_size": stored["size"],
