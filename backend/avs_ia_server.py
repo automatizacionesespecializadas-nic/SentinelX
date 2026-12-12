@@ -738,6 +738,75 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                 f"v={gps['speed_kmh']:.1f} km/h alarm=0x{gps['alarm_flag']:08X}"
             )
 
+            # ── Eventos Streamax DMS/DSC y ADAS en TLV 0x65/0x64 ────────
+            # Independientes del alarm_flag estándar: AD Plus puede enviar alarm_flag=0.
+            streamax_dms_event_labels = {
+                0x01: "fatigue", 0x02: "phone_call", 0x03: "smoking",
+                0x04: "distraction", 0x05: "no_driver", 0x06: "camera_blocked",
+                0x07: "yawning", 0x08: "seatbelt",
+            }
+            streamax_dms_event_text = {
+                "fatigue": "Fatiga/somnolencia", "phone_call": "Uso de teléfono",
+                "smoking": "Fumando", "distraction": "Distracción",
+                "no_driver": "Conductor ausente/anormal", "camera_blocked": "Cámara obstruida",
+                "yawning": "Bostezo", "seatbelt": "Cinturón desabrochado",
+            }
+            for event_tlv in gps.get("additional_items", []):
+                tlv_id = event_tlv.get("id")
+                if tlv_id not in (0x64, 0x65) or event_tlv.get("parse_error"):
+                    continue
+                alarm_id = event_tlv.get("alarm_id")
+                flag_status = event_tlv.get("flag_status")
+                alarm_type = event_tlv.get("alarm_type")
+                alarm_level = event_tlv.get("alarm_level")
+                if alarm_id is None or flag_status not in (0x00, 0x01, 0x02):
+                    logger.warning("[avs-ia] TLV 0x%02X inválido terminal=%s raw=%s", tlv_id, terminal_id, event_tlv.get("raw_hex"))
+                    continue
+                event_name = (streamax_dms_event_labels.get(alarm_type, f"unknown_{alarm_type}") if tlv_id == 0x65 else f"adas_{alarm_type}")
+                event_label = streamax_dms_event_text.get(event_name, event_name)
+                status_name = {0x00: "PUNTUAL", 0x01: "START", 0x02: "END"}[flag_status]
+                event_key = {"terminal_id": terminal_id, "tlv_id": int(tlv_id), "alarm_id": int(alarm_id)}
+                now = datetime.now(timezone.utc)
+                event_fields = {
+                    "terminal_id": terminal_id, "source": f"jt808_0x0200_tlv_0x{tlv_id:02X}",
+                    "tlv_id": int(tlv_id), "alarm_id": int(alarm_id), "flag_status": int(flag_status),
+                    "alarm_type": int(alarm_type), "alarm_type_code": event_name,
+                    "alarm_type_label": event_label, "alarm_level": int(alarm_level),
+                    "lat": gps["lat"], "lon": gps["lon"], "speed_kmh": gps["speed_kmh"],
+                    "device_time": gps["timestamp"], "raw_tlv_hex": event_tlv.get("raw_hex"),
+                    "evidence_id_hex": event_tlv.get("evidence_id_hex"),
+                }
+                try:
+                    if flag_status == 0x02:
+                        closed = await db.avs_ia_alertas.update_one(
+                            {**event_key, "estado": "activa"},
+                            {"$set": {"flag_status": 0x02, "event_status": "END", "ended_at": now,
+                                      "last_seen_at": now, "last_device_time": gps["timestamp"],
+                                      "lat": gps["lat"], "lon": gps["lon"], "speed_kmh": gps["speed_kmh"]}},
+                        )
+                        logger.info("[avs-ia] DMS/DSC tlv=0x%02X alarm_id=%s flag=END tipo=%s terminal=%s closed=%s",
+                                    tlv_id, alarm_id, event_name, terminal_id, bool(closed.modified_count))
+                    elif flag_status == 0x01:
+                        await db.avs_ia_alertas.update_one(
+                            {**event_key, "estado": "activa"},
+                            {"$set": {**event_fields, "event_status": "START", "last_seen_at": now},
+                             "$setOnInsert": {"received_at": now, "started_at": now, "estado": "activa"},
+                             "$inc": {"hits": 1}}, upsert=True,
+                        )
+                        logger.info("[avs-ia] DMS/DSC tlv=0x%02X alarm_id=%s flag=START tipo=%s terminal=%s level=%s",
+                                    tlv_id, alarm_id, event_name, terminal_id, alarm_level)
+                    else:
+                        await db.avs_ia_alertas.update_one(
+                            {**event_key, "estado": "evento"},
+                            {"$set": {**event_fields, "event_status": "PUNTUAL", "last_seen_at": now},
+                             "$setOnInsert": {"received_at": now, "estado": "evento"},
+                             "$inc": {"hits": 1}}, upsert=True,
+                        )
+                        logger.info("[avs-ia] DMS/DSC tlv=0x%02X alarm_id=%s flag=PUNTUAL tipo=%s terminal=%s level=%s",
+                                    tlv_id, alarm_id, event_name, terminal_id, alarm_level)
+                except Exception:
+                    logger.exception("No pude persistir evento TLV 0x%02X alarm_id=%s terminal=%s", tlv_id, alarm_id, terminal_id)
+
             # ── Alerta IA / ADAS / DMS / FR ─────────────────────────────
             # Las cámaras reportan eventos de IA en additional_items
             # dentro del body de 0x0200 (bytes 28+). Para una primera
