@@ -509,15 +509,11 @@ export function AvsIaStreamView({
   }, [streamData?.flv_url, streamData?.hls_url]);
 
   // ── Talkback LKM-WS ─────────────────────────────────────────────
-  // Flujo: getUserMedia → AudioContext → ScriptProcessor (2048) →
-  //        downsample a 8000 Hz mono → PCM16 LE → WebSocket binario →
-  //        LKM /ws/v1/jt1078/talk → JT/T 1078 downlink → parlante DVR.
-  //
-  // ScriptProcessorNode está deprecado pero sigue siendo el camino más
-  // directo para capturar PCM crudo en cualquier browser moderno sin
-  // tener que compilar un AudioWorklet. Para talkback donde la calidad
-  // es telefonía (8 kHz) y el micro-bloqueo de ~43 ms es irrelevante,
-  // es la elección pragmática correcta hoy.
+  // Flujo: getUserMedia → AudioContext/AudioWorklet → downsample a
+  // 8000 Hz mono → PCM16 LE → WebSocket binario → LKM/JT1078.
+  // AudioWorklet ejecuta el DSP fuera del hilo principal y sustituye
+  // ScriptProcessorNode (API obsoleta), manteniendo paquetes de ~2048
+  // frames de entrada para no multiplicar mensajes WebSocket.
   const startTalkback = async () => {
     setTalkbackErr(null);
     if (Platform.OS !== "web") {
@@ -650,9 +646,8 @@ export function AvsIaStreamView({
         }
       };
 
-      // 4) Pipeline Web Audio: source → processor → (destino muteado).
-      //    El browser requiere que el nodo esté conectado a destination
-      //    aunque no suene, para que el processor realmente procese.
+      // 4) Pipeline Web Audio con AudioWorklet. El módulo procesa el
+      // micrófono fuera del hilo principal y entrega PCM16 por MessagePort.
       const AudioCtx = w.AudioContext || w.webkitAudioContext;
       const audioCtx: any = new AudioCtx();
       tbAudioCtxRef.current = audioCtx;
@@ -661,100 +656,136 @@ export function AvsIaStreamView({
         sampleRate: audioCtx.sampleRate,
         baseLatency: audioCtx.baseLatency,
       });
-      const srcSampleRate: number = audioCtx.sampleRate; // típicamente 48000
-      const TARGET = 8000;
-      const bufferSize = 2048;
+
+      if (!audioCtx.audioWorklet || typeof w.AudioWorkletNode !== "function") {
+        throw new Error("Este navegador no soporta AudioWorklet; actualizá Chrome/Edge para activar el talkback.");
+      }
+
+      // Código autocontenido para evitar dependencias externas o cambios
+      // al bundle de video. El worklet conserva la conversión lineal que
+      // ya utilizaba el talkback y emite paquetes del tamaño equivalente
+      // a los 2048 frames anteriores.
+      const workletSource = `
+        class SentinelXTalkbackProcessor extends AudioWorkletProcessor {
+          constructor() {
+            super();
+            this.targetRate = 8000;
+            this.ratio = sampleRate / this.targetRate;
+            this.batchSize = Math.max(1, Math.round(2048 * this.targetRate / sampleRate));
+            this.pending = new Int16Array(this.batchSize);
+            this.pendingCount = 0;
+            this.carry = new Float32Array(0);
+            this.blocks = 0;
+          }
+          process(inputs, outputs) {
+            const input = inputs[0] && inputs[0][0];
+            const output = outputs[0] && outputs[0][0];
+            if (output) output.fill(0);
+            if (!input || input.length === 0) return true;
+
+            let inputPeak = 0;
+            let inputSumSquares = 0;
+            for (let n = 0; n < input.length; n++) {
+              const value = input[n];
+              const absolute = Math.abs(value);
+              if (absolute > inputPeak) inputPeak = absolute;
+              inputSumSquares += value * value;
+            }
+
+            const combined = new Float32Array(this.carry.length + input.length);
+            combined.set(this.carry, 0);
+            combined.set(input, this.carry.length);
+            const outputLength = Math.floor(combined.length / this.ratio);
+            let outputPeak = 0;
+            let outputSumSquares = 0;
+
+            for (let i = 0; i < outputLength; i++) {
+              const position = i * this.ratio;
+              const index0 = Math.floor(position);
+              const index1 = Math.min(index0 + 1, combined.length - 1);
+              const fraction = position - index0;
+              const sample = combined[index0] * (1 - fraction) + combined[index1] * fraction;
+              const clamped = Math.max(-1, Math.min(1, sample));
+              const pcm = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+              const value = Math.max(-32768, Math.min(32767, Math.round(pcm)));
+              const absolute = Math.abs(value);
+              if (absolute > outputPeak) outputPeak = absolute;
+              outputSumSquares += value * value;
+
+              this.pending[this.pendingCount++] = value;
+              if (this.pendingCount === this.batchSize) {
+                const packet = this.pending;
+                this.pending = new Int16Array(this.batchSize);
+                this.pendingCount = 0;
+                this.port.postMessage({ type: "pcm", buffer: packet.buffer }, [packet.buffer]);
+              }
+            }
+
+            const consumed = outputLength * this.ratio;
+            this.carry = consumed < combined.length
+              ? combined.slice(Math.floor(consumed))
+              : new Float32Array(0);
+
+            if ((++this.blocks % 50) === 0) {
+              this.port.postMessage({
+                type: "diag",
+                block: this.blocks,
+                inputPeak: Number(inputPeak.toFixed(5)),
+                inputRms: Number(Math.sqrt(inputSumSquares / input.length).toFixed(5)),
+                outputPeak,
+                outputRms: Number(Math.sqrt(outputSumSquares / Math.max(1, outputLength)).toFixed(1)),
+                outputSamples: outputLength
+              });
+            }
+            return true;
+          }
+        }
+        registerProcessor("sentinelx-talkback-processor", SentinelXTalkbackProcessor);
+      `;
+
+      const workletBlobUrl = URL.createObjectURL(
+        new Blob([workletSource], { type: "application/javascript" }),
+      );
+      try {
+        await audioCtx.audioWorklet.addModule(workletBlobUrl);
+      } finally {
+        URL.revokeObjectURL(workletBlobUrl);
+      }
+      try { await audioCtx.resume(); } catch { /* el navegador puede mantenerlo activo */ }
+
       const src = audioCtx.createMediaStreamSource(stream);
       tbSourceNodeRef.current = src;
-      const processor = audioCtx.createScriptProcessor(bufferSize, 1, 1);
+      const processor = new w.AudioWorkletNode(audioCtx, "sentinelx-talkback-processor", {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [1],
+      });
       tbProcessorRef.current = processor;
-
-      // Para evitar que el browser oiga su propio micro, ruteamos el
-      // processor a un gain=0 → destination. Alternativamente a un
-      // ChannelMergerNode descartado. Lo más portable es gain=0.
-      const muted = audioCtx.createGain();
-      muted.gain.value = 0;
-
-      // Downsampler lineal: suficiente para voz a 8 kHz y mucho más
-      // barato que un filtro FIR. Para telefonía el aliasing es tolerable
-      // y de todos modos el DVR aplica su propio LPF.
-      const ratio = srcSampleRate / TARGET; // ej. 48000/8000 = 6
-      let carry: Float32Array = new Float32Array(0);
-      let tbDiagBlocks = 0;
-
-      processor.onaudioprocess = (ev: any) => {
-        if (tbWsRef.current?.readyState !== 1 /* OPEN */) return;
-        const inBuf: Float32Array = ev.inputBuffer.getChannelData(0);
-        let inputPeak = 0;
-        let inputSumSquares = 0;
-        for (let n = 0; n < inBuf.length; n++) {
-          const v = inBuf[n];
-          const av = Math.abs(v);
-          if (av > inputPeak) inputPeak = av;
-          inputSumSquares += v * v;
-        }
-        const inputRms = Math.sqrt(inputSumSquares / Math.max(1, inBuf.length));
-        // Concatenar con el carry del anterior para no perder samples
-        // en el borde (crucial cuando ratio no es entero).
-        const combined = new Float32Array(carry.length + inBuf.length);
-        combined.set(carry, 0);
-        combined.set(inBuf, carry.length);
-
-        // Cuántas muestras de salida podemos emitir en este bloque
-        const outLen = Math.floor(combined.length / ratio);
-        const pcm16 = new Int16Array(outLen);
-        for (let i = 0; i < outLen; i++) {
-          // Interpolación lineal entre el sample floor y el siguiente
-          const t = i * ratio;
-          const i0 = Math.floor(t);
-          const i1 = Math.min(i0 + 1, combined.length - 1);
-          const frac = t - i0;
-          const sample = combined[i0] * (1 - frac) + combined[i1] * frac;
-          // Clamp a [-1, 1] y escalar a int16
-          const s = Math.max(-1, Math.min(1, sample));
-          pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-        }
-        // Guardar el resto como carry para el próximo bloque
-        const consumed = outLen * ratio;
-        if (consumed < combined.length) {
-          carry = combined.slice(Math.floor(consumed));
-        } else {
-          carry = new Float32Array(0);
-        }
-        if ((++tbDiagBlocks % 50) === 0) {
-          let outputPeak = 0;
-          let outputSumSquares = 0;
-          for (let n = 0; n < pcm16.length; n++) {
-            const v = pcm16[n];
-            const av = Math.abs(v);
-            if (av > outputPeak) outputPeak = av;
-            outputSumSquares += v * v;
+      processor.port.onmessage = (event: MessageEvent) => {
+        const message: any = event.data;
+        if (message?.type === "pcm" && message.buffer instanceof ArrayBuffer) {
+          if (tbWsRef.current?.readyState !== 1 /* OPEN */) return;
+          try {
+            tbWsRef.current.send(message.buffer);
+          } catch {
+            /* WS cerrado entre el check y el send */
           }
-          const outputRms = Math.sqrt(outputSumSquares / Math.max(1, pcm16.length));
+        } else if (message?.type === "diag") {
           console.info("[talkback-diag] PCM", {
-            block: tbDiagBlocks,
+            ...message,
             contextState: audioCtx.state,
             trackReadyState: micTrack?.readyState,
             trackEnabled: micTrack?.enabled,
             trackMuted: micTrack?.muted,
-            inputPeak: Number(inputPeak.toFixed(5)),
-            inputRms: Number(inputRms.toFixed(5)),
-            outputPeak,
-            outputRms: Number(outputRms.toFixed(1)),
-            outputSamples: pcm16.length,
             wsReadyState: tbWsRef.current?.readyState,
           });
         }
-        try {
-          tbWsRef.current.send(pcm16.buffer);
-        } catch {
-          /* WS cerrado entre el check y el send */
-        }
       };
 
+      // La salida del worklet es silencio; conectarla a destination mantiene
+      // el grafo activo sin reproducir el micrófono en los parlantes del PC.
       src.connect(processor);
-      processor.connect(muted);
-      muted.connect(audioCtx.destination);
+      processor.connect(audioCtx.destination);
 
       // Confirmar que ambos sentidos ya están activos antes de marcar LIVE.
       const receiveReady = await receiveReadyPromise;
