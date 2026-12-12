@@ -61,6 +61,8 @@ interface Terminal {
   manufacturer?: string | null;
   firmware_version?: string | null;
   iccid?: string | null;
+  vehicle_plate?: string | null;
+  vin?: string | null;
 }
 
 interface AvsIaAlert {
@@ -334,7 +336,7 @@ export function AvsIaPanel() {
       await load();
     } catch (e: any) {
       const message = e?.message || String(e);
-      setDvrLinkMessage({ ok: false, text: message.replace(/^HTTP \\d+: /, "") });
+      setDvrLinkMessage({ ok: false, text: message.replace(/^HTTP \d+: /, "") });
     } finally {
       setDvrLinking(false);
     }
@@ -1224,6 +1226,8 @@ export function AvsIaPanel() {
                     : "Sin registros"}
                   {t.last_peer ? ` · ${t.last_peer}` : ""}
                   {t.model ? ` · ${t.model}` : ""}
+                  {t.vehicle_plate ? ` · Placa: ${t.vehicle_plate}` : ""}
+                  {t.vin ? ` · VIN: ${t.vin}` : ""}
                 </Text>
               </TouchableOpacity>
 
