@@ -213,7 +213,7 @@ async function request<T>(
   const timeoutId = controller ? setTimeout(() => controller.abort(), 15_000) : null;
   try {
     const res = await hardTimeout(
-      fetch(`${BASE_URL}${API_PREFIX}${path}`, {
+      fetch(`${BASE_URL}${path.startsWith("/api/") ? path : `${API_PREFIX}${path}`}`, {
         method,
         headers,
         body: body ? JSON.stringify(body) : undefined,
