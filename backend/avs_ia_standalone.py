@@ -59,6 +59,7 @@ from avs_ia_server import (  # noqa: E402
     active_connections,
     send_stream_start_cmd,
     send_media_resource_query_cmd,
+    send_camera_capture_cmd,
     start_avs_ia_server,
     stop_avs_ia_server,
     TerminalNotConnectedError,
@@ -156,6 +157,25 @@ async def _process_pending_doc(coll, doc) -> None:
         log.warning(f"🔌 KICK_ALL ejecutado — sockets cerrados={kicked}")
         return
 
+    if cmd == "capture_photo":
+        try:
+            res = await send_camera_capture_cmd(
+                terminal_id=tid,
+                channel=int(params.get("channel", 1)),
+            )
+            await coll.update_one({"_id": doc["_id"]}, {"$set": {
+                "status": "sent", "sent_at": _utcnow(), "result": res,
+                "jt_msg_id": "0x8801", "jt_seq": int(res["seq"]),
+                "ack_status": "pending", "ack_deadline_at": _utcnow(),
+            }})
+            log.info("JT808 0x8801 photo capture sent terminal=%s alert_id=%s seq=%s",
+                     tid, params.get("alert_id"), res.get("seq"))
+        except TerminalNotConnectedError:
+            await coll.update_one({"_id": doc["_id"]}, {"$set": {"last_try_no_conn_at": _utcnow()}})
+        except Exception as e:
+            await coll.update_one({"_id": doc["_id"]}, {"$set": {"status": "error", "error": str(e), "errored_at": _utcnow()}})
+            log.exception("Error sending 0x8801 photo capture to %s", tid)
+        return
     if cmd == "query_media":
         try:
             res = await send_media_resource_query_cmd(
