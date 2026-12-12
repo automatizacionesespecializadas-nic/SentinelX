@@ -4879,30 +4879,15 @@ async def avs_ia_talkback_start(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
-    """Inicia audio bidireccional server → cámara (talkback / intercom).
+    """Abre una sesión JT1078 de intercom y enlaza el talkback al stream NUEVO.
 
-    Envía 0x9101 con **data_type=2 (audio uplink)**, stream_type=0.
-    Nota honesta sobre talkback bidireccional REAL:
-      JT/T 1078 define data_type=3 (talkback) para que el DVR abra UN
-      canal downlink y reciba audio desde el server. En teoría es lo
-      "correcto", PERO el firmware de los DVR Streamax AD Plus (y casi
-      todos los low-end chinos) IGNORA data_type=3 silenciosamente —
-      no envía ACK negativo, simplemente no publica stream. Resultado:
-      el operador habla al vacío y el UI no reporta nada porque LKM
-      recibe los bytes PCM del navegador pero no tiene conexión
-      downlink JT1078 a dónde entregarlos.
-      Con data_type=2 el DVR SÍ publica audio uplink. LKM también
-      entrega esos bytes al WS si se subscribe. Recuperamos el
-      comportamiento previo (operador escucha la cámara con el botón
-      "Hablar" presionado). Downlink real al parlante del vehículo
-      queda pendiente de un firmware que soporte data_type=3 o un
-      comando propietario Streamax.
+    No reutiliza un source anterior: el source debe haber aparecido después
+    de emitir el 0x9101 data_type=2 para esta sesión.
     """
     use_queue = os.environ.get("AVS_IA_USE_PENDING_QUEUE", "").strip().lower() in ("true", "1", "yes", "on")
     tcp_enabled = os.environ.get("AVS_IA_TCP_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
     distributed_mode = use_queue or not tcp_enabled
 
-    # Auto-detect por heartbeat (igual que stream/start).
     if not distributed_mode and _tcp_server is None:
         try:
             db_probe = request.app.state.db
@@ -4918,11 +4903,21 @@ async def avs_ia_talkback_start(
         except Exception:
             pass
 
+    # Tomar inventario ANTES del comando. El source que ya existía no puede
+    # utilizarse como destino del downlink de esta nueva sesión.
+    baseline_ids = await _snapshot_lkm_jt1078_source_ids(req.channel)
+    if baseline_ids is None:
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo consultar LKM antes de abrir intercom; se cancela para evitar transmitir por una sesión antigua.",
+        )
+
     if distributed_mode:
         db = request.app.state.db
         effective_id, reason = await _resolve_active_terminal_id(db, req.terminal_id)
         logger.info(
-            f"[avs-ia] talkback/start: requested={req.terminal_id} effective={effective_id} reason={reason}"
+            f"[avs-ia] talkback/start: requested={req.terminal_id} effective={effective_id} reason={reason} "
+            f"lkm_baseline={sorted(baseline_ids)}"
         )
         doc = {
             "terminal_id": effective_id,
@@ -4932,7 +4927,7 @@ async def avs_ia_talkback_start(
                 "tcp_port": req.tcp_port,
                 "udp_port": 0,
                 "channel": req.channel,
-                "data_type": 2,   # audio uplink (ver docstring sobre data_type=3)
+                "data_type": 2,
                 "stream_type": 0,
             },
             "status": "pending",
@@ -4941,15 +4936,24 @@ async def avs_ia_talkback_start(
             "is_talkback": True,
             "requested_terminal_id": req.terminal_id,
             "id_resolution": reason,
+            "lkm_source_baseline": sorted(baseline_ids),
         }
         res = await db["avs_ia_commands_pending"].insert_one(doc)
+        ws = await _build_talkback_ingest_url(
+            req.terminal_id, req.channel, exclude_stream_ids=baseline_ids, wait_seconds=25.0
+        )
+        if not ws.get("talkback_supported"):
+            logger.error(
+                f"[avs-ia] talkback source no apareció tras comando encolado "
+                f"command_id={res.inserted_id} baseline={sorted(baseline_ids)} detail={ws.get('talkback_not_supported_reason')}"
+            )
         return {
             "ok": True,
             "queued": True,
             "command_id": str(res.inserted_id),
             "effective_terminal_id": effective_id,
             "id_resolution": reason,
-            **(await _build_talkback_ingest_url(req.terminal_id, req.channel)),
+            **ws,
         }
 
     try:
@@ -4959,11 +4963,10 @@ async def avs_ia_talkback_start(
             tcp_port=req.tcp_port,
             udp_port=0,
             channel=req.channel,
-            data_type=2,  # ver docstring: downlink real requiere firmware con data_type=3
+            data_type=2,
             stream_type=0,
         )
     except TerminalNotConnectedError:
-        # Fallback: encolar en vez de 404
         db_fb = request.app.state.db
         doc = {
             "terminal_id": req.terminal_id,
@@ -4973,7 +4976,7 @@ async def avs_ia_talkback_start(
                 "tcp_port": req.tcp_port,
                 "udp_port": 0,
                 "channel": req.channel,
-                "data_type": 2,  # ver docstring
+                "data_type": 2,
                 "stream_type": 0,
             },
             "status": "pending",
@@ -4981,18 +4984,26 @@ async def avs_ia_talkback_start(
             "created_by": getattr(user, "user_id", None),
             "is_talkback": True,
             "queued_fallback": True,
+            "lkm_source_baseline": sorted(baseline_ids),
         }
         res_fb = await db_fb["avs_ia_commands_pending"].insert_one(doc)
+        ws = await _build_talkback_ingest_url(
+            req.terminal_id, req.channel, exclude_stream_ids=baseline_ids, wait_seconds=25.0
+        )
         return {
             "ok": True,
             "queued": True,
             "command_id": str(res_fb.inserted_id),
-            "note": "Terminal no tenía socket activo — comando encolado para delivery en la próxima conexión.",
-            **(await _build_talkback_ingest_url(req.terminal_id, req.channel)),
+            "note": "Terminal sin socket activo; comando encolado.",
+            **ws,
         }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return {**result, **(await _build_talkback_ingest_url(req.terminal_id, req.channel))}
+
+    ws = await _build_talkback_ingest_url(
+        req.terminal_id, req.channel, exclude_stream_ids=baseline_ids, wait_seconds=25.0
+    )
+    return {**result, **ws}
 
 
 @avs_ia_router.post("/talkback/stop")
@@ -5064,157 +5075,161 @@ async def avs_ia_talkback_stop(
     return result
 
 
-async def _build_talkback_ingest_url(terminal_id: str, channel: int) -> Dict[str, Any]:
-    """Construye URLs de ingest de audio para talkback bidireccional.
-
-    Estado actual (LKM con endpoint JT1078 Talk expuesto):
-      • LKM expone ``/ws/v1/jt1078/talk?source=<stream_id>&format=pcm&codec=pcma``
-        que acepta frames PCM16 mono 8000 Hz LE desde el navegador y los
-        empaqueta hacia el DVR por JT/T 1078 downlink. Es el camino que
-        finalmente funciona para hablarle al vehículo.
-      • Antes se intentó WHIP/WebRTC contra LKM sin éxito porque ese
-        endpoint no existe en el fork lkmio/lkm. Removido ese código.
-      • El ``stream_id`` LKM es la forma ``{sim}/{channel}`` que publica
-        el DVR en ``/api/v1/source/list``. Como el video y el audio
-        downlink comparten la MISMA sesión JT1078 en la cámara, basta
-        encontrar cualquier stream activo con el canal pedido y usar
-        su id como source del talkback.
-    """
+async def _snapshot_lkm_jt1078_source_ids(channel: int) -> Optional[set[str]]:
+    """Captura los source JT1078 activos antes de abrir una nueva sesión."""
     import httpx as _httpx
 
+    base = (os.environ.get("LKM_INTERNAL_URL") or os.environ.get("LKM_PUBLIC_URL") or "").strip().rstrip("/")
+    if not base:
+        return None
+    if not base.startswith(("http://", "https://")):
+        base = "https://" + base
+    try:
+        async with _httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
+            response = await client.get(f"{base}/api/v1/source/list")
+            response.raise_for_status()
+            payload = response.json()
+        data = payload.get("data") if isinstance(payload, dict) else payload
+        if not isinstance(data, list):
+            return None
+        channel_text = str(channel)
+        return {
+            item["id"] for item in data
+            if isinstance(item, dict)
+            and str(item.get("protocol", "")).lower() in ("jt1078", "1078")
+            and isinstance(item.get("id"), str)
+            and item["id"].split("/")[-1] == channel_text
+        }
+    except Exception as exc:
+        logger.warning(f"[talkback] no se pudo capturar inventario previo de LKM: {exc}")
+        return None
+
+
+async def _build_talkback_ingest_url(
+    terminal_id: str,
+    channel: int,
+    *,
+    exclude_stream_ids: Optional[set[str]] = None,
+    wait_seconds: float = 0.0,
+) -> Dict[str, Any]:
+    """Resuelve exclusivamente el source JT1078 creado para la sesión actual.
+
+    La lista de exclusión se captura ANTES del 0x9101. Nunca cae al source
+    antiguo si no aparece uno nuevo: evita escribir audio en el socket TCP
+    equivocado y reportar un talkback aparentemente conectado.
+    """
+    import httpx as _httpx
+    import time as _time
+
     lkm_public = (os.environ.get("LKM_PUBLIC_URL") or "").strip().rstrip("/")
-    lkm_internal = (os.environ.get("LKM_INTERNAL_URL") or "").strip().rstrip("/")
+    lkm_internal = (os.environ.get("LKM_INTERNAL_URL") or lkm_public).strip().rstrip("/")
     if lkm_public:
-        query_base = (lkm_internal or lkm_public).rstrip("/")
-        if not (query_base.startswith("http://") or query_base.startswith("https://")):
+        query_base = lkm_internal
+        if not query_base.startswith(("http://", "https://")):
             query_base = "https://" + query_base
         public_norm = lkm_public
-        if not (public_norm.startswith("http://") or public_norm.startswith("https://")):
+        if not public_norm.startswith(("http://", "https://")):
             public_norm = "https://" + public_norm
 
-        # Encontrar stream_id activo para el canal pedido.
-        # Para TALKBACK preferimos el stream MUXED (video+audio) sobre
-        # un stream audio-only. Razón: LKM puede tener varias conexiones
-        # JT1078 del mismo DVR (ej. una "principal" que publica video+
-        # audio y otra "sólo audio" de algún comando anterior). El
-        # muxed es la conexión JT1078 principal y es más probable que
-        # LKM lo use correctamente para enrutar el downlink de audio
-        # al DVR correcto.
-        ch_str = str(channel)
-        stream_id: Optional[str] = None
-        api_error: Optional[str] = None
-        try:
-            async with _httpx.AsyncClient(timeout=5.0, follow_redirects=True) as c:
-                r = await c.get(f"{query_base}/api/v1/source/list")
-                if r.status_code == 200:
-                    js = r.json()
-                    data = js.get("data") if isinstance(js, dict) else js
-                    if isinstance(data, list):
-                        muxed: list = []
-                        audio_only: list = []
-                        _VIDEO = {"H264", "H265", "AVC", "HEVC"}
-                        for s in data:
-                            if not isinstance(s, dict):
-                                continue
-                            if str(s.get("protocol", "")).lower() not in ("jt1078", "1078"):
-                                continue
-                            sid = s.get("id")
-                            if not isinstance(sid, str) or "/" not in sid:
-                                continue
-                            parts = sid.split("/", 1)
-                            if len(parts) != 2 or parts[1] != ch_str:
-                                continue
-                            tracks = s.get("tracks") or []
-                            if any(str(t).upper() in _VIDEO for t in tracks):
-                                muxed.append(s)
-                            else:
-                                audio_only.append(s)
-                        # Preferir muxed; si no hay, audio-only es el fallback
-                        pool = muxed if muxed else audio_only
-                        if pool:
-                            try:
-                                pool.sort(key=lambda s: s.get("time") or "", reverse=True)
-                            except Exception:
-                                pass
-                            stream_id = pool[0].get("id")
-                else:
-                    api_error = f"HTTP {r.status_code}"
-        except Exception as e:
-            api_error = f"exc: {e}"
-
-        if not stream_id:
+        if exclude_stream_ids is None:
             return {
                 "talkback_ingest_url": None,
                 "talkback_ws_url": None,
                 "talkback_stream_id": None,
-                "talkback_whip_candidates": [],
+                "talkback_supported": False,
+                "talkback_not_supported_reason": "Falta inventario previo; se rechaza reutilizar un source potencialmente antiguo.",
+            }
+
+        channel_text = str(channel)
+        deadline = _time.monotonic() + max(0.0, min(wait_seconds, 30.0))
+        api_error: Optional[str] = None
+        chosen: Optional[dict] = None
+        candidates: list = []
+        while True:
+            try:
+                async with _httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
+                    response = await client.get(f"{query_base}/api/v1/source/list")
+                    response.raise_for_status()
+                    payload = response.json()
+                data = payload.get("data") if isinstance(payload, dict) else payload
+                if not isinstance(data, list):
+                    raise ValueError("source/list no devolvió una lista")
+                candidates = [
+                    item for item in data
+                    if isinstance(item, dict)
+                    and str(item.get("protocol", "")).lower() in ("jt1078", "1078")
+                    and isinstance(item.get("id"), str)
+                    and item["id"].split("/")[-1] == channel_text
+                    and item["id"] not in exclude_stream_ids
+                ]
+                if candidates:
+                    # En el Streamax, la sesión intercom suele publicar un
+                    # source audio-only independiente. Preferirlo; si LKM
+                    # publica muxed, se acepta el nuevo muxed, nunca uno viejo.
+                    video_codecs = {"H264", "H265", "AVC", "HEVC"}
+                    candidates.sort(
+                        key=lambda item: (
+                            not any(str(track).upper() in video_codecs for track in (item.get("tracks") or [])),
+                            str(item.get("time") or ""),
+                        ),
+                        reverse=True,
+                    )
+                    chosen = candidates[0]
+                    break
+            except Exception as exc:
+                api_error = str(exc)
+                logger.warning(f"[talkback] error consultando LKM source/list: {exc}")
+            if _time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.75)
+
+        if not chosen:
+            return {
+                "talkback_ingest_url": None,
+                "talkback_ws_url": None,
+                "talkback_stream_id": None,
+                "talkback_protocol": "lkm-ws",
                 "talkback_supported": False,
                 "talkback_not_supported_reason": (
-                    f"No hay stream JT1078 activo del canal {channel} en LKM "
-                    f"(api_error={api_error}). El DVR tiene que estar "
-                    f"pusheando video o audio del canal antes de abrir talkback."
+                    f"No apareció un source JT1078 NUEVO para canal {channel} después del 0x9101. "
+                    f"Se conservaron excluidos los sources previos: {sorted(exclude_stream_ids)}. "
+                    f"api_error={api_error or 'sin error HTTP'}; nuevos_candidatos=0. "
+                    "No se enviará audio por una conexión antigua."
                 ),
             }
 
-        # Construir WebSocket URL. wss:// si LKM es https, ws:// si http.
-        # IMPORTANTE: URL-encodear el stream_id. LKM usa IDs tipo "1024/1"
-        # con slash — algunos reverse proxies (incluido el de Railway en
-        # ciertos paths) truncan o mal-rutean query strings con `/` sin
-        # encodear, y el WS falla con 400/404 sin motivo visible en el
-        # browser (onerror es opaco por diseño).
         if public_norm.startswith("https://"):
             ws_base = "wss://" + public_norm[len("https://"):]
-        elif public_norm.startswith("http://"):
-            ws_base = "ws://" + public_norm[len("http://"):]
         else:
-            ws_base = "wss://" + public_norm
+            ws_base = "ws://" + public_norm[len("http://"):]
         from urllib.parse import quote as _urlquote
-        src_encoded = _urlquote(stream_id, safe="")
-        ws_url = (
-            f"{ws_base}/ws/v1/jt1078/talk"
-            f"?source={src_encoded}&format=pcm&codec=pcma"
+        src_encoded = _urlquote(chosen["id"], safe="")
+        ws_url = f"{ws_base}/ws/v1/jt1078/talk?source={src_encoded}&format=pcm&codec=pcma"
+        logger.info(
+            f"[talkback] source nuevo seleccionado terminal={terminal_id} channel={channel} "
+            f"source={chosen['id']} tracks={chosen.get('tracks')} "
+            f"baseline={sorted(exclude_stream_ids)} candidates={len(candidates)}"
         )
         return {
             "talkback_ingest_url": ws_url,
             "talkback_ws_url": ws_url,
-            "talkback_stream_id": stream_id,
+            "talkback_stream_id": chosen["id"],
             "talkback_protocol": "lkm-ws",
             "talkback_codec": "pcma",
             "talkback_sample_rate": 8000,
+            "talkback_source_tracks": chosen.get("tracks"),
+            "talkback_source_is_new": True,
             "talkback_supported": True,
         }
 
-    # Comportamiento legacy (ZLMediaKit WHIP) — se mantiene para
-    # retrocompatibilidad hasta que terminemos de migrar todo a LKM.
-    base = (os.environ.get("ZLM_PUBLIC_URL") or "").rstrip("/")
-    if not base:
-        return {
-            "talkback_ingest_url": None,
-            "talkback_stream_id": None,
-            "talkback_whip_candidates": [],
-            "talkback_supported": False,
-            "talkback_not_supported_reason": (
-                "Ningún media server configurado para talkback "
-                "(ni LKM_PUBLIC_URL ni ZLM_PUBLIC_URL)."
-            ),
-        }
-    http_base = base if base.startswith(("http://", "https://")) else f"https://{base}"
-    stream_id = f"{terminal_id}_tb{channel}"
-    app = os.environ.get("ZLM_APP", "live")
-    secret = os.environ.get("ZLM_API_SECRET") or os.environ.get("ZLM_SECRET") or ""
-    candidates = [
-        f"{http_base}/index/api/whip?app={app}&stream={stream_id}" + (f"&secret={secret}" if secret else ""),
-        f"{http_base}/index/api/webrtc?app={app}&stream={stream_id}&type=push" + (f"&secret={secret}" if secret else ""),
-        f"{http_base}/rtc/{app}/{stream_id}",
-        f"{http_base}/{app}/{stream_id}.whip",
-    ]
     return {
-        "talkback_stream_id": stream_id,
-        "talkback_whip_url": candidates[0],
-        "talkback_ingest_url": candidates[1],
-        "talkback_whip_candidates": candidates,
-        "talkback_supported": True,
+        "talkback_ingest_url": None,
+        "talkback_stream_id": None,
+        "talkback_supported": False,
+        "talkback_not_supported_reason": "LKM_PUBLIC_URL no está configurado; esta corrección requiere LKM.",
     }
+
+
 
 
 def _build_hls_urls(terminal_id: str, channel: int, phone_bcd: Optional[str] = None) -> Dict[str, Any]:
