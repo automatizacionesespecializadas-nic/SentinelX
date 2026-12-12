@@ -5177,11 +5177,12 @@ async def _build_talkback_ingest_url(
     allow_recent_existing: bool = False,
     wait_seconds: float = 0.0,
 ) -> Dict[str, Any]:
-    """Resuelve exclusivamente el source JT1078 creado para la sesión actual.
+    """Resuelve un source JT1078 nuevo o uno previo cuya actividad sea verificablemente reciente.
 
-    La lista de exclusión se captura ANTES del 0x9101. Nunca cae al source
-    antiguo si no aparece uno nuevo: evita escribir audio en el socket TCP
-    equivocado y reportar un talkback aparentemente conectado.
+    Un ID de source puede permanecer igual cuando el DVR mantiene el socket TCP
+    abierto entre ciclos de audio. En ese caso solo se acepta si LKM confirma
+    paquetes posteriores al inventario inicial, o actividad reciente explícita.
+    Una fuente antigua/inactiva nunca se reutiliza.
     """
     import httpx as _httpx
     import time as _time
@@ -5306,9 +5307,10 @@ async def _build_talkback_ingest_url(
         from urllib.parse import quote as _urlquote
         src_encoded = _urlquote(chosen["id"], safe="")
         ws_url = f"{ws_base}/ws/v1/jt1078/talk?source={src_encoded}&format=pcm&codec=pcma"
+        source_is_new = chosen["id"] not in exclude_stream_ids
         logger.info(
-            f"[talkback] source nuevo seleccionado terminal={terminal_id} channel={channel} "
-            f"source={chosen['id']} tracks={chosen.get('tracks')} "
+            f"[talkback] source seleccionado terminal={terminal_id} channel={channel} "
+            f"source={chosen['id']} is_new={source_is_new} tracks={chosen.get('tracks')} "
             f"baseline={sorted(exclude_stream_ids)} candidates={len(candidates)} "
             f"last_packet_time={chosen.get('last_packet_time')} session_id={chosen.get('session_id')}"
         )
@@ -5320,7 +5322,8 @@ async def _build_talkback_ingest_url(
             "talkback_codec": "pcma",
             "talkback_sample_rate": 8000,
             "talkback_source_tracks": chosen.get("tracks"),
-            "talkback_source_is_new": True,
+            "talkback_source_is_new": source_is_new,
+            "talkback_source_is_active": not source_is_new,
             "talkback_supported": True,
         }
 
