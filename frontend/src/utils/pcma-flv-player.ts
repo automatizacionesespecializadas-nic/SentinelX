@@ -31,7 +31,9 @@ const ALAW_TABLE: Int16Array = (() => {
   const t = new Int16Array(256);
   for (let i = 0; i < 256; i++) {
     let aVal = i ^ 0x55;
-    let sign = (aVal & 0x80) !== 0 ? -1 : 1;
+    // En G.711 A-law, el bit 7 decodificado indica polaridad positiva.
+    // Verificado con vectores estándar: 0xD5 -> +8 y 0x55 -> -8.
+    let sign = (aVal & 0x80) !== 0 ? 1 : -1;
     let exp = (aVal & 0x70) >> 4;
     let mant = aVal & 0x0f;
     let sample: number;
