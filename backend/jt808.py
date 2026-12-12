@@ -46,13 +46,27 @@ def parse_packet(frame: bytes) -> dict | None:
         return None
     msg_id, props, term_bcd, seq_num = struct.unpack('>HH6sH', payload[:12])
     body = payload[12:]
+    # JT/T 808 subpackaging: total packet count + current packet index precede the body.
+    is_fragmented = bool(props & 0x2000)
+    package_total = None
+    package_index = None
+    if is_fragmented:
+        if len(body) < 4:
+            return None
+        package_total, package_index = struct.unpack(">HH", body[:4])
+        if package_total < 1 or package_index < 1 or package_index > package_total:
+            return None
+        body = body[4:]
     terminal_id = term_bcd.hex()
     result = {
         "msg_id": msg_id,
         "terminal_id": terminal_id,
         "terminal_bcd": term_bcd,
         "seq_num": seq_num,
-        "body": body
+        "body": body,
+        "is_fragmented": is_fragmented,
+        "package_total": package_total,
+        "package_index": package_index,
     }
     # Si es reporte de ubicación GPS (0x0200)
     if msg_id == 0x0200 and len(body) >= 28:
