@@ -5021,6 +5021,12 @@ async def avs_ia_talkback_start(
             **ws,
         }
 
+    # En modo directo también exigimos el ACK real del 0x9102 anterior.
+    # La protección distribuida por sí sola no cubre este camino.
+    await _wait_for_previous_talkback_stop(
+        request.app.state.db, req.terminal_id, req.channel
+    )
+
     try:
         result = await send_stream_start_cmd(
             terminal_id=req.terminal_id,
@@ -5135,8 +5141,38 @@ async def avs_ia_talkback_stop(
             data_type=2,  # cerrar la sesión de audio abierta con data_type=2
         )
     except TerminalNotConnectedError:
-        # Si ya no está conectada, considerarlo "stop ok" implícito.
+        # Si ya no está conectada, no existe una sesión TCP a la cual enviar stop.
         return {"ok": True, "queued": False, "note": "Terminal ya no estaba conectado"}
+
+    # Registrar el seq exacto para correlacionar el ACK 0x0001 del DVR.
+    # El siguiente /talkback/start no podrá enviar 0x9101 hasta confirmarlo.
+    try:
+        db = request.app.state.db
+        await db["avs_ia_commands_pending"].insert_one({
+            "terminal_id": req.terminal_id,
+            "cmd": "stop_stream",
+            "params": {
+                "channel": req.channel,
+                "data_type": 2,
+                "close_type": 0,
+                "stream_type": 0,
+            },
+            "status": "sent",
+            "created_at": datetime.now(timezone.utc),
+            "sent_at": datetime.now(timezone.utc),
+            "is_talkback": True,
+            "jt_msg_id": "0x9102",
+            "jt_seq": int(result.get("seq")),
+            "ack_status": "pending",
+            "ack_deadline_at": datetime.now(timezone.utc),
+            "result": result,
+        })
+    except Exception:
+        logger.exception("[talkback] no se pudo registrar el 0x9102 directo para correlacionar ACK")
+        raise HTTPException(
+            status_code=500,
+            detail="Se envió 0x9102, pero no se pudo registrar su confirmación; no se permitirá reabrir sin verificar el cierre.",
+        )
     return result
 
 
