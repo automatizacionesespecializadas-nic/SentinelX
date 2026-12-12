@@ -499,6 +499,18 @@ export function AvsIaStreamView({
         video: false,
       });
       micStreamRef.current = stream;
+      const micTrack = stream.getAudioTracks?.()[0];
+      const micSettings = micTrack?.getSettings?.() || {};
+      console.info("[talkback-diag] mic track", {
+        readyState: micTrack?.readyState,
+        enabled: micTrack?.enabled,
+        muted: micTrack?.muted,
+        sampleRate: micSettings.sampleRate,
+        channelCount: micSettings.channelCount,
+        echoCancellation: micSettings.echoCancellation,
+        noiseSuppression: micSettings.noiseSuppression,
+        autoGainControl: micSettings.autoGainControl,
+      });
 
       // 3) Abrir el WebSocket. El binaryType arraybuffer permite mandar
       //    directamente el ArrayBuffer del Int16Array sin conversión.
@@ -571,6 +583,11 @@ export function AvsIaStreamView({
       const AudioCtx = w.AudioContext || w.webkitAudioContext;
       const audioCtx: any = new AudioCtx();
       tbAudioCtxRef.current = audioCtx;
+      console.info("[talkback-diag] AudioContext", {
+        state: audioCtx.state,
+        sampleRate: audioCtx.sampleRate,
+        baseLatency: audioCtx.baseLatency,
+      });
       const srcSampleRate: number = audioCtx.sampleRate; // típicamente 48000
       const TARGET = 8000;
       const bufferSize = 2048;
@@ -590,10 +607,20 @@ export function AvsIaStreamView({
       // y de todos modos el DVR aplica su propio LPF.
       const ratio = srcSampleRate / TARGET; // ej. 48000/8000 = 6
       let carry: Float32Array = new Float32Array(0);
+      let tbDiagBlocks = 0;
 
       processor.onaudioprocess = (ev: any) => {
         if (tbWsRef.current?.readyState !== 1 /* OPEN */) return;
         const inBuf: Float32Array = ev.inputBuffer.getChannelData(0);
+        let inputPeak = 0;
+        let inputSumSquares = 0;
+        for (let n = 0; n < inBuf.length; n++) {
+          const v = inBuf[n];
+          const av = Math.abs(v);
+          if (av > inputPeak) inputPeak = av;
+          inputSumSquares += v * v;
+        }
+        const inputRms = Math.sqrt(inputSumSquares / Math.max(1, inBuf.length));
         // Concatenar con el carry del anterior para no perder samples
         // en el borde (crucial cuando ratio no es entero).
         const combined = new Float32Array(carry.length + inBuf.length);
@@ -620,6 +647,30 @@ export function AvsIaStreamView({
           carry = combined.slice(Math.floor(consumed));
         } else {
           carry = new Float32Array(0);
+        }
+        if ((++tbDiagBlocks % 50) === 0) {
+          let outputPeak = 0;
+          let outputSumSquares = 0;
+          for (let n = 0; n < pcm16.length; n++) {
+            const v = pcm16[n];
+            const av = Math.abs(v);
+            if (av > outputPeak) outputPeak = av;
+            outputSumSquares += v * v;
+          }
+          const outputRms = Math.sqrt(outputSumSquares / Math.max(1, pcm16.length));
+          console.info("[talkback-diag] PCM", {
+            block: tbDiagBlocks,
+            contextState: audioCtx.state,
+            trackReadyState: micTrack?.readyState,
+            trackEnabled: micTrack?.enabled,
+            trackMuted: micTrack?.muted,
+            inputPeak: Number(inputPeak.toFixed(5)),
+            inputRms: Number(inputRms.toFixed(5)),
+            outputPeak,
+            outputRms: Number(outputRms.toFixed(1)),
+            outputSamples: pcm16.length,
+            wsReadyState: tbWsRef.current?.readyState,
+          });
         }
         try {
           tbWsRef.current.send(pcm16.buffer);
