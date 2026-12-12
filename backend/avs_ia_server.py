@@ -4985,18 +4985,8 @@ async def avs_ia_talkback_start(
             f"lkm_baseline={sorted(baseline_ids)}"
         )
         await _wait_for_previous_talkback_stop(db, effective_id, req.channel)
-        # Si el DVR conserva el source JT1078 y sigue llegando audio reciente,
-        # reutilizamos esa conexión activa. No se envía otro 0x9101 innecesario.
-        active_source = await _build_talkback_ingest_url(
-            req.terminal_id, req.channel, exclude_stream_ids=baseline_ids,
-            allow_recent_existing=True, wait_seconds=0.0
-        )
-        if active_source.get("talkback_supported"):
-            logger.info(
-                "[talkback] reutilizando source JT1078 activo terminal=%s channel=%s source=%s",
-                effective_id, req.channel, active_source.get("talkback_stream_id")
-            )
-            return {"ok": True, "reused_active_source": True, **active_source}
+        # No reutilizar el flujo de video como sustituto del inicio de intercom.
+        # Cada pulsación debe abrir su sesión con un 0x9101 data_type=2.
         doc = {
             "terminal_id": effective_id,
             "cmd": "start_stream",
@@ -5040,16 +5030,8 @@ async def avs_ia_talkback_start(
     await _wait_for_previous_talkback_stop(
         request.app.state.db, req.terminal_id, req.channel
     )
-    active_source = await _build_talkback_ingest_url(
-        req.terminal_id, req.channel, exclude_stream_ids=baseline_ids,
-        allow_recent_existing=True, wait_seconds=0.0
-    )
-    if active_source.get("talkback_supported"):
-        logger.info(
-            "[talkback] reutilizando source JT1078 activo terminal=%s channel=%s source=%s",
-            req.terminal_id, req.channel, active_source.get("talkback_stream_id")
-        )
-        return {"ok": True, "reused_active_source": True, **active_source}
+    # Siempre abrir intercom con un 0x9101 data_type=2; el source puede
+    # conservar su ID, por eso se validará avance de last_packet_time después.
 
     try:
         result = await send_stream_start_cmd(
@@ -5097,7 +5079,10 @@ async def avs_ia_talkback_start(
         raise HTTPException(status_code=400, detail=str(e))
 
     ws = await _build_talkback_ingest_url(
-        req.terminal_id, req.channel, exclude_stream_ids=baseline_ids, wait_seconds=25.0
+        req.terminal_id, req.channel,
+        exclude_stream_ids=baseline_ids,
+        baseline_last_packet_times=baseline_state,
+        wait_seconds=25.0,
     )
     return {**result, **ws}
 
@@ -5266,13 +5251,14 @@ async def _build_talkback_ingest_url(
                     if is_new_id or packet_advanced or (allow_recent_existing and packet_recent):
                         candidates.append(item)
                 if candidates:
-                    # En el Streamax, la sesión intercom suele publicar un
-                    # source audio-only independiente. Preferirlo; si LKM
-                    # publica muxed, se acepta el nuevo muxed, nunca uno viejo.
+                    # Comportamiento del estado previamente probado:
+                    # preferir el source JT1078 principal (video+audio) del DVR.
+                    # La validación de actividad posterior al 0x9101 evita reutilizar
+                    # una sesión vieja aunque conserve el mismo ID.
                     video_codecs = {"H264", "H265", "AVC", "HEVC"}
                     candidates.sort(
                         key=lambda item: (
-                            not any(str(track).upper() in video_codecs for track in (item.get("tracks") or [])),
+                            any(str(track).upper() in video_codecs for track in (item.get("tracks") or [])),
                             str(item.get("time") or ""),
                         ),
                         reverse=True,
