@@ -632,6 +632,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                     f"[avs-ia] ✔ DVR ACK terminal={terminal_id} "
                     f"ack_msg=0x{ans_msg:04X} ack_seq={ans_seq} result={result_text}"
                 )
+                ack_at = datetime.now(timezone.utc)
                 try:
                     await db["avs_ia_dvr_responses"].insert_one({
                         "terminal_id": terminal_id,
@@ -639,11 +640,32 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                         "acked_seq": ans_seq,
                         "result_code": int(result),
                         "result_text": result_text,
-                        "received_at": datetime.now(timezone.utc),
+                        "received_at": ack_at,
                         "peer": f"{peer[0]}:{peer[1]}" if peer else None,
                     })
+                    # Correlacionar el ACK con el comando exacto despachado
+                    # por el servicio standalone. No inferimos éxito por HTTP 200.
+                    ack_update = await db["avs_ia_commands_pending"].update_one(
+                        {
+                            "terminal_id": terminal_id,
+                            "jt_msg_id": f"0x{ans_msg:04X}",
+                            "jt_seq": ans_seq,
+                            "ack_status": "pending",
+                        },
+                        {"$set": {
+                            "ack_status": "acknowledged" if result == 0 else "rejected",
+                            "ack_result_code": int(result),
+                            "ack_result_text": result_text,
+                            "ack_received_at": ack_at,
+                        }},
+                    )
+                    logger.info(
+                        f"[avs-ia] ACK correlacionado terminal={terminal_id} "
+                        f"msg=0x{ans_msg:04X} seq={ans_seq} result={result_text} "
+                        f"matched_commands={ack_update.modified_count}"
+                    )
                 except Exception:
-                    logger.exception("No pude guardar avs_ia_dvr_responses")
+                    logger.exception("No pude guardar/correlacionar avs_ia_dvr_responses")
         except Exception:
             logger.exception("Error parseando 0x0001 body")
         return
