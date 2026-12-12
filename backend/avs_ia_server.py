@@ -780,8 +780,17 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             return
         query_seq = int.from_bytes(body[0:2], "big")
         total = int.from_bytes(body[2:6], "big")
-        item_size = 28
         available = body[6:]
+        # Interoperability: some 1078 terminals append file_size (28-byte item),
+        # while standard implementations return the 24-byte resource record.
+        if total > 0 and len(available) % total == 0 and len(available) // total in (24, 28):
+            item_size = len(available) // total
+        elif len(available) % 28 == 0:
+            item_size = 28
+        elif len(available) % 24 == 0:
+            item_size = 24
+        else:
+            item_size = 24
         resources = []
         for idx in range(len(available) // item_size):
             item = available[idx * item_size:(idx + 1) * item_size]
@@ -799,7 +808,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                 "resource_type": item[21],
                 "stream_type": item[22],
                 "memory_type": item[23],
-                "file_size": int.from_bytes(item[24:28], "big"),
+                "file_size": int.from_bytes(item[24:28], "big") if item_size >= 28 else None,
             })
         if not parsed.get("fragment_ack_sent"):
             try:
@@ -826,7 +835,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             await db["avs_ia_commands_pending"].update_one({"_id": query["_id"]}, {"$set": {
                 "status": "completed", "completed_at": now, "resources_total": total,
                 "resources_received": len(resources),
-                "resources_truncated": len(available) % item_size != 0,
+                "resources_truncated": len(available) % item_size != 0 or len(resources) < total,
             }})
             alert_id = (query.get("params") or {}).get("alert_id")
             if alert_id:
