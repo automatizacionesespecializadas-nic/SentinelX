@@ -362,14 +362,14 @@ export function AvsIaStreamView({
         setStatus("Cargando HLS nativo de respaldo…");
       };
       if (!w.Hls) {
-        const sc = w.document.createElement("script");
-        sc.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js";
-        sc.onload = () => tryPlayHls(attempt);
-        sc.onerror = () => {
+        void import("hls.js").then((module: any) => {
+          if (cancelled) return;
+          w.Hls = module.default ?? module;
+          tryPlayHls(attempt);
+        }).catch(() => {
           if (canNative) playNative();
           else setErr("No se pudo cargar hls.js como respaldo");
-        };
-        w.document.head.appendChild(sc);
+        });
         return;
       }
       if (!w.Hls.isSupported()) {
@@ -450,21 +450,8 @@ export function AvsIaStreamView({
       setStatus("Conectando HTTP-FLV de baja latencia…");
       try {
         if (!w.flvjs) {
-          await new Promise<void>((resolve, reject) => {
-            const existing = w.document.querySelector('script[data-sentinelx-flvjs="1"]');
-            if (existing?.dataset?.loaded === "1") { resolve(); return; }
-            if (existing) {
-              existing.addEventListener("load", () => resolve(), { once: true });
-              existing.addEventListener("error", () => reject(new Error("No se pudo cargar flv.js")), { once: true });
-              return;
-            }
-            const script = w.document.createElement("script");
-            script.src = "https://cdn.jsdelivr.net/npm/flv.js@1.6.2/dist/flv.min.js";
-            script.dataset.sentinelxFlvjs = "1";
-            script.onload = () => { script.dataset.loaded = "1"; resolve(); };
-            script.onerror = () => reject(new Error("No se pudo cargar flv.js"));
-            w.document.head.appendChild(script);
-          });
+          const module: any = await import("flv.js");
+          w.flvjs = module.default ?? module;
         }
         if (cancelled) return;
         if (!w.flvjs?.isSupported?.()) { fallbackToHls("MSE no soportado"); return; }
@@ -977,13 +964,8 @@ export function AvsIaStreamView({
       }
       const w = window as any;
       if (!w.Hls) {
-        await new Promise<void>((res, rej) => {
-          const s = document.createElement("script");
-          s.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js";
-          s.onload = () => res();
-          s.onerror = () => rej(new Error("No se pudo cargar hls.js"));
-          document.head.appendChild(s);
-        });
+        const module: any = await import("hls.js");
+        w.Hls = module.default ?? module;
       }
       const a = audioRef.current;
       if (!a) {
