@@ -486,9 +486,13 @@ export function AvsIaStreamView({
       const w = window as any;
       const stream = await w.navigator.mediaDevices.getUserMedia({
         audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
+          // En full-duplex el audio del DVR sale por los parlantes del PC.
+          // EC/NS/AGC pueden cancelar o suprimir la voz del operador como
+          // si fuera eco/ruido. El procesamiento de voz se deja al DVR.
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: 1,
         },
         video: false,
       });
