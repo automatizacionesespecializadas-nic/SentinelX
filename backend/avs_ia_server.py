@@ -4842,7 +4842,7 @@ async def avs_ia_ftp_auth(
     request: Request,
     ingest_token: Optional[str] = Header(default=None, alias="X-AVS-IA-FTP-TOKEN"),
 ):
-    """Autenticación servidor-a-servidor del receptor FTP; no expone hashes."""
+    """Valida una cuenta FTP compartida por tenant, no una cuenta por cámara."""
     _require_ftp_ingest_token(ingest_token)
     try:
         payload = await request.json()
@@ -4853,17 +4853,41 @@ async def avs_ia_ftp_auth(
     if not username or not password:
         raise HTTPException(status_code=401, detail="Credenciales FTP inválidas")
     db = request.app.state.db
-    terminal = await db.avs_ia_terminals.find_one({
-        "terminal_id": username,
-        "ftp_ingest_enabled": True,
-        "assignment_status": "assigned",
-        "tenant_id": {"$exists": True, "$nin": ["", None]},
-        "empresa_id": {"$exists": True, "$nin": ["", None]},
-        "superseded_by": {"$exists": False},
-    })
-    if not terminal or not verify_secret(password, str(terminal.get("ftp_ingest_password_hash") or "")):
+    tenant_ftp = await db["avs_ia_tenant_ftp"].find_one({"tenant_id": username, "enabled": True})
+    if not tenant_ftp or not verify_secret(password, str(tenant_ftp.get("password_hash") or "")):
         raise HTTPException(status_code=401, detail="Credenciales FTP inválidas")
-    return {"ok": True, "terminal_id": username}
+    return {"ok": True, "tenant_id": username}
+
+
+@avs_ia_router.post("/tenants/{tenant_id}/ftp-credentials")
+async def avs_ia_tenant_ftp_credentials(
+    tenant_id: str,
+    request: Request,
+    user: CurrentUser = Depends(require_roles("admin_empresa", "super_admin")),
+):
+    """Genera una cuenta FTP compartida por todas las cámaras del tenant."""
+    tenant_id = str(tenant_id or "").strip()
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="tenant_id obligatorio")
+    if user.role != "super_admin" and tenant_id != str(user.empresa_id):
+        raise HTTPException(status_code=404, detail="Tenant no encontrado")
+    db = request.app.state.db
+    tenant = await db.empresas.find_one({"id": tenant_id, "deleted_at": None}, {"_id": 1})
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant no encontrado")
+    password = secrets.token_urlsafe(32)
+    now = datetime.now(timezone.utc)
+    await db["avs_ia_tenant_ftp"].update_one(
+        {"tenant_id": tenant_id},
+        {"$set": {"tenant_id": tenant_id, "password_hash": hash_secret(password),
+                  "password_encrypted": encrypt_ftp_password(password), "enabled": True,
+                  "updated_at": now, "updated_by": user.user_id},
+         "$setOnInsert": {"created_at": now}},
+        upsert=True,
+    )
+    return {"ok": True, "tenant_id": tenant_id, "ftp_username": tenant_id,
+            "ftp_password": password, "password_shown_once": True,
+            "scope": "all_assigned_terminals_in_tenant"}
 
 
 @avs_ia_router.post("/ftp-ingest")
@@ -4882,8 +4906,8 @@ async def avs_ia_ftp_ingest(
     if len(parts) != 7 or any(p in (".", "..") for p in parts) or parts[2] != "AVS_IA":
         raise HTTPException(status_code=400, detail="Ruta FTP inválida")
     tenant_id, company_id, _, terminal_id, date_part, alert_id, filename = parts
-    if not ftp_username or not secrets.compare_digest(str(ftp_username), terminal_id):
-        raise HTTPException(status_code=403, detail="El usuario FTP no coincide con el terminal de la ruta")
+    if not ftp_username or not secrets.compare_digest(str(ftp_username), tenant_id):
+        raise HTTPException(status_code=403, detail="El usuario FTP no coincide con el tenant de la ruta")
     try:
         datetime.strptime(date_part, "%Y-%m-%d")
         alert_oid = ObjectId(alert_id)
