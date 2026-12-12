@@ -919,6 +919,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                     "status": {"$in": ["pending", "sent", "completed"]},
                                 })
                                 if not existing_download and clip_end > clip_start:
+                                    storage_location = 1 if int(chosen.get("memory_type") or 0) == 0 else 2
                                     await db["avs_ia_commands_pending"].insert_one({
                                         "terminal_id": terminal_id,
                                         "cmd": "download_video",
@@ -931,7 +932,6 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                         "status": "pending", "created_at": now,
                                         "created_by": "avs_ia_auto_video_recovery",
                                     })
-                                    storage_location = 1 if int(chosen.get("memory_type") or 0) == 0 else 2
                                     await db.avs_ia_alertas.update_one(
                                         {"_id": ObjectId(str(alert_id))},
                                         {"$set": {"video_status": "download_queued",
