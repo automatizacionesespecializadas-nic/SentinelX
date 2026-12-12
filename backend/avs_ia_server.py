@@ -32,7 +32,7 @@ import struct
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, File, UploadFile
 from pydantic import BaseModel
 
 # Iter 78 (follow-up) — Auth. Importamos la dependencia estándar del
@@ -41,6 +41,7 @@ from pydantic import BaseModel
 # streaming de video. Ahora exige JWT válido de admin_empresa o
 # super_admin.
 from auth import CurrentUser, get_current_user, require_roles  # type: ignore
+import storage_service as avs_storage  # type: ignore
 
 from jt808 import (
     build_general_ack,
@@ -4729,6 +4730,128 @@ async def avs_ia_alerts(
                 r[dt_field] = v.isoformat()
         rows.append(r)
     return {"alertas": rows}
+
+
+
+@avs_ia_router.post("/alerts/{alert_id}/evidence")
+async def avs_ia_upload_alert_evidence(
+    alert_id: str,
+    request: Request,
+    file: UploadFile = File(...),
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Guarda en el bucket privado el clip de evidencia asociado a una alerta.
+
+    Este endpoint es la entrada de medios de SentinelX; la negociación de
+    transferencia con el firmware Streamax debe apuntar aquí una vez validado
+    el formato HTTP de carga que emite esa versión del DVR.
+    """
+    from bson import ObjectId
+
+    try:
+        oid = ObjectId(alert_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="alert_id inválido")
+
+    db = request.app.state.db
+    alert = await db.avs_ia_alertas.find_one({"_id": oid})
+    if not alert:
+        raise HTTPException(status_code=404, detail="Alerta no encontrada")
+
+    allowed_types = {
+        "video/mp4": "mp4",
+        "video/webm": "webm",
+        "video/quicktime": "mov",
+        "video/x-msvideo": "avi",
+    }
+    content_type = (file.content_type or "").lower().split(";", 1)[0].strip()
+    if content_type not in allowed_types:
+        raise HTTPException(status_code=415, detail="Formato no permitido; use MP4, WebM, MOV o AVI")
+
+    max_bytes = 150 * 1024 * 1024
+    body = await file.read(max_bytes + 1)
+    if not body:
+        raise HTTPException(status_code=400, detail="Archivo vacío")
+    if len(body) > max_bytes:
+        raise HTTPException(status_code=413, detail="El clip supera el límite de 150 MB")
+
+    safe = lambda value: re.sub(r"[^A-Za-z0-9_.-]+", "-", str(value or "x")).strip("-") or "x"
+    empresa_id = safe(getattr(user, "empresa_id", None) or "sin-empresa")
+    terminal_id = safe(alert.get("terminal_id"))
+    alarm_id = safe(alert.get("alarm_id") or alert_id)
+    ext = allowed_types[content_type]
+    key = f"SentinelX/{empresa_id}/avs-ia/{terminal_id}/{safe(alert_id)}/{alarm_id}.{ext}"
+
+    try:
+        stored = await avs_storage.put_bytes(
+            key,
+            body,
+            content_type=content_type,
+            metadata={
+                "alert_id": alert_id,
+                "terminal_id": terminal_id,
+                "alarm_id": alarm_id,
+                "uploaded_by": str(getattr(user, "user_id", "unknown")),
+                "source": "avs-ia-alert-evidence",
+            },
+        )
+        now = datetime.now(timezone.utc)
+        await db.avs_ia_alertas.update_one(
+            {"_id": oid},
+            {"$set": {
+                "evidence_status": "uploaded",
+                "evidence_key": stored["key"],
+                "evidence_content_type": content_type,
+                "evidence_size": stored["size"],
+                "evidence_uploaded_at": now,
+                "evidence_filename": file.filename or f"evidence.{ext}",
+            }},
+        )
+    except Exception as exc:
+        logger.exception("[avs-ia] upload de evidencia falló alert_id=%s", alert_id)
+        raise HTTPException(status_code=502, detail=f"No se pudo guardar evidencia: {type(exc).__name__}")
+
+    return {
+        "ok": True,
+        "evidence_status": "uploaded",
+        "key": stored["key"],
+        "size": stored["size"],
+        "content_type": content_type,
+    }
+
+
+@avs_ia_router.get("/alerts/{alert_id}/evidence-url")
+async def avs_ia_alert_evidence_url(
+    alert_id: str,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Entrega una URL firmada temporal para reproducir evidencia privada."""
+    from bson import ObjectId
+
+    try:
+        oid = ObjectId(alert_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="alert_id inválido")
+
+    db = request.app.state.db
+    alert = await db.avs_ia_alertas.find_one({"_id": oid}, {"evidence_key": 1, "evidence_content_type": 1})
+    if not alert:
+        raise HTTPException(status_code=404, detail="Alerta no encontrada")
+    key = alert.get("evidence_key")
+    if not key:
+        raise HTTPException(status_code=404, detail="La evidencia todavía no está disponible")
+    try:
+        url = await avs_storage.presigned_get_url(key, expires=900)
+    except Exception:
+        logger.exception("[avs-ia] presign de evidencia falló alert_id=%s", alert_id)
+        raise HTTPException(status_code=502, detail="No se pudo generar el enlace de reproducción")
+    return {
+        "ok": True,
+        "url": url,
+        "content_type": alert.get("evidence_content_type") or "video/mp4",
+        "expires_in": 900,
+    }
 
 
 @avs_ia_router.patch("/alerts/{alert_id}/cerrar")
