@@ -871,6 +871,7 @@ export function AvsIaStreamView({
           return false;
         }
         const { startPcmaFlvPlayer } = await import("@/src/utils/pcma-flv-player");
+        if (!isCurrent()) return false;
         try {
           pcmaHandleRef.current?.stop?.();
         } catch {
@@ -965,6 +966,7 @@ export function AvsIaStreamView({
       }
       return true;
     } catch (e: any) {
+      if (!isCurrent()) return false;
       setListenState("error");
       setListenErr(e?.message || String(e));
       return false;
