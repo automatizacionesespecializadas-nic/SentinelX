@@ -125,6 +125,21 @@ async function apiGet<T>(path: string, token: string | null): Promise<T> {
   }
 }
 
+async function apiPut<T>(path: string, token: string | null, body: any): Promise<T> {
+  const r = await fetch(`${BACKEND_URL}${path}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(body),
+  });
+  const text = await r.text();
+  if (!r.ok) {
+    let detail = text;
+    try { const parsed = JSON.parse(text); detail = parsed.detail || parsed.message || text; } catch {}
+    throw new Error(`HTTP ${r.status}: ${detail.slice(0, 240)}`);
+  }
+  try { return JSON.parse(text) as T; } catch { throw new Error("El servidor respondió con un formato no válido."); }
+}
+
 async function apiPost<T>(path: string, token: string | null, body: any): Promise<T> {
   let r: Response;
   try {
@@ -221,6 +236,12 @@ export function AvsIaPanel() {
   const [expandedCam, setExpandedCam] = useState<string | null>(null);
   const [mergeMode, setMergeMode] = useState<{ obsolete: string } | null>(null);
   const [variantIdx, setVariantIdx] = useState(0);
+  const [dvrLinkOpen, setDvrLinkOpen] = useState(false);
+  const [dvrIdInput, setDvrIdInput] = useState("");
+  const [dvrPlateInput, setDvrPlateInput] = useState("");
+  const [dvrVinInput, setDvrVinInput] = useState("");
+  const [dvrLinking, setDvrLinking] = useState(false);
+  const [dvrLinkMessage, setDvrLinkMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Tenant timezone — toda hora que se muestra al usuario tiene que ir
   // en la TZ configurada en Empresa (no en la del navegador). Si la
@@ -285,6 +306,39 @@ export function AvsIaPanel() {
     const id = setInterval(load, 8000);
     return () => clearInterval(id);
   }, [load]);
+
+  const linkDvrToTenant = async () => {
+    const terminalId = dvrIdInput.trim();
+    if (!terminalId) {
+      setDvrLinkMessage({ ok: false, text: "Escribí el ID del DVR para buscarlo en AVS-IA." });
+      return;
+    }
+    const tenantId = String((empresa as any)?.id || (empresa as any)?.empresa_id || "").trim();
+    if (!tenantId) {
+      setDvrLinkMessage({ ok: false, text: "No se pudo identificar el tenant activo. Seleccioná primero el tenant." });
+      return;
+    }
+    setDvrLinking(true);
+    setDvrLinkMessage(null);
+    try {
+      const token = await getToken();
+      const result: any = await apiPut(
+        `/api/avs-ia/terminals/${encodeURIComponent(terminalId)}/assignment`,
+        token,
+        { tenant_id: tenantId, empresa_id: tenantId, vehicle_plate: dvrPlateInput.trim(), vin: dvrVinInput.trim() },
+      );
+      setDvrLinkMessage({ ok: true, text: `¡Vinculación exitosa! El DVR ${result?.terminal_id || terminalId} quedó asociado a este tenant.` });
+      setDvrIdInput("");
+      setDvrPlateInput("");
+      setDvrVinInput("");
+      await load();
+    } catch (e: any) {
+      const message = e?.message || String(e);
+      setDvrLinkMessage({ ok: false, text: message.replace(/^HTTP \\d+: /, "") });
+    } finally {
+      setDvrLinking(false);
+    }
+  };
 
   const kickAll = async () => {
     pushDbg("🔌 Kick → POST /api/avs-ia/debug/kick-all …");
@@ -1027,6 +1081,60 @@ export function AvsIaPanel() {
           >
             <Text style={[styles.btnGhostText, { fontSize: 11 }]}>🧹 Re-etiquetar</Text>
           </TouchableOpacity>
+        )}
+      </View>
+
+      <View style={{ marginTop: spacing.sm, marginBottom: spacing.md }}>
+        <TouchableOpacity
+          onPress={() => { setDvrLinkOpen((v) => !v); setDvrLinkMessage(null); }}
+          style={[styles.btnPrimary, { alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 8 }]}
+          testID="avs-ia-add-dvr"
+        >
+          <Camera size={15} color="#fff" />
+          <Text style={styles.btnPrimaryText}>{dvrLinkOpen ? "Cerrar formulario" : "＋ Agregar DVR al tenant"}</Text>
+        </TouchableOpacity>
+        {dvrLinkOpen && (
+          <View style={{ marginTop: spacing.sm, padding: spacing.md, borderRadius: 10, borderWidth: 1, borderColor: colors.surface.border, backgroundColor: colors.surface.card }}>
+            <Text style={[styles.sectionTitle, { marginBottom: 4 }]}>Vincular un DVR / vehículo</Text>
+            <Text style={[styles.metaTxt, { marginBottom: spacing.sm }]}>
+              Ingresá el ID exacto que el DVR reporta a AVS-IA. Lo buscamos antes de vincularlo; no se crea un equipo que no esté registrado.
+            </Text>
+            {[
+              { label: "ID del DVR (Terminal ID)", value: dvrIdInput, setter: setDvrIdInput, placeholder: "Ej. 866425049123456", required: true, autoCap: "characters" as const },
+              { label: "Placa del vehículo", value: dvrPlateInput, setter: setDvrPlateInput, placeholder: "Ej. M 123456", required: false, autoCap: "characters" as const },
+              { label: "VIN del vehículo", value: dvrVinInput, setter: setDvrVinInput, placeholder: "Número de chasis / VIN", required: false, autoCap: "characters" as const },
+            ].map((field) => (
+              <View key={field.label} style={{ marginBottom: spacing.sm }}>
+                <Text style={[styles.metaTxt, { marginBottom: 5, fontWeight: "700", color: colors.text.primary }]}>{field.label}{field.required ? " *" : ""}</Text>
+                <TextInput
+                  value={field.value}
+                  onChangeText={field.setter}
+                  placeholder={field.placeholder}
+                  placeholderTextColor={colors.text.muted}
+                  autoCapitalize={field.autoCap}
+                  autoCorrect={false}
+                  editable={!dvrLinking}
+                  style={{ backgroundColor: colors.surface.elevated, color: colors.text.primary, borderWidth: 1, borderColor: colors.surface.border, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 11, fontSize: 14 }}
+                />
+              </View>
+            ))}
+            {dvrLinkMessage && (
+              <View style={{ padding: 10, borderRadius: 8, marginBottom: spacing.sm, backgroundColor: dvrLinkMessage.ok ? "#DCFCE7" : "#FEE2E2", borderWidth: 1, borderColor: dvrLinkMessage.ok ? "#86EFAC" : "#FCA5A5" }}>
+                <Text style={{ color: dvrLinkMessage.ok ? "#166534" : "#991B1B", fontSize: 13, fontWeight: "600" }}>
+                  {dvrLinkMessage.ok ? "✓ " : "⚠ "}{dvrLinkMessage.text}
+                </Text>
+              </View>
+            )}
+            <TouchableOpacity
+              onPress={linkDvrToTenant}
+              disabled={dvrLinking || !dvrIdInput.trim()}
+              style={[styles.btnPrimary, { alignSelf: "flex-start", opacity: dvrLinking || !dvrIdInput.trim() ? 0.55 : 1, flexDirection: "row", alignItems: "center", gap: 8 }]}
+              testID="avs-ia-link-dvr"
+            >
+              {dvrLinking ? <ActivityIndicator size="small" color="#fff" /> : <CheckCircle2 size={15} color="#fff" />}
+              <Text style={styles.btnPrimaryText}>{dvrLinking ? "Buscando y vinculando…" : "Buscar y vincular DVR"}</Text>
+            </TouchableOpacity>
+          </View>
         )}
       </View>
 
