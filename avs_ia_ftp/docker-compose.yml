@@ -1,0 +1,20 @@
+services:
+  avs-ia-ftp:
+    build: .
+    container_name: sentinelx-avs-ia-ftp
+    restart: unless-stopped
+    environment:
+      FTP_HOST: "0.0.0.0"
+      FTP_PORT: "21"
+      FTP_ROOT: "/data/ftp"
+      FTP_PASSIVE_ADDRESS: "${FTP_PASSIVE_ADDRESS}"
+      FTP_PASSIVE_PORT_MIN: "30000"
+      FTP_PASSIVE_PORT_MAX: "30020"
+      AVS_IA_INGEST_URL: "${AVS_IA_INGEST_URL}"
+      AVS_IA_INGEST_AUTH_URL: "${AVS_IA_INGEST_AUTH_URL}"
+      AVS_IA_INGEST_TOKEN: "${AVS_IA_INGEST_TOKEN}"
+    ports:
+      - "21:21/tcp"
+      - "30000-30020:30000-30020/tcp"
+    volumes:
+      - ./ftp-data:/data/ftp
