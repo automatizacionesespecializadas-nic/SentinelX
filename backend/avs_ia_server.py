@@ -25,6 +25,8 @@ Env vars soportadas (opcionales):
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import logging
 import os
 import re
@@ -4931,7 +4933,9 @@ async def avs_ia_terminal_ftp_credentials(
     password = secrets.token_urlsafe(32)
     now = datetime.now(timezone.utc)
     await db.avs_ia_terminals.update_one({"terminal_id": terminal_id}, {"$set": {
-        "ftp_ingest_password_hash": hash_secret(password), "ftp_ingest_enabled": True,
+        "ftp_ingest_password_hash": hash_secret(password),
+        "ftp_ingest_password_encrypted": encrypt_ftp_password(password),
+        "ftp_ingest_enabled": True,
         "ftp_credentials_rotated_at": now, "ftp_credentials_rotated_by": user.user_id,
     }})
     return {"ok": True, "ftp_username": terminal_id, "ftp_password": password,
@@ -6350,6 +6354,25 @@ async def send_stream_start_cmd(
     }
 
 
+def _ftp_credential_cipher():
+    from cryptography.fernet import Fernet
+    secret = os.environ.get("JWT_SECRET_KEY", "")
+    if not secret:
+        raise RuntimeError("JWT_SECRET_KEY is required to encrypt FTP credentials")
+    key = base64.urlsafe_b64encode(hashlib.sha256(
+        b"SentinelX:AVS-IA:FTP:v1:" + secret.encode("utf-8")
+    ).digest())
+    return Fernet(key)
+
+
+def encrypt_ftp_password(password: str) -> str:
+    return _ftp_credential_cipher().encrypt(password.encode("utf-8")).decode("ascii")
+
+
+def decrypt_ftp_password(encrypted: str) -> str:
+    return _ftp_credential_cipher().decrypt(encrypted.encode("ascii")).decode("utf-8")
+
+
 def _media_time_to_bcd6(value: str) -> bytes:
     """Convert ISO-8601/UTC to YY-MM-DD-HH-MM-SS BCD."""
     parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
@@ -6395,6 +6418,62 @@ async def send_media_resource_query_cmd(*, terminal_id: str, channel: int, start
     await writer.drain()
     logger.info("[avs-ia] -> JT1078 0x9205 terminal=%s seq=%s channel=%s", terminal_id, server_seq, channel)
     return {"ok": True, "seq": server_seq, "jt_msg_id": "0x9205", "channel": int(channel)}
+
+
+async def send_media_file_upload_cmd(
+    *,
+    terminal_id: str,
+    server_host: str,
+    server_port: int,
+    username: str,
+    password: str,
+    file_path: str,
+    channel: int,
+    start_time: str,
+    end_time: str,
+    alarm_flag: int = 0,
+    resource_type: int = 2,
+    stream_type: int = 1,
+    storage_location: int = 1,
+) -> dict:
+    """Send JT/T 1078 0x9206: ask terminal to FTP-upload a requested recording."""
+    writer = active_connections.get(terminal_id)
+    if not writer:
+        raise TerminalNotConnectedError(terminal_id)
+    term_bcd = getattr(writer, "_avs_ia_header_bcd", None)
+    if term_bcd is None:
+        raise ValueError("Original terminal BCD header is unavailable")
+    if not 1 <= int(channel) <= 255:
+        raise ValueError("channel must be between 1 and 255")
+    if not 1 <= int(server_port) <= 65535:
+        raise ValueError("FTP server port must be between 1 and 65535")
+    host_b = str(server_host).encode("utf-8")
+    user_b = str(username).encode("utf-8")
+    pass_b = str(password).encode("utf-8")
+    path_b = str(file_path).encode("utf-8")
+    if any(len(v) > 255 for v in (host_b, user_b, pass_b, path_b)):
+        raise ValueError("FTP host, username, password and path must each be <=255 bytes")
+    start_bcd = _media_time_to_bcd6(start_time)
+    end_bcd = _media_time_to_bcd6(end_time)
+    if end_bcd < start_bcd:
+        raise ValueError("end_time must be after start_time")
+    body = (
+        bytes([len(host_b)]) + host_b + struct.pack(">H", int(server_port))
+        + bytes([len(user_b)]) + user_b
+        + bytes([len(pass_b)]) + pass_b
+        + bytes([len(path_b)]) + path_b
+        + bytes([int(channel)]) + start_bcd + end_bcd
+        + struct.pack(">QBBB", int(alarm_flag), int(resource_type),
+                      int(stream_type), int(storage_location))
+    )
+    server_seq = _next_server_seq(terminal_id)
+    writer.write(build_packet(0x9206, term_bcd, server_seq, body))
+    await writer.drain()
+    logger.info("[avs-ia] -> JT1078 0x9206 terminal=%s seq=%s channel=%s start=%s end=%s ftp_path=%s",
+                terminal_id, server_seq, channel, start_time, end_time, file_path)
+    return {"ok": True, "seq": server_seq, "jt_msg_id": "0x9206",
+            "channel": int(channel), "file_path": file_path}
+
 
 async def send_stream_stop_cmd(
     *,
