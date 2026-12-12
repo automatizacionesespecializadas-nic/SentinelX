@@ -845,6 +845,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                     "device_time": gps["timestamp"], "raw_tlv_hex": event_tlv.get("raw_hex"),
                     "evidence_id_hex": event_tlv.get("evidence_id_hex"),
                 }
+                event_result = None
                 try:
                     if flag_status == 0x02:
                         closed = await db.avs_ia_alertas.update_one(
@@ -856,7 +857,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                         logger.info("[avs-ia] DMS/DSC tlv=0x%02X alarm_id=%s flag=END tipo=%s terminal=%s closed=%s",
                                     tlv_id, alarm_id, event_name, terminal_id, bool(closed.modified_count))
                     elif flag_status == 0x01:
-                        await db.avs_ia_alertas.update_one(
+                        event_result = await db.avs_ia_alertas.update_one(
                             {**event_key, "estado": "activa"},
                             {"$set": {**event_fields, "event_status": "START", "last_seen_at": now},
                              "$setOnInsert": {"received_at": now, "started_at": now, "estado": "activa"},
@@ -865,7 +866,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                         logger.info("[avs-ia] DMS/DSC tlv=0x%02X alarm_id=%s flag=START tipo=%s terminal=%s level=%s",
                                     tlv_id, alarm_id, event_name, terminal_id, alarm_level)
                     else:
-                        await db.avs_ia_alertas.update_one(
+                        event_result = await db.avs_ia_alertas.update_one(
                             {**event_key, "estado": "activa"},
                             {"$set": {**event_fields, "event_status": "PUNTUAL", "last_seen_at": now},
                              "$setOnInsert": {"received_at": now, "estado": "activa"},
@@ -875,6 +876,35 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                                     tlv_id, alarm_id, event_name, terminal_id, alarm_level)
                 except Exception:
                     logger.exception("No pude persistir evento TLV 0x%02X alarm_id=%s terminal=%s", tlv_id, alarm_id, terminal_id)
+
+                # First insertion only: query the recording after the segment has time to close.
+                if flag_status in (0x00, 0x01) and event_result and event_result.upserted_id:
+                    try:
+                        from bson import ObjectId
+                        event_alert_id = str(event_result.upserted_id)
+                        event_time = datetime.fromisoformat(str(gps["timestamp"]).replace("Z", "+00:00"))
+                        if event_time.tzinfo is None:
+                            event_time = event_time.replace(tzinfo=timezone.utc)
+                        start_time = (event_time - timedelta(minutes=2)).isoformat()
+                        end_time = (event_time + timedelta(minutes=2)).isoformat()
+                        await db["avs_ia_commands_pending"].insert_one({
+                            "terminal_id": terminal_id,
+                            "cmd": "query_media",
+                            "params": {"alert_id": event_alert_id, "channel": 1,
+                                       "start_time": start_time, "end_time": end_time},
+                            "status": "pending",
+                            "created_at": now,
+                            "not_before": now + timedelta(seconds=20),
+                            "created_by": "avs_ia_event_auto_recovery",
+                        })
+                        await db.avs_ia_alertas.update_one(
+                            {"_id": ObjectId(event_alert_id)},
+                            {"$set": {"video_status": "query_pending", "video_query_requested_at": now}},
+                        )
+                        logger.info("[avs-ia] queued historical-media query alert=%s terminal=%s",
+                                    event_alert_id, terminal_id)
+                    except Exception:
+                        logger.exception("[avs-ia] Could not queue recording lookup for alarm_id=%s", alarm_id)
 
             # ── Alerta IA / ADAS / DMS / FR ─────────────────────────────
             # Las cámaras reportan eventos de IA en additional_items
