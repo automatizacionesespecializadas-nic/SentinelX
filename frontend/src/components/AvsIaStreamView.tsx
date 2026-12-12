@@ -453,7 +453,21 @@ export function AvsIaStreamView({
     }
     if (talkback === "live" || talkback === "connecting" || talkback === "stopping") return;
     setTalkback("connecting");
+    let talkAudioCtx: any = null;
+    const w = window as any;
     try {
+      // Crear y reanudar AudioContext inmediatamente durante el gesto del clic.
+      // No esperar a HTTP/WebSocket: Chrome puede suspender un contexto creado
+      // después de operaciones asíncronas y producir PCM silencioso.
+      const AudioCtx = w.AudioContext || w.webkitAudioContext;
+      if (!AudioCtx) throw new Error("Este navegador no ofrece Web Audio API para el micrófono.");
+      talkAudioCtx = new AudioCtx();
+      tbAudioCtxRef.current = talkAudioCtx;
+      try { await talkAudioCtx.resume(); } catch { /* validar estado abajo */ }
+      if (talkAudioCtx.state !== "running") {
+        throw new Error(`AudioContext no está activo al iniciar (estado: ${talkAudioCtx.state}).`);
+      }
+
       // Un único 0x9101 data_type=2 abre la sesión JT1078 de intercom.
       // NO llamar /stream/audio/start aquí: generaría otro 0x9101 y podría
       // abrir/reemplazar otra sesión en el DVR. El retorno se descubre
@@ -485,7 +499,6 @@ export function AvsIaStreamView({
 
       // 2) Capturar micrófono con AGC/NS/EC activos: evita feedback
       //    cuando el operador también está escuchando a la cámara.
-      const w = window as any;
       const stream = await w.navigator.mediaDevices.getUserMedia({
         audio: {
           // En full-duplex, EC/NS/AGC pueden suprimir la voz del operador cuando
@@ -579,9 +592,17 @@ export function AvsIaStreamView({
       // 4) Pipeline Web Audio: source → processor → (destino muteado).
       //    El browser requiere que el nodo esté conectado a destination
       //    aunque no suene, para que el processor realmente procese.
-      const AudioCtx = w.AudioContext || w.webkitAudioContext;
-      const audioCtx: any = new AudioCtx();
-      tbAudioCtxRef.current = audioCtx;
+      // Reanudar nuevamente después de permisos y handshake, y validar
+      // que la pista real del micrófono siga activa antes de crear el PCM.
+      try { await talkAudioCtx.resume(); } catch { /* validar estado abajo */ }
+      if (talkAudioCtx.state !== "running") {
+        throw new Error(`AudioContext no está activo después del handshake (estado: ${talkAudioCtx.state}). No se enviará PCM vacío al DVR.`);
+      }
+      const audioTracks = stream.getAudioTracks?.() || [];
+      if (!audioTracks.length || !audioTracks.some((t: any) => t.enabled && t.readyState === "live")) {
+        throw new Error("El navegador no entregó una pista activa del micrófono.");
+      }
+      const audioCtx: any = talkAudioCtx;
       console.info("[talkback-diag] AudioContext", {
         state: audioCtx.state,
         sampleRate: audioCtx.sampleRate,
