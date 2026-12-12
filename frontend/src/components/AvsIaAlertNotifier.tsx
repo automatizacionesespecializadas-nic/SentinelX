@@ -122,7 +122,7 @@ export default function AvsIaAlertNotifier({ onOpen }: { onOpen?: (alert: AvsAle
 
   const load = useCallback(async () => {
     if (!canSee) return;
-    const r = await api.get<{ alertas: AvsAlert[] }>("/avs-ia/alerts?estado=activa&limit=50");
+    const r = await api.get<{ alertas: AvsAlert[] }>("/api/avs-ia/alerts?estado=activa&limit=50");
     if (!r.ok) return;
     const items: AvsAlert[] = Array.isArray(r.data?.alertas) ? r.data.alertas : [];
     const seen = seenRef.current;
