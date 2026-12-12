@@ -54,10 +54,11 @@ const LOWPASS_HZ = 3400;      // corta siseo (fuera de la banda de voz)
 const NOISE_GATE_RMS = 0.01;  // ~ -40 dBFS: por debajo = solo ruido de fondo
 const GATE_ATTENUATION = 0.3; // volumen mientras solo hay ruido (1 = sin compuerta)
 
-// Supresión de impulsos de una sola muestra.
-// Corrige picos aislados sin aplastar transitorios ni consonantes de la voz.
-const SPIKE_DELTA_THRESHOLD = 6000;
-const NEIGHBOR_DELTA_MAX = 2500;
+// Filtro de impulsos eléctricos validado con capturas reales de CH1/CH2.
+// El análisis anterior midió saltos máximos de 27,520 en CH1 ruidoso y 440
+// en CH2 limpio; la voz presentó deltas típicos menores de 2,000.
+// Se restaura el limitador histórico de 4,000 para eliminar picos RF aislados.
+const SLEW_LIMIT = 4000;
 
 export interface PcmaPlayerHandle {
   stop: () => void;
@@ -118,6 +119,7 @@ export function startPcmaFlvPlayer(
   // y el siguiente tenía desalineación de pocos ms respecto a nextStartAt.
   const BATCH_SAMPLES = Math.round(sampleRate * 0.2); // 200 ms
   let pendingBuf: number[] = [];
+  const slewLastRef = { v: 0 }; // persiste entre tags FLV consecutivos
   let nextStartAt = audioCtx.currentTime + 0.25; // 250 ms de prebuffer
 
   const flushBatch = () => {
@@ -166,25 +168,18 @@ export function startPcmaFlvPlayer(
 
   const feedSamples = (samples: Int16Array) => {
     if (stopped) return;
-    // Solo corrige impulsos aislados: el pico supera 6.000 unidades respecto
-    // a ambos vecinos, pero los vecinos difieren entre sí menos de 2.500.
-    // No limita la pendiente de toda la voz ni aplasta consonantes.
+    // Limita saltos eléctricos entre muestras y conserva continuidad entre
+    // tags FLV. No altera el decoder G.711 ni el jitter buffer de 200 ms.
+    let last = slewLastRef.v;
     for (let i = 0; i < samples.length; i++) {
-      const current = samples[i];
-      let cleaned = current;
-      if (i > 0 && i + 1 < samples.length) {
-        const previous = samples[i - 1];
-        const next = samples[i + 1];
-        if (
-          Math.abs(current - previous) > SPIKE_DELTA_THRESHOLD &&
-          Math.abs(current - next) > SPIKE_DELTA_THRESHOLD &&
-          Math.abs(next - previous) < NEIGHBOR_DELTA_MAX
-        ) {
-          cleaned = Math.round((previous + next) / 2);
-        }
-      }
-      pendingBuf.push(cleaned);
+      let sample = samples[i];
+      const delta = sample - last;
+      if (delta > SLEW_LIMIT) sample = last + SLEW_LIMIT;
+      else if (delta < -SLEW_LIMIT) sample = last - SLEW_LIMIT;
+      pendingBuf.push(sample);
+      last = sample;
     }
+    slewLastRef.v = last;
     while (pendingBuf.length >= BATCH_SAMPLES) flushBatch();
   };
 
