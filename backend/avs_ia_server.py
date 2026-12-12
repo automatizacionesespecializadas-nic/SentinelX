@@ -5083,7 +5083,8 @@ async def avs_ia_talkback_start(
         }
         res_fb = await db_fb["avs_ia_commands_pending"].insert_one(doc)
         ws = await _build_talkback_ingest_url(
-            req.terminal_id, req.channel, exclude_stream_ids=baseline_ids, wait_seconds=25.0
+            req.terminal_id, req.channel, exclude_stream_ids=baseline_ids,
+            baseline_last_packet_times=baseline_state, wait_seconds=25.0
         )
         return {
             "ok": True,
