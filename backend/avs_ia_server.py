@@ -4740,12 +4740,7 @@ async def avs_ia_upload_alert_evidence(
     file: UploadFile = File(...),
     user: CurrentUser = Depends(get_current_user),
 ):
-    """Guarda en el bucket privado el clip de evidencia asociado a una alerta.
-
-    Este endpoint es la entrada de medios de SentinelX; la negociación de
-    transferencia con el firmware Streamax debe apuntar aquí una vez validado
-    el formato HTTP de carga que emite esa versión del DVR.
-    """
+    """Guarda foto o video privado y lo asocia a una alerta AVS_IA."""
     from bson import ObjectId
 
     try:
@@ -4758,29 +4753,48 @@ async def avs_ia_upload_alert_evidence(
     if not alert:
         raise HTTPException(status_code=404, detail="Alerta no encontrada")
 
+    # Aislamiento por empresa: la alerta debe pertenecer a la empresa del JWT.
+    empresa_id = str(getattr(user, "empresa_id", "") or "")
+    alert_empresa = str(alert.get("empresa_id") or alert.get("empresa") or "")
+    if not empresa_id or (alert_empresa and alert_empresa != empresa_id):
+        raise HTTPException(status_code=404, detail="Alerta no encontrada")
+
     allowed_types = {
-        "video/mp4": "mp4",
-        "video/webm": "webm",
-        "video/quicktime": "mov",
-        "video/x-msvideo": "avi",
+        "image/jpeg": ("jpg", "photo"),
+        "image/png": ("png", "photo"),
+        "image/webp": ("webp", "photo"),
+        "video/mp4": ("mp4", "video"),
+        "video/webm": ("webm", "video"),
+        "video/quicktime": ("mov", "video"),
+        "video/x-msvideo": ("avi", "video"),
     }
     content_type = (file.content_type or "").lower().split(";", 1)[0].strip()
     if content_type not in allowed_types:
-        raise HTTPException(status_code=415, detail="Formato no permitido; use MP4, WebM, MOV o AVI")
-
-    max_bytes = 150 * 1024 * 1024
+        raise HTTPException(status_code=415, detail="Formato no permitido")
+    ext, media_kind = allowed_types[content_type]
+    max_bytes = 12 * 1024 * 1024 if media_kind == "photo" else 150 * 1024 * 1024
     body = await file.read(max_bytes + 1)
     if not body:
         raise HTTPException(status_code=400, detail="Archivo vacío")
     if len(body) > max_bytes:
-        raise HTTPException(status_code=413, detail="El clip supera el límite de 150 MB")
+        raise HTTPException(status_code=413, detail="Archivo supera el límite permitido")
 
     safe = lambda value: re.sub(r"[^A-Za-z0-9_.-]+", "-", str(value or "x")).strip("-") or "x"
-    empresa_id = safe(getattr(user, "empresa_id", None) or "sin-empresa")
+    tenant_id = safe(alert.get("tenant_id") or getattr(user, "tenant_id", None) or empresa_id)
+    company_id = safe(alert.get("empresa_id") or empresa_id)
     terminal_id = safe(alert.get("terminal_id"))
     alarm_id = safe(alert.get("alarm_id") or alert_id)
-    ext = allowed_types[content_type]
-    key = f"SentinelX/{empresa_id}/avs-ia/{terminal_id}/{safe(alert_id)}/{alarm_id}.{ext}"
+    received = alert.get("received_at") or datetime.now(timezone.utc)
+    if isinstance(received, datetime):
+        if received.tzinfo is None:
+            received = received.replace(tzinfo=timezone.utc)
+        date_part = received.strftime("%Y-%m-%d")
+    else:
+        date_part = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    key = (
+        f"SentinelX/{tenant_id}/{company_id}/AVS_IA/{terminal_id}/"
+        f"{date_part}/{safe(alert_id)}/{media_kind}_{alarm_id}.{ext}"
+    )
 
     try:
         stored = await avs_storage.put_bytes(
@@ -4789,23 +4803,46 @@ async def avs_ia_upload_alert_evidence(
             content_type=content_type,
             metadata={
                 "alert_id": alert_id,
+                "tenant_id": tenant_id,
+                "empresa_id": company_id,
                 "terminal_id": terminal_id,
                 "alarm_id": alarm_id,
-                "uploaded_by": str(getattr(user, "user_id", "unknown")),
+                "media_kind": media_kind,
                 "source": "avs-ia-alert-evidence",
             },
         )
         now = datetime.now(timezone.utc)
-        await db.avs_ia_alertas.update_one(
-            {"_id": oid},
-            {"$set": {
-                "evidence_status": "uploaded",
+        media_entry = {
+            "kind": media_kind,
+            "key": stored["key"],
+            "content_type": content_type,
+            "size": stored["size"],
+            "filename": file.filename or f"{media_kind}.{ext}",
+            "uploaded_at": now,
+            "source": "device_or_platform",
+        }
+        update = {
+            "evidence_status": "uploaded",
+            "evidence_updated_at": now,
+        }
+        if media_kind == "photo":
+            update.update({
+                "photo_key": stored["key"],
+                "photo_content_type": content_type,
+                "photo_size": stored["size"],
+                "photo_uploaded_at": now,
+            })
+        else:
+            update.update({
                 "evidence_key": stored["key"],
                 "evidence_content_type": content_type,
                 "evidence_size": stored["size"],
                 "evidence_uploaded_at": now,
-                "evidence_filename": file.filename or f"evidence.{ext}",
-            }},
+                "evidence_filename": media_entry["filename"],
+            })
+        await db.avs_ia_alertas.update_one(
+            {"_id": oid},
+            {"$set": update, "$push": {"evidence_files": media_entry}},
         )
     except Exception as exc:
         logger.exception("[avs-ia] upload de evidencia falló alert_id=%s", alert_id)
@@ -4813,6 +4850,7 @@ async def avs_ia_upload_alert_evidence(
 
     return {
         "ok": True,
+        "media_kind": media_kind,
         "evidence_status": "uploaded",
         "key": stored["key"],
         "size": stored["size"],
@@ -4824,23 +4862,34 @@ async def avs_ia_upload_alert_evidence(
 async def avs_ia_alert_evidence_url(
     alert_id: str,
     request: Request,
+    kind: str = "video",
     user: CurrentUser = Depends(get_current_user),
 ):
-    """Entrega una URL firmada temporal para reproducir evidencia privada."""
+    """Entrega una URL firmada temporal para foto o video privado."""
     from bson import ObjectId
 
+    if kind not in ("photo", "video"):
+        raise HTTPException(status_code=400, detail="kind debe ser photo o video")
     try:
         oid = ObjectId(alert_id)
     except Exception:
         raise HTTPException(status_code=400, detail="alert_id inválido")
 
     db = request.app.state.db
-    alert = await db.avs_ia_alertas.find_one({"_id": oid}, {"evidence_key": 1, "evidence_content_type": 1})
+    projection = {
+        "evidence_key": 1, "evidence_content_type": 1,
+        "photo_key": 1, "photo_content_type": 1,
+        "empresa_id": 1,
+    }
+    alert = await db.avs_ia_alertas.find_one({"_id": oid}, projection)
     if not alert:
         raise HTTPException(status_code=404, detail="Alerta no encontrada")
-    key = alert.get("evidence_key")
+    if str(alert.get("empresa_id") or user.empresa_id) != str(user.empresa_id):
+        raise HTTPException(status_code=404, detail="Alerta no encontrada")
+    key = alert.get("photo_key") if kind == "photo" else alert.get("evidence_key")
+    content_type = alert.get("photo_content_type") if kind == "photo" else alert.get("evidence_content_type")
     if not key:
-        raise HTTPException(status_code=404, detail="La evidencia todavía no está disponible")
+        raise HTTPException(status_code=404, detail=f"{'La foto' if kind == 'photo' else 'El video'} todavía no está disponible")
     try:
         url = await avs_storage.presigned_get_url(key, expires=900)
     except Exception:
@@ -4849,7 +4898,8 @@ async def avs_ia_alert_evidence_url(
     return {
         "ok": True,
         "url": url,
-        "content_type": alert.get("evidence_content_type") or "video/mp4",
+        "kind": kind,
+        "content_type": content_type or ("image/jpeg" if kind == "photo" else "video/mp4"),
         "expires_in": 900,
     }
 
