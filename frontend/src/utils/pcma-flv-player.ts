@@ -51,8 +51,8 @@ const ALAW_TABLE: Int16Array = (() => {
 // de fondo y lo sube cuando alguien habla.
 const HIGHPASS_HZ = 150;      // corta rumble / motor
 const LOWPASS_HZ = 3400;      // corta siseo (fuera de la banda de voz)
-const NOISE_GATE_RMS = 0.01;  // ~ -40 dBFS: por debajo = solo ruido de fondo
-const GATE_ATTENUATION = 0.3; // volumen mientras solo hay ruido (1 = sin compuerta)
+const NOISE_GATE_RMS = 0.02;  // Calibrado: el silencio medido quedó en RMS ~0.015
+const GATE_ATTENUATION = 0.05; // -26 dB aprox. mientras está por debajo del umbral
 
 // Limitador de transitorios eléctricos medidos en CH1: capturas anteriores
 // registraron saltos de hasta 27.520 unidades en el canal ruidoso frente a
