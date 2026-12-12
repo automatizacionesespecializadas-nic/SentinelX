@@ -162,6 +162,18 @@ class SentinelXFTPHandler(FTPHandler):
 if PASSIVE_ADDRESS:
     SentinelXFTPHandler.masquerade_address = PASSIVE_ADDRESS
 
+# Retry files left on the persistent volume after a temporary backend outage.
+for staged_file in FTP_ROOT.rglob("*"):
+    if not staged_file.is_file():
+        continue
+    try:
+        staged_parts = staged_file.relative_to(FTP_ROOT).parts
+        staged_user = staged_parts[3] if len(staged_parts) >= 4 else ""
+        if staged_user:
+            forward_to_sentinelx(str(staged_file), staged_user)
+    except Exception:
+        LOG.exception("Could not retry staged FTP evidence: %s", staged_file)
+
 server = FTPServer((FTP_HOST, FTP_PORT), SentinelXFTPHandler)
 server.max_cons = int(os.environ.get("FTP_MAX_CONNECTIONS", "50"))
 server.max_cons_per_ip = int(os.environ.get("FTP_MAX_CONNECTIONS_PER_IP", "5"))
