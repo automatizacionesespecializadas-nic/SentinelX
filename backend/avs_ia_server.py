@@ -5016,28 +5016,41 @@ async def avs_ia_terminal_assignment(
         payload = await request.json()
     except Exception:
         payload = {}
-    company_id = str((payload or {}).get("empresa_id") or "").strip()
     requested_tenant_id = str((payload or {}).get("tenant_id") or "").strip()
     tenant_id = requested_tenant_id if user.role == "super_admin" else str(user.empresa_id or "")
+    # En esta primera experiencia el tenant funciona también como empresa
+    # operativa predeterminada; si luego existe un catálogo de empresas hijas,
+    # el super_admin podrá seleccionar otro empresa_id desde el panel.
+    company_id = str((payload or {}).get("empresa_id") or tenant_id).strip()
+    vehicle_plate = str((payload or {}).get("vehicle_plate") or "").strip().upper()
+    vehicle_vin = str((payload or {}).get("vin") or "").strip().upper()
     if user.role != "super_admin" and requested_tenant_id and requested_tenant_id != tenant_id:
         raise HTTPException(status_code=403, detail="No puede asignar cámaras a otro tenant")
-    if not tenant_id or not company_id:
-        raise HTTPException(status_code=400, detail="tenant_id y empresa_id operativa son obligatorios")
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="No se pudo identificar el tenant activo")
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", tenant_id) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", company_id):
-        raise HTTPException(status_code=400, detail="Los identificadores deben usar solo letras, números, punto, guion o guion bajo")
+        raise HTTPException(status_code=400, detail="Los identificadores del tenant no son válidos")
+    if len(vehicle_plate) > 20 or len(vehicle_vin) > 32:
+        raise HTTPException(status_code=400, detail="La placa o el VIN exceden la longitud permitida")
     db = request.app.state.db
     if not await db.empresas.find_one({"id": tenant_id, "deleted_at": None}, {"_id": 1}):
         raise HTTPException(status_code=404, detail="Tenant no encontrado")
     terminal = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id, "superseded_by": {"$exists": False}})
     if not terminal:
-        raise HTTPException(status_code=404, detail="Terminal no encontrado")
-    if user.role != "super_admin" and terminal.get("tenant_id") != tenant_id:
-        raise HTTPException(status_code=403, detail="Un super_admin debe asignar primero el terminal a este tenant")
+        raise HTTPException(status_code=404, detail="Este ID de DVR todavía no está registrado en AVS-IA. Encienda el equipo y verifique su conexión JT808.")
+    assigned_tenant = str(terminal.get("tenant_id") or "").strip()
+    if assigned_tenant and assigned_tenant != tenant_id:
+        raise HTTPException(status_code=409, detail="Este DVR ya está vinculado a otro tenant. Solicite la reasignación a un super administrador.")
     now = datetime.now(timezone.utc)
-    await db.avs_ia_terminals.update_one({"terminal_id": terminal_id}, {"$set": {
+    assignment_fields = {
         "tenant_id": tenant_id, "empresa_id": company_id, "assignment_status": "assigned",
         "assignment_updated_at": now, "assignment_updated_by": user.user_id,
-    }})
+    }
+    if vehicle_plate:
+        assignment_fields["vehicle_plate"] = vehicle_plate
+    if vehicle_vin:
+        assignment_fields["vin"] = vehicle_vin
+    await db.avs_ia_terminals.update_one({"terminal_id": terminal_id}, {"$set": assignment_fields})
     async for old_alert in db.avs_ia_alertas.find(
         {"terminal_id": terminal_id}, {"_id": 1, "tenant_id": 1, "empresa_id": 1}
     ):
@@ -5053,8 +5066,9 @@ async def avs_ia_terminal_assignment(
             scope_patch["empresa_id"] = company_id
         if scope_patch:
             await db.avs_ia_alertas.update_one({"_id": old_alert["_id"]}, {"$set": scope_patch})
-    return {"ok": True, "terminal_id": terminal_id, "tenant_id": tenant_id,
-            "empresa_id": company_id, "assignment_status": "assigned"}
+    return {"ok": True, "message": "DVR vinculado correctamente al tenant", "terminal_id": terminal_id,
+            "tenant_id": tenant_id, "empresa_id": company_id, "vehicle_plate": vehicle_plate,
+            "vin": vehicle_vin, "assignment_status": "assigned"}
 
 
 @avs_ia_router.post("/terminals/{terminal_id}/ftp-credentials")
