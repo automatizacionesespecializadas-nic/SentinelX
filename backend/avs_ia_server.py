@@ -1020,6 +1020,15 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         end_time = (event_time + timedelta(minutes=2)).isoformat()
                         await db["avs_ia_commands_pending"].insert_one({
                             "terminal_id": terminal_id,
+                            "cmd": "capture_photo",
+                            "params": {"alert_id": event_alert_id, "channel": 1},
+                            "status": "pending",
+                            "created_at": now,
+                            "not_before": now,
+                            "created_by": "avs_ia_event_auto_capture",
+                        })
+                        await db["avs_ia_commands_pending"].insert_one({
+                            "terminal_id": terminal_id,
                             "cmd": "query_media",
                             "params": {"alert_id": event_alert_id, "channel": 1,
                                        "start_time": start_time, "end_time": end_time},
