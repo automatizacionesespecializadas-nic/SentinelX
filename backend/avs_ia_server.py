@@ -5190,8 +5190,19 @@ async def _snapshot_lkm_jt1078_source_ids(channel: int) -> Optional[set[str]]:
             response = await client.get(f"{base}/api/v1/source/list")
             response.raise_for_status()
             payload = response.json()
-        data = payload.get("data") if isinstance(payload, dict) else payload
+        # LKM serializa SourceManager vacío como {"data": null} (slice Go nil).
+        # Null significa inventario vacío, no una respuesta incompatible.
+        if isinstance(payload, dict):
+            data = payload.get("data")
+            if data is None:
+                data = []
+        else:
+            data = payload
         if not isinstance(data, list):
+            logger.warning(
+                "[talkback] source/list formato inesperado type=%s payload_keys=%s",
+                type(data).__name__, list(payload.keys()) if isinstance(payload, dict) else "root-array"
+            )
             return None
         channel_text = str(channel)
         return {
@@ -5252,9 +5263,21 @@ async def _build_talkback_ingest_url(
                     response = await client.get(f"{query_base}/api/v1/source/list")
                     response.raise_for_status()
                     payload = response.json()
-                data = payload.get("data") if isinstance(payload, dict) else payload
+                # En LKM, OnSourceList devuelve data=null cuando el slice
+                # Go está vacío. Es un inventario vacío válido mientras el DVR
+                # aún establece la conexión JT1078; seguir sondeando sin usar
+                # ningún source anterior.
+                if isinstance(payload, dict):
+                    data = payload.get("data")
+                    if data is None:
+                        data = []
+                else:
+                    data = payload
                 if not isinstance(data, list):
-                    raise ValueError("source/list no devolvió una lista")
+                    raise ValueError(
+                        f"source/list formato inesperado: data={type(data).__name__}, "
+                        f"root={type(payload).__name__}"
+                    )
                 candidates = [
                     item for item in data
                     if isinstance(item, dict)
