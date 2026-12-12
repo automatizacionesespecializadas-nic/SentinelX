@@ -130,6 +130,7 @@ async def _process_pending_doc(coll, doc) -> None:
     tira una excepción no capturada (evita loops eternos)."""
     tid = str(doc.get("terminal_id", ""))
     cmd = str(doc.get("cmd", ""))
+    params = doc.get("params", {}) or {}
 
     # ---------- Comando de debug: kick_all ----------
     if cmd == "kick_all":
