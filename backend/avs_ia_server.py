@@ -5015,9 +5015,14 @@ async def avs_ia_terminal_assignment(
         {"terminal_id": terminal_id}, {"_id": 1, "tenant_id": 1, "empresa_id": 1}
     ):
         scope_patch = {}
-        if not old_alert.get("tenant_id"):
+        old_tenant = old_alert.get("tenant_id")
+        old_company = old_alert.get("empresa_id")
+        if not old_tenant:
             scope_patch["tenant_id"] = tenant_id
-        if not old_alert.get("empresa_id"):
+            # Legacy AVS-IA alerts used empresa_id as the tenant boundary.
+            if not old_company or str(old_company) == tenant_id:
+                scope_patch["empresa_id"] = company_id
+        elif not old_company:
             scope_patch["empresa_id"] = company_id
         if scope_patch:
             await db.avs_ia_alertas.update_one({"_id": old_alert["_id"]}, {"$set": scope_patch})
