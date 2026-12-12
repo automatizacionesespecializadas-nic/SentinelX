@@ -987,9 +987,20 @@ function buildCamIcon(hasAlarm, stale) {
     'font-size:13px;line-height:1;color:#fff">📷</div>';
   return L.divIcon({ className:'', html: html, iconSize:[26,26], iconAnchor:[13,13] });
 }
+function escapeCamText(value) {
+  return String(value == null ? '' : value).replace(/[&<>"']/g, function(ch) {
+    return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[ch];
+  });
+}
 function buildCamPopup(c, nowMs) {
-  const name = c.alias || c.placa || ('Cámara ' + String(c.terminal_id).slice(-6));
-  const placa = c.placa ? ('<br><span style="color:#9aa6b2">Placa: ' + c.placa + '</span>') : '';
+  const terminal = String(c.terminal_id || '');
+  const suffix = escapeCamText(c.terminal_suffix || terminal.slice(-6) || '------');
+  const name = escapeCamText(c.alias || ('DVR ' + suffix));
+  const plateValue = c.vehicle_plate || c.placa || '';
+  const placa = plateValue ? ('<br><span style="color:#9aa6b2">Placa: ' + escapeCamText(plateValue) + '</span>') : '';
+  const driver = c.driver_name ? ('<br><span style="color:#9aa6b2">Conductor: ' + escapeCamText(c.driver_name) + (c.driver_code ? ' · ' + escapeCamText(c.driver_code) : '') + '</span>') : '';
+  const vin = c.vin ? ('<br><span style="color:#9aa6b2">VIN: ' + escapeCamText(c.vin) + '</span>') : '';
+  const terminalLine = '<br><span style="color:#9aa6b2;font-size:10px">Terminal ID: …' + suffix + '</span>';
   const ageSec = (typeof c.seconds_since_last_gps === 'number') ? c.seconds_since_last_gps : null;
   let ageTxt = '';
   if (ageSec != null) {
@@ -1005,7 +1016,7 @@ function buildCamPopup(c, nowMs) {
   else               stateBadge = '<br><span style="color:#FF6B35;font-weight:700">● Transmitiendo</span>';
   const kmh = (typeof c.speed_kmh === 'number') ? '<br>Velocidad: ' + Math.round(c.speed_kmh) + ' km/h' : '';
   const srcBadge = '<span style="display:inline-block;background:#FF6B3522;color:#FF6B35;border:1px solid #FF6B3566;border-radius:8px;padding:1px 6px;font-size:10px;margin-left:6px;vertical-align:middle">Cámara DVR</span>';
-  return '<b>' + name + '</b>' + srcBadge + placa + kmh + stateBadge +
+  return '<b>' + name + '</b>' + srcBadge + placa + terminalLine + driver + vin + kmh + stateBadge +
     (ageTxt && !stale ? '<br><span style="color:#9aa6b2;font-size:10px">último GPS ' + ageTxt + '</span>' : '');
 }
 function paintCams(nowMs) {
@@ -1042,9 +1053,12 @@ function paintCams(nowMs) {
       }
       mk.setIcon(buildCamIcon(hasAlarm, stale));
       mk.setPopupContent(buildCamPopup(c, nowMs));
+      if (mk.getTooltip()) mk.setTooltipContent(escapeCamText((c.alias || "DVR") + " · " + (c.vehicle_plate || c.placa || "Sin placa") + " · …" + (c.terminal_suffix || String(c.terminal_id).slice(-6))));
     } else {
+      const tooltip = escapeCamText((c.alias || "DVR") + " · " + (c.vehicle_plate || c.placa || "Sin placa") + " · …" + (c.terminal_suffix || String(c.terminal_id).slice(-6)));
       const mk = L.marker([c.lat, c.lng], { icon: buildCamIcon(hasAlarm, stale) })
         .bindPopup(buildCamPopup(c, nowMs))
+        .bindTooltip(tooltip, { direction: 'top', offset: [0, -12] })
         .addTo(mapObj);
       camLayers[key] = mk;
     }
