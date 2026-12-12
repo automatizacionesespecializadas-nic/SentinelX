@@ -19,29 +19,27 @@ necesita un rango de puertos de datos además del puerto de control.
 ## Configuración
 
 1. Copiar este directorio a un VPS con Docker y Docker Compose.
-2. Crear un archivo `.env` local (no subirlo a Git) con:
+2. Generar un secreto fuerte, por ejemplo con `openssl rand -hex 32`.
+3. Configurar ese mismo valor como `AVS_IA_INGEST_TOKEN` en:
+   - Variables del servicio **SentinelX Backend** en Railway.
+   - Archivo `.env` local del VPS.
+4. Crear el archivo `.env` en el VPS (no subirlo a Git):
 
 ```dotenv
 FTP_PASSIVE_ADDRESS=IP_PUBLICA_DEL_VPS
 AVS_IA_INGEST_URL=https://sentinelx-backend-prod.up.railway.app/api/avs-ia/ftp-ingest
 AVS_IA_INGEST_AUTH_URL=https://sentinelx-backend-prod.up.railway.app/api/avs-ia/ftp-auth
-AVS_IA_INGEST_TOKEN=EL_MISMO_SECRETO_CONFIGURADO_EN_RAILWAY
+AVS_IA_INGEST_TOKEN=EL_SECRETO_GENERADO_EN_EL_PASO_2
 ```
 
-3. Configurar el mismo valor secreto `AVS_IA_INGEST_TOKEN` en las variables
-   del servicio SentinelX Backend en Railway.
-4. Ejecutar `docker compose up -d --build`.
-
-
-5. En Railway, configurar en **SentinelX Backend** la variable
-   `AVS_IA_INGEST_TOKEN` con un secreto aleatorio fuerte (por ejemplo,
-   generado con `openssl rand -hex 32`). Usar exactamente el mismo valor
-   en el `.env` del VPS.
-6. En el servicio **SentinelX AVS-IA-TCP** de Railway, configurar:
+5. En **SentinelX AVS-IA-TCP** en Railway, configurar:
    - `AVS_IA_FTP_HOST`: DNS o IP pública fija del VPS.
    - `AVS_IA_FTP_PORT`: `21`.
-   - El mismo `JWT_SECRET_KEY` que usa SentinelX Backend, necesario para
-     descifrar la contraseña individual del terminal y construir 0x9206.
+   - Confirmar que `JWT_SECRET_KEY` sea exactamente el mismo valor que usa
+     SentinelX Backend; el servicio TCP lo necesita para descifrar las
+     credenciales FTP por terminal.
+6. Abrir en el firewall del VPS TCP 21 y TCP 30000-30020.
+7. Ejecutar `docker compose up -d --build`.
 
 ## Cuenta FTP por cámara
 
