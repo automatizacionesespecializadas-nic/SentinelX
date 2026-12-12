@@ -875,7 +875,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                 # 0x9205 inventories a wider window; 0x9206 asks the device for
                 # the actual event window and sends it to the dedicated FTP gateway.
                 ftp_host = os.environ.get("AVS_IA_FTP_HOST", "").strip()
-                if ftp_host and resources:
+                if ftp_host and resources and alert_id:
                     try:
                         alert_doc = await db.avs_ia_alertas.find_one({"_id": ObjectId(str(alert_id))})
                         terminal_doc = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id}) or {}
@@ -915,17 +915,19 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                             "alert_id": str(alert_id), "channel": int(chosen["channel"]),
                                             "file_path": ftp_path, "start_time": clip_start.isoformat(),
                                             "end_time": clip_end.isoformat(), "resource_type": 2,
-                                            "stream_type": 1, "storage_location": int(chosen.get("memory_type") or 1),
+                                            "stream_type": 1, "storage_location": storage_location,
                                         },
                                         "status": "pending", "created_at": now,
                                         "created_by": "avs_ia_auto_video_recovery",
                                     })
-                                    await db.avs_ia_alertas.update_one({"_id": ObjectId(str(alert_id)}, {
-                                        "$set": {"video_status": "download_queued",
-                                                 "video_requested_start": clip_start,
-                                                 "video_requested_end": clip_end,
-                                                 "video_ftp_path": ftp_path},
-                                    })
+                                    storage_location = 1 if int(chosen.get("memory_type") or 0) == 0 else 2
+                                    await db.avs_ia_alertas.update_one(
+                                        {"_id": ObjectId(str(alert_id))},
+                                        {"$set": {"video_status": "download_queued",
+                                                  "video_requested_start": clip_start,
+                                                  "video_requested_end": clip_end,
+                                                  "video_ftp_path": ftp_path}},
+                                    )
                                     logger.info("[avs-ia] queued 10s FTP clip terminal=%s alert=%s", terminal_id, alert_id)
                             else:
                                 await db.avs_ia_alertas.update_one(
