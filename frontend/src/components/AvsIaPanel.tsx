@@ -269,7 +269,6 @@ export function AvsIaPanel() {
   const [expandedAlertIdx, setExpandedAlertIdx] = useState<number | null>(null);
   const [cfgGenOpen, setCfgGenOpen] = useState(false);
   const [renameFor, setRenameFor] = useState<string | null>(null);
-  const [renameValue, setRenameValue] = useState("");
   const [editDvrValues, setEditDvrValues] = useState({ alias: "", vehicle_plate: "", vin: "", driver_id: "" });
   const [drivers, setDrivers] = useState<any[]>([]);
   const [dvrActionBusy, setDvrActionBusy] = useState<string | null>(null);
