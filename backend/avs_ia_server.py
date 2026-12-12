@@ -5251,14 +5251,16 @@ async def _build_talkback_ingest_url(
                     if is_new_id or packet_advanced or (allow_recent_existing and packet_recent):
                         candidates.append(item)
                 if candidates:
-                    # Comportamiento del estado previamente probado:
-                    # preferir el source JT1078 principal (video+audio) del DVR.
-                    # La validación de actividad posterior al 0x9101 evita reutilizar
-                    # una sesión vieja aunque conserve el mismo ID.
+                    # Restaurar la selección usada en la versión funcional:
+                    # priorizar el source JT1078 AUDIO-ONLY para el downlink
+                    # PC -> DVR. El source multiplexado H264+PCMA se conserva
+                    # para video/retorno, pero no debe ser el destino preferido
+                    # del TalkSender. La frescura posterior al 0x9101 se valida
+                    # arriba y se mantiene intacta.
                     video_codecs = {"H264", "H265", "AVC", "HEVC"}
                     candidates.sort(
                         key=lambda item: (
-                            any(str(track).upper() in video_codecs for track in (item.get("tracks") or [])),
+                            not any(str(track).upper() in video_codecs for track in (item.get("tracks") or [])),
                             str(item.get("time") or ""),
                         ),
                         reverse=True,
