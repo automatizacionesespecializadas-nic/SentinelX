@@ -4895,6 +4895,48 @@ class TalkbackReq(BaseModel):
     tcp_port: Optional[int] = None
 
 
+async def _wait_for_previous_talkback_stop(db, terminal_id: str, channel: int, timeout_seconds: float = 12.0) -> None:
+    """No abrir otra sesión de intercom hasta confirmar el cierre JT1078 anterior."""
+    coll = db["avs_ia_commands_pending"]
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=120)
+    previous = await coll.find_one(
+        {
+            "terminal_id": terminal_id,
+            "cmd": "stop_stream",
+            "is_talkback": True,
+            "params.channel": int(channel),
+            "created_at": {"$gte": cutoff},
+        },
+        sort=[("created_at", -1)],
+    )
+    if not previous:
+        return
+
+    deadline = asyncio.get_running_loop().time() + timeout_seconds
+    while True:
+        current = await coll.find_one({"_id": previous["_id"]})
+        if not current:
+            return
+        status = str(current.get("status", "pending"))
+        ack_status = str(current.get("ack_status", ""))
+        if status == "error":
+            raise HTTPException(status_code=409, detail="No se puede abrir intercom: falló el cierre JT1078 anterior.")
+        if ack_status == "rejected":
+            raise HTTPException(status_code=409, detail="El DVR rechazó el cierre de la sesión anterior.")
+        if status == "sent" and ack_status == "acknowledged":
+            logger.info(
+                "[talkback] cierre anterior confirmado terminal=%s channel=%s command_id=%s",
+                terminal_id, channel, previous["_id"],
+            )
+            return
+        if asyncio.get_running_loop().time() >= deadline:
+            raise HTTPException(
+                status_code=409,
+                detail="La sesión anterior sigue pendiente: el DVR no confirmó 0x9102. No se enviará otro 0x9101 encima.",
+            )
+        await asyncio.sleep(0.25)
+
+
 @avs_ia_router.post("/talkback/start")
 async def avs_ia_talkback_start(
     req: TalkbackReq,
@@ -4941,6 +4983,7 @@ async def avs_ia_talkback_start(
             f"[avs-ia] talkback/start: requested={req.terminal_id} effective={effective_id} reason={reason} "
             f"lkm_baseline={sorted(baseline_ids)}"
         )
+        await _wait_for_previous_talkback_stop(db, effective_id, req.channel)
         doc = {
             "terminal_id": effective_id,
             "cmd": "start_stream",
