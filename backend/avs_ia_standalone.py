@@ -96,7 +96,7 @@ async def _dispatch_pending_commands(db) -> None:
 
     while True:
         try:
-            cursor = coll.find({"status": "pending"}).limit(32)
+            cursor = coll.find({"status": "pending"}).sort("created_at", 1).limit(32)
             async for doc in cursor:
                 try:
                     await _process_pending_doc(coll, doc)
