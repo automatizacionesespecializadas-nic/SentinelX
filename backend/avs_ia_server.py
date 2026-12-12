@@ -5287,7 +5287,10 @@ async def _build_talkback_ingest_url(
                     baseline_time = _as_utc((baseline_last_packet_times or {}).get(source_id))
                     packet_advanced = bool(packet_time and baseline_time and packet_time > baseline_time)
                     packet_recent = bool(packet_time and (now_utc - packet_time).total_seconds() <= 5.0)
-                    if is_new_id or packet_advanced or (allow_recent_existing and packet_recent):
+                    # Después del 0x9101 solo se acepta un ID JT1078 que no existía en el inventario previo.
+                    # La actividad de paquetes en un source viejo (packet_advanced) NO prueba que sea
+                    # la nueva sesión de intercom; reutilizarlo enlaza el downlink al socket equivocado.
+                    if is_new_id or (allow_recent_existing and packet_recent):
                         candidates.append(item)
                 if candidates:
                     # En el Streamax, la sesión intercom suele publicar un
