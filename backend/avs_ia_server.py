@@ -4969,12 +4969,13 @@ async def avs_ia_talkback_start(
 
     # Tomar inventario ANTES del comando. El source que ya existía no puede
     # utilizarse como destino del downlink de esta nueva sesión.
-    baseline_ids = await _snapshot_lkm_jt1078_source_ids(req.channel)
-    if baseline_ids is None:
+    baseline_state = await _snapshot_lkm_jt1078_source_ids(req.channel)
+    if baseline_state is None:
         raise HTTPException(
             status_code=503,
             detail="No se pudo consultar LKM antes de abrir intercom; se cancela para evitar transmitir por una sesión antigua.",
         )
+    baseline_ids = set(baseline_state)
 
     if distributed_mode:
         db = request.app.state.db
@@ -4984,6 +4985,18 @@ async def avs_ia_talkback_start(
             f"lkm_baseline={sorted(baseline_ids)}"
         )
         await _wait_for_previous_talkback_stop(db, effective_id, req.channel)
+        # Si el DVR conserva el source JT1078 y sigue llegando audio reciente,
+        # reutilizamos esa conexión activa. No se envía otro 0x9101 innecesario.
+        active_source = await _build_talkback_ingest_url(
+            req.terminal_id, req.channel, exclude_stream_ids=baseline_ids,
+            allow_recent_existing=True, wait_seconds=0.0
+        )
+        if active_source.get("talkback_supported"):
+            logger.info(
+                "[talkback] reutilizando source JT1078 activo terminal=%s channel=%s source=%s",
+                effective_id, req.channel, active_source.get("talkback_stream_id")
+            )
+            return {"ok": True, "reused_active_source": True, **active_source}
         doc = {
             "terminal_id": effective_id,
             "cmd": "start_stream",
@@ -5005,7 +5018,8 @@ async def avs_ia_talkback_start(
         }
         res = await db["avs_ia_commands_pending"].insert_one(doc)
         ws = await _build_talkback_ingest_url(
-            req.terminal_id, req.channel, exclude_stream_ids=baseline_ids, wait_seconds=25.0
+            req.terminal_id, req.channel, exclude_stream_ids=baseline_ids,
+                baseline_last_packet_times=baseline_state, wait_seconds=25.0
         )
         if not ws.get("talkback_supported"):
             logger.error(
@@ -5026,6 +5040,16 @@ async def avs_ia_talkback_start(
     await _wait_for_previous_talkback_stop(
         request.app.state.db, req.terminal_id, req.channel
     )
+    active_source = await _build_talkback_ingest_url(
+        req.terminal_id, req.channel, exclude_stream_ids=baseline_ids,
+        allow_recent_existing=True, wait_seconds=0.0
+    )
+    if active_source.get("talkback_supported"):
+        logger.info(
+            "[talkback] reutilizando source JT1078 activo terminal=%s channel=%s source=%s",
+            req.terminal_id, req.channel, active_source.get("talkback_stream_id")
+        )
+        return {"ok": True, "reused_active_source": True, **active_source}
 
     try:
         result = await send_stream_start_cmd(
@@ -5083,136 +5107,29 @@ async def avs_ia_talkback_stop(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
-    """Detiene el canal de audio con 0x9102 close_type=0 data_type=2."""
-    use_queue = os.environ.get("AVS_IA_USE_PENDING_QUEUE", "").strip().lower() in ("true", "1", "yes", "on")
-    tcp_enabled = os.environ.get("AVS_IA_TCP_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
-    distributed_mode = use_queue or not tcp_enabled
+    """Detiene el intercom del operador sin cerrar el transporte JT1078 del DVR.
 
-    if not distributed_mode and _tcp_server is None:
-        try:
-            db_probe = request.app.state.db
-            hb = await db_probe["avs_ia_server_health"].find_one(
-                {"service": "avs_ia_tcp"}, sort=[("last_seen_at", -1)],
-            )
-            if hb and hb.get("last_seen_at"):
-                ls = hb["last_seen_at"]
-                if ls.tzinfo is None:
-                    ls = ls.replace(tzinfo=timezone.utc)
-                if (datetime.now(timezone.utc) - ls).total_seconds() < 30:
-                    distributed_mode = True
-        except Exception:
-            pass
-
-    if distributed_mode:
-        db = request.app.state.db
-        # Resolver effective_terminal_id para encolar el 0x9102 contra el
-        # ID canónico (igual que /talkback/start). Sin esto, si el frontend
-        # mandó un terminal_id viejo, el stop quedaba contra un terminal
-        # fantasma y el DVR real nunca cerraba la sesión de audio.
-        effective_id, reason = await _resolve_active_terminal_id(db, req.terminal_id)
-        logger.info(
-            f"[avs-ia] talkback/stop: requested={req.terminal_id} effective={effective_id} reason={reason}"
-        )
-        doc = {
-            "terminal_id": effective_id,
-            "cmd": "stop_stream",
-            "params": {"channel": req.channel, "data_type": 2, "close_type": 0, "stream_type": 0},
-            "status": "pending",
-            "created_at": datetime.now(timezone.utc),
-            "created_by": getattr(user, "user_id", None),
-            "is_talkback": True,
-            "requested_terminal_id": req.terminal_id,
-            "id_resolution": reason,
-        }
-        res = await db["avs_ia_commands_pending"].insert_one(doc)
-        return {
-            "ok": True,
-            "queued": True,
-            "command_id": str(res.inserted_id),
-            "effective_terminal_id": effective_id,
-            "id_resolution": reason,
-        }
-
-    try:
-        result = await send_stream_stop_cmd(
-            terminal_id=req.terminal_id,
-            channel=req.channel,
-            close_type=0,
-            data_type=2,  # cerrar la sesión de audio abierta con data_type=2
-        )
-    except TerminalNotConnectedError:
-        # El backend HTTP puede no tener el socket: la cámara está conectada
-        # al proceso avs_ia_standalone. En ese caso NO declarar el stop exitoso
-        # ni descartarlo: encolar el 0x9102 para el dispatcher TCP, igual que
-        # hacemos con el start. El start posterior esperará el ACK correlacionado.
-        db = request.app.state.db
-        effective_id, reason = await _resolve_active_terminal_id(db, req.terminal_id)
-        queued_doc = {
-            "terminal_id": effective_id,
-            "cmd": "stop_stream",
-            "params": {
-                "channel": req.channel,
-                "data_type": 2,
-                "close_type": 0,
-                "stream_type": 0,
-            },
-            "status": "pending",
-            "created_at": datetime.now(timezone.utc),
-            "created_by": getattr(user, "user_id", None),
-            "is_talkback": True,
-            "requested_terminal_id": req.terminal_id,
-            "id_resolution": reason,
-            "queued_fallback": True,
-        }
-        queued = await db["avs_ia_commands_pending"].insert_one(queued_doc)
-        logger.warning(
-            "[talkback] backend sin socket local; 0x9102 encolado al TCP standalone "
-            "terminal=%s effective=%s channel=%s command_id=%s",
-            req.terminal_id, effective_id, req.channel, queued.inserted_id,
-        )
-        return {
-            "ok": True,
-            "queued": True,
-            "command_id": str(queued.inserted_id),
-            "effective_terminal_id": effective_id,
-            "id_resolution": reason,
-            "note": "Cierre 0x9102 encolado; la siguiente apertura esperará el ACK del DVR.",
-        }
-
-    # Registrar el seq exacto para correlacionar el ACK 0x0001 del DVR.
-    # El siguiente /talkback/start no podrá enviar 0x9101 hasta confirmarlo.
-    try:
-        db = request.app.state.db
-        await db["avs_ia_commands_pending"].insert_one({
-            "terminal_id": req.terminal_id,
-            "cmd": "stop_stream",
-            "params": {
-                "channel": req.channel,
-                "data_type": 2,
-                "close_type": 0,
-                "stream_type": 0,
-            },
-            "status": "sent",
-            "created_at": datetime.now(timezone.utc),
-            "sent_at": datetime.now(timezone.utc),
-            "is_talkback": True,
-            "jt_msg_id": "0x9102",
-            "jt_seq": int(result.get("seq")),
-            "ack_status": "pending",
-            "ack_deadline_at": datetime.now(timezone.utc),
-            "result": result,
-        })
-    except Exception:
-        logger.exception("[talkback] no se pudo registrar el 0x9102 directo para correlacionar ACK")
-        raise HTTPException(
-            status_code=500,
-            detail="Se envió 0x9102, pero no se pudo registrar su confirmación; no se permitirá reabrir sin verificar el cierre.",
-        )
-    return result
+    El navegador cierra su WebSocket LKM, libera el micrófono y detiene la
+    reproducción de retorno. No enviamos 0x9102: el cierre de audio en este
+    Streamax puede dejar la fuente JT1078 abierta pero sin tracks y afectar
+    la continuidad del video. La siguiente activación solo reutiliza un source
+    que demuestre actividad de paquetes reciente.
+    """
+    logger.info(
+        "[talkback] intercom del operador detenido; transporte JT1078 conservado "
+        "para proteger video terminal=%s channel=%s",
+        req.terminal_id, req.channel,
+    )
+    return {
+        "ok": True,
+        "stopped": True,
+        "dvr_stream_kept": True,
+        "note": "Audio del operador detenido; transporte JT1078 conservado para proteger video y permitir reactivación.",
+    }
 
 
-async def _snapshot_lkm_jt1078_source_ids(channel: int) -> Optional[set[str]]:
-    """Captura los source JT1078 activos antes de abrir una nueva sesión."""
+async def _snapshot_lkm_jt1078_source_ids(channel: int) -> Optional[Dict[str, Optional[str]]]:
+    """Captura IDs y última actividad de los sources JT1078 antes del intercom."""
     import httpx as _httpx
 
     base = (os.environ.get("LKM_INTERNAL_URL") or os.environ.get("LKM_PUBLIC_URL") or "").strip().rstrip("/")
@@ -5225,8 +5142,6 @@ async def _snapshot_lkm_jt1078_source_ids(channel: int) -> Optional[set[str]]:
             response = await client.get(f"{base}/api/v1/source/list")
             response.raise_for_status()
             payload = response.json()
-        # LKM serializa SourceManager vacío como {"data": null} (slice Go nil).
-        # Null significa inventario vacío, no una respuesta incompatible.
         if isinstance(payload, dict):
             data = payload.get("data")
             if data is None:
@@ -5241,7 +5156,8 @@ async def _snapshot_lkm_jt1078_source_ids(channel: int) -> Optional[set[str]]:
             return None
         channel_text = str(channel)
         return {
-            item["id"] for item in data
+            item["id"]: item.get("last_packet_time")
+            for item in data
             if isinstance(item, dict)
             and str(item.get("protocol", "")).lower() in ("jt1078", "1078")
             and isinstance(item.get("id"), str)
@@ -5257,6 +5173,8 @@ async def _build_talkback_ingest_url(
     channel: int,
     *,
     exclude_stream_ids: Optional[set[str]] = None,
+    baseline_last_packet_times: Optional[Dict[str, Optional[str]]] = None,
+    allow_recent_existing: bool = False,
     wait_seconds: float = 0.0,
 ) -> Dict[str, Any]:
     """Resuelve exclusivamente el source JT1078 creado para la sesión actual.
@@ -5313,14 +5231,38 @@ async def _build_talkback_ingest_url(
                         f"source/list formato inesperado: data={type(data).__name__}, "
                         f"root={type(payload).__name__}"
                     )
-                candidates = [
-                    item for item in data
-                    if isinstance(item, dict)
-                    and str(item.get("protocol", "")).lower() in ("jt1078", "1078")
-                    and isinstance(item.get("id"), str)
-                    and item["id"].split("/")[-1] == channel_text
-                    and item["id"] not in exclude_stream_ids
-                ]
+                audio_codecs = {"PCMA", "PCMU", "G711A", "G711U", "AAC", "OPUS", "MP3"}
+                now_utc = datetime.now(timezone.utc)
+
+                def _as_utc(value):
+                    if not value:
+                        return None
+                    try:
+                        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+                        return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+                    except Exception:
+                        return None
+
+                candidates = []
+                for item in data:
+                    if not (
+                        isinstance(item, dict)
+                        and str(item.get("protocol", "")).lower() in ("jt1078", "1078")
+                        and isinstance(item.get("id"), str)
+                        and item["id"].split("/")[-1] == channel_text
+                    ):
+                        continue
+                    tracks = {str(track).upper() for track in (item.get("tracks") or [])}
+                    if not tracks.intersection(audio_codecs):
+                        continue
+                    source_id = item["id"]
+                    is_new_id = source_id not in exclude_stream_ids
+                    packet_time = _as_utc(item.get("last_packet_time"))
+                    baseline_time = _as_utc((baseline_last_packet_times or {}).get(source_id))
+                    packet_advanced = bool(packet_time and baseline_time and packet_time > baseline_time)
+                    packet_recent = bool(packet_time and (now_utc - packet_time).total_seconds() <= 5.0)
+                    if is_new_id or packet_advanced or (allow_recent_existing and packet_recent):
+                        candidates.append(item)
                 if candidates:
                     # En el Streamax, la sesión intercom suele publicar un
                     # source audio-only independiente. Preferirlo; si LKM
@@ -5367,7 +5309,8 @@ async def _build_talkback_ingest_url(
         logger.info(
             f"[talkback] source nuevo seleccionado terminal={terminal_id} channel={channel} "
             f"source={chosen['id']} tracks={chosen.get('tracks')} "
-            f"baseline={sorted(exclude_stream_ids)} candidates={len(candidates)}"
+            f"baseline={sorted(exclude_stream_ids)} candidates={len(candidates)} "
+            f"last_packet_time={chosen.get('last_packet_time')} session_id={chosen.get('session_id')}"
         )
         return {
             "talkback_ingest_url": ws_url,
