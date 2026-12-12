@@ -30,12 +30,13 @@ import {
   Platform,
   Linking,
 } from "react-native";
-import { Camera, Wifi, WifiOff, Play, AlertTriangle, RefreshCw, CheckCircle2, XCircle } from "lucide-react-native";
+import { Camera, Wifi, WifiOff, Play, AlertTriangle, RefreshCw, CheckCircle2, XCircle, Trash2, Power } from "lucide-react-native";
 import { colors, spacing, radius, typography } from "@/src/theme";
 import { getBaseUrl, TOKEN_KEY } from "@/src/api/client";
 import { storage } from "@/src/utils/storage";
 import { useAuth } from "@/src/context/AuthContext";
 import { useRouter } from "expo-router";
+import SearchableRefSelect from "@/src/components/crud/SearchableRefSelect";
 
 // CRÍTICO: reutilizamos el resolver centralizado del api/client.ts.
 // Antes esto usaba `Constants.expoConfig.extra.EXPO_BACKEND_URL` o
@@ -63,6 +64,11 @@ interface Terminal {
   iccid?: string | null;
   vehicle_plate?: string | null;
   vin?: string | null;
+  driver_id?: string | null;
+  driver_name?: string | null;
+  driver_code?: string | null;
+  enabled?: boolean;
+  deleted_at?: string | null;
 }
 
 interface AvsIaAlert {
@@ -140,6 +146,35 @@ async function apiPut<T>(path: string, token: string | null, body: any): Promise
     throw new Error(`HTTP ${r.status}: ${detail.slice(0, 240)}`);
   }
   try { return JSON.parse(text) as T; } catch { throw new Error("El servidor respondió con un formato no válido."); }
+}
+
+async function apiPatch<T>(path: string, token: string | null, body: any): Promise<T> {
+  const r = await fetch(`${BACKEND_URL}${path}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(body),
+  });
+  const text = await r.text();
+  if (!r.ok) {
+    let detail = text;
+    try { const parsed = JSON.parse(text); detail = parsed.detail || parsed.message || text; } catch {}
+    throw new Error(`HTTP ${r.status}: ${detail.slice(0, 240)}`);
+  }
+  return JSON.parse(text) as T;
+}
+
+async function apiDelete<T>(path: string, token: string | null): Promise<T> {
+  const r = await fetch(`${BACKEND_URL}${path}`, {
+    method: "DELETE",
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  const text = await r.text();
+  if (!r.ok) {
+    let detail = text;
+    try { const parsed = JSON.parse(text); detail = parsed.detail || parsed.message || text; } catch {}
+    throw new Error(`HTTP ${r.status}: ${detail.slice(0, 240)}`);
+  }
+  return JSON.parse(text) as T;
 }
 
 async function apiPost<T>(path: string, token: string | null, body: any): Promise<T> {
@@ -235,13 +270,18 @@ export function AvsIaPanel() {
   const [cfgGenOpen, setCfgGenOpen] = useState(false);
   const [renameFor, setRenameFor] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
+  const [editDvrValues, setEditDvrValues] = useState({ alias: "", vehicle_plate: "", vin: "", driver_id: "" });
+  const [drivers, setDrivers] = useState<any[]>([]);
+  const [dvrActionBusy, setDvrActionBusy] = useState<string | null>(null);
   const [expandedCam, setExpandedCam] = useState<string | null>(null);
   const [mergeMode, setMergeMode] = useState<{ obsolete: string } | null>(null);
   const [variantIdx, setVariantIdx] = useState(0);
   const [dvrLinkOpen, setDvrLinkOpen] = useState(false);
   const [dvrIdInput, setDvrIdInput] = useState("");
+  const [dvrNameInput, setDvrNameInput] = useState("");
   const [dvrPlateInput, setDvrPlateInput] = useState("");
   const [dvrVinInput, setDvrVinInput] = useState("");
+  const [dvrDriverIdInput, setDvrDriverIdInput] = useState("");
   const [dvrLinking, setDvrLinking] = useState(false);
   const [dvrLinkMessage, setDvrLinkMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -288,20 +328,25 @@ export function AvsIaPanel() {
     setLoading(true);
     try {
       const token = await getToken();
-      const [s, t, a] = await Promise.all([
+      const tenantId = String((empresa as any)?.id || (empresa as any)?.empresa_id || "").trim();
+      const [s, t, a, d] = await Promise.all([
         apiGet<StatusRes>("/api/avs-ia/status", token),
         apiGet<{ terminals: Terminal[] }>("/api/avs-ia/terminals", token),
         apiGet<{ alertas: AvsIaAlert[] }>("/api/avs-ia/alerts?estado=activa", token),
+        tenantId
+          ? apiGet<any[]>(`/api/avs-ia/drivers?tenant_id=${encodeURIComponent(tenantId)}`, token).catch(() => [])
+          : Promise.resolve([]),
       ]);
       setStatus(s);
       setTerminals(t.terminals || []);
       setAlerts(a.alertas || []);
+      setDrivers(Array.isArray(d) ? d : []);
     } catch (e: any) {
       Alert.alert("Error", e?.message || String(e));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [empresa?.id]);
 
   useEffect(() => {
     load();
@@ -327,12 +372,14 @@ export function AvsIaPanel() {
       const result: any = await apiPut(
         `/api/avs-ia/terminals/${encodeURIComponent(terminalId)}/assignment`,
         token,
-        { tenant_id: tenantId, empresa_id: tenantId, vehicle_plate: dvrPlateInput.trim(), vin: dvrVinInput.trim() },
+        { tenant_id: tenantId, empresa_id: tenantId, alias: dvrNameInput.trim(), vehicle_plate: dvrPlateInput.trim(), vin: dvrVinInput.trim(), driver_id: dvrDriverIdInput || null },
       );
       setDvrLinkMessage({ ok: true, text: `¡Vinculación exitosa! El DVR ${result?.terminal_id || terminalId} quedó asociado a este tenant.` });
       setDvrIdInput("");
+      setDvrNameInput("");
       setDvrPlateInput("");
       setDvrVinInput("");
+      setDvrDriverIdInput("");
       await load();
     } catch (e: any) {
       const message = e?.message || String(e);
@@ -773,23 +820,61 @@ export function AvsIaPanel() {
     });
   };
 
-  const renameTerminal = async (terminal_id: string, alias: string) => {
-    pushDbg(`✏️  Rename → ${terminal_id} = "${alias}"`);
+  const renameTerminal = async (terminal_id: string) => {
+    pushDbg(`✏️ Editar ficha DVR → ${terminal_id}`);
     try {
       const token = await getToken();
-      const r: any = await apiPost(
-        `/api/avs-ia/terminals/${encodeURIComponent(terminal_id)}/rename`,
+      await apiPut(
+        `/api/avs-ia/terminals/${encodeURIComponent(terminal_id)}/details`,
         token,
-        { alias },
+        editDvrValues,
       );
-      pushDbg(`✓ Renombrada. modified=${r?.modified}`);
+      pushDbg(`✓ Ficha actualizada: ${terminal_id}`);
       setRenameFor(null);
-      setRenameValue("");
       await load();
     } catch (e: any) {
-      pushDbg(`✗ Rename ERROR — ${e?.message || String(e)}`);
+      pushDbg(`✗ Editar ficha ERROR — ${e?.message || String(e)}`);
       Alert.alert("Error", e?.message || String(e));
     }
+  };
+
+  const toggleDvrEnabled = async (terminal: Terminal) => {
+    const next = terminal.enabled === false;
+    setDvrActionBusy(terminal.terminal_id);
+    try {
+      const token = await getToken();
+      await apiPatch(`/api/avs-ia/terminals/${encodeURIComponent(terminal.terminal_id)}/status`, token, { enabled: next });
+      pushDbg(`${next ? "✓ DVR habilitado" : "⏸ DVR inhabilitado"}: ${terminal.terminal_id}`);
+      await load();
+    } catch (e: any) {
+      Alert.alert("No se pudo cambiar el estado", e?.message || String(e));
+    } finally {
+      setDvrActionBusy(null);
+    }
+  };
+
+  const deleteDvr = (terminal: Terminal) => {
+    Alert.alert(
+      "Eliminar DVR",
+      `¿Querés retirar "${terminal.alias || shortId(terminal.terminal_id)}" del tenant? Se conservarán sus alertas y telemetría históricas.`,
+      [
+        { text: "Cancelar", style: "cancel" },
+        { text: "Eliminar DVR", style: "destructive", onPress: async () => {
+          setDvrActionBusy(terminal.terminal_id);
+          try {
+            const token = await getToken();
+            await apiDelete(`/api/avs-ia/terminals/${encodeURIComponent(terminal.terminal_id)}`, token);
+            pushDbg(`✓ DVR retirado del tenant: ${terminal.terminal_id}`);
+            setExpandedCam(null);
+            await load();
+          } catch (e: any) {
+            Alert.alert("No se pudo eliminar", e?.message || String(e));
+          } finally {
+            setDvrActionBusy(null);
+          }
+        }},
+      ],
+    );
   };
 
   const mergeInto = async (keepId: string, obsoleteId: string) => {
@@ -1099,10 +1184,11 @@ export function AvsIaPanel() {
           <View style={{ marginTop: spacing.sm, padding: spacing.md, borderRadius: 10, borderWidth: 1, borderColor: colors.surface.border, backgroundColor: colors.surface.card }}>
             <Text style={[styles.sectionTitle, { marginBottom: 4 }]}>Vincular un DVR / vehículo</Text>
             <Text style={[styles.metaTxt, { marginBottom: spacing.sm }]}>
-              Ingresá el ID exacto que el DVR reporta a AVS-IA. Lo buscamos antes de vincularlo; no se crea un equipo que no esté registrado.
+              Ingresá el ID exacto que el DVR reporta a AVS-IA, asignale un nombre y completá los datos del vehículo. Solo aparecerán empleados cuyo rol o cargo sea Conductor.
             </Text>
             {[
-              { label: "ID del DVR (Terminal ID)", value: dvrIdInput, setter: setDvrIdInput, placeholder: "Ej. 866425049123456", required: true, autoCap: "characters" as const },
+              { label: "ID del DVR (Terminal ID)", value: dvrIdInput, setter: setDvrIdInput, placeholder: "ID que reporta el equipo a AVS-IA", required: true, autoCap: "characters" as const },
+              { label: "Nombre del DVR / vehículo", value: dvrNameInput, setter: setDvrNameInput, placeholder: "Ej. Unidad 01 · Camión Toyota", required: true, autoCap: "words" as const },
               { label: "Placa del vehículo", value: dvrPlateInput, setter: setDvrPlateInput, placeholder: "Ej. M 123456", required: false, autoCap: "characters" as const },
               { label: "VIN del vehículo", value: dvrVinInput, setter: setDvrVinInput, placeholder: "Número de chasis / VIN", required: false, autoCap: "characters" as const },
             ].map((field) => (
@@ -1120,6 +1206,22 @@ export function AvsIaPanel() {
                 />
               </View>
             ))}
+            <View style={{ marginBottom: spacing.sm }}>
+              <Text style={[styles.metaTxt, { marginBottom: 5, fontWeight: "700", color: colors.text.primary }]}>Conductor asignado</Text>
+              <SearchableRefSelect
+                value={dvrDriverIdInput}
+                options={drivers}
+                labelKey="nombre"
+                placeholder={drivers.length ? "Seleccionar conductor…" : "No hay empleados con rol o cargo Conductor"}
+                onChange={(value) => setDvrDriverIdInput(String(value || ""))}
+                testID="avs-ia-driver-select"
+              />
+              {dvrDriverIdInput ? (
+                <Text style={[styles.metaTxt, { marginTop: 4 }]}>
+                  {drivers.find((d) => d.id === dvrDriverIdInput)?.codigo_empleado || "Empleado seleccionado"}
+                </Text>
+              ) : null}
+            </View>
             {dvrLinkMessage && (
               <View style={{ padding: 10, borderRadius: 8, marginBottom: spacing.sm, backgroundColor: dvrLinkMessage.ok ? "#DCFCE7" : "#FEE2E2", borderWidth: 1, borderColor: dvrLinkMessage.ok ? "#86EFAC" : "#FCA5A5" }}>
                 <Text style={{ color: dvrLinkMessage.ok ? "#166534" : "#991B1B", fontSize: 13, fontWeight: "600" }}>
@@ -1129,8 +1231,8 @@ export function AvsIaPanel() {
             )}
             <TouchableOpacity
               onPress={linkDvrToTenant}
-              disabled={dvrLinking || !dvrIdInput.trim()}
-              style={[styles.btnPrimary, { alignSelf: "flex-start", opacity: dvrLinking || !dvrIdInput.trim() ? 0.55 : 1, flexDirection: "row", alignItems: "center", gap: 8 }]}
+              disabled={dvrLinking || !dvrIdInput.trim() || !dvrNameInput.trim()}
+              style={[styles.btnPrimary, { alignSelf: "flex-start", opacity: dvrLinking || !dvrIdInput.trim() || !dvrNameInput.trim() ? 0.55 : 1, flexDirection: "row", alignItems: "center", gap: 8 }]}
               testID="avs-ia-link-dvr"
             >
               {dvrLinking ? <ActivityIndicator size="small" color="#fff" /> : <CheckCircle2 size={15} color="#fff" />}
@@ -1155,7 +1257,10 @@ export function AvsIaPanel() {
           const isExpanded = expandedCam === t.terminal_id;
           const recentlyActive = (t as any).recently_active === true;
           const secsAgo = (t as any).seconds_since_last_frame;
-          const statusLabel = t.online
+          const disabled = t.enabled === false;
+          const statusLabel = disabled
+            ? "INHABILITADO"
+            : t.online
             ? "ONLINE"
             : recentlyActive
             ? `ACTIVA · ${secsAgo}s`
@@ -1165,7 +1270,7 @@ export function AvsIaPanel() {
             : recentlyActive
             ? colors.tactical.telemetry
             : colors.text.muted;
-          const canStartStream = t.online || recentlyActive;
+          const canStartStream = !disabled && (t.online || recentlyActive);
           const camAlerts = alerts.filter((a) => a?.terminal_id === t.terminal_id);
           const isPending = t.terminal_id?.startsWith("unknown-");
           return (
@@ -1247,12 +1352,35 @@ export function AvsIaPanel() {
                   <TouchableOpacity
                     onPress={() => {
                       setRenameFor(isRenaming ? null : t.terminal_id);
-                      setRenameValue(t.alias || "");
+                      setEditDvrValues({
+                        alias: t.alias || "",
+                        vehicle_plate: t.vehicle_plate || "",
+                        vin: t.vin || "",
+                        driver_id: t.driver_id || "",
+                      });
                     }}
                     style={styles.btnGhost}
                     testID={`avs-ia-rename-${t.terminal_id}`}
                   >
-                    <Text style={styles.btnGhostText}>{isRenaming ? "Cancelar" : "✏️ Renombrar"}</Text>
+                    <Text style={styles.btnGhostText}>{isRenaming ? "Cancelar edición" : "✏️ Editar ficha"}</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={() => toggleDvrEnabled(t)}
+                    disabled={dvrActionBusy === t.terminal_id}
+                    style={styles.btnGhost}
+                    testID={`avs-ia-toggle-${t.terminal_id}`}
+                  >
+                    <Power size={12} color={disabled ? colors.tactical.safe : colors.text.secondary} />
+                    <Text style={styles.btnGhostText}>{dvrActionBusy === t.terminal_id ? "Procesando…" : disabled ? "Habilitar" : "Inhabilitar"}</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={() => deleteDvr(t)}
+                    disabled={dvrActionBusy === t.terminal_id}
+                    style={[styles.btnGhost, { borderColor: colors.tactical.panic }]}
+                    testID={`avs-ia-delete-${t.terminal_id}`}
+                  >
+                    <Trash2 size={12} color={colors.tactical.panic} />
+                    <Text style={[styles.btnGhostText, { color: colors.tactical.panic }]}>Eliminar</Text>
                   </TouchableOpacity>
                   {canStartStream && (
                     <TouchableOpacity
@@ -1288,30 +1416,41 @@ export function AvsIaPanel() {
                 </View>
               )}
               {isRenaming && (
-                <View style={{ flexDirection: "row", marginTop: spacing.sm, gap: 6 }}>
-                  <TextInput
-                    value={renameValue}
-                    onChangeText={setRenameValue}
-                    placeholder="Ej: Cámara 42 · camión Toyota"
-                    placeholderTextColor={colors.text.muted}
-                    style={{
-                      flex: 1,
-                      backgroundColor: colors.surface.elevated,
-                      borderWidth: 1,
-                      borderColor: colors.surface.border,
-                      borderRadius: 6,
-                      paddingHorizontal: 10,
-                      paddingVertical: 8,
-                      color: colors.text.primary,
-                      fontSize: 13,
-                    }}
-                    maxLength={80}
+                <View style={{ marginTop: spacing.sm, padding: spacing.sm, borderWidth: 1, borderColor: colors.surface.border, borderRadius: 8, gap: 8 }}>
+                  {[
+                    { key: "alias", label: "Nombre del DVR", placeholder: "Ej. Unidad 01 · Camión Toyota", max: 80 },
+                    { key: "vehicle_plate", label: "Placa", placeholder: "Ej. M 123456", max: 20 },
+                    { key: "vin", label: "VIN", placeholder: "Número de chasis / VIN", max: 32 },
+                  ].map((field) => (
+                    <View key={field.key}>
+                      <Text style={[styles.metaTxt, { marginBottom: 4, fontWeight: "700" }]}>{field.label}</Text>
+                      <TextInput
+                        value={(editDvrValues as any)[field.key]}
+                        onChangeText={(value) => setEditDvrValues((prev) => ({ ...prev, [field.key]: value }))}
+                        placeholder={field.placeholder}
+                        placeholderTextColor={colors.text.muted}
+                        autoCapitalize="characters"
+                        autoCorrect={false}
+                        maxLength={field.max}
+                        style={{ backgroundColor: colors.surface.elevated, borderWidth: 1, borderColor: colors.surface.border, borderRadius: 6, paddingHorizontal: 10, paddingVertical: 8, color: colors.text.primary, fontSize: 13 }}
+                      />
+                    </View>
+                  ))}
+                  <Text style={[styles.metaTxt, { fontWeight: "700" }]}>Conductor</Text>
+                  <SearchableRefSelect
+                    value={editDvrValues.driver_id}
+                    options={drivers}
+                    labelKey="nombre"
+                    placeholder="Seleccionar conductor…"
+                    onChange={(value) => setEditDvrValues((prev) => ({ ...prev, driver_id: String(value || "") }))}
+                    testID={`avs-ia-edit-driver-${t.terminal_id}`}
                   />
                   <TouchableOpacity
-                    onPress={() => renameTerminal(t.terminal_id, renameValue.trim())}
-                    style={styles.btnPrimary}
+                    onPress={() => renameTerminal(t.terminal_id)}
+                    disabled={dvrActionBusy === t.terminal_id}
+                    style={[styles.btnPrimary, { alignSelf: "flex-start", marginTop: 4 }]}
                   >
-                    <Text style={styles.btnPrimaryText}>Guardar</Text>
+                    <Text style={styles.btnPrimaryText}>{dvrActionBusy === t.terminal_id ? "Guardando…" : "Guardar cambios"}</Text>
                   </TouchableOpacity>
                 </View>
               )}
