@@ -1265,7 +1265,9 @@ export function AvsIaPanel() {
             : recentlyActive
             ? `ACTIVA · ${secsAgo}s`
             : "OFFLINE";
-          const statusColor = t.online
+          const statusColor = disabled
+            ? colors.text.muted
+            : t.online
             ? colors.tactical.safe
             : recentlyActive
             ? colors.tactical.telemetry
@@ -1333,6 +1335,7 @@ export function AvsIaPanel() {
                   {t.model ? ` · ${t.model}` : ""}
                   {t.vehicle_plate ? ` · Placa: ${t.vehicle_plate}` : ""}
                   {t.vin ? ` · VIN: ${t.vin}` : ""}
+                  {t.driver_name ? ` · Conductor: ${t.driver_name}${t.driver_code ? " (" + t.driver_code + ")" : ""}` : ""}
                 </Text>
               </TouchableOpacity>
 
