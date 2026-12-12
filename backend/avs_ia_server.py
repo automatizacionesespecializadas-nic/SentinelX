@@ -5795,6 +5795,35 @@ async def send_stream_start_cmd(
     }
 
 
+def _media_time_to_bcd6(value: str) -> bytes:
+    """Convert ISO-8601/UTC to YY-MM-DD-HH-MM-SS BCD."""
+    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc)
+    fields = [parsed.year % 100, parsed.month, parsed.day, parsed.hour, parsed.minute, parsed.second]
+    return bytes([((v // 10) << 4) | (v % 10) for v in fields])
+
+async def send_media_resource_query_cmd(*, terminal_id: str, channel: int, start_time: str, end_time: str) -> dict:
+    """Send JT/T 1078 0x9205 to query historical recordings."""
+    writer = active_connections.get(terminal_id)
+    if not writer:
+        raise TerminalNotConnectedError(terminal_id)
+    if not 1 <= int(channel) <= 255:
+        raise ValueError("channel must be between 1 and 255")
+    start_bcd = _media_time_to_bcd6(start_time)
+    end_bcd = _media_time_to_bcd6(end_time)
+    if end_bcd < start_bcd:
+        raise ValueError("end_time must be after start_time")
+    term_bcd = getattr(writer, "_avs_ia_header_bcd", None)
+    if term_bcd is None:
+        raise ValueError("Original terminal BCD header is unavailable")
+    body = bytes([int(channel)]) + start_bcd + end_bcd + (b"\x00" * 8) + bytes([2, 0, 0])
+    server_seq = _next_server_seq(terminal_id)
+    writer.write(build_packet(0x9205, term_bcd, server_seq, body))
+    await writer.drain()
+    logger.info("[avs-ia] -> JT1078 0x9205 terminal=%s seq=%s channel=%s", terminal_id, server_seq, channel)
+    return {"ok": True, "seq": server_seq, "jt_msg_id": "0x9205", "channel": int(channel)}
+
 async def send_stream_stop_cmd(
     *,
     terminal_id: str,
