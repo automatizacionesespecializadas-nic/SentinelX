@@ -33,7 +33,7 @@ import struct
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, File, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, Request, File, UploadFile, Header
 from pydantic import BaseModel
 
 # Iter 78 (follow-up) — Auth. Importamos la dependencia estándar del
@@ -41,7 +41,7 @@ from pydantic import BaseModel
 # → cualquiera podía leer GPS de las cámaras, cerrar alertas o iniciar
 # streaming de video. Ahora exige JWT válido de admin_empresa o
 # super_admin.
-from auth import CurrentUser, get_current_user, require_roles, hash_secret  # type: ignore
+from auth import CurrentUser, get_current_user, require_roles, hash_secret, verify_secret  # type: ignore
 import storage_service as avs_storage  # type: ignore
 
 from jt808 import (
@@ -4739,6 +4739,135 @@ async def avs_ia_terminal_merge(
         "obsolete_marked": res_sup.modified_count,
     }
 
+
+
+
+def _require_ftp_ingest_token(token: Optional[str]) -> None:
+    expected = os.environ.get("AVS_IA_INGEST_TOKEN", "")
+    if not expected:
+        raise HTTPException(status_code=503, detail="AVS_IA_INGEST_TOKEN no está configurado")
+    if not token or not secrets.compare_digest(token, expected):
+        raise HTTPException(status_code=401, detail="Credencial de integración inválida")
+
+
+@avs_ia_router.post("/ftp-auth")
+async def avs_ia_ftp_auth(
+    request: Request,
+    ingest_token: Optional[str] = Header(default=None, alias="X-AVS-IA-FTP-TOKEN"),
+):
+    """Autenticación servidor-a-servidor del receptor FTP; no expone hashes."""
+    _require_ftp_ingest_token(ingest_token)
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    username = str((payload or {}).get("username") or "").strip()
+    password = str((payload or {}).get("password") or "")
+    if not username or not password:
+        raise HTTPException(status_code=401, detail="Credenciales FTP inválidas")
+    db = request.app.state.db
+    terminal = await db.avs_ia_terminals.find_one({
+        "terminal_id": username,
+        "ftp_ingest_enabled": True,
+        "assignment_status": "assigned",
+        "tenant_id": {"$exists": True, "$nin": ["", None]},
+        "empresa_id": {"$exists": True, "$nin": ["", None]},
+        "superseded_by": {"$exists": False},
+    })
+    if not terminal or not verify_secret(password, str(terminal.get("ftp_ingest_password_hash") or "")):
+        raise HTTPException(status_code=401, detail="Credenciales FTP inválidas")
+    return {"ok": True, "terminal_id": username}
+
+
+@avs_ia_router.post("/ftp-ingest")
+async def avs_ia_ftp_ingest(
+    request: Request,
+    remote_path: str,
+    file: UploadFile = File(...),
+    ingest_token: Optional[str] = Header(default=None, alias="X-AVS-IA-FTP-TOKEN"),
+):
+    """Recibe del gateway FTP un archivo ya transferido y lo guarda en S3."""
+    _require_ftp_ingest_token(ingest_token)
+    from bson import ObjectId
+
+    parts = [p for p in str(remote_path or "").replace("\\", "/").split("/") if p]
+    if len(parts) != 7 or any(p in (".", "..") for p in parts) or parts[2] != "AVS_IA":
+        raise HTTPException(status_code=400, detail="Ruta FTP inválida")
+    tenant_id, company_id, _, terminal_id, date_part, alert_id, filename = parts
+    try:
+        datetime.strptime(date_part, "%Y-%m-%d")
+        alert_oid = ObjectId(alert_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Fecha o alert_id inválido")
+
+    allowed = {
+        "foto.jpg": ("image/jpeg", "photo"),
+        "foto.tif": ("image/tiff", "photo"),
+        "video_antes.mp4": ("video/mp4", "video_antes"),
+        "video_despues.mp4": ("video/mp4", "video_despues"),
+        "video_completo.mp4": ("video/mp4", "video_completo"),
+    }
+    expected_type = allowed.get(filename)
+    if not expected_type:
+        raise HTTPException(status_code=415, detail="Nombre de evidencia no permitido")
+    content_type, slot = expected_type
+    supplied_type = (file.content_type or "").lower().split(";", 1)[0].strip()
+    if supplied_type not in ("", "application/octet-stream", content_type):
+        raise HTTPException(status_code=415, detail="El tipo MIME no coincide con el nombre del archivo")
+    max_bytes = 15 * 1024 * 1024 if slot == "photo" else 250 * 1024 * 1024
+    payload = await file.read(max_bytes + 1)
+    if not payload:
+        raise HTTPException(status_code=400, detail="Archivo vacío")
+    if len(payload) > max_bytes:
+        raise HTTPException(status_code=413, detail="Archivo supera el límite permitido")
+    if slot == "photo" and filename == "foto.jpg" and not payload.startswith(b"\\xff\\xd8\\xff"):
+        raise HTTPException(status_code=415, detail="El archivo no parece ser JPEG")
+    if slot != "photo" and b"ftyp" not in payload[:64]:
+        raise HTTPException(status_code=415, detail="El archivo no parece ser MP4")
+
+    db = request.app.state.db
+    terminal = await db.avs_ia_terminals.find_one({
+        "terminal_id": terminal_id, "tenant_id": tenant_id, "empresa_id": company_id,
+        "assignment_status": "assigned", "superseded_by": {"$exists": False},
+    })
+    if not terminal:
+        raise HTTPException(status_code=409, detail="El terminal no tiene esa asignación tenant/empresa")
+    alert = await db.avs_ia_alertas.find_one({
+        "_id": alert_oid, "terminal_id": terminal_id,
+        "tenant_id": tenant_id, "empresa_id": company_id,
+    })
+    if not alert:
+        raise HTTPException(status_code=404, detail="Alerta no encontrada para ese terminal y empresa")
+
+    key = f"SentinelX/{tenant_id}/{company_id}/AVS_IA/{terminal_id}/{date_part}/{alert_id}/{filename}"
+    now = datetime.now(timezone.utc)
+    try:
+        stored = await avs_storage.put_bytes(key, payload, content_type=content_type, metadata={
+            "tenant_id": tenant_id, "empresa_id": company_id, "terminal_id": terminal_id,
+            "alert_id": alert_id, "media_kind": slot, "source": "avs_ia_ftp_gateway",
+        })
+        entry = {"kind": slot, "key": stored["key"], "content_type": content_type,
+                 "size": stored["size"], "filename": filename, "uploaded_at": now,
+                 "source": "avs_ia_ftp_gateway"}
+        update = {"evidence_status": "uploaded", "evidence_updated_at": now}
+        if slot == "photo":
+            update.update({"photo_key": key, "photo_content_type": content_type,
+                           "photo_size": len(payload), "photo_uploaded_at": now,
+                           "photo_status": "uploaded"})
+        else:
+            update.update({f"{slot}_key": key, f"{slot}_content_type": content_type,
+                           f"{slot}_size": len(payload), f"{slot}_uploaded_at": now,
+                           "video_status": "uploaded"})
+            if slot == "video_completo":
+                update.update({"evidence_key": key, "evidence_content_type": content_type,
+                               "evidence_size": len(payload), "evidence_uploaded_at": now})
+        await db.avs_ia_alertas.update_one(
+            {"_id": alert_oid}, {"$set": update, "$push": {"evidence_files": entry}},
+        )
+    except Exception as exc:
+        logger.exception("[avs-ia] FTP ingest failed terminal=%s alert=%s file=%s", terminal_id, alert_id, filename)
+        raise HTTPException(status_code=502, detail=f"No se pudo guardar evidencia en S3: {type(exc).__name__}")
+    return {"ok": True, "key": key, "size": len(payload), "filename": filename, "slot": slot}
 
 
 @avs_ia_router.put("/terminals/{terminal_id}/assignment")
