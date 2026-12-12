@@ -202,7 +202,7 @@ def _parse_register_body(body: bytes) -> Dict[str, Any]:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
+async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_override: Optional[dict] = None) -> None:
     """Decodifica una trama completa (ya des-enmarcada entre 0x7e) y
     responde según `msg_id`. Persiste GPS en Mongo.
 
@@ -217,7 +217,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
         y lo bindeamos a esta conexión (via `writer._avs_ia_resolved_id`).
       - Todos los msg siguientes de este writer reutilizan ese resolved_id.
     """
-    parsed = parse_packet(frame)
+    parsed = parsed_override or parse_packet(frame)
     if not parsed:
         logger.warning("Trama inválida (checksum o tamaño)")
         return
@@ -642,11 +642,12 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                 "memory_type": item[23],
                 "file_size": int.from_bytes(item[24:28], "big"),
             })
-        try:
-            writer.write(build_general_ack(term_bcd, server_seq, client_seq, msg_id))
-            await writer.drain()
-        except Exception:
-            logger.exception("[avs-ia] Could not ACK 0x1205 terminal=%s", terminal_id)
+        if not parsed.get("fragment_ack_sent"):
+            try:
+                writer.write(build_general_ack(term_bcd, server_seq, client_seq, msg_id))
+                await writer.drain()
+            except Exception:
+                logger.exception("[avs-ia] Could not ACK 0x1205 terminal=%s", terminal_id)
         query = await db["avs_ia_commands_pending"].find_one({
             "terminal_id": terminal_id, "cmd": "query_media",
             "jt_msg_id": "0x9205", "jt_seq": query_seq,
@@ -1418,7 +1419,49 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
                     parsed = parse_packet(frame)
                     if parsed and terminal_id_for_cleanup is None:
                         terminal_id_for_cleanup = parsed["terminal_id"]
-                    await _handle_frame(db, writer, frame)
+                    if not parsed:
+                        await _handle_frame(db, writer, frame)
+                        continue
+
+                    # Reassemble JT808 subpackets before passing large media payloads
+                    # or multi-page 0x1205 recording inventories to the handler.
+                    if parsed.get("is_fragmented"):
+                        total = int(parsed.get("package_total") or 0)
+                        index = int(parsed.get("package_index") or 0)
+                        if total > 4096:
+                            logger.warning("[avs-ia] rejected oversized fragmented message total=%s", total)
+                            continue
+                        fragments = getattr(writer, "_avs_ia_fragments", None)
+                        if fragments is None:
+                            fragments = {}
+                            writer._avs_ia_fragments = fragments
+                        key = (parsed["msg_id"], parsed["seq_num"])
+                        entry = fragments.setdefault(key, {"total": total, "parts": {}, "base": parsed})
+                        if entry["total"] != total:
+                            fragments.pop(key, None)
+                            logger.warning("[avs-ia] fragmented message total mismatch key=%s", key)
+                            continue
+                        entry["parts"][index] = parsed["body"]
+                        if parsed["msg_id"] == 0x1205:
+                            writer.write(build_general_ack(
+                                parsed["terminal_bcd"],
+                                _next_server_seq(getattr(writer, "_avs_ia_resolved_id", parsed["terminal_id"])),
+                                parsed["seq_num"],
+                                parsed["msg_id"],
+                            ))
+                            await writer.drain()
+                        if len(entry["parts"]) < total:
+                            continue
+                        if any(part_no not in entry["parts"] for part_no in range(1, total + 1)):
+                            continue
+                        merged = dict(entry["base"])
+                        merged["body"] = b"".join(entry["parts"][part_no] for part_no in range(1, total + 1))
+                        merged["is_fragmented"] = False
+                        merged["fragment_ack_sent"] = parsed["msg_id"] == 0x1205
+                        fragments.pop(key, None)
+                        await _handle_frame(db, writer, frame, parsed_override=merged)
+                    else:
+                        await _handle_frame(db, writer, frame, parsed_override=parsed)
                 except Exception:
                     logger.exception("Error procesando frame")
     except (asyncio.IncompleteReadError, ConnectionResetError):
