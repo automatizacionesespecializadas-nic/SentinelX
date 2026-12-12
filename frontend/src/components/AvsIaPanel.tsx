@@ -84,6 +84,7 @@ interface AvsIaAlert {
   raw_hex?: string | null;
   evidence_status?: "pending" | "uploaded" | "failed" | null;
   evidence_content_type?: string | null;
+  photo_key?: string | null;
 }
 
 interface StatusRes {
@@ -690,14 +691,14 @@ export function AvsIaPanel() {
   };
 
   const router = useRouter();
-  const openAlertEvidence = async (alertId: string) => {
+  const openAlertEvidence = async (alertId: string, kind: "photo" | "video" = "video") => {
     try {
       const token = await getToken();
       const result: any = await apiGet(
-        `/api/avs-ia/alerts/${encodeURIComponent(alertId)}/evidence-url`,
+        `/api/avs-ia/alerts/${encodeURIComponent(alertId)}/evidence-url?kind=${kind}`,
         token,
       );
-      if (!result?.url) throw new Error("El servidor no devolvió el enlace del video");
+      if (!result?.url) throw new Error("El servidor no devolvió el enlace de evidencia");
       await Linking.openURL(result.url);
     } catch (e: any) {
       Alert.alert("Evidencia de alerta", e?.message || "El video todavía no está disponible");
@@ -1350,6 +1351,14 @@ function AlertInlineDetail({
         >
           <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver cámara</Text>
         </TouchableOpacity>
+        {(alert as any).photo_key ? (
+          <TouchableOpacity
+            onPress={() => alert.id && openAlertEvidence(alert.id, "photo")}
+            style={{ backgroundColor: "#0F766E", borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8 }}
+          >
+            <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver foto</Text>
+          </TouchableOpacity>
+        ) : null}
         {alert.evidence_status === "uploaded" ? (
           <TouchableOpacity
             onPress={onViewVideo}
