@@ -4914,6 +4914,18 @@ async def avs_ia_ftp_ingest(
     })
     if not alert:
         raise HTTPException(status_code=404, detail="Alerta no encontrada para ese terminal y empresa")
+    event_stamp = alert.get("device_time") or alert.get("received_at")
+    if event_stamp:
+        try:
+            event_dt = event_stamp if isinstance(event_stamp, datetime) else datetime.fromisoformat(str(event_stamp).replace("Z", "+00:00"))
+            if event_dt.tzinfo is None:
+                event_dt = event_dt.replace(tzinfo=timezone.utc)
+            if event_dt.strftime("%Y-%m-%d") != date_part:
+                raise HTTPException(status_code=409, detail="La fecha de la ruta no coincide con la fecha de la alerta")
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=409, detail="No se pudo validar la fecha de la alerta")
 
     key = f"SentinelX/{tenant_id}/{company_id}/AVS_IA/{terminal_id}/{date_part}/{alert_id}/{filename}"
     now = datetime.now(timezone.utc)
@@ -4940,6 +4952,12 @@ async def avs_ia_ftp_ingest(
         await db.avs_ia_alertas.update_one(
             {"_id": alert_oid}, {"$set": update, "$push": {"evidence_files": entry}},
         )
+        await db["avs_ia_commands_pending"].update_one(
+            {"terminal_id": terminal_id, "cmd": "download_video",
+             "params.alert_id": alert_id, "status": {"$in": ["sent", "pending"]}},
+            {"$set": {"status": "completed", "completed_at": now,
+                      "uploaded_filename": filename, "uploaded_key": key}},
+        )
     except Exception as exc:
         logger.exception("[avs-ia] FTP ingest failed terminal=%s alert=%s file=%s", terminal_id, alert_id, filename)
         raise HTTPException(status_code=502, detail=f"No se pudo guardar evidencia en S3: {type(exc).__name__}")
@@ -4964,6 +4982,8 @@ async def avs_ia_terminal_assignment(
         raise HTTPException(status_code=403, detail="No puede asignar cámaras a otro tenant")
     if not tenant_id or not company_id:
         raise HTTPException(status_code=400, detail="tenant_id y empresa_id operativa son obligatorios")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", tenant_id) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", company_id):
+        raise HTTPException(status_code=400, detail="Los identificadores deben usar solo letras, números, punto, guion o guion bajo")
     db = request.app.state.db
     if not await db.empresas.find_one({"id": tenant_id, "deleted_at": None}, {"_id": 1}):
         raise HTTPException(status_code=404, detail="Tenant no encontrado")
@@ -4977,10 +4997,16 @@ async def avs_ia_terminal_assignment(
         "tenant_id": tenant_id, "empresa_id": company_id, "assignment_status": "assigned",
         "assignment_updated_at": now, "assignment_updated_by": user.user_id,
     }})
-    await db.avs_ia_alertas.update_many(
-        {"terminal_id": terminal_id, "tenant_id": {"$in": [None, ""]}, "empresa_id": {"$in": [None, ""]}},
-        {"$set": {"tenant_id": tenant_id, "empresa_id": company_id}},
-    )
+    async for old_alert in db.avs_ia_alertas.find(
+        {"terminal_id": terminal_id}, {"_id": 1, "tenant_id": 1, "empresa_id": 1}
+    ):
+        scope_patch = {}
+        if not old_alert.get("tenant_id"):
+            scope_patch["tenant_id"] = tenant_id
+        if not old_alert.get("empresa_id"):
+            scope_patch["empresa_id"] = company_id
+        if scope_patch:
+            await db.avs_ia_alertas.update_one({"_id": old_alert["_id"]}, {"$set": scope_patch})
     return {"ok": True, "terminal_id": terminal_id, "tenant_id": tenant_id,
             "empresa_id": company_id, "assignment_status": "assigned"}
 
@@ -5516,8 +5542,11 @@ async def avs_ia_alert_evidence_url(
         key = alert.get("photo_key")
         content_type = alert.get("photo_content_type")
     else:
-        key = alert.get(f"video_{slot}_key") or (alert.get("evidence_key") if slot == "completo" else None)
-        content_type = alert.get(f"video_{slot}_content_type") or (alert.get("evidence_content_type") if slot == "completo" else None)
+        key = alert.get(f"video_{slot}_key")
+        content_type = alert.get(f"video_{slot}_content_type")
+        if slot == "completo":
+            key = key or alert.get("evidence_key") or alert.get("video_antes_key") or alert.get("video_despues_key")
+            content_type = content_type or alert.get("evidence_content_type") or alert.get("video_antes_content_type") or alert.get("video_despues_content_type")
     if not key:
         raise HTTPException(status_code=404, detail=f"{'La foto' if kind == 'photo' else 'El video'} todavía no está disponible")
     try:
