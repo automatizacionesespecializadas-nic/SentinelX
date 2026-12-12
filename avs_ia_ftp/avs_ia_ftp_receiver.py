@@ -11,6 +11,7 @@ import logging
 import mimetypes
 import os
 import pathlib
+import subprocess
 import time
 
 import httpx
@@ -101,28 +102,48 @@ def forward_to_sentinelx(local_path: str, ftp_username: str) -> None:
         if not canonical_name:
             raise ValueError("Unknown evidence folder in FTP upload path")
         relative = "/".join(parts[:6] + [canonical_name])
-    elif parts[6] not in ("foto.jpg", "foto.tif", "video_antes.mp4", "video_despues.mp4", "video_completo.mp4"):
-        raise ValueError("Unsupported evidence filename in FTP upload path")
+    else:
+        canonical_name = parts[6]
+        if canonical_name not in ("foto.jpg", "foto.tif", "video_antes.mp4", "video_despues.mp4", "video_completo.mp4"):
+            raise ValueError("Unsupported evidence filename in FTP upload path")
 
     size = file_path.stat().st_size
     if size <= 0 or size > MAX_UPLOAD_BYTES:
         raise ValueError(f"Upload size rejected: {size} bytes")
 
-    mime = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+    is_video = canonical_name.startswith("video_")
+    upload_path = file_path
+    normalized_path = None
+    if is_video:
+        with file_path.open("rb") as probe:
+            is_mp4 = file_path.suffix.lower() == ".mp4" and b"ftyp" in probe.read(64)
+        if not is_mp4:
+            normalized_path = file_path.with_name(file_path.name + ".normalized.mp4")
+            subprocess.run(
+                ["ffmpeg", "-nostdin", "-y", "-i", str(file_path),
+                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                 "-c:a", "aac", "-movflags", "+faststart", str(normalized_path)],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180,
+            )
+            upload_path = normalized_path
+
+    mime = "video/mp4" if is_video else (mimetypes.guess_type(file_path.name)[0] or "application/octet-stream")
     last_error = None
     for attempt in range(1, 4):
         try:
-            with file_path.open("rb") as stream:
+            with upload_path.open("rb") as stream:
                 response = httpx.post(
                     INGEST_URL,
                     params={"remote_path": relative},
                     headers={**HEADERS, "X-AVS-IA-FTP-USER": ftp_username},
-                    files={"file": (file_path.name, stream, mime)},
+                    files={"file": (canonical_name, stream, mime)},
                     timeout=httpx.Timeout(connect=15.0, read=600.0, write=600.0, pool=15.0),
                 )
             if response.status_code == 200 and response.json().get("ok"):
                 LOG.info("Evidence accepted by SentinelX path=%s bytes=%s", relative, size)
                 file_path.unlink(missing_ok=True)
+                if normalized_path:
+                    normalized_path.unlink(missing_ok=True)
                 return
             last_error = f"HTTP {response.status_code}: {response.text[:300]}"
         except Exception as exc:
@@ -131,7 +152,9 @@ def forward_to_sentinelx(local_path: str, ftp_username: str) -> None:
         if attempt < 3:
             time.sleep(attempt * 2)
 
-    # Keep the file on the mounted volume for manual retry/inspection.
+    if normalized_path:
+        normalized_path.unlink(missing_ok=True)
+    # Keep the original camera file on the mounted volume for retry/inspection.
     LOG.error("Evidence remains staged locally path=%s error=%s", relative, last_error)
 
 
