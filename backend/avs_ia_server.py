@@ -909,9 +909,12 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                 clip_end = min(desired_end, chosen["end_time"])
                                 safe_part = lambda v: re.sub(r"[^A-Za-z0-9_.-]+", "-", str(v or "x")).strip("-") or "x"
                                 date_part = event_time.strftime("%Y-%m-%d")
+                                # FTP account is jailed to the tenant root. The
+                                # remote path starts at empresa_id and includes the
+                                # terminal ID so hundreds of cameras share one login.
                                 ftp_path = (
-                                    f"/{safe_part(terminal_doc['tenant_id'])}/{safe_part(terminal_doc['empresa_id'])}/"
-                                    f"AVS_IA/{safe_part(terminal_id)}/{date_part}/{safe_part(alert_id)}/video_completo/"
+                                    f"/{safe_part(terminal_doc['empresa_id'])}/AVS_IA/"
+                                    f"{safe_part(terminal_id)}/{date_part}/{safe_part(alert_id)}/video_completo/"
                                 )
                                 existing_download = await db["avs_ia_commands_pending"].find_one({
                                     "terminal_id": terminal_id, "cmd": "download_video",
