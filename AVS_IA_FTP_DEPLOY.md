@@ -111,4 +111,5 @@ explícito, se debe habilitar TLS antes de producción; no asumir compatibilidad
 sin comprobarla en el menú FTP del Streamax.
 
 Los archivos que el backend rechace o no pueda recibir permanecen en el
-volumen local y se registran en logs; no se eliminan automáticamente.
+volumen local y se registran en logs; al reiniciar el gateway se reintentan
+automáticamente antes de aceptar nuevas conexiones.
