@@ -32,6 +32,17 @@ AVS_IA_INGEST_TOKEN=EL_MISMO_SECRETO_CONFIGURADO_EN_RAILWAY
    del servicio SentinelX Backend en Railway.
 4. Ejecutar `docker compose up -d --build`.
 
+
+5. En Railway, configurar en **SentinelX Backend** la variable
+   `AVS_IA_INGEST_TOKEN` con un secreto aleatorio fuerte (por ejemplo,
+   generado con `openssl rand -hex 32`). Usar exactamente el mismo valor
+   en el `.env` del VPS.
+6. En el servicio **SentinelX AVS-IA-TCP** de Railway, configurar:
+   - `AVS_IA_FTP_HOST`: DNS o IP pública fija del VPS.
+   - `AVS_IA_FTP_PORT`: `21`.
+   - El mismo `JWT_SECRET_KEY` que usa SentinelX Backend, necesario para
+     descifrar la contraseña individual del terminal y construir 0x9206.
+
 ## Cuenta FTP por cámara
 
 En SentinelX, primero se asigna el terminal a tenant y empresa operativa.
@@ -40,17 +51,24 @@ FTP es el terminal ID y la contraseña se muestra una sola vez.
 
 ## Ruta remota requerida
 
-El backend solo acepta esta ruta, relativa al directorio FTP del usuario:
+El comando JT/T 1078 0x9206 envía al terminal la ruta remota de una carpeta.
+Para el clip del evento, el terminal sube el archivo dentro de:
 
 ```text
-{tenant_id}/{empresa_id}/AVS_IA/{terminal_id}/{YYYY-MM-DD}/{alert_id}/foto.jpg
-{tenant_id}/{empresa_id}/AVS_IA/{terminal_id}/{YYYY-MM-DD}/{alert_id}/video_antes.mp4
-{tenant_id}/{empresa_id}/AVS_IA/{terminal_id}/{YYYY-MM-DD}/{alert_id}/video_despues.mp4
-{tenant_id}/{empresa_id}/AVS_IA/{terminal_id}/{YYYY-MM-DD}/{alert_id}/video_completo.mp4
+{tenant_id}/{empresa_id}/AVS_IA/{terminal_id}/{YYYY-MM-DD}/{alert_id}/video_completo/{archivo-generado-por-la-camara}
 ```
 
-El backend valida que terminal, tenant, empresa y alerta coincidan antes de
-aceptar el archivo. El receptor no puede elegir ni cambiar la ruta S3 final.
+El gateway normaliza el nombre generado por el equipo y el backend guarda el
+objeto con esta clave final exacta:
+
+```text
+SentinelX/{tenant_id}/{empresa_id}/AVS_IA/{terminal_id}/{YYYY-MM-DD}/{alert_id}/video_completo.mp4
+```
+
+También se admiten carpetas remotas `foto`, `video_antes` y `video_despues`
+para normalizar esos slots. El backend valida que usuario FTP, terminal,
+tenant, empresa y alerta coincidan antes de aceptar el archivo. El receptor
+no puede elegir ni cambiar la ruta S3 final.
 
 ## Seguridad
 
