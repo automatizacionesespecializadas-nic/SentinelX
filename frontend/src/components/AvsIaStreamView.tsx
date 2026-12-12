@@ -488,12 +488,12 @@ export function AvsIaStreamView({
       const w = window as any;
       const stream = await w.navigator.mediaDevices.getUserMedia({
         audio: {
-          // En full-duplex el audio del DVR sale por los parlantes del PC.
-          // EC/NS/AGC pueden cancelar o suprimir la voz del operador como
-          // si fuera eco/ruido. El procesamiento de voz se deja al DVR.
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
+          // Recuperar la captura procesada que estaba presente en la versión
+          // anterior con transmisión PC → DVR funcional. La cancelación de
+          // eco ayuda a evitar realimentación cuando el retorno DVR → PC está activo.
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
           channelCount: 1,
         },
         video: false,
@@ -590,6 +590,10 @@ export function AvsIaStreamView({
       });
       const srcSampleRate: number = audioCtx.sampleRate; // típicamente 48000
       const TARGET = 8000;
+      // Restaurar la ganancia moderada y el limitador suave de la versión
+      // anterior: compensan nivel bajo sin permitir clipping digital.
+      const TALKBACK_INPUT_GAIN = 2.0;
+      const TALKBACK_LIMIT_THRESHOLD = 0.85;
       const bufferSize = 2048;
       const src = audioCtx.createMediaStreamSource(stream);
       tbSourceNodeRef.current = src;
@@ -637,8 +641,17 @@ export function AvsIaStreamView({
           const i1 = Math.min(i0 + 1, combined.length - 1);
           const frac = t - i0;
           const sample = combined[i0] * (1 - frac) + combined[i1] * frac;
-          // Clamp a [-1, 1] y escalar a int16
-          const s = Math.max(-1, Math.min(1, sample));
+          // Ganancia moderada + limitación suave, como en la versión
+          // anterior. Se conserva el mismo formato PCM16 LE y el mismo
+          // downsampling a 8 kHz.
+          const amplified = sample * TALKBACK_INPUT_GAIN;
+          const magnitude = Math.abs(amplified);
+          const limitedMagnitude = magnitude <= TALKBACK_LIMIT_THRESHOLD
+            ? magnitude
+            : TALKBACK_LIMIT_THRESHOLD +
+              (1 - TALKBACK_LIMIT_THRESHOLD) *
+                Math.tanh((magnitude - TALKBACK_LIMIT_THRESHOLD) / (1 - TALKBACK_LIMIT_THRESHOLD));
+          const s = Math.sign(amplified) * Math.min(1, limitedMagnitude);
           pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
         }
         // Guardar el resto como carry para el próximo bloque
