@@ -66,8 +66,13 @@ class SentinelXAuthorizer:
             raise AuthenticationFailed("Servicio de autenticación no disponible") from exc
 
     def get_home_dir(self, username: str) -> str:
-        # Remote paths must contain tenant/company/AVS_IA/terminal/date/alert/file.
-        return str(FTP_ROOT)
+        # Each tenant is jailed to its own directory; all its cameras share
+        # this one FTP login but upload into distinct terminal_id subfolders.
+        tenant_root = (FTP_ROOT / username).resolve()
+        if FTP_ROOT not in tenant_root.parents:
+            raise AuthenticationFailed("Tenant FTP root inválido")
+        tenant_root.mkdir(parents=True, exist_ok=True)
+        return str(tenant_root)
 
     def get_perms(self, username: str) -> str:
         return "ewm"
@@ -88,8 +93,8 @@ def forward_to_sentinelx(local_path: str, ftp_username: str) -> None:
         raise ValueError("FTP upload path escaped FTP_ROOT")
 
     parts = relative.split("/")
-    if parts[2:3] != ["AVS_IA"] or len(parts) not in (7, 8) or parts[3] != ftp_username:
-        raise ValueError("FTP user does not match the terminal ID in the upload path")
+    if parts[0] != ftp_username or parts[2:3] != ["AVS_IA"] or len(parts) not in (7, 8):
+        raise ValueError("FTP user does not match the tenant ID in the upload path")
     if len(parts) == 8:
         slot_dir = parts[6].strip().lower()
         slot_names = {
@@ -191,7 +196,7 @@ for staged_file in FTP_ROOT.rglob("*"):
         continue
     try:
         staged_parts = staged_file.relative_to(FTP_ROOT).parts
-        staged_user = staged_parts[3] if len(staged_parts) >= 4 else ""
+        staged_user = staged_parts[0] if len(staged_parts) >= 7 else ""
         if staged_user:
             forward_to_sentinelx(str(staged_file), staged_user)
     except Exception:
