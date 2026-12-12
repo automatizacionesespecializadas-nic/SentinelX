@@ -54,11 +54,6 @@ const LOWPASS_HZ = 3400;      // corta siseo (fuera de la banda de voz)
 const NOISE_GATE_RMS = 0.01;  // ~ -40 dBFS: por debajo = solo ruido de fondo
 const GATE_ATTENUATION = 0.3; // volumen mientras solo hay ruido (1 = sin compuerta)
 
-// Limitador de transitorios eléctricos calibrado en las capturas de CH1.
-// Mantiene continuidad entre tags FLV y limita saltos eléctricos aislados;
-// no modifica el decoder G.711, el reloj ni el transporte JT1078.
-const SLEW_LIMIT = 4000;
-
 // Supresión de impulsos de una sola muestra.
 // Corrige picos aislados sin aplastar transitorios ni consonantes de la voz.
 const SPIKE_DELTA_THRESHOLD = 6000;
@@ -123,8 +118,6 @@ export function startPcmaFlvPlayer(
   // y el siguiente tenía desalineación de pocos ms respecto a nextStartAt.
   const BATCH_SAMPLES = Math.round(sampleRate * 0.2); // 200 ms
   let pendingBuf: number[] = [];
-  // Estado de señal procesada persistente entre tags FLV.
-  let lastSample = 0;
   // Última muestra cruda entre tags FLV, únicamente para diagnóstico.
   let lastRawSample = 0;
   // Última muestra PCMA cruda: se usa solo para medir saltos entre tags,
@@ -185,40 +178,32 @@ export function startPcmaFlvPlayer(
 
   const feedSamples = (samples: Int16Array) => {
     if (stopped) return;
-    // Limita transitorios eléctricos manteniendo continuidad entre tags FLV.
-    let last = lastSample;
+    // Conserva la forma de onda PCMA original. Solo elimina impulsos
+    // aislados de una muestra, sin limitar pendientes ni transiciones de voz.
     for (let i = 0; i < samples.length; i++) {
       const current = samples[i];
-      const rawDelta = current - lastRawSample;
+      const delta = current - lastRawSample;
       lastRawSample = current;
       diagRawSumSq += current * current;
       diagRawPeak = Math.max(diagRawPeak, Math.abs(current));
-      diagMaxDelta = Math.max(diagMaxDelta, Math.abs(rawDelta));
+      diagMaxDelta = Math.max(diagMaxDelta, Math.abs(delta));
       diagSamples++;
-
-      const delta = current - last;
-      let limited = current;
-      if (delta > SLEW_LIMIT) limited = last + SLEW_LIMIT;
-      else if (delta < -SLEW_LIMIT) limited = last - SLEW_LIMIT;
-
-      let cleaned = limited;
+      let cleaned = current;
       if (i > 0 && i + 1 < samples.length) {
         const previous = samples[i - 1];
         const next = samples[i + 1];
         if (
-          Math.abs(limited - previous) > SPIKE_DELTA_THRESHOLD &&
-          Math.abs(limited - next) > SPIKE_DELTA_THRESHOLD &&
+          Math.abs(current - previous) > SPIKE_DELTA_THRESHOLD &&
+          Math.abs(current - next) > SPIKE_DELTA_THRESHOLD &&
           Math.abs(next - previous) < NEIGHBOR_DELTA_MAX
         ) {
           cleaned = Math.round((previous + next) / 2);
         }
       }
-      if (cleaned !== limited) diagImpulsesRemoved++;
+      if (cleaned !== current) diagImpulsesRemoved++;
       diagCleanSumSq += cleaned * cleaned;
       pendingBuf.push(cleaned);
-      last = cleaned;
     }
-    lastSample = last;
     const diagNow = Date.now();
     if (diagSamples > 0 && diagNow - diagStartedAt >= 1000) {
       console.info("[pcma-rx]", {
