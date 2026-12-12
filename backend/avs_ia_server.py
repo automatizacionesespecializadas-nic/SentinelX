@@ -4991,7 +4991,19 @@ async def avs_ia_talkback_start(
             req.terminal_id, req.channel, exclude_stream_ids=baseline_ids,
             allow_recent_existing=True, wait_seconds=0.0
         )
-        if active_source.get("talkback_supported"):
+        active_tracks = {str(track).upper() for track in (active_source.get("talkback_source_tracks") or [])}
+        active_audio_only = (
+            bool(active_tracks.intersection({"PCMA", "PCMU", "G711A", "G711U", "AAC", "OPUS", "MP3"}))
+            and not bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
+        )
+        if active_source.get("talkback_supported") and not active_audio_only:
+            logger.info(
+                "[talkback] no se reutiliza source multiplexado para downlink; "
+                "se solicitará source de intercom dedicado terminal=%s channel=%s source=%s tracks=%s",
+                req.terminal_id, req.channel, active_source.get("talkback_stream_id"),
+                active_source.get("talkback_source_tracks"),
+            )
+        if active_source.get("talkback_supported") and active_audio_only:
             logger.info(
                 "[talkback] reutilizando source JT1078 activo terminal=%s channel=%s source=%s",
                 effective_id, req.channel, active_source.get("talkback_stream_id")
@@ -5044,7 +5056,19 @@ async def avs_ia_talkback_start(
         req.terminal_id, req.channel, exclude_stream_ids=baseline_ids,
         allow_recent_existing=True, wait_seconds=0.0
     )
-    if active_source.get("talkback_supported"):
+    active_tracks = {str(track).upper() for track in (active_source.get("talkback_source_tracks") or [])}
+    active_audio_only = (
+        bool(active_tracks.intersection({"PCMA", "PCMU", "G711A", "G711U", "AAC", "OPUS", "MP3"}))
+        and not bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
+    )
+    if active_source.get("talkback_supported") and not active_audio_only:
+        logger.info(
+            "[talkback] no se reutiliza source multiplexado para downlink; "
+            "se solicitará source de intercom dedicado terminal=%s channel=%s source=%s tracks=%s",
+            req.terminal_id, req.channel, active_source.get("talkback_stream_id"),
+            active_source.get("talkback_source_tracks"),
+        )
+    if active_source.get("talkback_supported") and active_audio_only:
         logger.info(
             "[talkback] reutilizando source JT1078 activo terminal=%s channel=%s source=%s",
             req.terminal_id, req.channel, active_source.get("talkback_stream_id")
