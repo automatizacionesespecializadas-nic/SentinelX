@@ -5060,30 +5060,13 @@ async def avs_ia_terminal_assignment(
 @avs_ia_router.post("/terminals/{terminal_id}/ftp-credentials")
 async def avs_ia_terminal_ftp_credentials(
     terminal_id: str,
-    request: Request,
     user: CurrentUser = Depends(require_roles("admin_empresa", "super_admin")),
 ):
-    """Genera una contraseña FTP exclusiva del terminal; se muestra una sola vez."""
-    db = request.app.state.db
-    terminal = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id, "superseded_by": {"$exists": False}})
-    if not terminal:
-        raise HTTPException(status_code=404, detail="Terminal no encontrado")
-    tenant_id = str(terminal.get("tenant_id") or "")
-    if not tenant_id or not terminal.get("empresa_id"):
-        raise HTTPException(status_code=409, detail="Primero asigne el terminal a un tenant y una empresa")
-    if user.role != "super_admin" and tenant_id != str(user.empresa_id):
-        raise HTTPException(status_code=404, detail="Terminal no encontrado")
-    password = secrets.token_urlsafe(32)
-    now = datetime.now(timezone.utc)
-    await db.avs_ia_terminals.update_one({"terminal_id": terminal_id}, {"$set": {
-        "ftp_ingest_password_hash": hash_secret(password),
-        "ftp_ingest_password_encrypted": encrypt_ftp_password(password),
-        "ftp_ingest_enabled": True,
-        "ftp_credentials_rotated_at": now, "ftp_credentials_rotated_by": user.user_id,
-    }})
-    return {"ok": True, "ftp_username": terminal_id, "ftp_password": password,
-            "password_shown_once": True,
-            "note": "Guarde esta contraseña en la cámara; no se volverá a mostrar."}
+    """Legacy route intentionally disabled: FTP credentials are tenant-scoped."""
+    raise HTTPException(
+        status_code=410,
+        detail="FTP ahora se configura una sola vez por tenant: POST /api/avs-ia/tenants/{tenant_id}/ftp-credentials",
+    )
 
 
 @avs_ia_router.post("/terminals/{terminal_id}/rename")
