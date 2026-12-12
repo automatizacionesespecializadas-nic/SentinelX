@@ -764,7 +764,6 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                     continue
                 event_name = (streamax_dms_event_labels.get(alarm_type, f"unknown_{alarm_type}") if tlv_id == 0x65 else f"adas_{alarm_type}")
                 event_label = streamax_dms_event_text.get(event_name, event_name)
-                status_name = {0x00: "PUNTUAL", 0x01: "START", 0x02: "END"}[flag_status]
                 event_key = {"terminal_id": terminal_id, "tlv_id": int(tlv_id), "alarm_id": int(alarm_id)}
                 now = datetime.now(timezone.utc)
                 event_fields = {
@@ -797,9 +796,9 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes) -> None:
                                     tlv_id, alarm_id, event_name, terminal_id, alarm_level)
                     else:
                         await db.avs_ia_alertas.update_one(
-                            {**event_key, "estado": "evento"},
+                            {**event_key, "estado": "activa"},
                             {"$set": {**event_fields, "event_status": "PUNTUAL", "last_seen_at": now},
-                             "$setOnInsert": {"received_at": now, "estado": "evento"},
+                             "$setOnInsert": {"received_at": now, "estado": "activa"},
                              "$inc": {"hits": 1}}, upsert=True,
                         )
                         logger.info("[avs-ia] DMS/DSC tlv=0x%02X alarm_id=%s flag=PUNTUAL tipo=%s terminal=%s level=%s",
