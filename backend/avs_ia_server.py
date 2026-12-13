@@ -428,11 +428,21 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     "driver_name": {"$nin": [None, ""]},
                     "enabled": {"$ne": False},
                     "deleted_at": None,
-                    "superseded_by": {"$exists": False},
+                    "superseded_by": {"$in": [None, ""]},
                 },
                 {"_id": 0, "driver_name": 1},
             )
             driver_name = str((assigned or {}).get("driver_name") or "").strip()
+            if not assigned:
+                logger.info(
+                    "[avs-ia][welcome] skip: DVR sin asignación válida terminal=%s msg_id=0x%04X",
+                    terminal_id, msg_id,
+                )
+            elif not driver_name:
+                logger.info(
+                    "[avs-ia][welcome] skip: DVR asignado sin driver_name terminal=%s msg_id=0x%04X",
+                    terminal_id, msg_id,
+                )
             if driver_name:
                 offset_hours = int(os.environ.get("AVS_IA_DEVICE_TIMEZONE_OFFSET_HOURS", "-6"))
                 local_day = datetime.now(timezone.utc).astimezone(
