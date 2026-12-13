@@ -86,6 +86,7 @@ interface AvsIaAlert {
   source?: string;                   // ej. "jt808_0x0B12"
   alarm_id?: number | null;
   alarm_state?: number | null;       // 0=inicio, 1=en curso, 2=fin
+  event_status?: string | null;
   alarm_type?: number | null;        // 1=DMS 2=ADAS 3=FR 4=BSD 5=panel
   alarm_type_label?: string | null;  // nombre legible del evento
   notification_title?: string | null;
@@ -1597,6 +1598,7 @@ function AlertInlineDetail({
   const addRow = (k: string, v: string | number | null | undefined) => {
     if (v !== null && v !== undefined && v !== "" && v !== "?") rows.push([k, String(v)]);
   };
+  addRow("ID de evento", alert.id);
   addRow("Cámara", termLabel);
   addRow("Terminal ID", alert.terminal_id);
   addRow("Recibida", fmtDateTime(alert.received_at));
@@ -1606,6 +1608,8 @@ function AlertInlineDetail({
       "Estado del evento",
       alert.alarm_state === 0 ? "Inicio" : alert.alarm_state === 1 ? "En curso" : alert.alarm_state === 2 ? "Finalizado" : String(alert.alarm_state),
     );
+  } else if (alert.event_status) {
+    addRow("Estado del evento", alert.event_status === "START" ? "Inicio" : alert.event_status === "END" ? "Finalizado" : alert.event_status === "PUNTUAL" ? "Detección puntual" : alert.event_status);
   }
   if (typeof alert.alarm_level === "number") {
     addRow(
@@ -1648,7 +1652,7 @@ function AlertInlineDetail({
           onPress={onViewCamera}
           style={{ backgroundColor: "#D97706", borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8 }}
         >
-          <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver cámara</Text>
+          <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver cámara CH2</Text>
         </TouchableOpacity>
         <TouchableOpacity
           onPress={onViewPhoto}
