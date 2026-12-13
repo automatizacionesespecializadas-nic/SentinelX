@@ -62,6 +62,7 @@ from avs_ia_server import (  # noqa: E402
     send_media_resource_query_cmd,
     send_camera_capture_cmd,
     send_media_file_upload_cmd,
+    send_subiao_attachment_request,
     decrypt_ftp_password,
     start_avs_ia_server,
     stop_avs_ia_server,
@@ -204,6 +205,35 @@ async def _process_pending_doc(coll, doc) -> None:
         except Exception as e:
             await coll.update_one({"_id": doc["_id"]}, {"$set": {"status": "error", "error": str(e), "errored_at": _utcnow()}})
             log.exception("Error sending 0x8801 photo capture to %s", tid)
+        return
+
+    if cmd == "request_subiao_upload":
+        try:
+            host = str(os.environ.get("AVS_IA_SUBIAO_HOST", "")).strip()
+            port = int(os.environ.get("AVS_IA_SUBIAO_PORT", "6016"))
+            if not host:
+                raise ValueError("AVS_IA_SUBIAO_HOST is not configured on AVS-IA-TCP")
+            res = await send_subiao_attachment_request(
+                terminal_id=tid,
+                server_host=host,
+                server_port=port,
+                sign_hex=str(params["sign_hex"]),
+                alarm_id=str(params["alert_id"]),
+            )
+            await coll.update_one({"_id": doc["_id"]}, {"$set": {
+                "status": "sent", "sent_at": _utcnow(), "result": res,
+                "jt_msg_id": "0x9208", "jt_seq": int(res["seq"]),
+                "ack_status": "pending", "ack_deadline_at": _utcnow(),
+            }})
+            log.info("[avs-ia][subiao] 0x9208 sent terminal=%s alert_id=%s seq=%s",
+                     tid, params.get("alert_id"), res.get("seq"))
+        except TerminalNotConnectedError:
+            await coll.update_one({"_id": doc["_id"]}, {"$set": {"last_try_no_conn_at": _utcnow()}})
+        except Exception as e:
+            await coll.update_one({"_id": doc["_id"]}, {"$set": {
+                "status": "error", "error": str(e), "errored_at": _utcnow(),
+            }})
+            log.exception("[avs-ia][subiao] Error sending 0x9208 to %s", tid)
         return
 
     if cmd == "download_video":
