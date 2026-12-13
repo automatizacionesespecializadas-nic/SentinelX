@@ -1318,39 +1318,34 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                 except Exception:
                     logger.exception("No pude persistir evento TLV 0x%02X alarm_id=%s terminal=%s", tlv_id, alarm_id, terminal_id)
 
-                # T/JSATL12: request the camera's native alarm attachments (photos + short clips).
-                # The 16-byte Sign is supplied by the camera in TLV 0x64/0x65.
-                sign_hex = str(event_tlv.get("evidence_id_hex") or "")
-                file_count = int(event_tlv.get("evidence_file_count") or 0)
-                if sign_hex and len(sign_hex) == 32 and file_count > 0:
-                    await db["avs_ia_commands_pending"].insert_one({
-                        "terminal_id": terminal_id,
-                        "cmd": "request_subiao_upload",
-                        "params": {
-                            "alert_id": event_alert_id,
-                            "sign_hex": sign_hex,
-                            "file_count": file_count,
-                        },
-                        "status": "pending",
-                        "created_at": now,
-                        "not_before": now + timedelta(seconds=2),
-                        "created_by": "avs_ia_subiao_auto_evidence",
-                    })
-                    await db.avs_ia_alertas.update_one(
-                        {"_id": ObjectId(event_alert_id)},
-                        {"$set": {"subiao_status": "request_queued",
-                                  "subiao_expected_files": file_count}},
-                    )
-                    logger.info("[avs-ia][subiao] queued 0x9208 terminal=%s alert=%s files=%s",
-                                terminal_id, event_alert_id, file_count)
-                else:
-                    logger.info("[avs-ia][subiao] no attachment sign/count in event terminal=%s tlv=0x%02X count=%s",
-                                terminal_id, tlv_id, file_count)
                 # First insertion only: query the recording after the segment has time to close.
                 if flag_status in (0x00, 0x01) and event_result and event_result.upserted_id:
                     try:
                         from bson import ObjectId
                         event_alert_id = str(event_result.upserted_id)
+                        # Request native T/JSATL12 evidence only when the camera advertised files.
+                        sign_hex = str(event_tlv.get("evidence_id_hex") or "")
+                        file_count = int(event_tlv.get("evidence_file_count") or 0)
+                        if sign_hex and len(sign_hex) == 32 and file_count > 0:
+                            await db["avs_ia_commands_pending"].insert_one({
+                                "terminal_id": terminal_id,
+                                "cmd": "request_subiao_upload",
+                                "params": {"alert_id": event_alert_id, "sign_hex": sign_hex,
+                                           "file_count": file_count},
+                                "status": "pending", "created_at": now,
+                                "not_before": now + timedelta(seconds=2),
+                                "created_by": "avs_ia_subiao_auto_evidence",
+                            })
+                            await db.avs_ia_alertas.update_one(
+                                {"_id": ObjectId(event_alert_id)},
+                                {"$set": {"subiao_status": "request_queued",
+                                          "subiao_expected_files": file_count}},
+                            )
+                            logger.info("[avs-ia][subiao] queued 0x9208 terminal=%s alert=%s files=%s",
+                                        terminal_id, event_alert_id, file_count)
+                        else:
+                            logger.info("[avs-ia][subiao] no attachment sign/count terminal=%s tlv=0x%02X count=%s",
+                                        terminal_id, tlv_id, file_count)
                         event_time = datetime.fromisoformat(str(gps["timestamp"]).replace("Z", "+00:00"))
                         if event_time.tzinfo is None:
                             event_time = event_time.replace(tzinfo=timezone.utc)
