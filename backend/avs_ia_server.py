@@ -1435,6 +1435,9 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                 "last_device_time": gps["timestamp"],
                                 "last_seen_at": alarm_now,
                                 "alarm_type_label": label_str,
+                                "notification_title": label_str,
+                                "event_category": "JT/T 808",
+                                "event_code": f"0x0200:ALARM_FLAG:0x{af:08X}",
                                 "alarm_bits_decoded": labels,
                             },
                             "$setOnInsert": {
