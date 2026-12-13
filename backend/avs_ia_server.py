@@ -32,6 +32,7 @@ import os
 import re
 import secrets
 import struct
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
@@ -203,6 +204,26 @@ def _parse_register_body(body: bytes) -> Dict[str, Any]:
 # ═══════════════════════════════════════════════════════════════════════════
 # TCP server
 # ═══════════════════════════════════════════════════════════════════════════
+
+
+def _event_video_filename(alert: Dict[str, Any], event_time: Optional[datetime] = None) -> str:
+    """Nombre legible y estable para el video de evidencia guardado en Bucket."""
+    label = (alert.get("alarm_type_label") or alert.get("event_text")
+             or alert.get("event_name") or "evento_ia")
+    normalized = unicodedata.normalize("NFKD", str(label))
+    ascii_label = normalized.encode("ascii", "ignore").decode("ascii").lower()
+    slug = re.sub(r"[^a-z0-9]+", "_", ascii_label).strip("_") or "evento_ia"
+    slug = slug[:48].rstrip("_") or "evento_ia"
+    dt = event_time or alert.get("device_time") or alert.get("received_at")
+    if not isinstance(dt, datetime):
+        try:
+            dt = datetime.fromisoformat(str(dt).replace("Z", "+00:00"))
+        except Exception:
+            dt = datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    stamp = dt.astimezone(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    return f"video_{slug}_{stamp}.mp4"
 
 
 async def _queue_event_evidence(db, terminal_id: str, alert_id: str, event_time_value: Any, now: datetime, channel: int = 2) -> None:
@@ -1203,6 +1224,24 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                 "no_driver": "Conductor ausente/anormal", "camera_blocked": "Cámara obstruida",
                 "yawning": "Bostezo", "seatbelt": "Cinturón desabrochado",
             }
+            # Mapa de subeventos ADAS. Se conserva el código original en cada alerta;
+            # los valores no documentados nunca se convierten en diagnósticos inventados.
+            streamax_adas_event_labels = {
+                0x01: "fcw", 0x02: "ldw", 0x03: "headway_monitoring",
+                0x04: "pedestrian_collision_warning", 0x05: "adas_speeding",
+                0x06: "unsafe_lane_change", 0x07: "stop_sign_violation",
+                0x08: "red_light_violation",
+            }
+            streamax_adas_event_text = {
+                "fcw": "Riesgo de colisión frontal (FCW)",
+                "ldw": "Salida involuntaria de carril (LDW)",
+                "headway_monitoring": "Distancia de seguimiento insuficiente",
+                "pedestrian_collision_warning": "Riesgo de colisión con peatón",
+                "adas_speeding": "Exceso de velocidad detectado por ADAS",
+                "unsafe_lane_change": "Cambio de carril inseguro",
+                "stop_sign_violation": "Señal de alto no respetada",
+                "red_light_violation": "Semáforo en rojo no respetado",
+            }
             for event_tlv in gps.get("additional_items", []):
                 tlv_id = event_tlv.get("id")
                 if tlv_id not in (0x64, 0x65) or event_tlv.get("parse_error"):
@@ -1214,8 +1253,14 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                 if alarm_id is None or flag_status not in (0x00, 0x01, 0x02):
                     logger.warning("[avs-ia] TLV 0x%02X inválido terminal=%s raw=%s", tlv_id, terminal_id, event_tlv.get("raw_hex"))
                     continue
-                event_name = (streamax_dms_event_labels.get(alarm_type, f"unknown_{alarm_type}") if tlv_id == 0x65 else f"adas_{alarm_type}")
-                event_label = streamax_dms_event_text.get(event_name, event_name)
+                if tlv_id == 0x65:
+                    event_name = streamax_dms_event_labels.get(alarm_type, f"unknown_dms_{alarm_type}")
+                    event_label = streamax_dms_event_text.get(event_name, f"Evento DMS desconocido (código {alarm_type})")
+                    event_category = "DMS"
+                else:
+                    event_name = streamax_adas_event_labels.get(alarm_type, f"unknown_adas_{alarm_type}")
+                    event_label = streamax_adas_event_text.get(event_name, f"Evento ADAS desconocido (código {alarm_type})")
+                    event_category = "ADAS"
                 event_key = {"terminal_id": terminal_id, "tlv_id": int(tlv_id), "alarm_id": int(alarm_id)}
                 now = datetime.now(timezone.utc)
                 terminal_scope = await db.avs_ia_terminals.find_one(
@@ -1229,6 +1274,9 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     "source": f"jt808_0x0200_tlv_0x{tlv_id:02X}",
                     "tlv_id": int(tlv_id), "alarm_id": int(alarm_id), "flag_status": int(flag_status),
                     "alarm_type": int(alarm_type), "alarm_type_code": event_name,
+                    "event_category": event_category,
+                    "event_code": f"TLV_0x{int(tlv_id):02X}:{int(alarm_type):02X}",
+                    "notification_title": f"{event_category} · {event_label}",
                     "alarm_type_label": event_label, "alarm_level": int(alarm_level),
                     "lat": gps["lat"], "lon": gps["lon"], "speed_kmh": gps["speed_kmh"],
                     "device_time": gps["timestamp"], "raw_tlv_hex": event_tlv.get("raw_hex"),
@@ -5152,15 +5200,17 @@ async def avs_ia_ftp_ingest(
         except Exception:
             raise HTTPException(status_code=409, detail="No se pudo validar la fecha de la alerta")
 
-    key = f"SentinelX/{tenant_id}/{company_id}/AVS_IA/{terminal_id}/{date_part}/{alert_id}/{filename}"
+    stored_filename = _event_video_filename(alert) if slot == "video_completo" else filename
+    key = f"SentinelX/{tenant_id}/{company_id}/AVS_IA/{terminal_id}/{date_part}/{alert_id}/{stored_filename}"
     now = datetime.now(timezone.utc)
     try:
         stored = await avs_storage.put_bytes(key, payload, content_type=content_type, metadata={
             "tenant_id": tenant_id, "empresa_id": company_id, "terminal_id": terminal_id,
-            "alert_id": alert_id, "media_kind": slot, "source": "avs_ia_ftp_gateway",
+            "alert_id": alert_id, "media_kind": slot, "event_name": alert.get("alarm_type_label") or "Evento IA",
+            "source": "avs_ia_ftp_gateway",
         })
         entry = {"kind": slot, "key": stored["key"], "content_type": content_type,
-                 "size": stored["size"], "filename": filename, "uploaded_at": now,
+                 "size": stored["size"], "filename": stored_filename, "uploaded_at": now,
                  "source": "avs_ia_ftp_gateway"}
         update = {"evidence_status": "uploaded", "evidence_updated_at": now}
         if slot == "photo":
@@ -5186,7 +5236,7 @@ async def avs_ia_ftp_ingest(
     except Exception as exc:
         logger.exception("[avs-ia] FTP ingest failed terminal=%s alert=%s file=%s", terminal_id, alert_id, filename)
         raise HTTPException(status_code=502, detail=f"No se pudo guardar evidencia en S3: {type(exc).__name__}")
-    return {"ok": True, "key": key, "size": len(payload), "filename": filename, "slot": slot}
+    return {"ok": True, "key": key, "size": len(payload), "filename": stored_filename, "slot": slot}
 
 
 @avs_ia_router.put("/terminals/{terminal_id}/assignment")
