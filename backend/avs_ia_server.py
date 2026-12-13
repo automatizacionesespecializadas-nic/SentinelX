@@ -2471,7 +2471,8 @@ async def avs_ia_terminals(request: Request, user: CurrentUser = Depends(get_cur
     # real) para que el panel no muestre duplicados fantasma.
     terminal_query = {"superseded_by": {"$exists": False}, "deleted_at": None}
     if user.role != "super_admin":
-        terminal_query["tenant_id"] = str(user.empresa_id)
+        company_id = str(user.empresa_id)
+        terminal_query["$or"] = [{"empresa_id": company_id}, {"tenant_id": company_id}]
     # Los usuarios de una empresa cliente solo ven los DVR asignados a su cliente.
     if user.role == "cliente":
         if not user.cliente_id:
@@ -5679,7 +5680,8 @@ async def avs_ia_terminal_delete(
     """Baja lógica: oculta el DVR, conserva telemetría y alertas para auditoría."""
     q = {"terminal_id": terminal_id, "superseded_by": {"$exists": False}, "deleted_at": None}
     if user.role != "super_admin":
-        q["tenant_id"] = str(user.empresa_id)
+        company_id = str(user.empresa_id)
+        q["$or"] = [{"empresa_id": company_id}, {"tenant_id": company_id}]
     now = datetime.now(timezone.utc)
     res = await request.app.state.db.avs_ia_terminals.update_one(
         q, {"$set": {"deleted_at": now, "deleted_by": user.user_id,
@@ -6075,10 +6077,10 @@ async def avs_ia_alerts(
                 r[dt_field] = v.isoformat()
         rows.append(r)
     logger.info(
-        "[avs-ia] ALERTS_LIST company=%s role=%s estado=%s assigned_terminals=%s returned=%s",
+        "[avs-ia] ALERTS_LIST company=%s role=%s estado=%s assigned_terminals=%s returned=%s alert_terminal_ids=%s",
         str(user.empresa_id), user.role, estado,
         len(assigned_terminals) if user.role != "super_admin" else "all",
-        len(rows),
+        len(rows), sorted({str(x.get("terminal_id") or "") for x in rows})[:20],
     )
     return {"alertas": rows}
 
