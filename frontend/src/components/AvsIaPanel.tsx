@@ -293,6 +293,7 @@ export function AvsIaPanel() {
   const [drivers, setDrivers] = useState<any[]>([]);
   const [clients, setClients] = useState<any[]>([]);
   const [dvrActionBusy, setDvrActionBusy] = useState<string | null>(null);
+  const [deleteConfirmFor, setDeleteConfirmFor] = useState<string | null>(null);
   const [expandedCam, setExpandedCam] = useState<string | null>(null);
   const [mergeMode, setMergeMode] = useState<{ obsolete: string } | null>(null);
   const [variantIdx, setVariantIdx] = useState(0);
@@ -887,28 +888,21 @@ export function AvsIaPanel() {
     }
   };
 
-  const deleteDvr = (terminal: Terminal) => {
-    Alert.alert(
-      "Eliminar DVR",
-      `¿Querés retirar "${terminal.alias || shortId(terminal.terminal_id)}" del tenant? Se conservarán sus alertas y telemetría históricas.`,
-      [
-        { text: "Cancelar", style: "cancel" },
-        { text: "Eliminar DVR", style: "destructive", onPress: async () => {
-          setDvrActionBusy(terminal.terminal_id);
-          try {
-            const token = await getToken();
-            await apiDelete(`/api/avs-ia/terminals/${encodeURIComponent(terminal.terminal_id)}`, token);
-            pushDbg(`✓ DVR retirado del tenant: ${terminal.terminal_id}`);
-            setExpandedCam(null);
-            await load();
-          } catch (e: any) {
-            Alert.alert("No se pudo eliminar", e?.message || String(e));
-          } finally {
-            setDvrActionBusy(null);
-          }
-        }},
-      ],
-    );
+  const deleteDvr = async (terminal: Terminal) => {
+    setDvrActionBusy(terminal.terminal_id);
+    try {
+      const token = await getToken();
+      await apiDelete(`/api/avs-ia/terminals/${encodeURIComponent(terminal.terminal_id)}`, token);
+      pushDbg(`✓ DVR retirado de tu empresa: ${terminal.terminal_id}`);
+      setDeleteConfirmFor(null);
+      setExpandedCam(null);
+      await load();
+    } catch (e: any) {
+      pushDbg(`✗ Eliminar DVR ERROR — ${e?.message || String(e)}`);
+      Alert.alert("No se pudo eliminar", e?.message || String(e));
+    } finally {
+      setDvrActionBusy(null);
+    }
   };
 
   const mergeInto = async (keepId: string, obsoleteId: string) => {
@@ -1411,7 +1405,7 @@ export function AvsIaPanel() {
                     <Text style={styles.btnGhostText}>{dvrActionBusy === t.terminal_id ? "Procesando…" : disabled ? "Habilitar" : "Inhabilitar"}</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
-                    onPress={() => deleteDvr(t)}
+                    onPress={() => setDeleteConfirmFor(deleteConfirmFor === t.terminal_id ? null : t.terminal_id)}
                     disabled={dvrActionBusy === t.terminal_id}
                     style={[styles.btnGhost, { borderColor: colors.tactical.panic }]}
                     testID={`avs-ia-delete-${t.terminal_id}`}
@@ -1419,6 +1413,17 @@ export function AvsIaPanel() {
                     <Trash2 size={12} color={colors.tactical.panic} />
                     <Text style={[styles.btnGhostText, { color: colors.tactical.panic }]}>Eliminar</Text>
                   </TouchableOpacity>
+                  {deleteConfirmFor === t.terminal_id && (
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 8, borderWidth: 1, borderColor: colors.tactical.panic, borderRadius: 8 }}>
+                      <Text style={[styles.metaTxt, { flex: 1 }]}>Retirar DVR de tu empresa. Se conservan alertas e historial.</Text>
+                      <TouchableOpacity onPress={() => setDeleteConfirmFor(null)} style={styles.btnGhost}>
+                        <Text style={styles.btnGhostText}>Cancelar</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity onPress={() => deleteDvr(t)} disabled={dvrActionBusy === t.terminal_id} style={[styles.btnGhost, { backgroundColor: colors.tactical.panic }]}>
+                        <Text style={[styles.btnGhostText, { color: "#fff" }]}>{dvrActionBusy === t.terminal_id ? "Eliminando…" : "Confirmar"}</Text>
+                      </TouchableOpacity>
+                    </View>
+                  )}
                   {canStartStream && (
                     <TouchableOpacity
                       onPress={() => startStream(t.terminal_id)}
