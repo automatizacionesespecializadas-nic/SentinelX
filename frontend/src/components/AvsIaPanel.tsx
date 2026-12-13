@@ -1427,7 +1427,7 @@ export function AvsIaPanel() {
                   )}
                   {canStartStream && (
                     <TouchableOpacity
-                      onPress={() => startStream(t.terminal_id)}
+                      onPress={() => startStream(t.terminal_id, 2)}
                       style={styles.btnPrimary}
                       testID={`avs-ia-stream-${t.terminal_id}`}
                     >
