@@ -629,10 +629,17 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         media_ids = [int.from_bytes(ids_raw[i:i + 4], "big") for i in range(0, len(ids_raw) - 3, 4)]
         writer.write(build_general_ack(term_bcd, server_seq, client_seq, msg_id))
         await writer.drain()
-        capture = await db["avs_ia_commands_pending"].find_one({
-            "terminal_id": terminal_id, "cmd": "capture_photo",
-            "jt_msg_id": "0x8801", "jt_seq": command_seq,
-        })
+        # Sequence numbers are reused by the DVR after reconnects. Match only
+        # the still-unacknowledged capture and prefer the newest command so an
+        # old capture with the same JT808 sequence cannot steal this media ID.
+        capture = await db["avs_ia_commands_pending"].find_one(
+            {
+                "terminal_id": terminal_id, "cmd": "capture_photo",
+                "jt_msg_id": "0x8801", "jt_seq": command_seq,
+                "ack_status": "pending",
+            },
+            sort=[("created_at", -1)],
+        )
         now = datetime.now(timezone.utc)
         if capture:
             await db["avs_ia_commands_pending"].update_one({"_id": capture["_id"]}, {"$set": {
