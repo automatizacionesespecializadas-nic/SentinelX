@@ -1808,13 +1808,11 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             else "0x0B12:EVENT_UNKNOWN"
         )
         alarm_doc["notification_title"] = alarm_doc.get("alarm_type_label") or "Evento IA desconocido"
-        # Dedupe por (terminal_id, alarm_id, estado=activa). Si alarm_id
-        # viene vacío, caemos a dedupe por alarm_type_label.
-        dedupe_key = (
-            {"terminal_id": terminal_id, "alarm_id": alarm_doc["alarm_id"], "estado": "activa"}
-            if alarm_doc["alarm_id"] is not None
-            else {"terminal_id": terminal_id, "alarm_type_label": alarm_doc["alarm_type_label"], "estado": "activa"}
-        )
+        # Cada notificación 0x0B12 se conserva como un registro independiente.
+        # No agrupar por categoría/label ni incrementar hits: eso ocultaba eventos
+        # distintos (p. ej. dos bostezos) dentro de una sola alerta/evidencia.
+        # Streamax puede omitir alarm_id (payload observado: {"ES":1}), por lo que
+        # no existe una clave fiable para deduplicar sin perder eventos reales.
         try:
             event_now = datetime.now(timezone.utc)
             terminal_scope = await db.avs_ia_terminals.find_one(
@@ -1828,47 +1826,42 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     "cliente_id": terminal_scope.get("cliente_id"),
                 }.items() if v not in (None, "")
             }
-            event_result = await db.avs_ia_alertas.update_one(
-                dedupe_key,
-                {
-                    "$set": {
-                        **{k: v for k, v in alarm_doc.items() if v is not None},
-                        "last_seen_at": event_now,
-                        **scope_fields,
-                        **({"ended_at": event_now, "event_status": "END"} if alarm_doc.get("alarm_state") == 2 else {}),
-                    },
-                    "$setOnInsert": {
-                        "received_at": event_now,
-                        "started_at": alarm_doc.get("device_time") or event_now,
-                        "estado": "activa",
-                    },
-                    "$inc": {"hits": 1},
-                },
-                upsert=True,
-            )
-            if event_result.upserted_id:
-                try:
-                    await _queue_event_evidence(
-                        db, terminal_id, str(event_result.upserted_id),
-                        alarm_doc.get("device_time") or event_now, event_now, channel=2,
-                    )
-                except Exception:
-                    logger.exception("[avs-ia] No pude encolar evidencia obligatoria para 0x0B12 terminal=%s", terminal_id)
+            event_record = {
+                **{k: v for k, v in alarm_doc.items() if v is not None},
+                "received_at": event_now,
+                "last_seen_at": event_now,
+                "started_at": alarm_doc.get("device_time") or event_now,
+                "estado": "activa",
+                "event_status": (
+                    "END" if alarm_doc.get("alarm_state") == 2 else
+                    "START" if alarm_doc.get("alarm_state") == 0 else
+                    "REPORTED"
+                ),
+                **scope_fields,
+            }
+            if alarm_doc.get("alarm_state") == 2:
+                event_record["ended_at"] = event_now
+            event_result = await db.avs_ia_alertas.insert_one(event_record)
+            alert_id = str(event_result.inserted_id)
+            try:
+                await _queue_event_evidence(
+                    db, terminal_id, alert_id,
+                    alarm_doc.get("device_time") or event_now, event_now, channel=2,
+                )
+            except Exception:
+                logger.exception("[avs-ia] No pude encolar evidencia obligatoria para 0x0B12 terminal=%s alert=%s", terminal_id, alert_id)
             logger.info(
-                "[avs-ia] ALERT_PERSISTED source=0x0B12 terminal=%s empresa_id=%s tenant_id=%s matched=%s modified=%s upserted_id=%s body_hex=%s",
+                "[avs-ia] ALERT_CREATED source=0x0B12 terminal=%s empresa_id=%s tenant_id=%s alert_id=%s alarm_id=%s event_code=%s body_hex=%s",
                 terminal_id, scope_fields.get("empresa_id"), scope_fields.get("tenant_id"),
-                event_result.matched_count, event_result.modified_count,
-                str(event_result.upserted_id) if event_result.upserted_id else None,
-                body.hex(),
+                alert_id, alarm_doc.get("alarm_id"), alarm_doc.get("event_code"), body.hex(),
             )
             print(
-                f"[avs-ia] 🚨 AI ALERT terminal={terminal_id} "
-                f"tipo={alarm_doc['alarm_type_label']} "
-                f"alarm_id={alarm_doc['alarm_id']} "
-                f"nivel={alarm_doc['alarm_level']}"
+                f"[avs-ia] 🚨 AI ALERT CREATED terminal={terminal_id} "
+                f"alert_id={alert_id} tipo={alarm_doc['alarm_type_label']} "
+                f"alarm_id={alarm_doc['alarm_id']} nivel={alarm_doc['alarm_level']}"
             )
         except Exception:
-            logger.exception("Mongo upsert avs_ia_alertas (0x0B12) falló")
+            logger.exception("Mongo insert avs_ia_alertas (0x0B12) falló")
         return
 
     # ── Otros ids: por ahora ACK general para no colgar la sesión ───────
