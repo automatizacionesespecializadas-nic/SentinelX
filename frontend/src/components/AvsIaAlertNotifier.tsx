@@ -47,6 +47,12 @@ type AvsAlert = {
 };
 
 
+/** Identificador visual único: últimos seis dígitos numéricos del Terminal ID. */
+export function getAvsIaTerminalSuffix(terminalId: string | null | undefined): string {
+  const digits = String(terminalId || "").replace(/\D/g, "");
+  return digits.slice(-6);
+}
+
 /** Canal físico por categoría: DMS/FR = cabina CH2; ADAS = frontal CH1. */
 export function getAvsIaEventChannel(alert: {
   alarm_type?: number | null;
@@ -233,7 +239,7 @@ export default function AvsIaAlertNotifier({ onOpen }: { onOpen?: (alert: AvsAle
     <View pointerEvents="box-none" style={styles.layer} testID="avs-ia-notifier">
       {toasts.map((a) => {
         const label = a.alarm_type_label || "Evento IA";
-        const terminalShort = String(a.terminal_id || "").slice(-6);
+        const terminalShort = getAvsIaTerminalSuffix(a.terminal_id) || "?";
         const hasGps = typeof a.lat === "number" && typeof a.lon === "number";
         return (
           <View key={a.id} style={styles.toast} testID={`avs-ia-toast-${a.id}`}>
