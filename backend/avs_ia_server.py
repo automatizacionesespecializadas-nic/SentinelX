@@ -7110,10 +7110,13 @@ def decrypt_ftp_password(encrypted: str) -> str:
 
 
 def _media_time_to_bcd6(value: str) -> bytes:
-    """Convert ISO-8601/UTC to YY-MM-DD-HH-MM-SS BCD."""
+    """Convert UTC ISO-8601 to the DVR's local YY-MM-DD-HH-MM-SS BCD."""
     parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(timezone.utc)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    offset_hours = int(os.environ.get("AVS_IA_DEVICE_TIMEZONE_OFFSET_HOURS", "-6"))
+    device_tz = timezone(timedelta(hours=offset_hours))
+    parsed = parsed.astimezone(device_tz)
     fields = [parsed.year % 100, parsed.month, parsed.day, parsed.hour, parsed.minute, parsed.second]
     return bytes([((v // 10) << 4) | (v % 10) for v in fields])
 
