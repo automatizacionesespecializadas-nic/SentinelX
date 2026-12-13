@@ -22,7 +22,7 @@ class TenantAuthorizer(DummyAuthorizer):
     def has_user(self, username): return bool(username)
     def validate_authentication(self, username, password, handler):
         try:
-            r=requests.post(AUTH_URL,json={"username":username,"password":password},timeout=12)
+            r=requests.post(AUTH_URL,json={"username":username,"password":password},headers={"X-AVS-IA-FTP-TOKEN":TOKEN},timeout=12)
             if r.status_code != 200 or not r.json().get("ok"):
                 raise AuthenticationFailed("Credenciales FTP inválidas")
         except AuthenticationFailed: raise
