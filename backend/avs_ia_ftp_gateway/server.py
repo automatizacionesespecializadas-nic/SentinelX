@@ -1,7 +1,7 @@
 import os, logging, threading, time, mimetypes
 from pathlib import Path
 import requests
-from pyftpdlib.authorizers import DummyAuthorizer, AuthenticationFailed
+from pyftpdlib.authorizers import BaseAuthorizer, AuthenticationFailed
 from pyftpdlib.handlers import FTPHandler
 from pyftpdlib.servers import FTPServer
 
@@ -13,79 +13,86 @@ BACKEND=os.environ["BACKEND_URL"].rstrip("/")
 TOKEN=os.environ["AVS_IA_INGEST_TOKEN"]
 AUTH_URL=BACKEND+"/api/avs-ia/ftp-auth"
 INGEST_URL=BACKEND+"/api/avs-ia/ftp-ingest"
-UPLOADS={}
+PASV_HOST=os.environ.get("FTP_PASV_ADDRESS","")
+PASV_PORT=int(os.getenv("FTP_PASV_EXTERNAL_PORT","30000"))
+UPLOADS=set()
 LOCK=threading.Lock()
 
-class TenantAuthorizer(DummyAuthorizer):
+class TenantAuthorizer(BaseAuthorizer):
+    def has_user(self, username): return bool(username)
     def validate_authentication(self, username, password, handler):
         try:
             r=requests.post(AUTH_URL,json={"username":username,"password":password},timeout=12)
             if r.status_code != 200 or not r.json().get("ok"):
                 raise AuthenticationFailed("Credenciales FTP inválidas")
-        except AuthenticationFailed:
-            raise
-        except Exception as e:
+        except AuthenticationFailed: raise
+        except Exception:
             log.exception("FTP auth backend unavailable")
             raise AuthenticationFailed("No fue posible validar credenciales")
-    def get_home_dir(self, username):
-        return str(DATA)
-    def has_perm(self, username, perm, path=None):
-        return perm in "elradfmwMT" and (perm not in "w" or path is not None)
-    def get_perms(self, username):
-        return "elradfmwMT"
+    def get_home_dir(self, username): return str(DATA)
+    def get_perms(self, username): return "elradfmwMT"
+    def has_perm(self, username, perm, path=None): return perm in self.get_perms(username)
     def get_msg_login(self, username): return "SentinelX AVS-IA FTP listo"
     def get_msg_quit(self, username): return "Desconectado"
+    def impersonate_user(self, username, password): pass
+    def terminate_impersonation(self, username): pass
 
 def ingest_file(local_path):
     p=Path(local_path)
     try:
-        rel=p.relative_to(DATA).as_posix()
-        # expected: tenant/company/AVS_IA/terminal/date/alert/file
+        rel=p.resolve().relative_to(DATA).as_posix()
         parts=rel.split("/")
         if len(parts)!=7 or parts[2]!="AVS_IA":
-            log.error("Ruta FTP no valida, se conserva para revision: %s",rel); return
+            log.error("Ruta FTP no valida, archivo conservado: %s",rel); return
         tenant=parts[0]
         mime=mimetypes.guess_type(p.name)[0] or "application/octet-stream"
         headers={"X-AVS-IA-FTP-TOKEN":TOKEN,"X-AVS-IA-FTP-USER":tenant}
         with p.open("rb") as f:
             r=requests.post(INGEST_URL,params={"remote_path":"/"+rel},files={"file":(p.name,f,mime)},headers=headers,timeout=(20,900))
         if r.ok:
-            log.info("S3 ingest OK path=%s response=%s",rel,r.text[:500])
-            p.unlink(missing_ok=True)
-        else:
-            log.error("S3 ingest HTTP %s path=%s body=%s",r.status_code,rel,r.text[:1000])
-    except Exception:
-        log.exception("S3 ingest failed; file retained for retry: %s",p)
+            log.info("S3 ingest OK path=%s response=%s",rel,r.text[:500]); p.unlink(missing_ok=True)
+        else: log.error("S3 ingest HTTP %s path=%s body=%s",r.status_code,rel,r.text[:1000])
+    except Exception: log.exception("S3 ingest failed; file retained for retry: %s",p)
 
 def retry_loop():
     while True:
-        time.sleep(15)
+        time.sleep(20)
         for p in DATA.rglob("*"):
             if p.is_file() and not p.name.endswith(".part"):
+                key=str(p)
                 with LOCK:
-                    if str(p) in UPLOADS: continue
-                    UPLOADS[str(p)]=time.time()
+                    if key in UPLOADS: continue
+                    UPLOADS.add(key)
                 try: ingest_file(p)
                 finally:
-                    with LOCK: UPLOADS.pop(str(p),None)
+                    with LOCK: UPLOADS.discard(key)
 
 class Handler(FTPHandler):
     authorizer=TenantAuthorizer()
     passive_ports=range(30000,30001)
+    timeout=900
+    banner="SentinelX AVS-IA evidence receiver"
+    def _pasv_address(self):
+        host=PASV_HOST or self.socket.getsockname()[0]
+        return host
+    def ftp_PASV(self, line):
+        resp=self._make_eport()
+        ip=self._pasv_address()
+        nums=ip.split(".")
+        if len(nums)!=4: return self.respond("522 Network protocol not supported")
+        p=PASV_PORT
+        self.respond("227 Entering Passive Mode (%s,%s,%s)" % (",".join(nums),p//256,p%256))
+    def ftp_EPSV(self, line):
+        self._make_eport()
+        self.respond("229 Entering Extended Passive Mode (|||%d|)" % PASV_PORT)
     def on_file_received(self, file):
         log.info("FTP file received: %s",file)
         threading.Thread(target=ingest_file,args=(file,),daemon=True).start()
-    def on_incomplete_file_received(self,file):
-        log.warning("Incomplete FTP transfer: %s",file)
+    def on_incomplete_file_received(self,file): log.warning("Incomplete FTP transfer: %s",file)
 
-Handler.authorizer=TenantAuthorizer()
-Handler.passive_ports=range(30000,30001)
-if os.getenv("FTP_PASV_ADDRESS"): Handler.masquerade_address=os.environ["FTP_PASV_ADDRESS"]
-Handler.banner="SentinelX AVS-IA evidence receiver"
-Handler.timeout=900
 server=FTPServer(("0.0.0.0",int(os.getenv("FTP_CONTROL_PORT","2121"))),Handler)
 server.max_cons=100
 server.max_cons_per_ip=10
 threading.Thread(target=retry_loop,daemon=True).start()
-log.info("FTP control listening on 0.0.0.0:%s; passive port 30000",os.getenv("FTP_CONTROL_PORT","2121"))
+log.info("FTP control listening on 0.0.0.0:%s; passive internal=30000 external=%s",os.getenv("FTP_CONTROL_PORT","2121"),PASV_PORT)
 server.serve_forever()
