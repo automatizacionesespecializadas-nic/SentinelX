@@ -1556,29 +1556,59 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         writer.write(resp)
         await writer.drain()
 
-        # Auto-registrar terminal
+        # Solo aceptar eventos de DVR previamente registrado y asignado.
+        # Un paquete 0x0B12 nunca debe crear un DVR fantasma en el panel.
+        registered_terminal = await db.avs_ia_terminals.find_one(
+            {"terminal_id": terminal_id, "superseded_by": {"$exists": False}, "deleted_at": None},
+            {"_id": 0, "tenant_id": 1, "empresa_id": 1, "cliente_id": 1},
+        )
+        if not registered_terminal or not (
+            registered_terminal.get("empresa_id") or registered_terminal.get("tenant_id")
+        ):
+            logger.warning(
+                "[avs-ia] ALERT_IGNORED_UNREGISTERED terminal=%s source=0x0B12",
+                terminal_id,
+            )
+            return
         try:
             await db.avs_ia_terminals.update_one(
                 {"terminal_id": terminal_id},
-                {
-                    "$set": {
-                        "terminal_id": terminal_id,
-                        "last_seen_at": datetime.now(timezone.utc),
-                        "last_peer": f"{peer[0]}:{peer[1]}" if peer else None,
-                        "last_msg_id": "0x0B12",
-                    },
-                    "$setOnInsert": {
-                        "first_seen_at": datetime.now(timezone.utc),
-                        "auto_registered": True,
-                    },
-                },
-                upsert=True,
+                {"$set": {
+                    "last_seen_at": datetime.now(timezone.utc),
+                    "last_peer": f"{peer[0]}:{peer[1]}" if peer else None,
+                    "last_msg_id": "0x0B12",
+                }},
             )
         except Exception:
-            logger.exception("Mongo upsert avs_ia_terminals desde 0x0B12 falló")
+            logger.exception("Mongo update avs_ia_terminals desde 0x0B12 falló")
 
         # Parsear body best-effort
         body = parsed.get("body", b"") if parsed else b""
+        # Streamax envía paquetes mínimos como {"ES":1} para mantener
+        # vivo el estado del canal IA. No representan una detección nueva:
+        # no tienen AT/ET/id ni nombre de evento. No crear alertas/evidencias.
+        if body[:1] == b"{":
+            try:
+                import json as _heartbeat_json
+                _heartbeat_payload = _heartbeat_json.loads(
+                    body.decode("utf-8", errors="replace").rstrip("\\r\\n\\0")
+                )
+                if (
+                    isinstance(_heartbeat_payload, dict)
+                    and len(_heartbeat_payload) <= 2
+                    and any(k in _heartbeat_payload for k in ("ES", "state", "status"))
+                    and not any(k in _heartbeat_payload for k in (
+                        "AT", "alarm_type", "category", "ET", "event_type",
+                        "type", "TP", "id", "ID", "alarm_id", "AI",
+                    ))
+                ):
+                    logger.info(
+                        "[avs-ia] AI_HEARTBEAT_IGNORED terminal=%s payload=%s",
+                        terminal_id, _heartbeat_payload,
+                    )
+                    return
+            except Exception:
+                pass
         alarm_doc: Dict[str, Any] = {
             "terminal_id": terminal_id,
             "source": "jt808_0x0B12",
@@ -6007,7 +6037,15 @@ async def avs_ia_alerts(
     q: Dict[str, Any] = {}
     if estado:
         q["estado"] = estado
-    if user.role != "super_admin":
+    if user.role == "super_admin":
+        registered_ids = await db.avs_ia_terminals.distinct(
+            "terminal_id",
+            {"superseded_by": {"$exists": False}, "deleted_at": None,
+             "$or": [{"empresa_id": {"$nin": [None, ""]}}, {"tenant_id": {"$nin": [None, ""]}}]},
+        )
+        q["terminal_id"] = {"$in": registered_ids}
+        q["is_heartbeat_alarm"] = {"$ne": True}
+    else:
         # El JWT autentica empresa_id. Algunas alertas antiguas o eventos
         # creados antes de asignar el alcance pueden no tener empresa_id /
         # tenant_id en el propio documento. En ese caso la pertenencia segura
@@ -6025,10 +6063,11 @@ async def avs_ia_alerts(
                 "deleted_at": None,
             },
         )
+        # El DVR registrado y asignado es la única fuente válida de alertas.
+        # Excluir explícitamente los paquetes mínimos de heartbeat sin detección.
         tenant_alert_scope = [
-            {"empresa_id": company_id},
-            {"tenant_id": company_id},
             {"terminal_id": {"$in": assigned_terminals}},
+            {"is_heartbeat_alarm": {"$ne": True}},
         ]
         if user.role == "cliente":
             client_id = str(user.cliente_id or "").strip()
