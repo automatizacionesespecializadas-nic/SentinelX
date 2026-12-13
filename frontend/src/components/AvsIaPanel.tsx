@@ -348,14 +348,11 @@ export function AvsIaPanel() {
     setLoading(true);
     try {
       const token = await getToken();
-      const tenantId = String((empresa as any)?.id || (empresa as any)?.empresa_id || "").trim();
       const [s, t, a, d, c] = await Promise.all([
         apiGet<StatusRes>("/api/avs-ia/status", token),
         apiGet<{ terminals: Terminal[] }>("/api/avs-ia/terminals", token),
         apiGet<{ alertas: AvsIaAlert[] }>("/api/avs-ia/alerts?estado=activa", token),
-        tenantId
-          ? apiGet<any[]>(`/api/avs-ia/drivers?tenant_id=${encodeURIComponent(tenantId)}`, token).catch(() => [])
-          : Promise.resolve([]),
+        apiGet<any[]>("/api/avs-ia/drivers", token).catch(() => []),
         apiGet<any[]>("/api/v1/clientes", token).catch(() => []),
       ]);
       setStatus(s);
@@ -368,7 +365,7 @@ export function AvsIaPanel() {
     } finally {
       setLoading(false);
     }
-  }, [empresa?.id]);
+  }, []);
 
   useEffect(() => {
     load();
@@ -382,11 +379,6 @@ export function AvsIaPanel() {
       setDvrLinkMessage({ ok: false, text: "Escribí el ID del DVR para buscarlo en AVS-IA." });
       return;
     }
-    const tenantId = String((empresa as any)?.id || (empresa as any)?.empresa_id || "").trim();
-    if (!tenantId) {
-      setDvrLinkMessage({ ok: false, text: "No se pudo identificar el tenant activo. Seleccioná primero el tenant." });
-      return;
-    }
     setDvrLinking(true);
     setDvrLinkMessage(null);
     try {
@@ -394,7 +386,7 @@ export function AvsIaPanel() {
       const result: any = await apiPut(
         `/api/avs-ia/terminals/${encodeURIComponent(terminalId)}/assignment`,
         token,
-        { tenant_id: tenantId, alias: dvrNameInput.trim(), vehicle_plate: dvrPlateInput.trim(), vin: dvrVinInput.trim(), driver_id: dvrDriverIdInput || null },
+        { alias: dvrNameInput.trim(), vehicle_plate: dvrPlateInput.trim(), vin: dvrVinInput.trim(), driver_id: dvrDriverIdInput || null },
       );
       setDvrLinkMessage({ ok: true, text: `¡Vinculación exitosa! El DVR ${result?.terminal_id || terminalId} quedó asignado automáticamente a tu empresa.` });
       setDvrIdInput("");
