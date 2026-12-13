@@ -1727,6 +1727,18 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         except Exception:
             logger.exception("Error parseando body 0x0B12")
 
+        # Normalización uniforme para tarjetas y notificaciones. Se preservan
+        # AT/ET originales; el nombre legible nunca sustituye al código recibido.
+        _at = alarm_doc.get("alarm_type")
+        _et = alarm_doc.get("event_type")
+        _category_names = {1: "DMS", 2: "ADAS", 3: "Reconocimiento facial", 4: "BSD", 5: "Panel"}
+        alarm_doc["event_category"] = _category_names.get(_at, "IA") if _at is not None else "IA"
+        alarm_doc["event_code"] = (
+            f"0x0B12:AT{int(_at):02X}:ET{int(_et):02X}" if _at is not None and _et is not None
+            else f"0x0B12:AT{int(_at):02X}" if _at is not None
+            else "0x0B12:EVENT_UNKNOWN"
+        )
+        alarm_doc["notification_title"] = alarm_doc.get("alarm_type_label") or "Evento IA desconocido"
         # Dedupe por (terminal_id, alarm_id, estado=activa). Si alarm_id
         # viene vacío, caemos a dedupe por alarm_type_label.
         dedupe_key = (
