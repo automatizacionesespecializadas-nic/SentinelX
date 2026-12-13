@@ -1321,40 +1321,46 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                 event_result = None
                 try:
                     if flag_status == 0x02:
-                        closed = await db.avs_ia_alertas.update_one(
+                        # END cierra solo la detección activa más reciente con este identificador.
+                        active_event = await db.avs_ia_alertas.find_one(
                             {**event_key, "estado": "activa"},
-                            {"$set": {"flag_status": 0x02, "event_status": "END", "ended_at": now,
-                                      "last_seen_at": now, "last_device_time": gps["timestamp"],
-                                      "lat": gps["lat"], "lon": gps["lon"], "speed_kmh": gps["speed_kmh"]}},
+                            sort=[("received_at", -1), ("_id", -1)],
                         )
+                        closed = None
+                        if active_event:
+                            closed = await db.avs_ia_alertas.update_one(
+                                {"_id": active_event["_id"]},
+                                {"$set": {"flag_status": 0x02, "event_status": "END", "ended_at": now,
+                                          "last_seen_at": now, "last_device_time": gps["timestamp"],
+                                          "lat": gps["lat"], "lon": gps["lon"], "speed_kmh": gps["speed_kmh"],
+                                          "estado": "finalizada"}},
+                            )
                         logger.info("[avs-ia] DMS/DSC tlv=0x%02X alarm_id=%s flag=END tipo=%s terminal=%s closed=%s",
-                                    tlv_id, alarm_id, event_name, terminal_id, bool(closed.modified_count))
+                                    tlv_id, alarm_id, event_name, terminal_id, bool(closed and closed.modified_count))
                     elif flag_status == 0x01:
-                        event_result = await db.avs_ia_alertas.update_one(
-                            {**event_key, "estado": "activa"},
-                            {"$set": {**event_fields, "event_status": "START", "last_seen_at": now},
-                             "$setOnInsert": {"received_at": now, "started_at": now, "estado": "activa"},
-                             "$inc": {"hits": 1}}, upsert=True,
-                        )
-                        logger.info("[avs-ia] DMS/DSC tlv=0x%02X alarm_id=%s flag=START tipo=%s terminal=%s level=%s",
-                                    tlv_id, alarm_id, event_name, terminal_id, alarm_level)
+                        # Cada START crea una alerta nueva, incluso si el DVR reutiliza alarm_id.
+                        event_result = await db.avs_ia_alertas.insert_one({
+                            **event_fields, "event_status": "START", "last_seen_at": now,
+                            "received_at": now, "started_at": now, "estado": "activa", "hits": 1,
+                        })
+                        logger.info("[avs-ia] DMS/DSC tlv=0x%02X alarm_id=%s flag=START tipo=%s terminal=%s level=%s alert_id=%s",
+                                    tlv_id, alarm_id, event_name, terminal_id, alarm_level, event_result.inserted_id)
                     else:
-                        event_result = await db.avs_ia_alertas.update_one(
-                            {**event_key, "estado": "activa"},
-                            {"$set": {**event_fields, "event_status": "PUNTUAL", "last_seen_at": now},
-                             "$setOnInsert": {"received_at": now, "estado": "activa"},
-                             "$inc": {"hits": 1}}, upsert=True,
-                        )
-                        logger.info("[avs-ia] DMS/DSC tlv=0x%02X alarm_id=%s flag=PUNTUAL tipo=%s terminal=%s level=%s",
-                                    tlv_id, alarm_id, event_name, terminal_id, alarm_level)
+                        # Las detecciones puntuales también crean su propio documento.
+                        event_result = await db.avs_ia_alertas.insert_one({
+                            **event_fields, "event_status": "PUNTUAL", "last_seen_at": now,
+                            "received_at": now, "estado": "activa", "hits": 1,
+                        })
+                        logger.info("[avs-ia] DMS/DSC tlv=0x%02X alarm_id=%s flag=PUNTUAL tipo=%s terminal=%s level=%s alert_id=%s",
+                                    tlv_id, alarm_id, event_name, terminal_id, alarm_level, event_result.inserted_id)
                 except Exception:
                     logger.exception("No pude persistir evento TLV 0x%02X alarm_id=%s terminal=%s", tlv_id, alarm_id, terminal_id)
 
-                # First insertion only: query the recording after the segment has time to close.
-                if flag_status in (0x00, 0x01) and event_result and event_result.upserted_id:
+                # Cada documento insertado recibe su propia captura y video de CH2.
+                if flag_status in (0x00, 0x01) and event_result and event_result.inserted_id:
                     try:
                         from bson import ObjectId
-                        event_alert_id = str(event_result.upserted_id)
+                        event_alert_id = str(event_result.inserted_id)
                         # This Streamax firmware rejected JT/T JSATL12 0x9208.
                         # Do not keep retrying an unsupported attachment command.
                         # Evidence recovery continues through the confirmed JT/T 1078
