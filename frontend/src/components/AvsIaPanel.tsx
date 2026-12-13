@@ -37,6 +37,7 @@ import { storage } from "@/src/utils/storage";
 import { useAuth } from "@/src/context/AuthContext";
 import { useRouter } from "expo-router";
 import SearchableRefSelect from "@/src/components/crud/SearchableRefSelect";
+import { getAvsIaEventChannel } from "@/src/components/AvsIaAlertNotifier";
 
 // CRÍTICO: reutilizamos el resolver centralizado del api/client.ts.
 // Antes esto usaba `Constants.expoConfig.extra.EXPO_BACKEND_URL` o
@@ -1552,7 +1553,8 @@ export function AvsIaPanel() {
                               termLabel={display}
                               onViewPhoto={() => a.id && openAlertEvidence(a.id, "photo")}
                               onViewVideo={() => a.id && openAlertEvidence(a.id, "video")}
-                              onViewCamera={() => startStream(t.terminal_id, 2)}
+                              onViewCamera={() => startStream(t.terminal_id, getAvsIaEventChannel(a))}
+                              cameraChannel={getAvsIaEventChannel(a)}
                             />
                           )}
                         </View>
@@ -1585,6 +1587,7 @@ function AlertInlineDetail({
   onViewPhoto,
   onViewVideo,
   onViewCamera,
+  cameraChannel,
 }: {
   alert: AvsIaAlert;
   color: string;
@@ -1593,6 +1596,7 @@ function AlertInlineDetail({
   onViewPhoto: () => void;
   onViewVideo: () => void;
   onViewCamera: () => void;
+  cameraChannel: number;
 }) {
   const rows: [string, string][] = [];
   const addRow = (k: string, v: string | number | null | undefined) => {
@@ -1652,7 +1656,7 @@ function AlertInlineDetail({
           onPress={onViewCamera}
           style={{ backgroundColor: "#D97706", borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8 }}
         >
-          <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver cámara CH2</Text>
+          <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver cámara CH{cameraChannel}</Text>
         </TouchableOpacity>
         <TouchableOpacity
           onPress={onViewPhoto}
