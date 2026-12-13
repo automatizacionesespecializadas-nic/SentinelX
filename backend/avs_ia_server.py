@@ -5973,14 +5973,27 @@ async def avs_ia_alerts(
     if estado:
         q["estado"] = estado
     if user.role != "super_admin":
-        # Las alertas guardan tenant_id (holding) Y empresa_id (empresa operativa).
-        # El JWT de SentinelX autentica empresa_id, no tenant_id. Filtrar
-        # exclusivamente tenant_id ocultaba todas las alertas de empresas
-        # cuyo ID operativo es distinto al ID del tenant.
+        # El JWT autentica empresa_id. Algunas alertas antiguas o eventos
+        # creados antes de asignar el alcance pueden no tener empresa_id /
+        # tenant_id en el propio documento. En ese caso la pertenencia segura
+        # se resuelve desde el DVR: solo incluimos terminales asignados a esta
+        # empresa y no superseded/eliminados.
         company_id = str(user.empresa_id)
+        assigned_terminals = await db.avs_ia_terminals.distinct(
+            "terminal_id",
+            {
+                "$or": [
+                    {"empresa_id": company_id},
+                    {"tenant_id": company_id},
+                ],
+                "superseded_by": {"$exists": False},
+                "deleted_at": None,
+            },
+        )
         q["$or"] = [
             {"empresa_id": company_id},
             {"tenant_id": company_id},
+            {"terminal_id": {"$in": assigned_terminals}},
         ]
     # Iter 78 (follow-up) — Incluimos el id string para que el frontend
     # pueda cerrar la alerta correcta. Convertimos ObjectId → str.
