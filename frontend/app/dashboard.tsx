@@ -90,7 +90,7 @@ import DbAdminPanel from "@/src/components/DbAdminPanel";
 import DashboardNotifications from "@/src/components/DashboardNotifications";
 import { GpsSharingCard } from "@/src/components/GpsSharingCard";
 import PanicNotifier, { isPanicNotifMuted, setPanicNotifMuted } from "@/src/components/PanicNotifier";
-import AvsIaAlertNotifier from "@/src/components/AvsIaAlertNotifier";
+import AvsIaAlertNotifier, { getAvsIaEventChannel } from "@/src/components/AvsIaAlertNotifier";
 
 const isWeb = Platform.OS === "web";
 
@@ -580,7 +580,7 @@ function AdminTabsView({ role }: { role: string }) {
           if (!terminalId) return;
           router.push({
             pathname: "/avs-ia/stream/[terminalId]",
-            params: { terminalId, channel: "2" },
+            params: { terminalId, channel: String(getAvsIaEventChannel(alert)) },
           });
         }}
       />
