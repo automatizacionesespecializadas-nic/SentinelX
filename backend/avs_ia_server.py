@@ -5973,9 +5973,14 @@ async def avs_ia_alerts(
     if estado:
         q["estado"] = estado
     if user.role != "super_admin":
+        # Las alertas guardan tenant_id (holding) Y empresa_id (empresa operativa).
+        # El JWT de SentinelX autentica empresa_id, no tenant_id. Filtrar
+        # exclusivamente tenant_id ocultaba todas las alertas de empresas
+        # cuyo ID operativo es distinto al ID del tenant.
+        company_id = str(user.empresa_id)
         q["$or"] = [
-            {"tenant_id": str(user.empresa_id)},
-            {"tenant_id": {"$in": [None, ""]}, "empresa_id": str(user.empresa_id)},
+            {"empresa_id": company_id},
+            {"tenant_id": company_id},
         ]
     # Iter 78 (follow-up) — Incluimos el id string para que el frontend
     # pueda cerrar la alerta correcta. Convertimos ObjectId → str.
@@ -6019,8 +6024,11 @@ async def avs_ia_upload_alert_evidence(
 
     # Aislamiento por empresa: la alerta debe pertenecer a la empresa del JWT.
     empresa_id = str(getattr(user, "empresa_id", "") or "")
-    alert_tenant = str(alert.get("tenant_id") or alert.get("empresa_id") or alert.get("empresa") or "")
-    if user.role != "super_admin" and (not empresa_id or (alert_tenant and alert_tenant != empresa_id)):
+    alert_tenant = str(alert.get("tenant_id") or "")
+    alert_company = str(alert.get("empresa_id") or alert.get("empresa") or "")
+    if user.role != "super_admin" and (
+        not empresa_id or (empresa_id != alert_company and empresa_id != alert_tenant)
+    ):
         raise HTTPException(status_code=404, detail="Alerta no encontrada")
 
     allowed_types = {
@@ -6165,8 +6173,9 @@ async def avs_ia_alert_evidence_url(
     alert = await db.avs_ia_alertas.find_one({"_id": oid}, projection)
     if not alert:
         raise HTTPException(status_code=404, detail="Alerta no encontrada")
-    alert_tenant = str(alert.get("tenant_id") or alert.get("empresa_id") or "")
-    if user.role != "super_admin" and alert_tenant != str(user.empresa_id):
+    alert_tenant = str(alert.get("tenant_id") or "")
+    alert_company = str(alert.get("empresa_id") or "")
+    if user.role != "super_admin" and str(user.empresa_id) not in (alert_tenant, alert_company):
         raise HTTPException(status_code=404, detail="Alerta no encontrada")
     if kind == "photo":
         key = alert.get("photo_key")
