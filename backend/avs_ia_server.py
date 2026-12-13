@@ -1560,7 +1560,10 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         # Un paquete 0x0B12 nunca debe crear un DVR fantasma en el panel.
         registered_terminal = await db.avs_ia_terminals.find_one(
             {"terminal_id": terminal_id, "superseded_by": {"$exists": False}, "deleted_at": None},
-            {"_id": 0, "tenant_id": 1, "empresa_id": 1, "cliente_id": 1},
+            {"_id": 0, "tenant_id": 1, "empresa_id": 1, "cliente_id": 1,
+             "terminal_id": 1, "alias": 1, "placa": 1, "vehicle_plate": 1,
+             "vehicle_name": 1, "nombre_vehiculo": 1, "vin": 1,
+             "driver_id": 1, "driver_name": 1, "driver_code": 1},
         )
         if not registered_terminal or not (
             registered_terminal.get("empresa_id") or registered_terminal.get("tenant_id")
@@ -1856,8 +1859,20 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     "cliente_id": terminal_scope.get("cliente_id"),
                 }.items() if v not in (None, "")
             }
+            # La identidad del evento se fija en el servidor usando el TerminalID
+            # de la conexión JT808 y el registro canónico del DVR. Nunca se
+            # acepta una asociación enviada por el payload del evento.
+            terminal_snapshot = {
+                k: registered_terminal.get(k)
+                for k in ("terminal_id", "alias", "placa", "vehicle_plate",
+                          "vehicle_name", "nombre_vehiculo", "vin",
+                          "driver_id", "driver_name", "driver_code")
+                if registered_terminal.get(k) not in (None, "")
+            }
             event_record = {
                 **{k: v for k, v in alarm_doc.items() if v is not None},
+                "terminal_id": terminal_id,
+                "terminal_snapshot": terminal_snapshot,
                 "received_at": event_now,
                 "last_seen_at": event_now,
                 "started_at": alarm_doc.get("device_time") or event_now,
