@@ -286,7 +286,7 @@ export function AvsIaPanel() {
   // Panel de debug visible IN-SITU — en lugar de depender de Alert.alert
   // (que en React Native Web dentro de iframe puede estar bloqueado).
   const [dbgLines, setDbgLines] = useState<string[]>([]);
-  const [expandedAlertIdx, setExpandedAlertIdx] = useState<number | null>(null);
+  const [expandedAlertId, setExpandedAlertId] = useState<string | null>(null);
   const [cfgGenOpen, setCfgGenOpen] = useState(false);
   const [renameFor, setRenameFor] = useState<string | null>(null);
   const [editDvrValues, setEditDvrValues] = useState({ alias: "", vehicle_plate: "", vin: "", driver_id: "" });
@@ -843,7 +843,7 @@ export function AvsIaPanel() {
     }
   };
 
-  const startStream = (terminal_id: string) => {
+  const startStream = (terminal_id: string, channel = 1) => {
     // Navegamos a la página dedicada /avs-ia/stream/[terminalId] en vez de
     // abrir un modal. La página se encarga de llamar al endpoint, mostrar
     // el video y el botón de talkback a pantalla completa — sin obligar
@@ -851,7 +851,7 @@ export function AvsIaPanel() {
     pushDbg(`🎥 Abriendo pantalla de video para ${terminal_id}`);
     router.push({
       pathname: "/avs-ia/stream/[terminalId]",
-      params: { terminalId: terminal_id },
+      params: { terminalId: terminal_id, channel: String(channel) },
     });
   };
 
@@ -1497,12 +1497,12 @@ export function AvsIaPanel() {
                 </View>
               )}
 
-              {/* Alertas de esta cámara — se despliegan al abrir el card */}
+              {/* Eventos individuales de esta cámara — cada uno conserva su propia evidencia */}
               {isExpanded && (
                 <View style={{ marginTop: spacing.sm }}>
                   <Text style={[styles.metaTxt, { marginBottom: 4, fontSize: 11 }]}>
                     <AlertTriangle size={11} color={colors.tactical.panic} />{" "}
-                    Alertas activas de esta cámara: {camAlerts.length}
+                    Eventos individuales activos: {camAlerts.length}
                   </Text>
                   {camAlerts.length === 0 ? (
                     <Text style={[styles.empty, { fontSize: 11, paddingVertical: spacing.xs }]}>
@@ -1515,12 +1515,12 @@ export function AvsIaPanel() {
                       const lon = typeof a?.lon === "number" ? a.lon.toFixed(6) : null;
                       const spd = typeof a?.speed_kmh === "number" ? a.speed_kmh.toFixed(1) : null;
                       const whenStr = fmtDateTime(a?.received_at);
-                      const alertKey = `${t.terminal_id}_${a?.received_at ?? i}_${i}`;
-                      const isAlertOpen = expandedAlertIdx === i && expandedCam === t.terminal_id;
+                      const alertKey = a.id || `${t.terminal_id}_${a?.received_at ?? "sin-fecha"}_${a?.alarm_id ?? "sin-alarm-id"}_${i}`;
+                      const isAlertOpen = expandedAlertId === alertKey && expandedCam === t.terminal_id;
                       return (
                         <View key={alertKey}>
                           <TouchableOpacity
-                            onPress={() => setExpandedAlertIdx(isAlertOpen ? null : i)}
+                            onPress={() => setExpandedAlertId(isAlertOpen ? null : alertKey)}
                             style={[
                               styles.alertCard,
                               { borderLeftColor: typeInfo.color },
@@ -1538,7 +1538,6 @@ export function AvsIaPanel() {
                               {a?.event_code ? ` · Código ${a.event_code}` : ""}
                               {lat && lon ? ` · ${lat}, ${lon}` : ""}
                               {spd !== null ? ` · ${spd} km/h` : ""}
-                              {(a as any)?.hits > 1 ? ` · ${(a as any).hits} repeticiones` : ""}
                             </Text>
                             <Text style={[styles.metaTxt, { fontSize: 10, marginTop: 2 }]}>
                               {isAlertOpen ? "▼ Ocultar detalle" : "▶ Ver detalle"}
@@ -1552,7 +1551,7 @@ export function AvsIaPanel() {
                               termLabel={display}
                               onViewPhoto={() => a.id && openAlertEvidence(a.id, "photo")}
                               onViewVideo={() => a.id && openAlertEvidence(a.id, "video")}
-                              onViewCamera={() => startStream(t.terminal_id)}
+                              onViewCamera={() => startStream(t.terminal_id, 2)}
                             />
                           )}
                         </View>
