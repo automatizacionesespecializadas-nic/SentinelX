@@ -205,6 +205,64 @@ def _parse_register_body(body: bytes) -> Dict[str, Any]:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+async def _queue_event_evidence(db, terminal_id: str, alert_id: str, event_time_value: Any, now: datetime, channel: int = 2) -> None:
+    """Queue mandatory CH2 photo + historical video retrieval for a newly-created AI event."""
+    from bson import ObjectId
+
+    event_time = event_time_value
+    if not isinstance(event_time, datetime):
+        try:
+            event_time = datetime.fromisoformat(str(event_time).replace("Z", "+00:00"))
+        except Exception:
+            event_time = now
+    if event_time.tzinfo is None:
+        event_time = event_time.replace(tzinfo=timezone.utc)
+    else:
+        event_time = event_time.astimezone(timezone.utc)
+
+    terminal_scope = await db.avs_ia_terminals.find_one(
+        {"terminal_id": terminal_id},
+        {"_id": 0, "tenant_id": 1, "empresa_id": 1},
+    ) or {}
+    await db.avs_ia_alertas.update_one(
+        {"_id": ObjectId(str(alert_id))},
+        {"$set": {
+            "tenant_id": terminal_scope.get("tenant_id"),
+            "empresa_id": terminal_scope.get("empresa_id"),
+            "evidence_required": True,
+            "evidence_channel": int(channel),
+            "photo_status": "capture_pending",
+            "video_status": "query_pending",
+            "video_pre_event_seconds": 3,
+            "video_post_event_seconds": 3,
+        }},
+    )
+    await db["avs_ia_commands_pending"].insert_one({
+        "terminal_id": terminal_id,
+        "cmd": "capture_photo",
+        "params": {"alert_id": str(alert_id), "channel": int(channel)},
+        "status": "pending",
+        "created_at": now,
+        "not_before": now,
+        "created_by": "avs_ia_event_auto_capture",
+    })
+    await db["avs_ia_commands_pending"].insert_one({
+        "terminal_id": terminal_id,
+        "cmd": "query_media",
+        "params": {
+            "alert_id": str(alert_id), "channel": int(channel),
+            "start_time": (event_time - timedelta(minutes=2)).isoformat(),
+            "end_time": (event_time + timedelta(minutes=2)).isoformat(),
+        },
+        "status": "pending",
+        "created_at": now,
+        "not_before": now + timedelta(seconds=20),
+        "created_by": "avs_ia_event_auto_recovery",
+    })
+    logger.info("[avs-ia] mandatory photo+video queued alert=%s terminal=%s channel=%s",
+                alert_id, terminal_id, channel)
+
+
 async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_override: Optional[dict] = None) -> None:
     """Decodifica una trama completa (ya des-enmarcada entre 0x7e) y
     responde según `msg_id`. Persiste GPS en Mongo.
@@ -925,8 +983,17 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                             )
                             if event_time.tzinfo is None:
                                 event_time = event_time.replace(tzinfo=timezone.utc)
-                            desired_start = event_time - timedelta(seconds=5)
-                            desired_end = event_time + timedelta(seconds=5)
+                            # Clip completo: 3 s antes del inicio, toda la duración
+                            # del evento y 3 s después de su cierre. Si aún no llegó END,
+                            # usamos el instante de detección como límite provisional.
+                            event_start = alert_doc.get("started_at") or event_time
+                            event_end = alert_doc.get("ended_at") or event_time
+                            if event_start.tzinfo is None:
+                                event_start = event_start.replace(tzinfo=timezone.utc)
+                            if event_end.tzinfo is None:
+                                event_end = event_end.replace(tzinfo=timezone.utc)
+                            desired_start = event_start - timedelta(seconds=3)
+                            desired_end = event_end + timedelta(seconds=3)
                             candidates = [
                                 r for r in resources
                                 if r.get("start_time") and r.get("end_time")
@@ -1600,21 +1667,32 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             else {"terminal_id": terminal_id, "alarm_type_label": alarm_doc["alarm_type_label"], "estado": "activa"}
         )
         try:
-            await db.avs_ia_alertas.update_one(
+            event_now = datetime.now(timezone.utc)
+            event_result = await db.avs_ia_alertas.update_one(
                 dedupe_key,
                 {
                     "$set": {
                         **{k: v for k, v in alarm_doc.items() if v is not None},
-                        "last_seen_at": datetime.now(timezone.utc),
+                        "last_seen_at": event_now,
+                        **({"ended_at": event_now, "event_status": "END"} if alarm_doc.get("alarm_state") == 2 else {}),
                     },
                     "$setOnInsert": {
-                        "received_at": datetime.now(timezone.utc),
+                        "received_at": event_now,
+                        "started_at": alarm_doc.get("device_time") or event_now,
                         "estado": "activa",
                     },
                     "$inc": {"hits": 1},
                 },
                 upsert=True,
             )
+            if event_result.upserted_id:
+                try:
+                    await _queue_event_evidence(
+                        db, terminal_id, str(event_result.upserted_id),
+                        alarm_doc.get("device_time") or event_now, event_now, channel=2,
+                    )
+                except Exception:
+                    logger.exception("[avs-ia] No pude encolar evidencia obligatoria para 0x0B12 terminal=%s", terminal_id)
             print(
                 f"[avs-ia] 🚨 AI ALERT terminal={terminal_id} "
                 f"tipo={alarm_doc['alarm_type_label']} "
