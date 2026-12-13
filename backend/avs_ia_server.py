@@ -421,8 +421,10 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             assigned = await db.avs_ia_terminals.find_one(
                 {
                     "terminal_id": resolved_id,
-                    "assignment_status": "assigned",
-                    "tenant_id": {"$nin": [None, ""]},
+                    "$or": [
+                        {"tenant_id": {"$nin": [None, ""]}},
+                        {"empresa_id": {"$nin": [None, ""]}},
+                    ],
                     "driver_name": {"$nin": [None, ""]},
                     "enabled": {"$ne": False},
                     "deleted_at": None,
@@ -741,9 +743,14 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             assigned = await db.avs_ia_terminals.find_one(
                 {
                     "terminal_id": terminal_id,
-                    "assignment_status": "assigned",
-                    "tenant_id": {"$nin": [None, ""]},
+                    "$or": [
+                        {"tenant_id": {"$nin": [None, ""]}},
+                        {"empresa_id": {"$nin": [None, ""]}},
+                    ],
                     "driver_name": {"$nin": [None, ""]},
+                    "enabled": {"$ne": False},
+                    "deleted_at": None,
+                    "superseded_by": {"$exists": False},
                 },
                 {"_id": 0, "driver_name": 1, "tenant_id": 1, "empresa_id": 1},
             )
