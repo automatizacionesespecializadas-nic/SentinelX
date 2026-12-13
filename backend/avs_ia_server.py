@@ -414,6 +414,52 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         except Exception:
             logger.exception("Mongo upsert avs_ia_terminals (0x0100) falló")
 
+        # Si el DVR ya estaba asignado antes de habilitar el saludo,
+        # la reconexión JT808 también debe crear la orden diaria pendiente.
+        # Esto evita depender de volver a guardar manualmente la ficha.
+        try:
+            assigned = await db.avs_ia_terminals.find_one(
+                {
+                    "terminal_id": resolved_id,
+                    "assignment_status": "assigned",
+                    "tenant_id": {"$nin": [None, ""]},
+                    "driver_name": {"$nin": [None, ""]},
+                    "enabled": {"$ne": False},
+                    "deleted_at": None,
+                    "superseded_by": {"$exists": False},
+                },
+                {"_id": 0, "driver_name": 1},
+            )
+            driver_name = str((assigned or {}).get("driver_name") or "").strip()
+            if driver_name:
+                offset_hours = int(os.environ.get("AVS_IA_DEVICE_TIMEZONE_OFFSET_HOURS", "-6"))
+                local_day = datetime.now(timezone.utc).astimezone(
+                    timezone(timedelta(hours=offset_hours))
+                ).strftime("%Y-%m-%d")
+                welcome_text = (
+                    f"¡Hola, {driver_name}! Vamos por un excelente y seguro día. "
+                    "¡Alguien especial nos espera en casa!"
+                )
+                welcome_result = await db["avs_ia_commands_pending"].update_one(
+                    {"terminal_id": resolved_id, "cmd": "welcome_tts", "welcome_date": local_day},
+                    {"$setOnInsert": {
+                        "terminal_id": resolved_id,
+                        "cmd": "welcome_tts",
+                        "welcome_date": local_day,
+                        "params": {"text": welcome_text, "flag": 0x08, "driver_name": driver_name},
+                        "status": "pending",
+                        "created_at": datetime.now(timezone.utc),
+                        "created_by": "jt808_reconnect",
+                    }},
+                    upsert=True,
+                )
+                logger.info(
+                    "[avs-ia][welcome] reconnect terminal=%s driver=%s date=%s queued=%s",
+                    resolved_id, driver_name, local_day, bool(welcome_result.upserted_id),
+                )
+        except Exception:
+            logger.exception("[avs-ia][welcome] No se pudo preparar saludo en reconexión terminal=%s", resolved_id)
+
         print(
             f"[avs-ia] → resolved_id={resolved_id} "
             f"(header_bcd={header_terminal_id}, manuf={register_info.get('manufacturer')}, "
