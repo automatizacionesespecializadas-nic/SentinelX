@@ -1470,12 +1470,13 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     alarm_now = datetime.now(timezone.utc)
                     terminal_scope = await db.avs_ia_terminals.find_one(
                         {"terminal_id": terminal_id},
-                        {"_id": 0, "tenant_id": 1, "empresa_id": 1},
+                        {"_id": 0, "tenant_id": 1, "empresa_id": 1, "cliente_id": 1},
                     ) or {}
                     scope_fields = {
                         k: v for k, v in {
                             "tenant_id": terminal_scope.get("tenant_id"),
                             "empresa_id": terminal_scope.get("empresa_id"),
+                            "cliente_id": terminal_scope.get("cliente_id"),
                         }.items() if v not in (None, "")
                     }
                     alarm_result = await db.avs_ia_alertas.update_one(
@@ -1818,12 +1819,13 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             event_now = datetime.now(timezone.utc)
             terminal_scope = await db.avs_ia_terminals.find_one(
                 {"terminal_id": terminal_id},
-                {"_id": 0, "tenant_id": 1, "empresa_id": 1},
+                {"_id": 0, "tenant_id": 1, "empresa_id": 1, "cliente_id": 1},
             ) or {}
             scope_fields = {
                 k: v for k, v in {
                     "tenant_id": terminal_scope.get("tenant_id"),
                     "empresa_id": terminal_scope.get("empresa_id"),
+                    "cliente_id": terminal_scope.get("cliente_id"),
                 }.items() if v not in (None, "")
             }
             event_result = await db.avs_ia_alertas.update_one(
@@ -2470,6 +2472,11 @@ async def avs_ia_terminals(request: Request, user: CurrentUser = Depends(get_cur
     terminal_query = {"superseded_by": {"$exists": False}, "deleted_at": None}
     if user.role != "super_admin":
         terminal_query["tenant_id"] = str(user.empresa_id)
+    # Los usuarios de una empresa cliente solo ven los DVR asignados a su cliente.
+    if user.role == "cliente":
+        if not user.cliente_id:
+            return {"terminals": []}
+        terminal_query["cliente_id"] = str(user.cliente_id)
     rows = [
         r async for r in db.avs_ia_terminals.find(
             terminal_query,
@@ -5450,10 +5457,8 @@ async def avs_ia_terminal_assignment(
         payload = {}
     requested_tenant_id = str((payload or {}).get("tenant_id") or "").strip()
     tenant_id = requested_tenant_id if user.role == "super_admin" else str(user.empresa_id or "")
-    # En esta primera experiencia el tenant funciona también como empresa
-    # operativa predeterminada; si luego existe un catálogo de empresas hijas,
-    # el super_admin podrá seleccionar otro empresa_id desde el panel.
-    company_id = str((payload or {}).get("empresa_id") or tenant_id).strip()
+    # empresa_id es el tenant; cliente_id identifica la empresa operativa.
+    client_id = str((payload or {}).get("cliente_id") or "").strip()
     vehicle_plate = str((payload or {}).get("vehicle_plate") or "").strip().upper()
     vehicle_vin = str((payload or {}).get("vin") or "").strip().upper()
     alias = str((payload or {}).get("alias") or "").strip()[:80]
@@ -5473,6 +5478,14 @@ async def avs_ia_terminal_assignment(
     db = request.app.state.db
     if not await db.empresas.find_one({"id": tenant_id, "deleted_at": None}, {"_id": 1}):
         raise HTTPException(status_code=404, detail="Tenant no encontrado")
+    if not client_id:
+        raise HTTPException(status_code=400, detail="Debe seleccionar la empresa a la que pertenece el DVR")
+    client_doc = await db.clientes.find_one(
+        {"id": client_id, "empresa_id": tenant_id, "deleted_at": None, "habilitado": {"$ne": False}},
+        {"_id": 0, "id": 1, "nombre": 1},
+    )
+    if not client_doc:
+        raise HTTPException(status_code=404, detail="La empresa seleccionada no pertenece a este tenant o está inactiva")
     terminal = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id, "superseded_by": {"$exists": False}})
     if not terminal:
         raise HTTPException(status_code=404, detail="Este ID de DVR todavía no está registrado en AVS-IA. Encienda el equipo y verifique su conexión JT808.")
@@ -5481,7 +5494,8 @@ async def avs_ia_terminal_assignment(
         raise HTTPException(status_code=409, detail="Este DVR ya está vinculado a otro tenant. Solicite la reasignación a un super administrador.")
     now = datetime.now(timezone.utc)
     assignment_fields = {
-        "tenant_id": tenant_id, "empresa_id": company_id, "assignment_status": "assigned",
+        "tenant_id": tenant_id, "empresa_id": tenant_id, "cliente_id": client_id,
+        "cliente_nombre": client_doc.get("nombre"), "assignment_status": "assigned",
         "assignment_updated_at": now, "assignment_updated_by": user.user_id,
         "alias": alias, "enabled": True, "deleted_at": None,
     }
@@ -5514,23 +5528,19 @@ async def avs_ia_terminal_assignment(
     else:
         assignment_fields.update({"driver_id": None, "driver_name": None, "driver_code": None})
     await db.avs_ia_terminals.update_one({"terminal_id": terminal_id}, {"$set": assignment_fields})
-    async for old_alert in db.avs_ia_alertas.find(
-        {"terminal_id": terminal_id}, {"_id": 1, "tenant_id": 1, "empresa_id": 1}
-    ):
-        scope_patch = {}
-        old_tenant = old_alert.get("tenant_id")
-        old_company = old_alert.get("empresa_id")
-        if not old_tenant:
-            scope_patch["tenant_id"] = tenant_id
-            # Legacy AVS-IA alerts used empresa_id as the tenant boundary.
-            if not old_company or str(old_company) == tenant_id:
-                scope_patch["empresa_id"] = company_id
-        elif not old_company:
-            scope_patch["empresa_id"] = company_id
-        if scope_patch:
-            await db.avs_ia_alertas.update_one({"_id": old_alert["_id"]}, {"$set": scope_patch})
-    return {"ok": True, "message": "DVR vinculado correctamente al tenant", "terminal_id": terminal_id,
-            "tenant_id": tenant_id, "empresa_id": company_id, "alias": alias,
+    # Las alertas históricas siguen la asignación vigente del DVR.
+    await db.avs_ia_alertas.update_many(
+        {"terminal_id": terminal_id},
+        {"$set": {
+            "tenant_id": tenant_id,
+            "empresa_id": tenant_id,
+            "cliente_id": client_id,
+            "cliente_nombre": client_doc.get("nombre"),
+        }},
+    )
+    return {"ok": True, "message": "DVR vinculado correctamente a la empresa", "terminal_id": terminal_id,
+            "tenant_id": tenant_id, "empresa_id": tenant_id, "cliente_id": client_id,
+            "cliente_nombre": client_doc.get("nombre"), "alias": alias,
             "vehicle_plate": vehicle_plate, "vin": vehicle_vin,
             "driver_id": driver_id or None, "assignment_status": "assigned"}
 
@@ -6026,11 +6036,34 @@ async def avs_ia_alerts(
                 "deleted_at": None,
             },
         )
-        q["$or"] = [
+        tenant_alert_scope = [
             {"empresa_id": company_id},
             {"tenant_id": company_id},
             {"terminal_id": {"$in": assigned_terminals}},
         ]
+        if user.role == "cliente":
+            client_id = str(user.cliente_id or "").strip()
+            if not client_id:
+                q["_id"] = {"$exists": False}
+            else:
+                assigned_client_terminals = await db.avs_ia_terminals.distinct(
+                    "terminal_id",
+                    {
+                        "tenant_id": company_id,
+                        "cliente_id": client_id,
+                        "superseded_by": {"$exists": False},
+                        "deleted_at": None,
+                    },
+                )
+                q["$and"] = [
+                    {"$or": tenant_alert_scope},
+                    {"$or": [
+                        {"cliente_id": client_id},
+                        {"terminal_id": {"$in": assigned_client_terminals}},
+                    ]},
+                ]
+        else:
+            q["$or"] = tenant_alert_scope
     # Iter 78 (follow-up) — Incluimos el id string para que el frontend
     # pueda cerrar la alerta correcta. Convertimos ObjectId → str.
     # IMPORTANTE: PyMongo lee datetimes de Mongo como NAIVE (sin tz).
