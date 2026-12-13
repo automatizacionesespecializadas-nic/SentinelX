@@ -1041,7 +1041,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                 # remote path starts at empresa_id and includes the
                                 # terminal ID so hundreds of cameras share one login.
                                 ftp_path = (
-                                    f"/{safe_part(terminal_doc['empresa_id'])}/AVS_IA/"
+                                    f"/{safe_part(terminal_doc['tenant_id'])}/"
+                                    f"{safe_part(terminal_doc['empresa_id'])}/AVS_IA/"
                                     f"{safe_part(terminal_id)}/{date_part}/{safe_part(alert_id)}/video_completo/"
                                 )
                                 existing_download = await db["avs_ia_commands_pending"].find_one({
