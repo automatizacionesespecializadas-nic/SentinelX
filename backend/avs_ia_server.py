@@ -1362,7 +1362,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     # Cuando el operador la cierra, un reporte posterior
                     # con el mismo alarm_flag abre una entrada nueva
                     # (distinto _id) — correcto, es un incidente nuevo.
-                    await db.avs_ia_alertas.update_one(
+                    alarm_now = datetime.now(timezone.utc)
+                    alarm_result = await db.avs_ia_alertas.update_one(
                         {
                             "terminal_id": terminal_id,
                             "alarm_flag": gps["alarm_flag"],
@@ -1374,7 +1375,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                 "lon": gps["lon"],
                                 "speed_kmh": gps["speed_kmh"],
                                 "last_device_time": gps["timestamp"],
-                                "last_seen_at": datetime.now(timezone.utc),
+                                "last_seen_at": alarm_now,
                                 "alarm_type_label": label_str,
                                 "alarm_bits_decoded": labels,
                             },
@@ -1382,7 +1383,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                 "terminal_id": terminal_id,
                                 "alarm_flag": gps["alarm_flag"],
                                 "device_time": gps["timestamp"],
-                                "received_at": datetime.now(timezone.utc),
+                                "started_at": gps["timestamp"],
+                                "received_at": alarm_now,
                                 "estado": "activa",
                                 "source": "jt808_0x0200",
                             },
@@ -1390,6 +1392,14 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         },
                         upsert=True,
                     )
+                    if alarm_result.upserted_id:
+                        try:
+                            await _queue_event_evidence(
+                                db, terminal_id, str(alarm_result.upserted_id),
+                                gps["timestamp"], alarm_now, channel=2,
+                            )
+                        except Exception:
+                            logger.exception("[avs-ia] No pude encolar evidencia obligatoria para alarm_flag terminal=%s", terminal_id)
                     print(f"[avs-ia] 🚨 alerta activa terminal={terminal_id} flag=0x{gps['alarm_flag']:08X} → {label_str}")
                 except Exception:
                     logger.exception("Mongo upsert avs_ia_alertas falló")
