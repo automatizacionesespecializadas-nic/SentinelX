@@ -228,6 +228,23 @@ async function getToken(): Promise<string | null> {
 // Soporta tanto alertas 0x0200 (GPS con bit de alarma) como 0x0B12
 // (DMS/ADAS/FR/BSD/panel ocupación de Streamax).
 function _alarmTypeInfo(a: AvsIaAlert): { icon: string; label: string; color: string } {
+  // El backend ya entrega la etiqueta decodificada del evento. Priorizarla
+  // evita que este panel reemplace "Fatiga"/"Conductor ausente" por una
+  // categoría numérica antigua como "Panel · ocupación".
+  if (a?.alarm_type_label && !["desconocida", "unknown"].includes(a.alarm_type_label.trim().toLowerCase())) {
+    const label = a.alarm_type_label.trim();
+    const lower = label.toLowerCase();
+    if (lower.includes("fatiga") || lower.includes("bostezo") || lower.includes("somnolencia")) {
+      return { icon: "😴", label, color: "#F59E0B" };
+    }
+    if (lower.includes("conductor ausente") || lower.includes("sin conductor")) {
+      return { icon: "👤", label: "Conductor ausente", color: "#EF4444" };
+    }
+    if (lower.includes("cintur") || lower.includes("seatbelt")) {
+      return { icon: "🦺", label: "Cinturón de seguridad", color: "#EF4444" };
+    }
+    return { icon: "🤖", label, color: "#EF4444" };
+  }
   // 0x0B12 — Streamax custom AI
   if (a?.source === "jt808_0x0B12" || typeof a?.alarm_type === "number") {
     switch (a?.alarm_type) {
@@ -235,7 +252,7 @@ function _alarmTypeInfo(a: AvsIaAlert): { icon: string; label: string; color: st
       case 0x02: return { icon: "⚠️", label: "ADAS · colisión/carril", color: "#EF4444" };
       case 0x03: return { icon: "👤", label: "Reconocimiento facial",   color: "#3B82F6" };
       case 0x04: return { icon: "🚫", label: "BSD · punto ciego",       color: "#8B5CF6" };
-      case 0x05: return { icon: "👥", label: "Panel · ocupación",        color: "#10B981" };
+      case 0x05: return { icon: "👤", label: "Conductor ausente",       color: "#EF4444" };
       case 0x64: return { icon: "😴", label: "DMS extendido",           color: "#F59E0B" };
       case 0x65: return { icon: "⚠️", label: "ADAS extendido",          color: "#EF4444" };
       default:
