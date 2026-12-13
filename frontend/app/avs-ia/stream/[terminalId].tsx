@@ -6,8 +6,9 @@ import { colors } from "@/src/theme";
 
 export default function AvsIaStreamScreen() {
   const router = useRouter();
-  const params = useLocalSearchParams<{ terminalId: string }>();
+  const params = useLocalSearchParams<{ terminalId: string; channel?: string }>();
   const terminalId = String(params.terminalId || "").trim();
+  const initialChannel = Number(params.channel) === 2 ? 2 : 1;
 
   if (!terminalId) {
     return (
@@ -20,6 +21,7 @@ export default function AvsIaStreamScreen() {
   return (
     <AvsIaStreamView
       terminalId={decodeURIComponent(terminalId)}
+      initialChannel={initialChannel}
       onBack={() => {
         if (router.canGoBack()) router.back();
         else router.replace("/dashboard");
