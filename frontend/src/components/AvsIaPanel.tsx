@@ -1625,8 +1625,8 @@ function AlertInlineDetail({
   addRow("Hora dispositivo", fmtDateTime(alert.device_time));
   if (typeof alert.alarm_state === "number") {
     addRow(
-      "Estado",
-      alert.alarm_state === 0 ? "inicio" : alert.alarm_state === 1 ? "en curso" : alert.alarm_state === 2 ? "fin" : String(alert.alarm_state),
+      "Estado del evento",
+      alert.alarm_state === 0 ? "Inicio" : alert.alarm_state === 1 ? "En curso" : alert.alarm_state === 2 ? "Finalizado" : String(alert.alarm_state),
     );
   }
   if (typeof alert.alarm_level === "number") {
@@ -1641,7 +1641,11 @@ function AlertInlineDetail({
   }
   if (typeof alert.speed_kmh === "number") addRow("Velocidad", `${alert.speed_kmh.toFixed(1)} km/h`);
   if ((alert.hits ?? 1) > 1) addRow("Repeticiones", alert.hits);
-  addRow("Fuente", alert.source);
+  if (alert.source === "jt808_0x0B12") {
+    addRow("Origen", "Grabador Streamax · evento de IA");
+  } else if (alert.source) {
+    addRow("Origen", alert.source);
+  }
   return (
     <View
       style={{
