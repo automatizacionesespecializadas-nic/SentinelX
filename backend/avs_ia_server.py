@@ -1591,7 +1591,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             try:
                 import json as _heartbeat_json
                 _heartbeat_payload = _heartbeat_json.loads(
-                    body.decode("utf-8", errors="replace").rstrip("\\r\\n\\0")
+                    body.decode("utf-8", errors="replace").rstrip("\r\n\0")
                 )
                 if (
                     isinstance(_heartbeat_payload, dict)
