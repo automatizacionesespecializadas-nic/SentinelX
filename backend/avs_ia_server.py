@@ -986,12 +986,22 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                             # Clip completo: 3 s antes del inicio, toda la duración
                             # del evento y 3 s después de su cierre. Si aún no llegó END,
                             # usamos el instante de detección como límite provisional.
-                            event_start = alert_doc.get("started_at") or event_time
-                            event_end = alert_doc.get("ended_at") or event_time
-                            if event_start.tzinfo is None:
-                                event_start = event_start.replace(tzinfo=timezone.utc)
-                            if event_end.tzinfo is None:
-                                event_end = event_end.replace(tzinfo=timezone.utc)
+                            def _event_dt(value):
+                                if not value:
+                                    return None
+                                if isinstance(value, datetime):
+                                    parsed_value = value
+                                else:
+                                    try:
+                                        parsed_value = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+                                    except Exception:
+                                        return None
+                                if parsed_value.tzinfo is None:
+                                    return parsed_value.replace(tzinfo=timezone.utc)
+                                return parsed_value.astimezone(timezone.utc)
+
+                            event_start = _event_dt(alert_doc.get("started_at")) or event_time
+                            event_end = _event_dt(alert_doc.get("ended_at")) or event_time
                             desired_start = event_start - timedelta(seconds=3)
                             desired_end = event_end + timedelta(seconds=3)
                             candidates = [
