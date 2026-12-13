@@ -227,6 +227,20 @@ def _event_video_filename(alert: Dict[str, Any], event_time: Optional[datetime] 
     return f"video_{slug}_{stamp}.mp4"
 
 
+def _event_evidence_channel(*, event_category: Any = None, alarm_type: Any = None) -> int:
+    """Selecciona la cámara física de evidencia según la familia del evento."""
+    category = str(event_category or "").strip().lower()
+    try:
+        at = int(alarm_type) if alarm_type is not None else None
+    except (TypeError, ValueError):
+        at = None
+    if at == 2 or "adas" in category:
+        return 1
+    if at in (1, 3) or "dms" in category or "facial" in category or category == "fr":
+        return 2
+    return 2
+
+
 async def _queue_event_evidence(db, terminal_id: str, alert_id: str, event_time_value: Any, now: datetime, channel: int = 2) -> None:
     """Queue mandatory CH2 photo + historical video retrieval for a newly-created AI event."""
     from bson import ObjectId
@@ -1311,6 +1325,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     "event_category": event_category,
                     "event_code": f"TLV_0x{int(tlv_id):02X}:{int(alarm_type):02X}",
                     "notification_title": f"{event_category} · {event_label}",
+                    "evidence_channel": _event_evidence_channel(event_category=event_category, alarm_type=alarm_type),
                     "alarm_type_label": event_label, "alarm_level": int(alarm_level),
                     "lat": gps["lat"], "lon": gps["lon"], "speed_kmh": gps["speed_kmh"],
                     "device_time": gps["timestamp"], "raw_tlv_hex": event_tlv.get("raw_hex"),
@@ -1380,7 +1395,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         await db["avs_ia_commands_pending"].insert_one({
                             "terminal_id": terminal_id,
                             "cmd": "capture_photo",
-                            "params": {"alert_id": event_alert_id, "channel": 2},
+                            "params": {"alert_id": event_alert_id, "channel": event_fields["evidence_channel"]},
                             "status": "pending",
                             "created_at": now,
                             "not_before": now,
@@ -1389,7 +1404,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         await db["avs_ia_commands_pending"].insert_one({
                             "terminal_id": terminal_id,
                             "cmd": "query_media",
-                            "params": {"alert_id": event_alert_id, "channel": 2,
+                            "params": {"alert_id": event_alert_id, "channel": event_fields["evidence_channel"],
                                        "start_time": start_time, "end_time": end_time},
                             "status": "pending",
                             "created_at": now,
@@ -1897,7 +1912,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             try:
                 await _queue_event_evidence(
                     db, terminal_id, alert_id,
-                    alarm_doc.get("device_time") or event_now, event_now, channel=2,
+                    alarm_doc.get("device_time") or event_now, event_now, channel=_event_evidence_channel(event_category=alarm_doc.get("event_category"), alarm_type=alarm_doc.get("alarm_type")),
                 )
             except Exception:
                 logger.exception("[avs-ia] No pude encolar evidencia obligatoria para 0x0B12 terminal=%s alert=%s", terminal_id, alert_id)
