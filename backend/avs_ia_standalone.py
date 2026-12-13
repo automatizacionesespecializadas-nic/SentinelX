@@ -82,6 +82,9 @@ def _utcnow():
 def _prepare_ftp_directory(host: str, port: int, username: str, password: str, remote_path: str) -> None:
     """Create the remote directory tree before asking the camera to STOR into it."""
     ftp = ftplib.FTP()
+    # Railway exposes FTP control and passive data through distinct TCP proxies.
+    # Honor the PASV IPv4 address returned by the gateway, not the control host.
+    ftp.trust_server_pasv_ipv4_address = True
     ftp.connect(host, int(port), timeout=15)
     try:
         ftp.login(username, password)
