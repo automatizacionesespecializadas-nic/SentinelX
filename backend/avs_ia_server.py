@@ -6098,12 +6098,17 @@ async def avs_ia_generate_config_xml(
 async def avs_ia_alerts(
     request: Request,
     estado: Optional[str] = None,
-    limit: int = 50,
+    fecha_desde: Optional[str] = None,
+    fecha_hasta: Optional[str] = None,
+    placa: Optional[str] = None,
+    conductor: Optional[str] = None,
+    limit: int = 500,
     user: CurrentUser = Depends(get_current_user),
 ):
     """Alertas de IA / ADAS / DMS / FR generadas por las cámaras."""
     db = request.app.state.db
     q: Dict[str, Any] = {}
+    scope_terminal_ids: list = []
     if estado:
         q["estado"] = estado
     if user.role == "super_admin":
@@ -6112,7 +6117,8 @@ async def avs_ia_alerts(
             {"superseded_by": {"$exists": False}, "deleted_at": None,
              "$or": [{"empresa_id": {"$nin": [None, ""]}}, {"tenant_id": {"$nin": [None, ""]}}]},
         )
-        q["terminal_id"] = {"$in": registered_ids}
+        scope_terminal_ids = list(registered_ids)
+        q["terminal_id"] = {"$in": scope_terminal_ids}
         q["is_heartbeat_alarm"] = {"$ne": True}
     else:
         # El JWT autentica empresa_id. Algunas alertas antiguas o eventos
@@ -6132,6 +6138,7 @@ async def avs_ia_alerts(
                 "deleted_at": None,
             },
         )
+        scope_terminal_ids = list(assigned_terminals)
         # El DVR registrado y asignado es la única fuente válida de alertas.
         # Excluir explícitamente los paquetes mínimos de heartbeat sin detección.
         tenant_alert_scope = [
@@ -6161,6 +6168,48 @@ async def avs_ia_alerts(
                 ]
         else:
             q["$or"] = tenant_alert_scope
+
+    # Rango de fechas inclusivo en la zona horaria operativa del DVR/empresa.
+    if fecha_desde or fecha_hasta:
+        try:
+            offset_hours = int(os.environ.get("AVS_IA_DEVICE_TIMEZONE_OFFSET_HOURS", "-6"))
+            local_tz = timezone(timedelta(hours=offset_hours))
+            date_range: Dict[str, Any] = {}
+            if fecha_desde:
+                start_local = datetime.strptime(fecha_desde, "%Y-%m-%d").replace(tzinfo=local_tz)
+                date_range["$gte"] = start_local.astimezone(timezone.utc)
+            if fecha_hasta:
+                end_local = (datetime.strptime(fecha_hasta, "%Y-%m-%d") + timedelta(days=1)).replace(tzinfo=local_tz)
+                date_range["$lt"] = end_local.astimezone(timezone.utc)
+            if fecha_desde and fecha_hasta and fecha_desde > fecha_hasta:
+                raise ValueError("fecha_desde no puede ser posterior a fecha_hasta")
+            q["received_at"] = date_range
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"Rango de fechas inválido: {exc}")
+
+    # Placa y conductor se resuelven contra la ficha del DVR, manteniendo
+    # el alcance de empresa ya calculado arriba. Nunca se filtra fuera del tenant.
+    terminal_conditions: list = []
+    if placa and placa.strip():
+        pattern = {"$regex": re.escape(placa.strip()), "$options": "i"}
+        terminal_conditions.append({"$or": [{"vehicle_plate": pattern}, {"placa": pattern}]})
+    if conductor and conductor.strip():
+        pattern = {"$regex": re.escape(conductor.strip()), "$options": "i"}
+        terminal_conditions.append({"driver_name": pattern})
+    if terminal_conditions:
+        terminal_query: Dict[str, Any] = {
+            "terminal_id": {"$in": scope_terminal_ids},
+            "superseded_by": {"$exists": False},
+            "deleted_at": None,
+        }
+        if len(terminal_conditions) == 1:
+            terminal_query.update(terminal_conditions[0])
+        else:
+            terminal_query["$and"] = terminal_conditions
+        matched_terminal_ids = await db.avs_ia_terminals.distinct("terminal_id", terminal_query)
+        q["terminal_id"] = {"$in": matched_terminal_ids}
+
+    total_count = await db.avs_ia_alertas.count_documents(q)
     # Iter 78 (follow-up) — Incluimos el id string para que el frontend
     # pueda cerrar la alerta correcta. Convertimos ObjectId → str.
     # IMPORTANTE: PyMongo lee datetimes de Mongo como NAIVE (sin tz).
@@ -6183,7 +6232,11 @@ async def avs_ia_alerts(
         len(assigned_terminals) if user.role != "super_admin" else "all",
         len(rows), sorted({str(x.get("terminal_id") or "") for x in rows})[:20],
     )
-    return {"alertas": rows}
+    logger.info(
+        "[avs-ia] ALERTS_FILTERS fecha_desde=%s fecha_hasta=%s placa=%s conductor=%s total=%s",
+        fecha_desde, fecha_hasta, placa, conductor, total_count,
+    )
+    return {"alertas": rows, "total_count": total_count}
 
 
 
