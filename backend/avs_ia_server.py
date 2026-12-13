@@ -31,6 +31,7 @@ import logging
 import os
 import re
 import secrets
+import socket
 import struct
 import unicodedata
 from datetime import datetime, timedelta, timezone
