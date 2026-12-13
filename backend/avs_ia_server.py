@@ -1111,7 +1111,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             streamax_dms_event_labels = {
                 0x01: "fatigue", 0x02: "phone_call", 0x03: "smoking",
                 0x04: "distraction", 0x05: "no_driver", 0x06: "camera_blocked",
-                0x07: "yawning", 0x08: "seatbelt",
+                0x07: "yawning", 0x08: "seatbelt", 0x0A: "seatbelt",
             }
             streamax_dms_event_text = {
                 "fatigue": "Fatiga/somnolencia", "phone_call": "Uso de teléfono",
@@ -1387,7 +1387,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             0x02: "ADAS (colisión/cambio carril)",
             0x03: "Reconocimiento facial",
             0x04: "BSD (punto ciego)",
-            0x05: "Panel ocupación",
+            0x05: "Conductor ausente",
             0x64: "DMS extendido",
             0x65: "ADAS extendido",
         }
