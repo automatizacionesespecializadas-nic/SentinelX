@@ -5582,6 +5582,38 @@ async def avs_ia_terminal_assignment(
     else:
         assignment_fields.update({"driver_id": None, "driver_name": None, "driver_code": None})
     await db.avs_ia_terminals.update_one({"terminal_id": terminal_id}, {"$set": assignment_fields})
+    # Bienvenida automática al vincular el DVR: idempotente por terminal y
+    # fecha local. El dispatcher TCP la enviará cuando el equipo esté conectado.
+    welcome_queued = False
+    assigned_driver_name = str(assignment_fields.get("driver_name") or "").strip()
+    if assigned_driver_name:
+        try:
+            offset_hours = int(os.environ.get("AVS_IA_DEVICE_TIMEZONE_OFFSET_HOURS", "-6"))
+            local_day = datetime.now(timezone.utc).astimezone(
+                timezone(timedelta(hours=offset_hours))
+            ).strftime("%Y-%m-%d")
+            welcome_text = (
+                f"¡Hola, {assigned_driver_name}! Vamos por un excelente y seguro día. "
+                "¡Alguien especial nos espera en casa!"
+            )
+            welcome_result = await db["avs_ia_commands_pending"].update_one(
+                {"terminal_id": terminal_id, "cmd": "welcome_tts", "welcome_date": local_day},
+                {"$setOnInsert": {
+                    "terminal_id": terminal_id,
+                    "cmd": "welcome_tts",
+                    "welcome_date": local_day,
+                    "params": {"text": welcome_text, "flag": 0x08, "driver_name": assigned_driver_name},
+                    "status": "pending",
+                    "created_at": now,
+                    "created_by": "avs_ia_terminal_assignment",
+                }},
+                upsert=True,
+            )
+            welcome_queued = bool(welcome_result.upserted_id)
+            logger.info("[avs-ia][welcome] terminal=%s driver=%s date=%s queued=%s",
+                        terminal_id, assigned_driver_name, local_day, welcome_queued)
+        except Exception:
+            logger.exception("[avs-ia][welcome] No se pudo encolar saludo terminal=%s", terminal_id)
     # Las alertas históricas siguen la asignación vigente del DVR.
     await db.avs_ia_alertas.update_many(
         {"terminal_id": terminal_id},
@@ -5596,7 +5628,8 @@ async def avs_ia_terminal_assignment(
             "tenant_id": tenant_id, "empresa_id": tenant_id, "cliente_id": None,
             "cliente_nombre": None, "alias": alias,
             "vehicle_plate": vehicle_plate, "vin": vehicle_vin,
-            "driver_id": driver_id or None, "assignment_status": "assigned"}
+            "driver_id": driver_id or None, "assignment_status": "assigned",
+            "welcome_greeting_queued": welcome_queued}
 
 
 @avs_ia_router.post("/terminals/{terminal_id}/ftp-credentials")
@@ -7249,6 +7282,36 @@ async def send_stream_start_cmd(
         "body_hex": body_hex,
         "packet_hex": packet_hex,
     }
+
+
+async def send_text_tts_cmd(*, terminal_id: str, text: str, flag: int = 0x08) -> dict:
+    """Envía JT808 0x8300 con la bandera TTS (bit 3) al terminal conectado."""
+    writer = active_connections.get(terminal_id)
+    if not writer:
+        raise TerminalNotConnectedError(terminal_id)
+    message = str(text or "").strip()
+    if not message:
+        raise ValueError("El mensaje TTS está vacío")
+    body_text = message.encode("gbk")
+    if len(body_text) > 1024:
+        raise ValueError("El mensaje TTS supera los 1024 bytes permitidos")
+    term_bcd = getattr(writer, "_avs_ia_header_bcd", None)
+    if term_bcd is None:
+        try:
+            term_bcd = bytes.fromhex(terminal_id)
+        except ValueError:
+            raise ValueError(f"terminal_id '{terminal_id}' no es hex y no hay header BCD guardado")
+        if len(term_bcd) != 6:
+            raise ValueError("terminal_id debe ser 12 hex dígitos si falta header BCD")
+    server_seq = _next_server_seq(terminal_id)
+    packet = build_packet(0x8300, term_bcd, server_seq, bytes([int(flag) & 0xFF]) + body_text)
+    writer.write(packet)
+    await writer.drain()
+    logger.info("[avs-ia][welcome] JT808 0x8300 TTS enviado terminal=%s seq=%s bytes=%s flag=0x%02X",
+                terminal_id, server_seq, len(body_text), int(flag) & 0xFF)
+    return {"ok": True, "sent_to": terminal_id, "seq": server_seq,
+            "message_id": "0x8300", "flag": int(flag) & 0xFF,
+            "text_bytes": len(body_text), "packet_hex": packet.hex()}
 
 
 def _ftp_credential_cipher():
