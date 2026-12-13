@@ -811,17 +811,31 @@ export function AvsIaPanel() {
 
   const router = useRouter();
   const openAlertEvidence = async (alertId: string, kind: "photo" | "video" = "video") => {
-    // En web, abrir la pestaña de forma síncrona dentro del click del usuario.
-    // Esperar primero al fetch y luego llamar Linking.openURL puede ser bloqueado
-    // por el navegador como popup no solicitado.
+    // La cámara puede terminar de subir la foto unos segundos DESPUÉS de crear
+    // la alerta. Abrimos la pestaña inmediatamente para evitar el bloqueador
+    // de popups y reintentamos únicamente mientras la evidencia siga pendiente.
     const popup = Platform.OS === "web" ? window.open("about:blank", "_blank") : null;
     try {
       const token = await getToken();
-      const result: any = await apiGet(
-        `/api/avs-ia/alerts/${encodeURIComponent(alertId)}/evidence-url?kind=${kind}`,
-        token,
-      );
-      if (!result?.url) throw new Error("El servidor no devolvió el enlace de evidencia");
+      const endpoint = `/api/avs-ia/alerts/${encodeURIComponent(alertId)}/evidence-url?kind=${kind}`;
+      let result: any = null;
+      let lastError: any = null;
+      for (let attempt = 0; attempt < 16; attempt += 1) {
+        try {
+          result = await apiGet(endpoint, token);
+          if (result?.url) break;
+          throw new Error("El servidor no devolvió el enlace de evidencia");
+        } catch (err: any) {
+          lastError = err;
+          const message = String(err?.message || err || "").toLowerCase();
+          const isPending = message.includes("404") ||
+            message.includes("todavía no está disponible") ||
+            message.includes("todavia no esta disponible");
+          if (!isPending || attempt === 15) throw err;
+          await new Promise(resolve => setTimeout(resolve, 2000));
+        }
+      }
+      if (!result?.url) throw lastError || new Error("La evidencia todavía no está disponible");
       if (popup) popup.location.href = result.url;
       else await Linking.openURL(result.url);
     } catch (e: any) {
