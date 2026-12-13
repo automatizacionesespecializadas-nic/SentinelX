@@ -7129,7 +7129,7 @@ async def send_subiao_attachment_request(
         raise ValueError("Original terminal BCD header is unavailable")
     host_bytes = host.encode("ascii")
     body = (bytes([len(host_bytes)]) + host_bytes + struct.pack(">HH", port, 0)
-            + sign + alarm.encode("ascii").ljust(32, b"\\x00") + (b"\\x00" * 16))
+            + sign + alarm.encode("ascii").ljust(32, bytes([0])) + (bytes([0]) * 16))
     server_seq = _next_server_seq(terminal_id)
     writer.write(build_packet(0x9208, term_bcd, server_seq, body))
     await writer.drain()
