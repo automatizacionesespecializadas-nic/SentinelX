@@ -7251,7 +7251,15 @@ async def send_media_file_upload_cmd(
         raise ValueError("channel must be between 1 and 255")
     if not 1 <= int(server_port) <= 65535:
         raise ValueError("FTP server port must be between 1 and 65535")
-    host_b = str(server_host).encode("utf-8")
+    # Streamax AD Plus firmware's FTP endpoint field is an IP address.
+    # Railway TCP proxy hostnames are DNS names; resolve them at send time
+    # so the DVR receives a numeric IPv4 address while Railway can still
+    # rotate its anycast DNS answers without a hard-coded IP in config.
+    try:
+        ftp_server_ip = socket.gethostbyname(str(server_host).strip())
+    except OSError as exc:
+        raise ValueError(f"Could not resolve FTP server host: {server_host}") from exc
+    host_b = ftp_server_ip.encode("ascii")
     user_b = str(username).encode("utf-8")
     pass_b = str(password).encode("utf-8")
     path_b = str(file_path).encode("utf-8")
@@ -7273,8 +7281,8 @@ async def send_media_file_upload_cmd(
     server_seq = _next_server_seq(terminal_id)
     writer.write(build_packet(0x9206, term_bcd, server_seq, body))
     await writer.drain()
-    logger.info("[avs-ia] -> JT1078 0x9206 terminal=%s seq=%s channel=%s start=%s end=%s ftp_path=%s",
-                terminal_id, server_seq, channel, start_time, end_time, file_path)
+    logger.info("[avs-ia] -> JT1078 0x9206 terminal=%s seq=%s channel=%s ftp_host_ip=%s start=%s end=%s ftp_path=%s",
+                terminal_id, server_seq, channel, ftp_server_ip, start_time, end_time, file_path)
     return {"ok": True, "seq": server_seq, "jt_msg_id": "0x9206",
             "channel": int(channel), "file_path": file_path}
 
