@@ -401,7 +401,7 @@ export function AvsIaPanel() {
         token,
         { tenant_id: tenantId, empresa_id: tenantId, cliente_id: dvrClienteIdInput, alias: dvrNameInput.trim(), vehicle_plate: dvrPlateInput.trim(), vin: dvrVinInput.trim(), driver_id: dvrDriverIdInput || null },
       );
-      setDvrLinkMessage({ ok: true, text: `¡Vinculación exitosa! El DVR ${result?.terminal_id || terminalId} quedó asociado a este tenant.` });
+      setDvrLinkMessage({ ok: true, text: `¡Vinculación exitosa! El DVR ${result?.terminal_id || terminalId} quedó asignado a ${result?.cliente_nombre || clients.find((x) => x.id === dvrClienteIdInput)?.nombre || "la empresa seleccionada"}.` });
       setDvrIdInput("");
       setDvrNameInput("");
       setDvrPlateInput("");
