@@ -811,6 +811,10 @@ export function AvsIaPanel() {
 
   const router = useRouter();
   const openAlertEvidence = async (alertId: string, kind: "photo" | "video" = "video") => {
+    // En web, abrir la pestaña de forma síncrona dentro del click del usuario.
+    // Esperar primero al fetch y luego llamar Linking.openURL puede ser bloqueado
+    // por el navegador como popup no solicitado.
+    const popup = Platform.OS === "web" ? window.open("about:blank", "_blank") : null;
     try {
       const token = await getToken();
       const result: any = await apiGet(
@@ -818,9 +822,11 @@ export function AvsIaPanel() {
         token,
       );
       if (!result?.url) throw new Error("El servidor no devolvió el enlace de evidencia");
-      await Linking.openURL(result.url);
+      if (popup) popup.location.href = result.url;
+      else await Linking.openURL(result.url);
     } catch (e: any) {
-      Alert.alert("Evidencia de alerta", e?.message || "El video todavía no está disponible");
+      if (popup) popup.close();
+      Alert.alert("Evidencia de alerta", e?.message || `La ${kind === "photo" ? "foto" : "evidencia"} todavía no está disponible`);
     }
   };
 
@@ -1621,14 +1627,12 @@ function AlertInlineDetail({
         >
           <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver cámara</Text>
         </TouchableOpacity>
-        {(alert as any).photo_key ? (
-          <TouchableOpacity
-            onPress={() => alert.id && openAlertEvidence(alert.id, "photo")}
-            style={{ backgroundColor: "#0F766E", borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8 }}
-          >
-            <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver foto</Text>
-          </TouchableOpacity>
-        ) : null}
+        <TouchableOpacity
+          onPress={() => alert.id && openAlertEvidence(alert.id, "photo")}
+          style={{ backgroundColor: "#0F766E", borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8 }}
+        >
+          <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver foto</Text>
+        </TouchableOpacity>
         {alert.evidence_status === "uploaded" ? (
           <TouchableOpacity
             onPress={onViewVideo}
