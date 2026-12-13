@@ -1215,7 +1215,7 @@ export function AvsIaPanel() {
          ═══════════════════════════════════════════════════════ */}
       <View style={styles.sectionHdr}>
         <Camera size={16} color={colors.text.secondary} />
-        <Text style={styles.sectionTitle}>Cámaras</Text>
+        <Text style={styles.sectionTitle}>DVR</Text>
         <Text style={styles.sectionBadge}>{terminals.length}</Text>
         {alerts.some((a) => a?.terminal_id?.startsWith("unknown-")) && (
           <TouchableOpacity
@@ -1247,11 +1247,23 @@ export function AvsIaPanel() {
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
             <View style={{ flex: 1, minWidth: 135 }}>
               <Text style={[styles.metaTxt, { marginBottom: 3 }]}>Desde</Text>
-              <TextInput value={alertDateFrom} onChangeText={setAlertDateFrom} placeholder="AAAA-MM-DD" placeholderTextColor={colors.text.muted} autoCapitalize="none" style={{ backgroundColor: colors.surface.elevated, borderWidth: 1, borderColor: colors.surface.border, borderRadius: 7, paddingHorizontal: 9, paddingVertical: 8, color: colors.text.primary, fontSize: 13 }} />
+              {Platform.OS === "web" ? React.createElement("input", {
+                type: "date",
+                value: alertDateFrom,
+                onChange: (event: any) => setAlertDateFrom(event.target.value),
+                "aria-label": "Fecha desde",
+                style: { width: "100%", minWidth: 0, boxSizing: "border-box", backgroundColor: colors.surface.elevated, border: `1px solid ${colors.surface.border}`, borderRadius: 7, padding: "8px 9px", color: colors.text.primary, fontSize: 13, fontFamily: "inherit", minHeight: 38 }
+              }) : <TextInput value={alertDateFrom} onChangeText={setAlertDateFrom} placeholder="AAAA-MM-DD" autoCapitalize="none" style={{ backgroundColor: colors.surface.elevated, borderWidth: 1, borderColor: colors.surface.border, borderRadius: 7, paddingHorizontal: 9, paddingVertical: 8, color: colors.text.primary, fontSize: 13 }} />}
             </View>
             <View style={{ flex: 1, minWidth: 135 }}>
               <Text style={[styles.metaTxt, { marginBottom: 3 }]}>Hasta</Text>
-              <TextInput value={alertDateTo} onChangeText={setAlertDateTo} placeholder="AAAA-MM-DD" placeholderTextColor={colors.text.muted} autoCapitalize="none" style={{ backgroundColor: colors.surface.elevated, borderWidth: 1, borderColor: colors.surface.border, borderRadius: 7, paddingHorizontal: 9, paddingVertical: 8, color: colors.text.primary, fontSize: 13 }} />
+              {Platform.OS === "web" ? React.createElement("input", {
+                type: "date",
+                value: alertDateTo,
+                onChange: (event: any) => setAlertDateTo(event.target.value),
+                "aria-label": "Fecha hasta",
+                style: { width: "100%", minWidth: 0, boxSizing: "border-box", backgroundColor: colors.surface.elevated, border: `1px solid ${colors.surface.border}`, borderRadius: 7, padding: "8px 9px", color: colors.text.primary, fontSize: 13, fontFamily: "inherit", minHeight: 38 }
+              }) : <TextInput value={alertDateTo} onChangeText={setAlertDateTo} placeholder="AAAA-MM-DD" autoCapitalize="none" style={{ backgroundColor: colors.surface.elevated, borderWidth: 1, borderColor: colors.surface.border, borderRadius: 7, paddingHorizontal: 9, paddingVertical: 8, color: colors.text.primary, fontSize: 13 }} />}
             </View>
             <View style={{ flex: 1, minWidth: 135 }}>
               <Text style={[styles.metaTxt, { marginBottom: 3 }]}>Placa</Text>
