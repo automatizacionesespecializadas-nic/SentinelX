@@ -288,6 +288,7 @@ export function AvsIaPanel() {
   const [alertPlateFilter, setAlertPlateFilter] = useState("");
   const [alertDriverFilter, setAlertDriverFilter] = useState("");
   const [alertTotalCount, setAlertTotalCount] = useState(0);
+  const [appliedAlertFilters, setAppliedAlertFilters] = useState({ fecha_desde: "", fecha_hasta: "", placa: "", conductor: "" });
   const [loading, setLoading] = useState(false);
   const [zlmResult, setZlmResult] = useState<string | null>(null);
   // Panel de debug visible IN-SITU — en lugar de depender de Alert.alert
@@ -327,6 +328,7 @@ export function AvsIaPanel() {
     const today = tenantToday(tenantTz);
     setAlertDateFrom(today);
     setAlertDateTo(today);
+    setAppliedAlertFilters({ fecha_desde: today, fecha_hasta: today, placa: "", conductor: "" });
   }, [tenantTz]);
   const fmtDateTime = useCallback(
     (iso: string | null | undefined) => {
@@ -372,10 +374,10 @@ export function AvsIaPanel() {
         apiGet<{ alertas: AvsIaAlert[]; total_count?: number }>(
           `/api/avs-ia/alerts?${[
             "limit=500",
-            alertDateFrom ? `fecha_desde=${encodeURIComponent(alertDateFrom)}` : "",
-            alertDateTo ? `fecha_hasta=${encodeURIComponent(alertDateTo)}` : "",
-            alertPlateFilter.trim() ? `placa=${encodeURIComponent(alertPlateFilter.trim())}` : "",
-            alertDriverFilter.trim() ? `conductor=${encodeURIComponent(alertDriverFilter.trim())}` : "",
+            appliedAlertFilters.fecha_desde ? `fecha_desde=${encodeURIComponent(appliedAlertFilters.fecha_desde)}` : "",
+            appliedAlertFilters.fecha_hasta ? `fecha_hasta=${encodeURIComponent(appliedAlertFilters.fecha_hasta)}` : "",
+            appliedAlertFilters.placa ? `placa=${encodeURIComponent(appliedAlertFilters.placa)}` : "",
+            appliedAlertFilters.conductor ? `conductor=${encodeURIComponent(appliedAlertFilters.conductor)}` : "",
           ].filter(Boolean).join("&")}`,
           token,
         ),
@@ -393,7 +395,7 @@ export function AvsIaPanel() {
     } finally {
       setLoading(false);
     }
-  }, [alertDateFrom, alertDateTo, alertPlateFilter, alertDriverFilter]);
+  }, [appliedAlertFilters]);
 
   useEffect(() => {
     load();
@@ -1261,10 +1263,10 @@ export function AvsIaPanel() {
             </View>
           </View>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <TouchableOpacity onPress={load} disabled={loading} style={styles.btnPrimary}>
+            <TouchableOpacity onPress={() => setAppliedAlertFilters({ fecha_desde: alertDateFrom.trim(), fecha_hasta: alertDateTo.trim(), placa: alertPlateFilter.trim(), conductor: alertDriverFilter.trim() })} disabled={loading} style={styles.btnPrimary}>
               <Text style={styles.btnPrimaryText}>{loading ? "Consultando…" : "Aplicar filtros"}</Text>
             </TouchableOpacity>
-            <TouchableOpacity onPress={() => { const today = tenantToday(tenantTz); setAlertDateFrom(today); setAlertDateTo(today); setAlertPlateFilter(""); setAlertDriverFilter(""); }} style={styles.btnGhost}>
+            <TouchableOpacity onPress={() => { const today = tenantToday(tenantTz); setAlertDateFrom(today); setAlertDateTo(today); setAlertPlateFilter(""); setAlertDriverFilter(""); setAppliedAlertFilters({ fecha_desde: today, fecha_hasta: today, placa: "", conductor: "" }); }} style={styles.btnGhost}>
               <Text style={styles.btnGhostText}>Limpiar · Hoy</Text>
             </TouchableOpacity>
             <Text style={[styles.metaTxt, { marginLeft: "auto" }]}>{alertTotalCount} resultados</Text>
