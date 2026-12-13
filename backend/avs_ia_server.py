@@ -1134,10 +1134,27 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                             "ack_received_at": ack_at,
                         }},
                     )
+                    if ans_msg == 0x9208:
+                        subiao_cmd = await db["avs_ia_commands_pending"].find_one({
+                            "terminal_id": terminal_id, "jt_msg_id": "0x9208",
+                            "jt_seq": ans_seq,
+                        }, sort=[("created_at", -1)])
+                        subiao_alert_id = (subiao_cmd or {}).get("params", {}).get("alert_id")
+                        if subiao_alert_id:
+                            from bson import ObjectId
+                            await db.avs_ia_alertas.update_one(
+                                {"_id": ObjectId(str(subiao_alert_id))},
+                                {"$set": {
+                                    "subiao_status": "acknowledged" if result == 0 else "rejected",
+                                    "subiao_ack_result_code": int(result),
+                                    "subiao_ack_result_text": result_text,
+                                    "subiao_ack_received_at": ack_at,
+                                }},
+                            )
                     logger.info(
                         f"[avs-ia] ACK correlacionado terminal={terminal_id} "
                         f"msg=0x{ans_msg:04X} seq={ans_seq} result={result_text} "
-                        f"matched_commands={ack_update.modified_count}"
+                        f"result_code={result} matched_commands={ack_update.modified_count}"
                     )
                 except Exception:
                     logger.exception("No pude guardar/correlacionar avs_ia_dvr_responses")
@@ -7122,14 +7139,23 @@ async def send_subiao_attachment_request(
     term_bcd = getattr(writer, "_avs_ia_header_bcd", None)
     if term_bcd is None:
         raise ValueError("Original terminal BCD header is unavailable")
-    host_bytes = host.encode("ascii")
+    # T/JSATL12 0x9208 defines this field as an IP address, not a DNS
+    # hostname. Railway gives us a TCP proxy hostname, so resolve it here
+    # and put the numeric IPv4 address on the wire for the DVR.
+    try:
+        resolved_ip = socket.gethostbyname(host)
+    except OSError as exc:
+        raise ValueError(f"Cannot resolve attachment server host {host!r}: {exc}") from exc
+    host_bytes = resolved_ip.encode("ascii")
+    if len(host_bytes) > 255:
+        raise ValueError("Resolved attachment server IPv4 address is invalid")
     body = (bytes([len(host_bytes)]) + host_bytes + struct.pack(">HH", port, 0)
             + sign + alarm.encode("ascii").ljust(32, bytes([0])) + (bytes([0]) * 16))
     server_seq = _next_server_seq(terminal_id)
     writer.write(build_packet(0x9208, term_bcd, server_seq, body))
     await writer.drain()
-    logger.info("[avs-ia][subiao] -> 0x9208 terminal=%s seq=%s alarm=%s host=%s:%s",
-                terminal_id, server_seq, alarm, host, port)
+    logger.info("[avs-ia][subiao] -> 0x9208 terminal=%s seq=%s alarm=%s endpoint=%s:%s (resolved_from=%s)",
+                terminal_id, server_seq, alarm, resolved_ip, port, host)
     return {"ok": True, "seq": server_seq, "jt_msg_id": "0x9208", "alarm_id": alarm,
             "server_host": host, "server_port": port}
 
