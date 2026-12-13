@@ -42,6 +42,17 @@ def ingest_file(local_path):
     try:
         rel=p.resolve().relative_to(DATA).as_posix()
         parts=rel.split("/")
+        # DVR stores the requested clip inside a folder named video_completo.
+        # Normalize its generated filename to the canonical evidence filename.
+        if len(parts)==8 and parts[2]=="AVS_IA" and parts[6]=="video_completo":
+            canonical=DATA.joinpath(*parts[:6],"video_completo.mp4")
+            canonical.parent.mkdir(parents=True,exist_ok=True)
+            if p != canonical:
+                if canonical.exists(): canonical.unlink()
+                p.replace(canonical)
+                p=canonical
+            rel=p.relative_to(DATA).as_posix()
+            parts=rel.split("/")
         if len(parts)!=7 or parts[2]!="AVS_IA":
             log.error("Ruta FTP no valida, archivo conservado: %s",rel); return
         tenant=parts[0]
