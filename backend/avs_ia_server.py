@@ -870,8 +870,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             "image/jpeg": "jpg", "image/tiff": "tif", "video/x-ms-wmv": "wmv",
             "video/x-msvideo": "avi", "video/mp4": "mp4", "audio/mpeg": "mp3", "audio/wav": "wav",
         }.get(content_type, "bin")
-        filename = ("foto." if media_kind == "photo" else
-                    "video_completo." if media_kind == "video" else "media_") + ext
+        filename = ("foto." + ext if media_kind == "photo" else
+                    _event_video_filename(alert, device_dt) if media_kind == "video" else "media_" + ext)
         alert_folder = safe(alert_id or ("unassigned-" + str(media_id)))
         key = (f"SentinelX/{safe(tenant_id)}/{safe(company_id)}/AVS_IA/{safe(terminal_id)}/"
                f"{date_part}/{alert_folder}/{filename}")
@@ -895,6 +895,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                    "video_completo_size": stored["size"], "video_completo_uploaded_at": now,
                                    "evidence_key": stored["key"], "evidence_content_type": content_type,
                                    "evidence_size": stored["size"], "evidence_uploaded_at": now,
+                                   "evidence_filename": filename, "video_filename": filename,
                                    "video_status": "uploaded"})
                 await db.avs_ia_alertas.update_one(
                     {"_id": alert["_id"]},
@@ -5238,7 +5239,8 @@ async def avs_ia_ftp_ingest(
                            "video_status": "uploaded"})
             if slot == "video_completo":
                 update.update({"evidence_key": key, "evidence_content_type": content_type,
-                               "evidence_size": len(payload), "evidence_uploaded_at": now})
+                               "evidence_size": len(payload), "evidence_uploaded_at": now,
+                               "evidence_filename": stored_filename, "video_filename": stored_filename})
         await db.avs_ia_alertas.update_one(
             {"_id": alert_oid}, {"$set": update, "$push": {"evidence_files": entry}},
         )
