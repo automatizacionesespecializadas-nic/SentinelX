@@ -1177,27 +1177,6 @@ export function AvsIaPanel() {
         </View>
       </View>
 
-      <View style={{ marginTop: spacing.md, marginBottom: spacing.md }}>
-        <View style={styles.sectionHdr}>
-          <AlertTriangle size={16} color={colors.tactical.panic} />
-          <Text style={styles.sectionTitle}>Alertas activas de mi empresa</Text>
-          <Text style={styles.sectionBadge}>{alerts.length}</Text>
-        </View>
-        {alerts.length === 0 ? (
-          <Text style={styles.empty}>No hay alertas activas recibidas.</Text>
-        ) : (
-          alerts.slice(0, 20).map((a, idx) => {
-            const info = _alarmTypeInfo(a);
-            return (
-              <View key={a.id || `${a.terminal_id}-${a.received_at}-${idx}`} style={[styles.alertCard, { borderLeftColor: info.color }]}>
-                <Text style={styles.alertTitle}>{info.icon} {a.notification_title || info.label}</Text>
-                <Text style={styles.alertMeta}>DVR: {a.terminal_id || "Sin ID"} · {fmtDateTime(a.received_at)}</Text>
-              </View>
-            );
-          })
-        )}
-      </View>
-
       {/* ═══════════════════════════════════════════════════════
           CÁMARAS CON ALERTAS — UX jerárquica
           Cada cámara muestra: nombre, estado, contador de alertas.
