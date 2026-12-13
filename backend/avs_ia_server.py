@@ -659,6 +659,28 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                               "status": "awaiting_upload", "created_at": now}},
                     upsert=True,
                 )
+                # 0x0805 only confirms that the camera created the media ID.
+                # Explicitly request that stored image with JT/T 808-2019 0x8805.
+                try:
+                    upload_cmd = await send_stored_media_upload_cmd(
+                        terminal_id=terminal_id, media_id=media_id, delete_flag=0
+                    )
+                    await db["avs_ia_media_pending"].update_one(
+                        {"terminal_id": terminal_id, "media_id": media_id},
+                        {"$set": {"upload_request_seq": upload_cmd["seq"],
+                                  "upload_request_status": "sent",
+                                  "upload_requested_at": now}},
+                    )
+                    logger.info("[avs-ia] -> JT808 0x8805 request stored media terminal=%s media_id=%s seq=%s",
+                                terminal_id, media_id, upload_cmd["seq"])
+                except Exception as exc:
+                    await db["avs_ia_media_pending"].update_one(
+                        {"terminal_id": terminal_id, "media_id": media_id},
+                        {"$set": {"status": "upload_request_failed",
+                                  "last_error": str(exc), "last_error_at": now}},
+                    )
+                    logger.exception("[avs-ia] Could not request stored media terminal=%s media_id=%s",
+                                     terminal_id, media_id)
         logger.info("[avs-ia] <- 0x0805 terminal=%s request_seq=%s result=%s media_ids=%s",
                     terminal_id, command_seq, result_code, media_ids)
         return
@@ -6752,6 +6774,26 @@ async def send_camera_capture_cmd(*, terminal_id: str, channel: int = 1) -> dict
     await writer.drain()
     logger.info("[avs-ia] -> JT808 0x8801 photo capture terminal=%s seq=%s channel=%s", terminal_id, server_seq, channel)
     return {"ok": True, "seq": server_seq, "jt_msg_id": "0x8801", "channel": int(channel)}
+async def send_stored_media_upload_cmd(*, terminal_id: str, media_id: int, delete_flag: int = 0) -> dict:
+    """Send JT/T 808-2019 0x8805 to upload one stored multimedia item."""
+    writer = active_connections.get(terminal_id)
+    if not writer:
+        raise TerminalNotConnectedError(terminal_id)
+    if not 1 <= int(media_id) <= 0xFFFFFFFF:
+        raise ValueError("media_id must be a positive DWORD")
+    if int(delete_flag) not in (0, 1):
+        raise ValueError("delete_flag must be 0 or 1")
+    term_bcd = getattr(writer, "_avs_ia_header_bcd", None)
+    if term_bcd is None:
+        raise ValueError("Original terminal BCD header is unavailable")
+    body = struct.pack(">IB", int(media_id), int(delete_flag))
+    server_seq = _next_server_seq(terminal_id)
+    writer.write(build_packet(0x8805, term_bcd, server_seq, body))
+    await writer.drain()
+    return {"ok": True, "seq": server_seq, "jt_msg_id": "0x8805",
+            "media_id": int(media_id), "delete_flag": int(delete_flag)}
+
+
 async def send_media_resource_query_cmd(*, terminal_id: str, channel: int, start_time: str, end_time: str) -> dict:
     """Send JT/T 1078 0x9205 to query historical recordings."""
     writer = active_connections.get(terminal_id)
