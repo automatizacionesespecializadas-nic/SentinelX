@@ -1468,6 +1468,16 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     # con el mismo alarm_flag abre una entrada nueva
                     # (distinto _id) — correcto, es un incidente nuevo.
                     alarm_now = datetime.now(timezone.utc)
+                    terminal_scope = await db.avs_ia_terminals.find_one(
+                        {"terminal_id": terminal_id},
+                        {"_id": 0, "tenant_id": 1, "empresa_id": 1},
+                    ) or {}
+                    scope_fields = {
+                        k: v for k, v in {
+                            "tenant_id": terminal_scope.get("tenant_id"),
+                            "empresa_id": terminal_scope.get("empresa_id"),
+                        }.items() if v not in (None, "")
+                    }
                     alarm_result = await db.avs_ia_alertas.update_one(
                         {
                             "terminal_id": terminal_id,
@@ -1486,6 +1496,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                 "event_category": "JT/T 808",
                                 "event_code": f"0x0200:ALARM_FLAG:0x{af:08X}",
                                 "alarm_bits_decoded": labels,
+                                **scope_fields,
                             },
                             "$setOnInsert": {
                                 "terminal_id": terminal_id,
@@ -1508,6 +1519,13 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                             )
                         except Exception:
                             logger.exception("[avs-ia] No pude encolar evidencia obligatoria para alarm_flag terminal=%s", terminal_id)
+                    logger.info(
+                        "[avs-ia] ALERT_PERSISTED source=0x0200 terminal=%s empresa_id=%s tenant_id=%s matched=%s modified=%s upserted_id=%s flag=0x%08X",
+                        terminal_id, scope_fields.get("empresa_id"), scope_fields.get("tenant_id"),
+                        alarm_result.matched_count, alarm_result.modified_count,
+                        str(alarm_result.upserted_id) if alarm_result.upserted_id else None,
+                        gps["alarm_flag"],
+                    )
                     print(f"[avs-ia] 🚨 alerta activa terminal={terminal_id} flag=0x{gps['alarm_flag']:08X} → {label_str}")
                 except Exception:
                     logger.exception("Mongo upsert avs_ia_alertas falló")
@@ -1798,12 +1816,23 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         )
         try:
             event_now = datetime.now(timezone.utc)
+            terminal_scope = await db.avs_ia_terminals.find_one(
+                {"terminal_id": terminal_id},
+                {"_id": 0, "tenant_id": 1, "empresa_id": 1},
+            ) or {}
+            scope_fields = {
+                k: v for k, v in {
+                    "tenant_id": terminal_scope.get("tenant_id"),
+                    "empresa_id": terminal_scope.get("empresa_id"),
+                }.items() if v not in (None, "")
+            }
             event_result = await db.avs_ia_alertas.update_one(
                 dedupe_key,
                 {
                     "$set": {
                         **{k: v for k, v in alarm_doc.items() if v is not None},
                         "last_seen_at": event_now,
+                        **scope_fields,
                         **({"ended_at": event_now, "event_status": "END"} if alarm_doc.get("alarm_state") == 2 else {}),
                     },
                     "$setOnInsert": {
@@ -1823,6 +1852,13 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     )
                 except Exception:
                     logger.exception("[avs-ia] No pude encolar evidencia obligatoria para 0x0B12 terminal=%s", terminal_id)
+            logger.info(
+                "[avs-ia] ALERT_PERSISTED source=0x0B12 terminal=%s empresa_id=%s tenant_id=%s matched=%s modified=%s upserted_id=%s body_hex=%s",
+                terminal_id, scope_fields.get("empresa_id"), scope_fields.get("tenant_id"),
+                event_result.matched_count, event_result.modified_count,
+                str(event_result.upserted_id) if event_result.upserted_id else None,
+                body.hex(),
+            )
             print(
                 f"[avs-ia] 🚨 AI ALERT terminal={terminal_id} "
                 f"tipo={alarm_doc['alarm_type_label']} "
@@ -6011,6 +6047,12 @@ async def avs_ia_alerts(
                     v = v.replace(tzinfo=timezone.utc)
                 r[dt_field] = v.isoformat()
         rows.append(r)
+    logger.info(
+        "[avs-ia] ALERTS_LIST company=%s role=%s estado=%s assigned_terminals=%s returned=%s",
+        str(user.empresa_id), user.role, estado,
+        len(assigned_terminals) if user.role != "super_admin" else "all",
+        len(rows),
+    )
     return {"alertas": rows}
 
 
