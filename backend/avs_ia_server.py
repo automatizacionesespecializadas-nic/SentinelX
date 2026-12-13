@@ -731,6 +731,53 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                 logger.exception("Error enviando 0x8107 oportunista")
 
     terminal_id = resolved_id  # alias interno para el resto del handler
+
+    # El Streamax puede mantener la sesión enviando únicamente heartbeat/GPS
+    # sin repetir 0x0100. Para DVRs ya asignados, usar esos mensajes válidos
+    # como disparador del saludo diario; nunca auto-registrar ni saludar equipos
+    # sin empresa y conductor asignados.
+    if msg_id in (0x0002, 0x0200):
+        try:
+            assigned = await db.avs_ia_terminals.find_one(
+                {
+                    "terminal_id": terminal_id,
+                    "assignment_status": "assigned",
+                    "tenant_id": {"$nin": [None, ""]},
+                    "driver_name": {"$nin": [None, ""]},
+                },
+                {"_id": 0, "driver_name": 1, "tenant_id": 1, "empresa_id": 1},
+            )
+            driver_name = str((assigned or {}).get("driver_name") or "").strip()
+            if driver_name:
+                offset_hours = int(os.environ.get("AVS_IA_DEVICE_TIMEZONE_OFFSET_HOURS", "-6"))
+                local_day = datetime.now(timezone.utc).astimezone(
+                    timezone(timedelta(hours=offset_hours))
+                ).strftime("%Y-%m-%d")
+                welcome_text = (
+                    f"¡Hola, {driver_name}! Vamos por un excelente y seguro día. "
+                    "¡Alguien especial nos espera en casa!"
+                )
+                queued = await db["avs_ia_commands_pending"].update_one(
+                    {"terminal_id": terminal_id, "cmd": "welcome_tts", "welcome_date": local_day},
+                    {"$setOnInsert": {
+                        "terminal_id": terminal_id,
+                        "cmd": "welcome_tts",
+                        "welcome_date": local_day,
+                        "params": {"text": welcome_text, "flag": 0x08, "driver_name": driver_name},
+                        "status": "pending",
+                        "created_at": datetime.now(timezone.utc),
+                        "created_by": "jt808_heartbeat_or_gps",
+                    }},
+                    upsert=True,
+                )
+                if queued.upserted_id:
+                    logger.info(
+                        "[avs-ia][welcome] queued from msg_id=0x%04X terminal=%s driver=%s date=%s",
+                        msg_id, terminal_id, driver_name, local_day,
+                    )
+        except Exception:
+            logger.exception("[avs-ia][welcome] No se pudo encolar saludo desde msg_id=0x%04X terminal=%s",
+                             msg_id, terminal_id)
     print(f"[avs-ia] ← terminal={terminal_id} msg_id=0x{msg_id:04X} seq={client_seq} from {peer}")
 
     # TRACE INCONDICIONAL: escribimos la decisión del handler a Mongo
