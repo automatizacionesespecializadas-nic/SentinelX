@@ -46,6 +46,26 @@ type AvsAlert = {
   photo_key?: string | null;
 };
 
+
+/** Canal físico por categoría: DMS/FR = cabina CH2; ADAS = frontal CH1. */
+export function getAvsIaEventChannel(alert: {
+  alarm_type?: number | null;
+  event_category?: string | null;
+  alarm_type_label?: string | null;
+  notification_title?: string | null;
+}): number {
+  const category = String(alert?.event_category || "").toLowerCase();
+  const label = String(alert?.alarm_type_label || alert?.notification_title || "").toLowerCase();
+  const type = Number(alert?.alarm_type);
+  if (type === 2 || category.includes("adas") || label.includes("adas")) return 1;
+  if (type === 1 || type === 3 || category.includes("dms") ||
+      category.includes("facial") || category === "fr" ||
+      label.includes("dms") || label.includes("facial") ||
+      label.includes("reconocimiento facial")) return 2;
+  // Mantener compatibilidad con alertas antiguas sin clasificación fiable.
+  return 2;
+}
+
 // ----- helpers de persistencia -----
 function readSeen(): Set<string> {
   if (Platform.OS !== "web") return new Set();
