@@ -575,10 +575,13 @@ function AdminTabsView({ role }: { role: string }) {
           pánico (notif_panico.view). Click "Ver cámara" → abre el panel
           AVS IA en Operaciones, igual que pánico abre la lista. */}
       <AvsIaAlertNotifier
-        onOpen={() => {
-          setPresetFilter(null);
-          setGroup("operaciones");
-          setTab("avs_ia");
+        onOpen={(alert) => {
+          const terminalId = String(alert?.terminal_id || "").trim();
+          if (!terminalId) return;
+          router.push({
+            pathname: "/avs-ia/stream/[terminalId]",
+            params: { terminalId, channel: "2" },
+          });
         }}
       />
       {/* Top-level group nav */}
