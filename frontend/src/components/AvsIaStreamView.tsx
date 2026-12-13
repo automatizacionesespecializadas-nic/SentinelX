@@ -22,9 +22,11 @@ import { storage } from "@/src/utils/storage";
 export function AvsIaStreamView({
   terminalId,
   onBack,
+  initialChannel = 1,
 }: {
   terminalId: string;
   onBack: () => void;
+  initialChannel?: number;
 }) {
   const insets = useSafeAreaInsets();
   const [streamData, setStreamData] = useState<{
@@ -134,7 +136,7 @@ export function AvsIaStreamView({
   // Los DVRs Streamax AD Plus típicamente exponen 1-4 canales según
   // el modelo. Cambiar de canal re-envía el 0x9101 con channel=N para
   // que el DVR cambie la cámara que está publicando en LKM.
-  const [channel, setChannel] = useState(1);
+  const [channel, setChannel] = useState(initialChannel === 2 ? 2 : 1);
 
   // Handler de cambio de canal: limpia el player INMEDIATAMENTE para
   // que no quede mostrando el canal viejo mientras el DVR cambia y
