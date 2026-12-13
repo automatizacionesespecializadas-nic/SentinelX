@@ -1,7 +1,7 @@
 import os, logging, threading, time, mimetypes
 from pathlib import Path
 import requests
-from pyftpdlib.authorizers import BaseAuthorizer, AuthenticationFailed
+from pyftpdlib.authorizers import DummyAuthorizer, AuthenticationFailed
 from pyftpdlib.handlers import FTPHandler
 from pyftpdlib.servers import FTPServer
 
@@ -18,7 +18,7 @@ PASV_PORT=int(os.getenv("FTP_PASV_EXTERNAL_PORT","30000"))
 UPLOADS=set()
 LOCK=threading.Lock()
 
-class TenantAuthorizer(BaseAuthorizer):
+class TenantAuthorizer(DummyAuthorizer):
     def has_user(self, username): return bool(username)
     def validate_authentication(self, username, password, handler):
         try:
@@ -87,7 +87,13 @@ class Handler(FTPHandler):
         self.respond("229 Entering Extended Passive Mode (|||%d|)" % PASV_PORT)
     def on_file_received(self, file):
         log.info("FTP file received: %s",file)
-        threading.Thread(target=ingest_file,args=(file,),daemon=True).start()
+        key=str(file)
+        with LOCK: UPLOADS.add(key)
+        def run():
+            try: ingest_file(file)
+            finally:
+                with LOCK: UPLOADS.discard(key)
+        threading.Thread(target=run,daemon=True).start()
     def on_incomplete_file_received(self,file): log.warning("Incomplete FTP transfer: %s",file)
 
 server=FTPServer(("0.0.0.0",int(os.getenv("FTP_CONTROL_PORT","2121"))),Handler)
