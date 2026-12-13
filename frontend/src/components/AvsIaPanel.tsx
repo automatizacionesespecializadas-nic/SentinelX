@@ -283,6 +283,11 @@ export function AvsIaPanel() {
   const [status, setStatus] = useState<StatusRes | null>(null);
   const [terminals, setTerminals] = useState<Terminal[]>([]);
   const [alerts, setAlerts] = useState<AvsIaAlert[]>([]);
+  const [alertDateFrom, setAlertDateFrom] = useState("");
+  const [alertDateTo, setAlertDateTo] = useState("");
+  const [alertPlateFilter, setAlertPlateFilter] = useState("");
+  const [alertDriverFilter, setAlertDriverFilter] = useState("");
+  const [alertTotalCount, setAlertTotalCount] = useState(0);
   const [loading, setLoading] = useState(false);
   const [zlmResult, setZlmResult] = useState<string | null>(null);
   // Panel de debug visible IN-SITU — en lugar de depender de Alert.alert
@@ -313,6 +318,16 @@ export function AvsIaPanel() {
   // empresa no tiene TZ configurada, caemos a la del browser.
   const { empresa } = useAuth();
   const tenantTz = empresa?.timezone || null;
+  const tenantToday = (tz: string | null) => {
+    const parts = new Intl.DateTimeFormat("en-CA", { timeZone: tz || undefined, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+    const pick = (type: string) => parts.find((p) => p.type === type)?.value || "";
+    return `${pick("year")}-${pick("month")}-${pick("day")}`;
+  };
+  useEffect(() => {
+    const today = tenantToday(tenantTz);
+    setAlertDateFrom(today);
+    setAlertDateTo(today);
+  }, [tenantTz]);
   const fmtDateTime = useCallback(
     (iso: string | null | undefined) => {
       if (!iso) return "";
@@ -354,13 +369,23 @@ export function AvsIaPanel() {
       const [s, t, a, d, c] = await Promise.all([
         apiGet<StatusRes>("/api/avs-ia/status", token),
         apiGet<{ terminals: Terminal[] }>("/api/avs-ia/terminals", token),
-        apiGet<{ alertas: AvsIaAlert[] }>("/api/avs-ia/alerts", token),
+        apiGet<{ alertas: AvsIaAlert[]; total_count?: number }>(
+          `/api/avs-ia/alerts?${[
+            "limit=500",
+            alertDateFrom ? `fecha_desde=${encodeURIComponent(alertDateFrom)}` : "",
+            alertDateTo ? `fecha_hasta=${encodeURIComponent(alertDateTo)}` : "",
+            alertPlateFilter.trim() ? `placa=${encodeURIComponent(alertPlateFilter.trim())}` : "",
+            alertDriverFilter.trim() ? `conductor=${encodeURIComponent(alertDriverFilter.trim())}` : "",
+          ].filter(Boolean).join("&")}`,
+          token,
+        ),
         apiGet<any[]>("/api/avs-ia/drivers", token).catch(() => []),
         apiGet<any[]>("/api/v1/clientes", token).catch(() => []),
       ]);
       setStatus(s);
       setTerminals(t.terminals || []);
       setAlerts(a.alertas || []);
+      setAlertTotalCount(Number(a.total_count ?? (a.alertas || []).length));
       setDrivers(Array.isArray(d) ? d : []);
       setClients(Array.isArray(c) ? c.filter((x) => x?.habilitado !== false) : []);
     } catch (e: any) {
@@ -368,7 +393,7 @@ export function AvsIaPanel() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [alertDateFrom, alertDateTo, alertPlateFilter, alertDriverFilter]);
 
   useEffect(() => {
     load();
@@ -1202,14 +1227,49 @@ export function AvsIaPanel() {
       </View>
 
       <View style={{ marginTop: spacing.sm, marginBottom: spacing.md }}>
-        <TouchableOpacity
-          onPress={() => { setDvrLinkOpen((v) => !v); setDvrLinkMessage(null); }}
-          style={[styles.btnPrimary, { alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 8 }]}
-          testID="avs-ia-add-dvr"
-        >
-          <Camera size={15} color="#fff" />
-          <Text style={styles.btnPrimaryText}>{dvrLinkOpen ? "Cerrar formulario" : "＋ Agregar DVR a mi empresa"}</Text>
-        </TouchableOpacity>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+          <TouchableOpacity
+            onPress={() => { setDvrLinkOpen((v) => !v); setDvrLinkMessage(null); }}
+            style={[styles.btnPrimary, { alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 8 }]}
+            testID="avs-ia-add-dvr"
+          >
+            <Camera size={15} color="#fff" />
+            <Text style={styles.btnPrimaryText}>{dvrLinkOpen ? "Cerrar formulario" : "＋ Agregar DVR a mi empresa"}</Text>
+          </TouchableOpacity>
+          <View style={{ backgroundColor: colors.tactical.panic, borderRadius: 14, paddingHorizontal: 10, paddingVertical: 6 }}>
+            <Text style={{ color: "#fff", fontSize: 12, fontWeight: "800" }}>{alertTotalCount} {alertTotalCount === 1 ? "alerta" : "alertas"}</Text>
+          </View>
+        </View>
+        <View style={{ marginTop: spacing.sm, padding: spacing.sm, borderRadius: 10, borderWidth: 1, borderColor: colors.surface.border, backgroundColor: colors.surface.card, gap: 8 }}>
+          <Text style={[styles.metaTxt, { fontWeight: "700", color: colors.text.primary }]}>Filtrar alertas</Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <View style={{ flex: 1, minWidth: 135 }}>
+              <Text style={[styles.metaTxt, { marginBottom: 3 }]}>Desde</Text>
+              <TextInput value={alertDateFrom} onChangeText={setAlertDateFrom} placeholder="AAAA-MM-DD" placeholderTextColor={colors.text.muted} autoCapitalize="none" style={{ backgroundColor: colors.surface.elevated, borderWidth: 1, borderColor: colors.surface.border, borderRadius: 7, paddingHorizontal: 9, paddingVertical: 8, color: colors.text.primary, fontSize: 13 }} />
+            </View>
+            <View style={{ flex: 1, minWidth: 135 }}>
+              <Text style={[styles.metaTxt, { marginBottom: 3 }]}>Hasta</Text>
+              <TextInput value={alertDateTo} onChangeText={setAlertDateTo} placeholder="AAAA-MM-DD" placeholderTextColor={colors.text.muted} autoCapitalize="none" style={{ backgroundColor: colors.surface.elevated, borderWidth: 1, borderColor: colors.surface.border, borderRadius: 7, paddingHorizontal: 9, paddingVertical: 8, color: colors.text.primary, fontSize: 13 }} />
+            </View>
+            <View style={{ flex: 1, minWidth: 135 }}>
+              <Text style={[styles.metaTxt, { marginBottom: 3 }]}>Placa</Text>
+              <TextInput value={alertPlateFilter} onChangeText={setAlertPlateFilter} placeholder="Buscar placa" placeholderTextColor={colors.text.muted} autoCapitalize="characters" style={{ backgroundColor: colors.surface.elevated, borderWidth: 1, borderColor: colors.surface.border, borderRadius: 7, paddingHorizontal: 9, paddingVertical: 8, color: colors.text.primary, fontSize: 13 }} />
+            </View>
+            <View style={{ flex: 1, minWidth: 135 }}>
+              <Text style={[styles.metaTxt, { marginBottom: 3 }]}>Conductor</Text>
+              <TextInput value={alertDriverFilter} onChangeText={setAlertDriverFilter} placeholder="Buscar conductor" placeholderTextColor={colors.text.muted} autoCapitalize="words" style={{ backgroundColor: colors.surface.elevated, borderWidth: 1, borderColor: colors.surface.border, borderRadius: 7, paddingHorizontal: 9, paddingVertical: 8, color: colors.text.primary, fontSize: 13 }} />
+            </View>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <TouchableOpacity onPress={load} disabled={loading} style={styles.btnPrimary}>
+              <Text style={styles.btnPrimaryText}>{loading ? "Consultando…" : "Aplicar filtros"}</Text>
+            </TouchableOpacity>
+            <TouchableOpacity onPress={() => { const today = tenantToday(tenantTz); setAlertDateFrom(today); setAlertDateTo(today); setAlertPlateFilter(""); setAlertDriverFilter(""); }} style={styles.btnGhost}>
+              <Text style={styles.btnGhostText}>Limpiar · Hoy</Text>
+            </TouchableOpacity>
+            <Text style={[styles.metaTxt, { marginLeft: "auto" }]}>{alertTotalCount} resultados</Text>
+          </View>
+        </View>
         {dvrLinkOpen && (
           <View style={{ marginTop: spacing.sm, padding: spacing.md, borderRadius: 10, borderWidth: 1, borderColor: colors.surface.border, backgroundColor: colors.surface.card }}>
             <Text style={[styles.sectionTitle, { marginBottom: 4 }]}>Registrar DVR / vehículo en mi empresa</Text>
