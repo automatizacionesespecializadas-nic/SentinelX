@@ -187,7 +187,7 @@ async def _process_pending_doc(coll, doc) -> None:
         try:
             res = await send_camera_capture_cmd(
                 terminal_id=tid,
-                channel=int(params.get("channel", 1)),
+                channel=int(params.get("channel", 2)),
             )
             await coll.update_one({"_id": doc["_id"]}, {"$set": {
                 "status": "sent", "sent_at": _utcnow(), "result": res,
@@ -233,7 +233,7 @@ async def _process_pending_doc(coll, doc) -> None:
                 username=tenant_id,
                 password=ftp_password,
                 file_path=remote_path,
-                channel=int(params.get("channel", 1)),
+                channel=int(params.get("channel", 2)),
                 start_time=str(params["start_time"]),
                 end_time=str(params["end_time"]),
                 alarm_flag=int(params.get("alarm_flag", 0)),
@@ -260,7 +260,7 @@ async def _process_pending_doc(coll, doc) -> None:
         try:
             res = await send_media_resource_query_cmd(
                 terminal_id=tid,
-                channel=int(params.get("channel", 1)),
+                channel=int(params.get("channel", 2)),
                 start_time=str(params["start_time"]),
                 end_time=str(params["end_time"]),
             )
@@ -295,7 +295,7 @@ async def _process_pending_doc(coll, doc) -> None:
             from avs_ia_server import send_stream_stop_cmd  # type: ignore
             res = await send_stream_stop_cmd(
                 terminal_id=tid,
-                channel=int(params.get("channel", 1)),
+                channel=int(params.get("channel", 2)),
                 close_type=int(params.get("close_type", 0)),
                 stream_type=int(params.get("stream_type", 0)),
                 data_type=int(params.get("data_type", 0)),
@@ -303,7 +303,7 @@ async def _process_pending_doc(coll, doc) -> None:
             ack_fields = {
                 "jt_msg_id": "0x9102",
                 "jt_seq": int(res.get("seq")) if res.get("seq") is not None else None,
-                "channel": int(params.get("channel", 1)),
+                "channel": int(params.get("channel", 2)),
                 "data_type": int(params.get("data_type", 0)),
                 "close_type": int(params.get("close_type", 0)),
                 "stream_type": int(params.get("stream_type", 0)),
@@ -340,14 +340,14 @@ async def _process_pending_doc(coll, doc) -> None:
             server_ip=params.get("server_ip"),
             tcp_port=params.get("tcp_port"),
             udp_port=int(params.get("udp_port", 0)),
-            channel=int(params.get("channel", 1)),
+            channel=int(params.get("channel", 2)),
             data_type=int(params.get("data_type", 0)),
             stream_type=int(params.get("stream_type", 0)),
         )
         ack_fields = {
             "jt_msg_id": "0x9101",
             "jt_seq": int(res.get("seq")) if res.get("seq") is not None else None,
-            "channel": int(params.get("channel", 1)),
+            "channel": int(params.get("channel", 2)),
             "data_type": int(params.get("data_type", 0)),
             "close_type": None,
             "stream_type": int(params.get("stream_type", 0)),
