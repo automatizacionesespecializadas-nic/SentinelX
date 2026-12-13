@@ -37,7 +37,7 @@ import { storage } from "@/src/utils/storage";
 import { useAuth } from "@/src/context/AuthContext";
 import { useRouter } from "expo-router";
 import SearchableRefSelect from "@/src/components/crud/SearchableRefSelect";
-import { getAvsIaEventChannel } from "@/src/components/AvsIaAlertNotifier";
+import { getAvsIaEventChannel, getAvsIaTerminalSuffix } from "@/src/components/AvsIaAlertNotifier";
 
 // CRÍTICO: reutilizamos el resolver centralizado del api/client.ts.
 // Antes esto usaba `Constants.expoConfig.extra.EXPO_BACKEND_URL` o
@@ -1002,8 +1002,7 @@ export function AvsIaPanel() {
   const shortId = (id: string | null | undefined): string => {
     if (!id) return "?";
     if (id.startsWith("unknown-")) return "cámara pendiente de ID";
-    if (id.length > 10) return `…${id.slice(-8)}`;
-    return id;
+    return getAvsIaTerminalSuffix(id) || "?";
   };
   const labelForTerminalId = (id: string | null | undefined): string => {
     if (!id) return "cámara ?";
@@ -1678,7 +1677,7 @@ function AlertInlineDetail({
   };
   addRow("ID de evento", alert.id);
   addRow("Cámara", termLabel);
-  addRow("Terminal ID", alert.terminal_id);
+  addRow("Identificador DVR", getAvsIaTerminalSuffix(alert.terminal_id) || "?");
   addRow("Recibida", fmtDateTime(alert.received_at));
   addRow("Hora dispositivo", fmtDateTime(alert.device_time));
   if (typeof alert.alarm_state === "number") {
