@@ -436,12 +436,12 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             if not assigned:
                 logger.info(
                     "[avs-ia][welcome] skip: DVR sin asignación válida terminal=%s msg_id=0x%04X",
-                    terminal_id, msg_id,
+                    resolved_id, msg_id,
                 )
             elif not driver_name:
                 logger.info(
                     "[avs-ia][welcome] skip: DVR asignado sin driver_name terminal=%s msg_id=0x%04X",
-                    terminal_id, msg_id,
+                    resolved_id, msg_id,
                 )
             if driver_name:
                 offset_hours = int(os.environ.get("AVS_IA_DEVICE_TIMEZONE_OFFSET_HOURS", "-6"))
@@ -2055,10 +2055,12 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
     print(f"[avs-ia] ✓ conexión de {peer}")
     buf = bytearray()
     terminal_id_for_cleanup: Optional[str] = None
+    close_reason = "peer_eof"
     try:
         while True:
             chunk = await reader.read(4096)
             if not chunk:
+                close_reason = "peer_eof"
                 break
             buf.extend(chunk)
             # Extraer frames completos 0x7e ... 0x7e
@@ -2243,14 +2245,21 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
                 except Exception:
                     logger.exception("Error procesando frame")
     except (asyncio.IncompleteReadError, ConnectionResetError):
-        pass
-    except Exception:
+        close_reason = "connection_reset"
+    except Exception as exc:
+        close_reason = f"error:{type(exc).__name__}"
         logger.exception(f"Error en conexión {peer}")
     finally:
-        print(f"[avs-ia] ✗ desconexión {peer}")
-        # Limpiar active_connections si el writer sigue siendo el nuestro
-        if terminal_id_for_cleanup and active_connections.get(terminal_id_for_cleanup) is writer:
-            active_connections.pop(terminal_id_for_cleanup, None)
+        # El header JT808 de Streamax puede venir en ceros; limpiar usando
+        # la identidad canónica asociada al writer, nunca el BCD crudo.
+        cleanup_id = getattr(writer, "_avs_ia_resolved_id", None) or terminal_id_for_cleanup
+        removed_current = bool(cleanup_id and active_connections.get(cleanup_id) is writer)
+        if removed_current:
+            active_connections.pop(cleanup_id, None)
+        print(
+            f"[avs-ia] ✗ desconexión peer={peer} terminal={cleanup_id or 'unknown'} "
+            f"reason={close_reason} active_writer_removed={removed_current}"
+        )
         try:
             writer.close()
             await writer.wait_closed()
