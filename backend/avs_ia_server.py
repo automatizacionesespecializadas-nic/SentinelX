@@ -940,7 +940,12 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             def _bcd_dt(raw):
                 digits = "".join(f"{(b >> 4) & 0x0F}{b & 0x0F}" for b in raw)
                 try:
-                    return datetime.strptime(digits, "%y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+                    # Streamax DVR timestamps follow the configured camera timezone.
+                    # Nicaragua default is UTC-6; normalize to UTC before comparing
+                    # with server-received event timestamps and requesting FTP clips.
+                    offset_hours = int(os.environ.get("AVS_IA_DEVICE_TIMEZONE_OFFSET_HOURS", "-6"))
+                    device_tz = timezone(timedelta(hours=offset_hours))
+                    return datetime.strptime(digits, "%y%m%d%H%M%S").replace(tzinfo=device_tz).astimezone(timezone.utc)
                 except Exception:
                     return None
             resources.append({
@@ -1001,11 +1006,17 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         alert_doc = await db.avs_ia_alertas.find_one({"_id": ObjectId(str(alert_id))})
                         terminal_doc = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id}) or {}
                         if alert_doc and terminal_doc.get("tenant_id") and terminal_doc.get("empresa_id"):
-                            event_time = datetime.fromisoformat(
-                                str(alert_doc.get("device_time") or alert_doc.get("received_at")).replace("Z", "+00:00")
-                            )
+                            # Use server receipt time as the canonical event instant.
+                            # DVR BCD clocks are local-time values and can be offset from UTC.
+                            raw_event_time = alert_doc.get("received_at") or alert_doc.get("device_time")
+                            if isinstance(raw_event_time, datetime):
+                                event_time = raw_event_time
+                            else:
+                                event_time = datetime.fromisoformat(str(raw_event_time).replace("Z", "+00:00"))
                             if event_time.tzinfo is None:
                                 event_time = event_time.replace(tzinfo=timezone.utc)
+                            else:
+                                event_time = event_time.astimezone(timezone.utc)
                             # Clip completo: 3 s antes del inicio, toda la duración
                             # del evento y 3 s después de su cierre. Si aún no llegó END,
                             # usamos el instante de detección como límite provisional.
@@ -1341,29 +1352,17 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     try:
                         from bson import ObjectId
                         event_alert_id = str(event_result.upserted_id)
-                        # Request native T/JSATL12 evidence only when the camera advertised files.
-                        sign_hex = str(event_tlv.get("evidence_id_hex") or "")
-                        file_count = int(event_tlv.get("evidence_file_count") or 0)
-                        if sign_hex and len(sign_hex) == 32 and file_count > 0:
-                            await db["avs_ia_commands_pending"].insert_one({
-                                "terminal_id": terminal_id,
-                                "cmd": "request_subiao_upload",
-                                "params": {"alert_id": event_alert_id, "sign_hex": sign_hex,
-                                           "file_count": file_count},
-                                "status": "pending", "created_at": now,
-                                "not_before": now + timedelta(seconds=2),
-                                "created_by": "avs_ia_subiao_auto_evidence",
-                            })
-                            await db.avs_ia_alertas.update_one(
-                                {"_id": ObjectId(event_alert_id)},
-                                {"$set": {"subiao_status": "request_queued",
-                                          "subiao_expected_files": file_count}},
-                            )
-                            logger.info("[avs-ia][subiao] queued 0x9208 terminal=%s alert=%s files=%s",
-                                        terminal_id, event_alert_id, file_count)
-                        else:
-                            logger.info("[avs-ia][subiao] no attachment sign/count terminal=%s tlv=0x%02X count=%s",
-                                        terminal_id, tlv_id, file_count)
+                        # This Streamax firmware rejected JT/T JSATL12 0x9208.
+                        # Do not keep retrying an unsupported attachment command.
+                        # Evidence recovery continues through the confirmed JT/T 1078
+                        # 0x9205 inventory + 0x9206 FTP path below.
+                        await db.avs_ia_alertas.update_one(
+                            {"_id": ObjectId(event_alert_id)},
+                            {"$set": {"subiao_status": "rejected",
+                                      "subiao_ack_result_text": "DVR rejected 0x9208; using JT1078/FTP fallback"}},
+                        )
+                        logger.warning("[avs-ia][subiao] 0x9208 disabled after DVR rejection; using JT1078/FTP terminal=%s alert=%s",
+                                       terminal_id, event_alert_id)
                         event_time = datetime.fromisoformat(str(gps["timestamp"]).replace("Z", "+00:00"))
                         if event_time.tzinfo is None:
                             event_time = event_time.replace(tzinfo=timezone.utc)
