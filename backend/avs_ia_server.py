@@ -5457,8 +5457,9 @@ async def avs_ia_terminal_assignment(
         payload = {}
     requested_tenant_id = str((payload or {}).get("tenant_id") or "").strip()
     tenant_id = requested_tenant_id if user.role == "super_admin" else str(user.empresa_id or "")
-    # empresa_id es el tenant; cliente_id identifica la empresa operativa.
-    client_id = str((payload or {}).get("cliente_id") or "").strip()
+    # empresa_id y tenant_id se derivan de la sesión autenticada; no se solicita
+    # una segunda empresa propietaria. El vínculo opcional a cliente se gestiona aparte.
+    client_id = ""
     vehicle_plate = str((payload or {}).get("vehicle_plate") or "").strip().upper()
     vehicle_vin = str((payload or {}).get("vin") or "").strip().upper()
     alias = str((payload or {}).get("alias") or "").strip()[:80]
@@ -5478,14 +5479,7 @@ async def avs_ia_terminal_assignment(
     db = request.app.state.db
     if not await db.empresas.find_one({"id": tenant_id, "deleted_at": None}, {"_id": 1}):
         raise HTTPException(status_code=404, detail="Tenant no encontrado")
-    if not client_id:
-        raise HTTPException(status_code=400, detail="Debe seleccionar la empresa a la que pertenece el DVR")
-    client_doc = await db.clientes.find_one(
-        {"id": client_id, "empresa_id": tenant_id, "deleted_at": None, "habilitado": {"$ne": False}},
-        {"_id": 0, "id": 1, "nombre": 1},
-    )
-    if not client_doc:
-        raise HTTPException(status_code=404, detail="La empresa seleccionada no pertenece a este tenant o está inactiva")
+    client_doc = None
     terminal = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id, "superseded_by": {"$exists": False}})
     if not terminal:
         raise HTTPException(status_code=404, detail="Este ID de DVR todavía no está registrado en AVS-IA. Encienda el equipo y verifique su conexión JT808.")
@@ -5494,8 +5488,8 @@ async def avs_ia_terminal_assignment(
         raise HTTPException(status_code=409, detail="Este DVR ya está vinculado a otro tenant. Solicite la reasignación a un super administrador.")
     now = datetime.now(timezone.utc)
     assignment_fields = {
-        "tenant_id": tenant_id, "empresa_id": tenant_id, "cliente_id": client_id,
-        "cliente_nombre": client_doc.get("nombre"), "assignment_status": "assigned",
+        "tenant_id": tenant_id, "empresa_id": tenant_id, "cliente_id": None,
+        "cliente_nombre": None, "assignment_status": "assigned",
         "assignment_updated_at": now, "assignment_updated_by": user.user_id,
         "alias": alias, "enabled": True, "deleted_at": None,
     }
@@ -5534,13 +5528,13 @@ async def avs_ia_terminal_assignment(
         {"$set": {
             "tenant_id": tenant_id,
             "empresa_id": tenant_id,
-            "cliente_id": client_id,
-            "cliente_nombre": client_doc.get("nombre"),
+            "cliente_id": None,
+            "cliente_nombre": None,
         }},
     )
     return {"ok": True, "message": "DVR vinculado correctamente a la empresa", "terminal_id": terminal_id,
-            "tenant_id": tenant_id, "empresa_id": tenant_id, "cliente_id": client_id,
-            "cliente_nombre": client_doc.get("nombre"), "alias": alias,
+            "tenant_id": tenant_id, "empresa_id": tenant_id, "cliente_id": None,
+            "cliente_nombre": None, "alias": alias,
             "vehicle_plate": vehicle_plate, "vin": vehicle_vin,
             "driver_id": driver_id or None, "assignment_status": "assigned"}
 
