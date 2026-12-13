@@ -40,6 +40,7 @@ import logging
 import os
 import signal
 import sys
+import secrets
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -64,6 +65,8 @@ from avs_ia_server import (  # noqa: E402
     send_media_file_upload_cmd,
     send_subiao_attachment_request,
     decrypt_ftp_password,
+    encrypt_ftp_password,
+    hash_secret,
     start_avs_ia_server,
     stop_avs_ia_server,
     TerminalNotConnectedError,
@@ -249,12 +252,49 @@ async def _process_pending_doc(coll, doc) -> None:
             if not terminal_doc or not terminal_doc.get("tenant_id") or not terminal_doc.get("empresa_id"):
                 raise ValueError("Terminal has no tenant/company assignment")
             tenant_id = str(terminal_doc["tenant_id"])
-            tenant_ftp = await coll.database["avs_ia_tenant_ftp"].find_one({
-                "tenant_id": tenant_id, "enabled": True,
-            })
+            ftp_coll = coll.database["avs_ia_tenant_ftp"]
+            tenant_ftp = await ftp_coll.find_one({"tenant_id": tenant_id})
+            # Provisionamiento automático: el FTP Gateway autentica contra esta
+            # misma colección mediante /ftp-auth. No dependemos de que un operador
+            # haya generado manualmente las credenciales del tenant.
             if not tenant_ftp or not tenant_ftp.get("password_encrypted"):
-                raise ValueError("Tenant FTP credentials are not configured")
+                ftp_password = secrets.token_urlsafe(32)
+                now = _utcnow()
+                await ftp_coll.update_one(
+                    {"tenant_id": tenant_id},
+                    {"$set": {
+                        "tenant_id": tenant_id,
+                        "password_hash": hash_secret(ftp_password),
+                        "password_encrypted": encrypt_ftp_password(ftp_password),
+                        "enabled": True,
+                        "updated_at": now,
+                        "updated_by": "avs_ia_tcp_auto_provision",
+                    }, "$setOnInsert": {"created_at": now}},
+                    upsert=True,
+                )
+                tenant_ftp = await ftp_coll.find_one({"tenant_id": tenant_id})
+                log.info("[avs-ia] FTP credentials auto-provisioned tenant=%s", tenant_id)
+            elif not tenant_ftp.get("enabled", False):
+                await ftp_coll.update_one(
+                    {"tenant_id": tenant_id},
+                    {"$set": {"enabled": True, "updated_at": _utcnow()}},
+                )
             ftp_password = decrypt_ftp_password(tenant_ftp["password_encrypted"])
+            # Reencolar descargas anteriores que fallaron únicamente por la
+            # ausencia de credenciales; así no se pierde la prueba ya enviada.
+            retry_result = await coll.database["avs_ia_commands_pending"].update_many(
+                {
+                    "terminal_id": tid,
+                    "cmd": "download_video",
+                    "status": "error",
+                    "error": "Tenant FTP credentials are not configured",
+                },
+                {"$set": {"status": "pending", "retried_at": _utcnow()},
+                 "$unset": {"error": "", "errored_at": ""}},
+            )
+            if retry_result.modified_count:
+                log.info("[avs-ia] requeued FTP downloads after credential provisioning terminal=%s count=%s",
+                         tid, retry_result.modified_count)
             remote_path = str(params["file_path"])
             await asyncio.to_thread(
                 _prepare_ftp_directory, ftp_host, ftp_port, tenant_id, ftp_password, remote_path
