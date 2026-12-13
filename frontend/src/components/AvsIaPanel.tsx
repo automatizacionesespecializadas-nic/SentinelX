@@ -352,7 +352,7 @@ export function AvsIaPanel() {
       const [s, t, a, d, c] = await Promise.all([
         apiGet<StatusRes>("/api/avs-ia/status", token),
         apiGet<{ terminals: Terminal[] }>("/api/avs-ia/terminals", token),
-        apiGet<{ alertas: AvsIaAlert[] }>("/api/avs-ia/alerts?estado=activa", token),
+        apiGet<{ alertas: AvsIaAlert[] }>("/api/avs-ia/alerts", token),
         apiGet<any[]>("/api/avs-ia/drivers", token).catch(() => []),
         apiGet<any[]>("/api/v1/clientes", token).catch(() => []),
       ]);
@@ -1502,11 +1502,11 @@ export function AvsIaPanel() {
                 <View style={{ marginTop: spacing.sm }}>
                   <Text style={[styles.metaTxt, { marginBottom: 4, fontSize: 11 }]}>
                     <AlertTriangle size={11} color={colors.tactical.panic} />{" "}
-                    Eventos individuales activos: {camAlerts.length}
+                    Eventos individuales: {camAlerts.length}
                   </Text>
                   {camAlerts.length === 0 ? (
                     <Text style={[styles.empty, { fontSize: 11, paddingVertical: spacing.xs }]}>
-                      Sin alertas activas
+                      Sin eventos registrados
                     </Text>
                   ) : (
                     camAlerts.map((a, i) => {
@@ -1618,7 +1618,6 @@ function AlertInlineDetail({
     addRow("Ubicación", `${alert.lat.toFixed(6)}, ${alert.lon.toFixed(6)}`);
   }
   if (typeof alert.speed_kmh === "number") addRow("Velocidad", `${alert.speed_kmh.toFixed(1)} km/h`);
-  if ((alert.hits ?? 1) > 1) addRow("Repeticiones", alert.hits);
   if (alert.source === "jt808_0x0B12") {
     addRow("Origen", "Grabador Streamax · evento de IA");
   } else if (alert.source) {
