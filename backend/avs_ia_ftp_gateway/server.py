@@ -1,4 +1,4 @@
-import os, logging, threading, time, mimetypes
+import os, logging, threading, time, mimetypes, socket
 from pathlib import Path
 import requests
 from pyftpdlib.authorizers import DummyAuthorizer, AuthenticationFailed
@@ -74,7 +74,8 @@ class Handler(FTPHandler):
     banner="SentinelX AVS-IA evidence receiver"
     def _pasv_address(self):
         host=PASV_HOST or self.socket.getsockname()[0]
-        return host
+        try: return socket.gethostbyname(host)
+        except Exception: return host
     def ftp_PASV(self, line):
         resp=self._make_eport()
         ip=self._pasv_address()
@@ -83,8 +84,7 @@ class Handler(FTPHandler):
         p=PASV_PORT
         self.respond("227 Entering Passive Mode (%s,%s,%s)" % (",".join(nums),p//256,p%256))
     def ftp_EPSV(self, line):
-        self._make_eport()
-        self.respond("229 Entering Extended Passive Mode (|||%d|)" % PASV_PORT)
+        self.respond("522 Use PASV; passive data endpoint is on a separate Railway TCP proxy")
     def on_file_received(self, file):
         log.info("FTP file received: %s",file)
         key=str(file)
