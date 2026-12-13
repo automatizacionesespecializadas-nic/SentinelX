@@ -60,6 +60,7 @@ from mongo_config import (  # noqa: E402
 from avs_ia_server import (  # noqa: E402
     active_connections,
     send_stream_start_cmd,
+    send_text_tts_cmd,
     send_media_resource_query_cmd,
     send_camera_capture_cmd,
     send_media_file_upload_cmd,
@@ -208,6 +209,33 @@ async def _process_pending_doc(coll, doc) -> None:
         except Exception as e:
             await coll.update_one({"_id": doc["_id"]}, {"$set": {"status": "error", "error": str(e), "errored_at": _utcnow()}})
             log.exception("Error sending 0x8801 photo capture to %s", tid)
+        return
+
+    if cmd == "welcome_tts":
+        try:
+            message = str(params.get("text") or "").strip()
+            if not message:
+                raise ValueError("El mensaje de bienvenida está vacío")
+            res = await send_text_tts_cmd(
+                terminal_id=tid,
+                text=message,
+                flag=int(params.get("flag", 0x08)),
+            )
+            await coll.update_one({"_id": doc["_id"]}, {"$set": {
+                "status": "sent", "sent_at": _utcnow(), "result": res,
+                "jt_msg_id": "0x8300", "jt_seq": int(res["seq"]),
+                "ack_status": "pending", "ack_deadline_at": _utcnow(),
+            }})
+            log.info("[avs-ia][welcome] 0x8300 TTS enviado terminal=%s driver=%s seq=%s",
+                     tid, params.get("driver_name"), res.get("seq"))
+        except TerminalNotConnectedError:
+            # Se conserva pending; se enviará al reconectar el DVR.
+            await coll.update_one({"_id": doc["_id"]}, {"$set": {"last_try_no_conn_at": _utcnow()}})
+        except Exception as e:
+            await coll.update_one({"_id": doc["_id"]}, {"$set": {
+                "status": "error", "error": str(e), "errored_at": _utcnow(),
+            }})
+            log.exception("[avs-ia][welcome] Error enviando saludo a %s", tid)
         return
 
     if cmd == "request_subiao_upload":
