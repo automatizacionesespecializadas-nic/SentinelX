@@ -291,6 +291,8 @@ export function AvsIaPanel() {
   const [renameFor, setRenameFor] = useState<string | null>(null);
   const [editDvrValues, setEditDvrValues] = useState({ alias: "", vehicle_plate: "", vin: "", driver_id: "" });
   const [drivers, setDrivers] = useState<any[]>([]);
+  const [clients, setClients] = useState<any[]>([]);
+  const [dvrClienteIdInput, setDvrClienteIdInput] = useState("");
   const [dvrActionBusy, setDvrActionBusy] = useState<string | null>(null);
   const [expandedCam, setExpandedCam] = useState<string | null>(null);
   const [mergeMode, setMergeMode] = useState<{ obsolete: string } | null>(null);
@@ -348,18 +350,20 @@ export function AvsIaPanel() {
     try {
       const token = await getToken();
       const tenantId = String((empresa as any)?.id || (empresa as any)?.empresa_id || "").trim();
-      const [s, t, a, d] = await Promise.all([
+      const [s, t, a, d, c] = await Promise.all([
         apiGet<StatusRes>("/api/avs-ia/status", token),
         apiGet<{ terminals: Terminal[] }>("/api/avs-ia/terminals", token),
         apiGet<{ alertas: AvsIaAlert[] }>("/api/avs-ia/alerts?estado=activa", token),
         tenantId
           ? apiGet<any[]>(`/api/avs-ia/drivers?tenant_id=${encodeURIComponent(tenantId)}`, token).catch(() => [])
           : Promise.resolve([]),
+        apiGet<any[]>("/api/v1/clientes", token).catch(() => []),
       ]);
       setStatus(s);
       setTerminals(t.terminals || []);
       setAlerts(a.alertas || []);
       setDrivers(Array.isArray(d) ? d : []);
+      setClients(Array.isArray(c) ? c.filter((x) => x?.habilitado !== false) : []);
     } catch (e: any) {
       Alert.alert("Error", e?.message || String(e));
     } finally {
@@ -384,6 +388,10 @@ export function AvsIaPanel() {
       setDvrLinkMessage({ ok: false, text: "No se pudo identificar el tenant activo. Seleccioná primero el tenant." });
       return;
     }
+    if (!dvrClienteIdInput) {
+      setDvrLinkMessage({ ok: false, text: "Seleccioná la empresa a la que pertenece este DVR." });
+      return;
+    }
     setDvrLinking(true);
     setDvrLinkMessage(null);
     try {
@@ -391,7 +399,7 @@ export function AvsIaPanel() {
       const result: any = await apiPut(
         `/api/avs-ia/terminals/${encodeURIComponent(terminalId)}/assignment`,
         token,
-        { tenant_id: tenantId, empresa_id: tenantId, alias: dvrNameInput.trim(), vehicle_plate: dvrPlateInput.trim(), vin: dvrVinInput.trim(), driver_id: dvrDriverIdInput || null },
+        { tenant_id: tenantId, empresa_id: tenantId, cliente_id: dvrClienteIdInput, alias: dvrNameInput.trim(), vehicle_plate: dvrPlateInput.trim(), vin: dvrVinInput.trim(), driver_id: dvrDriverIdInput || null },
       );
       setDvrLinkMessage({ ok: true, text: `¡Vinculación exitosa! El DVR ${result?.terminal_id || terminalId} quedó asociado a este tenant.` });
       setDvrIdInput("");
@@ -399,6 +407,7 @@ export function AvsIaPanel() {
       setDvrPlateInput("");
       setDvrVinInput("");
       setDvrDriverIdInput("");
+      setDvrClienteIdInput("");
       await load();
     } catch (e: any) {
       const message = e?.message || String(e);
@@ -1246,6 +1255,17 @@ export function AvsIaPanel() {
               </View>
             ))}
             <View style={{ marginBottom: spacing.sm }}>
+              <Text style={[styles.metaTxt, { marginBottom: 5, fontWeight: "700", color: colors.text.primary }]}>Empresa propietaria del DVR *</Text>
+              <SearchableRefSelect
+                value={dvrClienteIdInput}
+                options={clients}
+                labelKey="nombre"
+                placeholder={clients.length ? "Seleccionar empresa…" : "No hay empresas registradas en este tenant"}
+                onChange={(value) => setDvrClienteIdInput(String(value || ""))}
+                testID="avs-ia-company-select"
+              />
+            </View>
+            <View style={{ marginBottom: spacing.sm }}>
               <Text style={[styles.metaTxt, { marginBottom: 5, fontWeight: "700", color: colors.text.primary }]}>Conductor asignado</Text>
               <SearchableRefSelect
                 value={dvrDriverIdInput}
@@ -1270,8 +1290,8 @@ export function AvsIaPanel() {
             )}
             <TouchableOpacity
               onPress={linkDvrToTenant}
-              disabled={dvrLinking || !dvrIdInput.trim() || !dvrNameInput.trim()}
-              style={[styles.btnPrimary, { alignSelf: "flex-start", opacity: dvrLinking || !dvrIdInput.trim() || !dvrNameInput.trim() ? 0.55 : 1, flexDirection: "row", alignItems: "center", gap: 8 }]}
+              disabled={dvrLinking || !dvrIdInput.trim() || !dvrNameInput.trim() || !dvrClienteIdInput}
+              style={[styles.btnPrimary, { alignSelf: "flex-start", opacity: dvrLinking || !dvrIdInput.trim() || !dvrNameInput.trim() || !dvrClienteIdInput ? 0.55 : 1, flexDirection: "row", alignItems: "center", gap: 8 }]}
               testID="avs-ia-link-dvr"
             >
               {dvrLinking ? <ActivityIndicator size="small" color="#fff" /> : <CheckCircle2 size={15} color="#fff" />}
