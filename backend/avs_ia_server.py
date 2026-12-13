@@ -1283,6 +1283,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     "lat": gps["lat"], "lon": gps["lon"], "speed_kmh": gps["speed_kmh"],
                     "device_time": gps["timestamp"], "raw_tlv_hex": event_tlv.get("raw_hex"),
                     "evidence_id_hex": event_tlv.get("evidence_id_hex"),
+                    "evidence_file_count": int(event_tlv.get("evidence_file_count") or 0),
+                    "evidence_alarm_serial": event_tlv.get("evidence_alarm_serial"),
                 }
                 event_result = None
                 try:
@@ -1316,6 +1318,34 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                 except Exception:
                     logger.exception("No pude persistir evento TLV 0x%02X alarm_id=%s terminal=%s", tlv_id, alarm_id, terminal_id)
 
+                # T/JSATL12: request the camera's native alarm attachments (photos + short clips).
+                # The 16-byte Sign is supplied by the camera in TLV 0x64/0x65.
+                sign_hex = str(event_tlv.get("evidence_id_hex") or "")
+                file_count = int(event_tlv.get("evidence_file_count") or 0)
+                if sign_hex and len(sign_hex) == 32 and file_count > 0:
+                    await db["avs_ia_commands_pending"].insert_one({
+                        "terminal_id": terminal_id,
+                        "cmd": "request_subiao_upload",
+                        "params": {
+                            "alert_id": event_alert_id,
+                            "sign_hex": sign_hex,
+                            "file_count": file_count,
+                        },
+                        "status": "pending",
+                        "created_at": now,
+                        "not_before": now + timedelta(seconds=2),
+                        "created_by": "avs_ia_subiao_auto_evidence",
+                    })
+                    await db.avs_ia_alertas.update_one(
+                        {"_id": ObjectId(event_alert_id)},
+                        {"$set": {"subiao_status": "request_queued",
+                                  "subiao_expected_files": file_count}},
+                    )
+                    logger.info("[avs-ia][subiao] queued 0x9208 terminal=%s alert=%s files=%s",
+                                terminal_id, event_alert_id, file_count)
+                else:
+                    logger.info("[avs-ia][subiao] no attachment sign/count in event terminal=%s tlv=0x%02X count=%s",
+                                terminal_id, tlv_id, file_count)
                 # First insertion only: query the recording after the segment has time to close.
                 if flag_status in (0x00, 0x01) and event_result and event_result.upserted_id:
                     try:
@@ -5257,6 +5287,105 @@ async def avs_ia_ftp_ingest(
     return {"ok": True, "key": key, "size": len(payload), "filename": stored_filename, "slot": slot}
 
 
+@avs_ia_router.post("/subiao-ingest")
+async def avs_ia_subiao_ingest(
+    request: Request,
+    terminal_id: str,
+    alarm_id: str,
+    filename: str,
+    file_type: int,
+    file: UploadFile = File(...),
+    ingest_token: Optional[str] = Header(default=None, alias="X-AVS-IA-FTP-TOKEN"),
+):
+    """Receive a complete T/JSATL12 attachment from the Railway Go receiver and persist it in MyStorage."""
+    _require_ftp_ingest_token(ingest_token)
+    from bson import ObjectId
+    terminal_id = str(terminal_id or "").strip()
+    try:
+        alert_oid = ObjectId(str(alarm_id))
+    except Exception:
+        raise HTTPException(status_code=400, detail="alarm_id inválido")
+    if file_type not in (0, 2):
+        raise HTTPException(status_code=415, detail="Solo se aceptan fotos y videos de evidencia")
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(filename or "")).strip("-.")[:120]
+    if not safe_name:
+        raise HTTPException(status_code=400, detail="Nombre de archivo inválido")
+    payload = await file.read((250 * 1024 * 1024) + 1)
+    if not payload:
+        raise HTTPException(status_code=400, detail="Archivo vacío")
+    if len(payload) > 250 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Adjunto supera 250 MB")
+    if file_type == 0:
+        if not (payload.startswith(bytes.fromhex("ffd8ff")) or payload.startswith(bytes.fromhex("89504e47"))):
+            raise HTTPException(status_code=415, detail="La evidencia de imagen no es JPEG/PNG válido")
+        content_type = "image/jpeg" if payload.startswith(bytes.fromhex("ffd8ff")) else "image/png"
+        media_kind = "photo"
+        extension = "jpg" if content_type == "image/jpeg" else "png"
+    else:
+        if b"ftyp" not in payload[:64] and not payload.startswith(bytes.fromhex("00000001")):
+            raise HTTPException(status_code=415, detail="El adjunto de video no parece MP4/H264")
+        content_type = "video/mp4" if b"ftyp" in payload[:64] else "video/h264"
+        media_kind = "video"
+        extension = "mp4" if content_type == "video/mp4" else "h264"
+    db = request.app.state.db
+    terminal = await db.avs_ia_terminals.find_one({
+        "terminal_id": terminal_id, "assignment_status": "assigned",
+        "superseded_by": {"$exists": False},
+    })
+    if not terminal:
+        raise HTTPException(status_code=409, detail="Terminal sin asignación activa")
+    alert = await db.avs_ia_alertas.find_one({
+        "_id": alert_oid, "terminal_id": terminal_id,
+    })
+    if not alert:
+        raise HTTPException(status_code=404, detail="Alerta no encontrada para el terminal")
+    tenant_id = str(alert.get("tenant_id") or terminal.get("tenant_id") or "")
+    company_id = str(alert.get("empresa_id") or terminal.get("empresa_id") or "")
+    if not tenant_id or not company_id:
+        raise HTTPException(status_code=409, detail="La alerta no tiene tenant/empresa asignados")
+    now = datetime.now(timezone.utc)
+    stored_filename = safe_name
+    if media_kind == "video" and not stored_filename.lower().endswith((".mp4", ".h264")):
+        stored_filename = f"video_{alert_oid}.{extension}"
+    key = (f"SentinelX/{tenant_id}/{company_id}/AVS_IA/{terminal_id}/"
+           f"{now.strftime('%Y-%m-%d')}/{alert_id}/{stored_filename}")
+    try:
+        stored = await avs_storage.put_bytes(key, payload, content_type=content_type, metadata={
+            "tenant_id": tenant_id, "empresa_id": company_id, "terminal_id": terminal_id,
+            "alert_id": str(alert_oid), "source": "t_jsatl12_subiao",
+            "media_kind": media_kind, "device_filename": safe_name,
+        })
+        entry = {"kind": media_kind, "key": stored["key"], "content_type": content_type,
+                 "size": stored["size"], "filename": stored_filename,
+                 "uploaded_at": now, "source": "t_jsatl12_subiao"}
+        update = {"evidence_status": "uploaded", "evidence_updated_at": now,
+                  "subiao_status": "uploaded"}
+        if media_kind == "photo":
+            update.update({"photo_key": stored["key"], "photo_content_type": content_type,
+                           "photo_size": stored["size"], "photo_uploaded_at": now,
+                           "photo_status": "uploaded"})
+        else:
+            update.update({"video_completo_key": stored["key"],
+                           "video_completo_content_type": content_type,
+                           "video_completo_size": stored["size"],
+                           "video_completo_uploaded_at": now,
+                           "evidence_key": stored["key"], "evidence_content_type": content_type,
+                           "evidence_size": stored["size"], "evidence_uploaded_at": now,
+                           "evidence_filename": stored_filename, "video_filename": stored_filename,
+                           "video_status": "uploaded"})
+        await db.avs_ia_alertas.update_one(
+            {"_id": alert_oid}, {"$set": update, "$push": {"evidence_files": entry}}
+        )
+    except Exception as exc:
+        logger.exception("[avs-ia][subiao] S3 ingest failed terminal=%s alert=%s file=%s",
+                         terminal_id, alarm_id, safe_name)
+        raise HTTPException(status_code=502, detail=f"No se pudo guardar adjunto en MyStorage: {type(exc).__name__}")
+    logger.info("[avs-ia][subiao] stored terminal=%s alert=%s kind=%s bytes=%s key=%s",
+                terminal_id, alarm_id, media_kind, len(payload), stored["key"])
+    return {"ok": True, "key": stored["key"], "size": len(payload),
+            "filename": stored_filename, "kind": media_kind}
+
+
 @avs_ia_router.put("/terminals/{terminal_id}/assignment")
 async def avs_ia_terminal_assignment(
     terminal_id: str,
@@ -6972,6 +7101,42 @@ def _media_time_to_bcd6(value: str) -> bytes:
         parsed = parsed.astimezone(timezone.utc)
     fields = [parsed.year % 100, parsed.month, parsed.day, parsed.hour, parsed.minute, parsed.second]
     return bytes([((v // 10) << 4) | (v % 10) for v in fields])
+
+async def send_subiao_attachment_request(
+    *, terminal_id: str, server_host: str, server_port: int, sign_hex: str, alarm_id: str
+) -> dict:
+    """Send T/JSATL12 0x9208 so the camera dials the dedicated attachment listener."""
+    writer = active_connections.get(terminal_id)
+    if not writer:
+        raise TerminalNotConnectedError(terminal_id)
+    host = str(server_host or "").strip()
+    if not host or len(host.encode("ascii", errors="strict")) > 255:
+        raise ValueError("AVS_IA_SUBIAO_HOST must be a valid DNS name or IPv4 address")
+    port = int(server_port)
+    if not 1 <= port <= 65535:
+        raise ValueError("AVS_IA_SUBIAO_PORT must be between 1 and 65535")
+    try:
+        sign = bytes.fromhex(str(sign_hex))
+    except ValueError as exc:
+        raise ValueError("Invalid T/JSATL12 alarm Sign") from exc
+    if len(sign) != 16:
+        raise ValueError("T/JSATL12 alarm Sign must be exactly 16 bytes")
+    alarm = str(alarm_id or "").strip()
+    if not alarm or len(alarm.encode("ascii", errors="strict")) > 32:
+        raise ValueError("alarm_id must be 1..32 ASCII bytes")
+    term_bcd = getattr(writer, "_avs_ia_header_bcd", None)
+    if term_bcd is None:
+        raise ValueError("Original terminal BCD header is unavailable")
+    host_bytes = host.encode("ascii")
+    body = (bytes([len(host_bytes)]) + host_bytes + struct.pack(">HH", port, 0)
+            + sign + alarm.encode("ascii").ljust(32, b"\\x00") + (b"\\x00" * 16))
+    server_seq = _next_server_seq(terminal_id)
+    writer.write(build_packet(0x9208, term_bcd, server_seq, body))
+    await writer.drain()
+    logger.info("[avs-ia][subiao] -> 0x9208 terminal=%s seq=%s alarm=%s host=%s:%s",
+                terminal_id, server_seq, alarm, host, port)
+    return {"ok": True, "seq": server_seq, "jt_msg_id": "0x9208", "alarm_id": alarm,
+            "server_host": host, "server_port": port}
 
 async def send_camera_capture_cmd(*, terminal_id: str, channel: int = 2) -> dict:
     """Send JT/T 808 0x8801 for one immediate photo, real-time upload."""
