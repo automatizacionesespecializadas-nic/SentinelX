@@ -111,10 +111,14 @@ def parse_packet(frame: bytes) -> dict | None:
                     item["flag_status"] = item_data[4]
                     item["alarm_type"] = item_data[5]
                     item["alarm_level"] = item_data[6]
-                    if item_id == 0x65 and item_len == 47:
-                        item["evidence_id_hex"] = item_data[31:47].hex()
-                    elif item_id == 0x65 and item_len < 47:
-                        item["parse_warning"] = "0x65 evidence field shorter than 16 bytes"
+                    if item_len == 47:
+                        # T/JSATL12 Sign: terminal(7) + BCD time(6) + serial(1) + file_count(1) + reserved(1).
+                        sign_bytes = item_data[31:47]
+                        item["evidence_id_hex"] = sign_bytes.hex()
+                        item["evidence_file_count"] = sign_bytes[14]
+                        item["evidence_alarm_serial"] = sign_bytes[13]
+                    elif item_len < 47:
+                        item["parse_warning"] = f"0x{item_id:02X} evidence field shorter than 16 bytes"
             additional_items.append(item)
         result["gps"]["additional_items"] = additional_items
     return result
