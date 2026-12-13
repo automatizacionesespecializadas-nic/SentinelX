@@ -87,7 +87,10 @@ interface AvsIaAlert {
   alarm_id?: number | null;
   alarm_state?: number | null;       // 0=inicio, 1=en curso, 2=fin
   alarm_type?: number | null;        // 1=DMS 2=ADAS 3=FR 4=BSD 5=panel
-  alarm_type_label?: string | null;  // "DMS (fatiga/distracción)" etc.
+  alarm_type_label?: string | null;  // nombre legible del evento
+  notification_title?: string | null;
+  event_category?: string | null;
+  event_code?: string | null;       // código JT808/TLV original decodificado
   alarm_level?: number | null;       // 1=baja 2=media 3=alta
   raw_hex?: string | null;
   evidence_status?: "pending" | "uploaded" | "failed" | null;
@@ -1526,12 +1529,13 @@ export function AvsIaPanel() {
                           >
                             <View style={styles.rowBetween}>
                               <Text style={styles.alertTitle}>
-                                {typeInfo.icon} {typeInfo.label}
+                                {typeInfo.icon} {a?.notification_title || typeInfo.label}
                               </Text>
                               <Text style={styles.metaTxt}>{whenStr}</Text>
                             </View>
                             <Text style={styles.alertMeta}>
                               {typeof a?.alarm_level === "number" ? `Nivel ${a.alarm_level}` : ""}
+                              {a?.event_code ? ` · Código ${a.event_code}` : ""}
                               {lat && lon ? ` · ${lat}, ${lon}` : ""}
                               {spd !== null ? ` · ${spd} km/h` : ""}
                               {(a as any)?.hits > 1 ? ` · ${(a as any).hits} repeticiones` : ""}
