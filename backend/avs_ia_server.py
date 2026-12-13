@@ -5467,7 +5467,7 @@ async def avs_ia_terminal_assignment(
         raise HTTPException(status_code=403, detail="No puede asignar cámaras a otro tenant")
     if not tenant_id:
         raise HTTPException(status_code=400, detail="No se pudo identificar el tenant activo")
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", tenant_id) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", company_id):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", tenant_id) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", client_id):
         raise HTTPException(status_code=400, detail="Los identificadores del tenant no son válidos")
     if len(vehicle_plate) > 20 or len(vehicle_vin) > 32:
         raise HTTPException(status_code=400, detail="La placa o el VIN exceden la longitud permitida")
