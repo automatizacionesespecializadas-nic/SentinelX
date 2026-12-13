@@ -1195,7 +1195,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         await db["avs_ia_commands_pending"].insert_one({
                             "terminal_id": terminal_id,
                             "cmd": "capture_photo",
-                            "params": {"alert_id": event_alert_id, "channel": 1},
+                            "params": {"alert_id": event_alert_id, "channel": 2},
                             "status": "pending",
                             "created_at": now,
                             "not_before": now,
@@ -1204,7 +1204,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         await db["avs_ia_commands_pending"].insert_one({
                             "terminal_id": terminal_id,
                             "cmd": "query_media",
-                            "params": {"alert_id": event_alert_id, "channel": 1,
+                            "params": {"alert_id": event_alert_id, "channel": 2,
                                        "start_time": start_time, "end_time": end_time},
                             "status": "pending",
                             "created_at": now,
@@ -6800,7 +6800,7 @@ def _media_time_to_bcd6(value: str) -> bytes:
     fields = [parsed.year % 100, parsed.month, parsed.day, parsed.hour, parsed.minute, parsed.second]
     return bytes([((v // 10) << 4) | (v % 10) for v in fields])
 
-async def send_camera_capture_cmd(*, terminal_id: str, channel: int = 1) -> dict:
+async def send_camera_capture_cmd(*, terminal_id: str, channel: int = 2) -> dict:
     """Send JT/T 808 0x8801 for one immediate photo, real-time upload."""
     writer = active_connections.get(terminal_id)
     if not writer:
