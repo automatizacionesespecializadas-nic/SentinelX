@@ -1063,15 +1063,18 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                     "status": {"$in": ["pending", "sent", "completed"]},
                                 })
                                 if not existing_download and clip_end > clip_start:
-                                    storage_location = 1 if int(chosen.get("memory_type") or 0) == 0 else 2
                                     await db["avs_ia_commands_pending"].insert_one({
                                         "terminal_id": terminal_id,
                                         "cmd": "download_video",
                                         "params": {
                                             "alert_id": str(alert_id), "channel": int(chosen["channel"]),
                                             "file_path": ftp_path, "start_time": clip_start.isoformat(),
-                                            "end_time": clip_end.isoformat(), "resource_type": 2,
-                                            "stream_type": 1, "storage_location": storage_location,
+                                            "end_time": clip_end.isoformat(),
+                                            # Preserve the exact media attributes advertised by
+                                            # the DVR in its 0x1205 resource inventory.
+                                            "resource_type": int(chosen.get("resource_type", 0)),
+                                            "stream_type": int(chosen.get("stream_type", 0)),
+                                            "storage_location": int(chosen.get("memory_type", 0)),
                                         },
                                         "status": "pending", "created_at": now,
                                         "created_by": "avs_ia_auto_video_recovery",
