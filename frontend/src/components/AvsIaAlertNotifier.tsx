@@ -16,7 +16,7 @@
  *   - Prefijo "ALERTA IA" en el título.
  */
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { View, Text, TouchableOpacity, StyleSheet, Platform, Linking } from "react-native";
+import { View, Text, TouchableOpacity, StyleSheet, Platform, Linking, Alert } from "react-native";
 import { AlertTriangle, X, ExternalLink, Video } from "lucide-react-native";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/context/AuthContext";
@@ -63,6 +63,48 @@ function writeSeen(s: Set<string>) {
 }
 
 // Mismo tono ascendente que el pánico (más corto, menos invasivo).
+async function openAlertEvidence(alertId: string, kind: "photo" | "video") {
+  // Abrir la pestaña dentro del gesto del usuario evita que el navegador
+  // bloquee la URL firmada que llega después de consultar la API.
+  const popup = Platform.OS === "web" ? window.open("about:blank", "_blank") : null;
+  try {
+    let result: any = null;
+    let lastError: any = null;
+    for (let attempt = 0; attempt < 16; attempt += 1) {
+      try {
+        const response = await api.get<{ url: string }>(
+          `/api/avs-ia/alerts/${encodeURIComponent(alertId)}/evidence-url?kind=${kind}&slot=completo`
+        );
+        if (response.ok && response.data?.url) {
+          result = response.data;
+          break;
+        }
+        const message = String((response as any)?.error || (response as any)?.message || "");
+        const pending = !response.ok && ((response as any)?.status === 404 ||
+          message.toLowerCase().includes("todavía no está disponible") ||
+          message.toLowerCase().includes("todavia no esta disponible"));
+        if (!pending) throw new Error(message || "No se pudo obtener el enlace de evidencia");
+        lastError = new Error(kind === "photo" ? "La foto todavía no está disponible" : "El video todavía no está disponible");
+      } catch (error: any) {
+        lastError = error;
+        const message = String(error?.message || error || "").toLowerCase();
+        const pending = message.includes("404") || message.includes("todavía no está disponible") ||
+          message.includes("todavia no esta disponible");
+        if (!pending || attempt === 15) throw error;
+      }
+      if (attempt < 15) await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+    if (!result?.url) throw lastError || new Error("La evidencia todavía no está disponible");
+    if (popup) popup.location.href = result.url;
+    else await Linking.openURL(result.url);
+  } catch (error: any) {
+    if (popup) popup.close();
+    const message = error?.message || (kind === "photo" ? "La foto todavía no está disponible" : "El video todavía no está disponible");
+    if (Platform.OS === "web") window.alert(message);
+    else Alert.alert("Evidencia de alerta", message);
+  }
+}
+
 function playChime() {
   if (Platform.OS !== "web") return;
   try {
@@ -206,34 +248,14 @@ export default function AvsIaAlertNotifier({ onOpen }: { onOpen?: (alert: AvsAle
                 </TouchableOpacity>
                 <TouchableOpacity
                   style={[styles.videoBtn, { backgroundColor: "#0F766E" }]}
-                  onPress={async () => {
-                    try {
-                      const r = await api.get<{ url: string }>(
-                        `/api/avs-ia/alerts/${encodeURIComponent(a.id)}/evidence-url?kind=photo`
-                      );
-                      if (r.ok && r.data?.url) await Linking.openURL(r.data.url);
-                      else console.warn("[AVS IA] Foto aún no disponible", r);
-                    } catch (e) {
-                      console.warn("[AVS IA] No se pudo abrir foto", e);
-                    }
-                  }}
+                  onPress={() => openAlertEvidence(a.id, "photo")}
                 >
                   <Video size={11} color="#FFFFFF" />
                   <Text style={styles.videoBtnText}>Ver foto</Text>
                 </TouchableOpacity>
                 <TouchableOpacity
                   style={styles.videoBtn}
-                  onPress={async () => {
-                    try {
-                      const r = await api.get<{ url: string }>(
-                        `/api/avs-ia/alerts/${encodeURIComponent(a.id)}/evidence-url`
-                      );
-                      if (r.ok && r.data?.url) await Linking.openURL(r.data.url);
-                      else console.warn("[AVS IA] Video aún no disponible", r);
-                    } catch (e) {
-                      console.warn("[AVS IA] No se pudo abrir video", e);
-                    }
-                  }}
+                  onPress={() => openAlertEvidence(a.id, "video")}
                 >
                   <Video size={11} color="#FFFFFF" />
                   <Text style={styles.videoBtnText}>Ver video</Text>
