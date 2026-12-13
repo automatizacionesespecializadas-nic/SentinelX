@@ -5456,7 +5456,7 @@ async def avs_ia_terminal_assignment(
     except Exception:
         payload = {}
     requested_tenant_id = str((payload or {}).get("tenant_id") or "").strip()
-    tenant_id = requested_tenant_id if user.role == "super_admin" else str(user.empresa_id or "")
+    tenant_id = (requested_tenant_id or str(user.empresa_id or "")) if user.role == "super_admin" else str(user.empresa_id or "")
     # empresa_id y tenant_id se derivan de la sesión autenticada; no se solicita
     # una segunda empresa propietaria. El vínculo opcional a cliente se gestiona aparte.
     client_id = ""
