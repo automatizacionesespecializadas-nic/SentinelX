@@ -1651,18 +1651,13 @@ function AlertInlineDetail({
         >
           <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver foto</Text>
         </TouchableOpacity>
-        {alert.evidence_status === "uploaded" ? (
-          <TouchableOpacity
-            onPress={onViewVideo}
-            style={{ backgroundColor: "#2563EB", borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8 }}
-          >
-            <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver video</Text>
-          </TouchableOpacity>
-        ) : (
-          <View style={{ borderWidth: 1, borderColor: colors.surface.border, borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8 }}>
-            <Text style={{ color: colors.text.muted, fontSize: 12 }}>Evidencia pendiente</Text>
-          </View>
-        )}
+        <TouchableOpacity
+          onPress={onViewVideo}
+          style={{ backgroundColor: "#2563EB", borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8 }}
+          testID={`avs-ia-alert-video-${alert.id || "unknown"}`}
+        >
+          <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver video</Text>
+        </TouchableOpacity>
       </View>
       {alert.raw_hex && (
         <>
