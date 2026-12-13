@@ -1741,20 +1741,57 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
                     if parsed.get("is_fragmented"):
                         total = int(parsed.get("package_total") or 0)
                         index = int(parsed.get("package_index") or 0)
-                        if total > 4096:
-                            logger.warning("[avs-ia] rejected oversized fragmented message total=%s", total)
+                        if total > 4096 or index < 1 or index > total:
+                            logger.warning("[avs-ia] rejected invalid fragmented message total=%s index=%s", total, index)
                             continue
                         fragments = getattr(writer, "_avs_ia_fragments", None)
                         if fragments is None:
                             fragments = {}
                             writer._avs_ia_fragments = fragments
-                        key = (parsed["msg_id"], parsed["seq_num"])
-                        entry = fragments.setdefault(key, {"total": total, "parts": {}, "base": parsed})
+
+                        # Streamax AD Plus increments the JT808 header sequence for
+                        # every 0x0801 media fragment. Its package index/total are the
+                        # stable transfer identity; grouping by seq_num strands every
+                        # fragment in a separate incomplete assembly.
+                        is_media_upload = parsed["msg_id"] == 0x0801
+                        key = (parsed["msg_id"], total) if is_media_upload else (parsed["msg_id"], parsed["seq_num"])
+                        now = datetime.now(timezone.utc)
+                        # Bound memory if a terminal disconnects mid-transfer.
+                        for stale_key, stale_entry in list(fragments.items()):
+                            seen_at = stale_entry.get("last_seen_at")
+                            if seen_at and (now - seen_at).total_seconds() > 120:
+                                fragments.pop(stale_key, None)
+
+                        fragment_body = parsed["body"]
+                        first_media_id = (
+                            int.from_bytes(fragment_body[:4], "big")
+                            if is_media_upload and index == 1 and len(fragment_body) >= 4
+                            else None
+                        )
+                        entry = fragments.get(key)
+                        if entry and is_media_upload and first_media_id is not None:
+                            existing_media_id = entry.get("media_id")
+                            if existing_media_id is not None and existing_media_id != first_media_id:
+                                # A new media ID means a new transfer reused the same
+                                # fragment-count key; discard only the incomplete old one.
+                                fragments.pop(key, None)
+                                entry = None
+                        if entry is None:
+                            entry = {
+                                "total": total, "parts": {}, "base": parsed,
+                                "media_id": first_media_id, "last_seen_at": now,
+                            }
+                            fragments[key] = entry
                         if entry["total"] != total:
                             fragments.pop(key, None)
                             logger.warning("[avs-ia] fragmented message total mismatch key=%s", key)
                             continue
-                        entry["parts"][index] = parsed["body"]
+                        if index == 1:
+                            entry["base"] = parsed
+                            if first_media_id is not None:
+                                entry["media_id"] = first_media_id
+                        entry["parts"][index] = fragment_body
+                        entry["last_seen_at"] = now
                         if parsed["msg_id"] == 0x1205:
                             writer.write(build_general_ack(
                                 parsed["terminal_bcd"],
@@ -1772,6 +1809,12 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
                         merged["is_fragmented"] = False
                         merged["fragment_ack_sent"] = parsed["msg_id"] == 0x1205
                         fragments.pop(key, None)
+                        if is_media_upload:
+                            logger.info(
+                                "[avs-ia] reassembled 0x0801 terminal=%s media_id=%s fragments=%s bytes=%s",
+                                getattr(writer, "_avs_ia_resolved_id", parsed["terminal_id"]),
+                                entry.get("media_id"), total, len(merged["body"]),
+                            )
                         await _handle_frame(db, writer, frame, parsed_override=merged)
                     else:
                         await _handle_frame(db, writer, frame, parsed_override=parsed)
