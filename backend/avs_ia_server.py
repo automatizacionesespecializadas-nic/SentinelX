@@ -760,7 +760,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     "driver_name": {"$nin": [None, ""]},
                     "enabled": {"$ne": False},
                     "deleted_at": None,
-                    "superseded_by": {"$exists": False},
+                    "superseded_by": {"$in": [None, ""]},
                 },
                 {"_id": 0, "driver_name": 1, "tenant_id": 1, "empresa_id": 1},
             )
