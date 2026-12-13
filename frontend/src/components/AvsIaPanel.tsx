@@ -1248,16 +1248,18 @@ export function AvsIaPanel() {
               <Text style={[styles.metaTxt, { marginBottom: 3 }]}>Desde</Text>
               {Platform.OS === "web" ? React.createElement("input", {
                 type: "date",
+                lang: "es-NI",
                 value: alertDateFrom,
                 onChange: (event: any) => setAlertDateFrom(event.target.value),
                 "aria-label": "Fecha desde",
                 style: { width: "100%", minWidth: 0, boxSizing: "border-box", backgroundColor: colors.surface.elevated, border: `1px solid ${colors.surface.border}`, borderRadius: 7, padding: "8px 9px", color: colors.text.primary, fontSize: 13, fontFamily: "inherit", minHeight: 38 }
-              }) : <TextInput value={alertDateFrom} onChangeText={setAlertDateFrom} placeholder="AAAA-MM-DD" autoCapitalize="none" style={{ backgroundColor: colors.surface.elevated, borderWidth: 1, borderColor: colors.surface.border, borderRadius: 7, paddingHorizontal: 9, paddingVertical: 8, color: colors.text.primary, fontSize: 13 }} />}
+              }) : <TextInput value={alertDateFrom} onChangeText={setAlertDateFrom} placeholder="DD/MM/AAAA" autoCapitalize="none" style={{ backgroundColor: colors.surface.elevated, borderWidth: 1, borderColor: colors.surface.border, borderRadius: 7, paddingHorizontal: 9, paddingVertical: 8, color: colors.text.primary, fontSize: 13 }} />}
             </View>
             <View style={{ flex: 1, minWidth: 135 }}>
               <Text style={[styles.metaTxt, { marginBottom: 3 }]}>Hasta</Text>
               {Platform.OS === "web" ? React.createElement("input", {
                 type: "date",
+                lang: "es-NI",
                 value: alertDateTo,
                 onChange: (event: any) => setAlertDateTo(event.target.value),
                 "aria-label": "Fecha hasta",
