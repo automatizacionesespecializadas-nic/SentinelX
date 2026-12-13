@@ -1550,7 +1550,8 @@ export function AvsIaPanel() {
                               color={typeInfo.color}
                               fmtDateTime={fmtDateTime}
                               termLabel={display}
-                              onViewVideo={() => a.id && openAlertEvidence(a.id)}
+                              onViewPhoto={() => a.id && openAlertEvidence(a.id, "photo")}
+                              onViewVideo={() => a.id && openAlertEvidence(a.id, "video")}
                               onViewCamera={() => startStream(t.terminal_id)}
                             />
                           )}
@@ -1581,6 +1582,7 @@ function AlertInlineDetail({
   color,
   fmtDateTime,
   termLabel,
+  onViewPhoto,
   onViewVideo,
   onViewCamera,
 }: {
@@ -1588,6 +1590,7 @@ function AlertInlineDetail({
   color: string;
   fmtDateTime: (iso: string | null | undefined) => string;
   termLabel: string;
+  onViewPhoto: () => void;
   onViewVideo: () => void;
   onViewCamera: () => void;
 }) {
@@ -1646,7 +1649,7 @@ function AlertInlineDetail({
           <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver cámara</Text>
         </TouchableOpacity>
         <TouchableOpacity
-          onPress={() => alert.id && openAlertEvidence(alert.id, "photo")}
+          onPress={onViewPhoto}
           style={{ backgroundColor: "#0F766E", borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8 }}
         >
           <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver foto</Text>
