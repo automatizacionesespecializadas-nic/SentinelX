@@ -204,47 +204,40 @@ export default function AvsIaAlertNotifier({ onOpen }: { onOpen?: (alert: AvsAle
                   <ExternalLink size={12} color="#FFFFFF" />
                   <Text style={styles.openBtnText}>Ver cámara</Text>
                 </TouchableOpacity>
-                {a.photo_key ? (
-                  <TouchableOpacity
-                    style={[styles.videoBtn, { backgroundColor: "#0F766E" }]}
-                    onPress={async () => {
-                      try {
-                        const r = await api.get<{ url: string }>(
-                          `/api/avs-ia/alerts/${encodeURIComponent(a.id)}/evidence-url?kind=photo`
-                        );
-                        if (r.ok && r.data?.url) await Linking.openURL(r.data.url);
-                      } catch (e) {
-                        console.warn("[AVS IA] No se pudo abrir foto", e);
-                      }
-                    }}
-                  >
-                    <Video size={11} color="#FFFFFF" />
-                    <Text style={styles.videoBtnText}>Ver foto</Text>
-                  </TouchableOpacity>
-                ) : null}
-                {a.evidence_status === "uploaded" ? (
-                  <TouchableOpacity
-                    style={styles.videoBtn}
-                    onPress={async () => {
-                      try {
-                        const r = await api.get<{ url: string }>(
-                          `/api/avs-ia/alerts/${encodeURIComponent(a.id)}/evidence-url`
-                        );
-                        if (r.ok && r.data?.url) await Linking.openURL(r.data.url);
-                      } catch (e) {
-                        console.warn("[AVS IA] No se pudo abrir evidencia", e);
-                      }
-                    }}
-                  >
-                    <Video size={11} color="#FFFFFF" />
-                    <Text style={styles.videoBtnText}>Ver video</Text>
-                  </TouchableOpacity>
-                ) : (
-                  <View style={styles.ghostBtn}>
-                    <Video size={11} color={colors.text.muted} />
-                    <Text style={styles.ghostBtnText}>Evidencia pendiente</Text>
-                  </View>
-                )}
+                <TouchableOpacity
+                  style={[styles.videoBtn, { backgroundColor: "#0F766E" }]}
+                  onPress={async () => {
+                    try {
+                      const r = await api.get<{ url: string }>(
+                        `/api/avs-ia/alerts/${encodeURIComponent(a.id)}/evidence-url?kind=photo`
+                      );
+                      if (r.ok && r.data?.url) await Linking.openURL(r.data.url);
+                      else console.warn("[AVS IA] Foto aún no disponible", r);
+                    } catch (e) {
+                      console.warn("[AVS IA] No se pudo abrir foto", e);
+                    }
+                  }}
+                >
+                  <Video size={11} color="#FFFFFF" />
+                  <Text style={styles.videoBtnText}>Ver foto</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.videoBtn}
+                  onPress={async () => {
+                    try {
+                      const r = await api.get<{ url: string }>(
+                        `/api/avs-ia/alerts/${encodeURIComponent(a.id)}/evidence-url`
+                      );
+                      if (r.ok && r.data?.url) await Linking.openURL(r.data.url);
+                      else console.warn("[AVS IA] Video aún no disponible", r);
+                    } catch (e) {
+                      console.warn("[AVS IA] No se pudo abrir video", e);
+                    }
+                  }}
+                >
+                  <Video size={11} color="#FFFFFF" />
+                  <Text style={styles.videoBtnText}>Ver video</Text>
+                </TouchableOpacity>
               </View>
             </View>
             <TouchableOpacity
