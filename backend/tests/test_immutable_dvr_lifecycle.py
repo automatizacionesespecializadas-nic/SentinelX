@@ -32,7 +32,7 @@ class EndpointError(Exception):
 def _load_endpoint_functions():
     tree = ast.parse(SERVER_FILE.read_text(encoding="utf-8"), filename=str(SERVER_FILE))
     wanted = {
-        "_get_or_create_dvr_identity",
+        "_get_or_create_dvr_identity", "_get_or_create_hardware_identity",
         "_claim_active_iccid", "_release_iccid_claim",
         "_assert_current_dvr_alert_identity",
         "avs_ia_terminal_assignment", "avs_ia_terminal_delete",
@@ -209,3 +209,29 @@ def test_evidence_guard_rejects_old_uuid_and_tenant_mismatch():
 
     assert guard(current, {"internal_device_id": "current-uuid",
                            "tenant_id": "tenant-A", "empresa_id": "tenant-A"}) == "current-uuid"
+
+
+def test_two_sim_terminals_with_same_factory_serial_share_one_physical_dvr_id():
+    async def scenario():
+        client, db = _new_db()
+        try:
+            await db.command("ping")
+            now = datetime.now(timezone.utc)
+            first = await ENDPOINTS["_get_or_create_hardware_identity"](
+                db, "STAXX", "ABC1234", str(uuid.uuid4()), None, now,
+            )
+            second = await ENDPOINTS["_get_or_create_hardware_identity"](
+                db, "STAXX", "ABC1234", str(uuid.uuid4()), None, now,
+            )
+            different = await ENDPOINTS["_get_or_create_hardware_identity"](
+                db, "STAXX", "XYZ9876", str(uuid.uuid4()), None, now,
+            )
+            assert first["_id"] == second["_id"]
+            assert first["dvr_id"] == second["dvr_id"]
+            assert different["_id"] != first["_id"]
+            assert different["dvr_id"] != first["dvr_id"]
+            assert await db.avs_ia_devices.count_documents({}) == 2
+        finally:
+            await client.drop_database(db.name)
+            client.close()
+    _run(scenario())
