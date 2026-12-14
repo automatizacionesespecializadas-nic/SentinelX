@@ -1508,6 +1508,11 @@ export function AvsIaPanel() {
                         DVR-ID: {t.dvr_id}
                       </Text>
                     ) : null}
+                    {(t.active_iccid || t.sim_terminals?.find((sim) => sim.is_current)?.iccid || (t.active_terminal_id === t.terminal_id ? t.iccid : null)) ? (
+                      <Text style={[styles.metaTxt, { marginLeft: spacing.sm, fontSize: 11, fontWeight: "700" }]}>
+                        SIM activa: {shortId(t.active_iccid || t.sim_terminals?.find((sim) => sim.is_current)?.iccid || t.iccid || "")}
+                      </Text>
+                    ) : null}
                   </View>
                   <View style={[styles.rowAlign, { gap: spacing.sm }]}>
                     <Text style={[styles.metaTxt, { fontSize: 11 }]}>{isExpanded ? "▼" : "▶"}</Text>
@@ -1539,15 +1544,14 @@ export function AvsIaPanel() {
                 </Text>
               </TouchableOpacity>
 
-              {isExpanded && (t.sim_terminals?.length || 0) > 1 && (
+              {(t.sim_terminals || []).some((sim) => !sim.is_current && sim.terminal_id !== t.active_terminal_id) && isExpanded && (
                 <View style={{ marginTop: spacing.sm, padding: spacing.sm, borderWidth: 1, borderColor: colors.surface.border, borderRadius: 8 }}>
                   <Text style={[styles.metaTxt, { fontWeight: "800", marginBottom: 5 }]}>
-                    SIM asociadas al grabador
+                    SIM históricas
                   </Text>
-                  {t.sim_terminals!.map((sim) => (
+                  {(t.sim_terminals || []).filter((sim) => !sim.is_current && sim.terminal_id !== t.active_terminal_id).map((sim) => (
                     <Text key={sim.terminal_id} style={[styles.metaTxt, { marginBottom: 3 }]}>
                       • {shortId(sim.iccid || sim.terminal_id)}
-                      {sim.is_current ? " · ACTIVA" : " · Histórica"}
                       {sim.online ? " · En línea" : ""}
                     </Text>
                   ))}
