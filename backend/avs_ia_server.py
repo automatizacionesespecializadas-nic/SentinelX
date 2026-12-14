@@ -7533,6 +7533,161 @@ async def avs_ia_generate_config_xml(
     }
 
 
+@avs_ia_router.post("/alerts/{alert_id}/request-video")
+async def avs_ia_request_alert_video(
+    alert_id: str,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Reintenta bajo demanda el clip histórico de una alerta vía JT1078 0x9206/FTP."""
+    from bson import ObjectId
+
+    try:
+        oid = ObjectId(alert_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="alert_id inválido")
+
+    db = request.app.state.db
+    alert = await db.avs_ia_alertas.find_one({"_id": oid, "ignored_pre_assignment": {"$ne": True}})
+    if not alert:
+        raise HTTPException(status_code=404, detail="Alerta no encontrada")
+
+    terminal_id = str(alert.get("terminal_id") or "").strip()
+    if not terminal_id:
+        raise HTTPException(status_code=409, detail="La alerta no tiene un DVR asociado")
+
+    # La identidad y la asignación vigentes se resuelven desde el registro del DVR,
+    # nunca desde datos enviados por el navegador ni desde una conexión desconocida.
+    terminal = await _require_active_dvr_identity(db, terminal_id)
+    company_id = str(getattr(user, "empresa_id", "") or "")
+    if user.role != "super_admin" and company_id not in {
+        str(terminal.get("tenant_id") or ""), str(terminal.get("empresa_id") or "")
+    }:
+        raise HTTPException(status_code=404, detail="Alerta no encontrada")
+
+    alert_identity = str(alert.get("internal_device_id") or "").strip()
+    terminal_identity = str(terminal.get("internal_device_id") or "").strip()
+    if alert_identity and alert_identity != terminal_identity:
+        raise HTTPException(status_code=409, detail="La identidad del DVR de esta alerta ya no coincide; no se enviará el video")
+
+    if alert.get("video_completo_key"):
+        return {"ok": True, "already_available": True, "video_status": "uploaded"}
+
+    ftp_host = os.environ.get("AVS_IA_FTP_HOST", "").strip()
+    if not ftp_host:
+        raise HTTPException(status_code=503, detail="El FTP Gateway no está configurado para AVS-IA")
+
+    def _as_utc(value: Any) -> Optional[datetime]:
+        if not value:
+            return None
+        if isinstance(value, datetime):
+            parsed = value
+        else:
+            try:
+                parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            except Exception:
+                return None
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
+    event_time = (
+        _as_utc(alert.get("received_at"))
+        or _as_utc(alert.get("device_time"))
+        or _as_utc(alert.get("created_at"))
+    )
+    if not event_time:
+        raise HTTPException(status_code=409, detail="La alerta no tiene una fecha válida para recuperar el clip")
+
+    event_start = _as_utc(alert.get("started_at")) or event_time
+    event_end = _as_utc(alert.get("ended_at")) or event_time
+    if event_end < event_start:
+        raise HTTPException(status_code=409, detail="El intervalo del evento es inválido")
+    # Cinco segundos antes y después; si el evento tuvo duración, se conserva completa.
+    clip_start = event_start - timedelta(seconds=5)
+    clip_end = event_end + timedelta(seconds=5)
+    channel = int(alert.get("evidence_channel") or _event_evidence_channel(
+        event_category=alert.get("event_category"),
+        alarm_type=alert.get("alarm_type"),
+    ))
+    if not 1 <= channel <= 255:
+        raise HTTPException(status_code=409, detail="Canal de evidencia inválido")
+
+    safe_part = lambda value: re.sub(r"[^A-Za-z0-9_.-]+", "-", str(value or "x")).strip("-") or "x"
+    tenant_id = safe_part(terminal["tenant_id"])
+    empresa_id = safe_part(terminal["empresa_id"])
+    date_part = event_time.strftime("%Y-%m-%d")
+    ftp_path = (
+        f"/{tenant_id}/{empresa_id}/AVS_IA/{safe_part(terminal_id)}/"
+        f"{date_part}/{safe_part(alert_id)}/video_completo/"
+    )
+    commands = db["avs_ia_commands_pending"]
+    existing = await commands.find_one({
+        "terminal_id": terminal_id,
+        "internal_device_id": terminal_identity,
+        "cmd": "download_video",
+        "params.alert_id": str(alert_id),
+        "status": {"$in": ["pending", "sent"]},
+        "ack_status": {"$ne": "rejected"},
+    })
+    if existing:
+        return {
+            "ok": True,
+            "queued": True,
+            "already_queued": True,
+            "command_id": str(existing.get("_id")),
+            "video_status": "download_queued",
+        }
+
+    now = datetime.now(timezone.utc)
+    command = {
+        "terminal_id": terminal_id,
+        "internal_device_id": terminal_identity,
+        "cmd": "download_video",
+        "params": {
+            "alert_id": str(alert_id),
+            "channel": channel,
+            "file_path": ftp_path,
+            "start_time": clip_start.isoformat(),
+            "end_time": clip_end.isoformat(),
+            # Mismos valores del fallback directo 0x9206 probado en el flujo automático.
+            "resource_type": 2,
+            "stream_type": 0,
+            "storage_location": 0,
+            "task_execution_condition": 4,
+            "manual_retry": True,
+        },
+        "status": "pending",
+        "created_at": now,
+        "created_by": getattr(user, "user_id", None),
+        "requested_by": "operator_manual_retry",
+    }
+    result = await commands.insert_one(command)
+    await db.avs_ia_alertas.update_one({"_id": oid}, {"$set": {
+        "video_status": "download_queued",
+        "video_request_mode": "manual_retry",
+        "video_requested_at": now,
+        "video_requested_start": clip_start,
+        "video_requested_end": clip_end,
+        "video_channel": channel,
+        "video_ftp_path": ftp_path,
+    }, "$inc": {"video_retry_count": 1}})
+    logger.info(
+        "[avs-ia] manual video retry queued alert=%s terminal=%s channel=%s command=%s start=%s end=%s",
+        alert_id, terminal_id, channel, result.inserted_id, clip_start, clip_end,
+    )
+    return {
+        "ok": True,
+        "queued": True,
+        "command_id": str(result.inserted_id),
+        "terminal_id": terminal_id,
+        "channel": channel,
+        "start_time": clip_start.isoformat(),
+        "end_time": clip_end.isoformat(),
+        "video_status": "download_queued",
+    }
+
+
 @avs_ia_router.get("/alerts")
 async def avs_ia_alerts(
     request: Request,
