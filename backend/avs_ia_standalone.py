@@ -406,6 +406,85 @@ async def _process_pending_doc(coll, doc) -> None:
     cmd = str(doc.get("cmd", ""))
     params = doc.get("params", {}) or {}
 
+    # ---------- Protección de ciclo de vida por UUID ----------
+    # terminal_id identifica el canal JT808, no la vida del DVR. Antes de
+    # enviar cualquier comando verificamos que siga perteneciendo al mismo
+    # internal_device_id. Los documentos históricos sin UUID solo se
+    # recuperan si fueron creados después de la asignación vigente.
+    if cmd != "kick_all":
+        db = coll.database
+        terminal = await db["avs_ia_terminals"].find_one(
+            {"terminal_id": tid},
+            {"_id": 0, "internal_device_id": 1, "first_assigned_at": 1,
+             "deleted_at": 1, "assignment_status": 1, "tenant_id": 1,
+             "empresa_id": 1},
+        )
+        current_uuid = str((terminal or {}).get("internal_device_id") or "").strip()
+        reject_reason = None
+        if not terminal or not current_uuid:
+            reject_reason = "terminal_identity_missing"
+        elif terminal.get("deleted_at") is not None or terminal.get("assignment_status") == "released":
+            reject_reason = "terminal_lifecycle_released"
+        else:
+            command_uuid = str(doc.get("internal_device_id") or "").strip()
+            if command_uuid and command_uuid != current_uuid:
+                reject_reason = "stale_internal_device_id"
+            elif not command_uuid:
+                created_at = doc.get("created_at")
+                assigned_at = terminal.get("first_assigned_at")
+                if isinstance(created_at, datetime) and isinstance(assigned_at, datetime):
+                    if created_at.tzinfo is None:
+                        created_at = created_at.replace(tzinfo=timezone.utc)
+                    if assigned_at.tzinfo is None:
+                        assigned_at = assigned_at.replace(tzinfo=timezone.utc)
+                    if created_at < assigned_at:
+                        reject_reason = "legacy_command_predates_current_assignment"
+                    else:
+                        # Sellar el UUID en el comando antes del envío.
+                        await coll.update_one(
+                            {"_id": doc["_id"], "status": "pending",
+                             "$or": [{"internal_device_id": {"$exists": False}},
+                                     {"internal_device_id": None}, {"internal_device_id": ""}]},
+                            {"$set": {"internal_device_id": current_uuid,
+                                      "identity_guard_stamped_at": _utcnow()}},
+                        )
+                        doc["internal_device_id"] = current_uuid
+                else:
+                    reject_reason = "legacy_command_without_assignment_timestamp"
+
+        # Si el comando pertenece a una alerta, ambas identidades deben
+        # coincidir. Nunca reasociamos evidencia histórica a la vida actual.
+        alert_id = str(params.get("alert_id") or "").strip()
+        if not reject_reason and alert_id:
+            try:
+                from bson import ObjectId
+                alert = await db["avs_ia_alertas"].find_one(
+                    {"_id": ObjectId(alert_id)},
+                    {"_id": 0, "internal_device_id": 1, "tenant_id": 1, "empresa_id": 1},
+                )
+            except Exception:
+                alert = None
+            alert_uuid = str((alert or {}).get("internal_device_id") or "").strip()
+            if not alert:
+                reject_reason = "linked_alert_missing"
+            elif alert_uuid and alert_uuid != current_uuid:
+                reject_reason = "linked_alert_belongs_to_previous_identity"
+            elif alert and (
+                str(alert.get("tenant_id") or "") != str(terminal.get("tenant_id") or "")
+                or str(alert.get("empresa_id") or "") != str(terminal.get("empresa_id") or "")
+            ):
+                reject_reason = "linked_alert_tenant_mismatch"
+
+        if reject_reason:
+            await coll.update_one(
+                {"_id": doc["_id"], "status": "pending"},
+                {"$set": {"status": "cancelled", "cancelled_at": _utcnow(),
+                          "cancel_reason": reject_reason}},
+            )
+            log.error("Command blocked by immutable DVR identity guard terminal=%s cmd=%s id=%s reason=%s",
+                      tid, cmd, doc.get("_id"), reject_reason)
+            return
+
     # ---------- Comando de debug: kick_all ----------
     if cmd == "kick_all":
         try:
