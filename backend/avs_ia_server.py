@@ -121,6 +121,7 @@ async def ensure_internal_device_ids(db) -> dict:
     """Garantiza UUID v4 permanente y prepara claims de ICCID sin mover historial."""
     scanned = 0
     assigned = 0
+    seen_internal_ids = set()
     cursor = db.avs_ia_terminals.find(
         {},
         {"_id": 1, "internal_device_id": 1, "iccid": 1, "deleted_at": 1, "superseded_by": 1},
@@ -135,6 +136,8 @@ async def ensure_internal_device_ids(db) -> dict:
         except (ValueError, AttributeError, TypeError):
             valid_uuid = False
 
+        if valid_uuid and current in seen_internal_ids:
+            valid_uuid = False
         if not valid_uuid:
             new_id = str(uuid.uuid4())
             query = {"_id": doc["_id"]}
@@ -146,6 +149,9 @@ async def ensure_internal_device_ids(db) -> dict:
                 query, {"$set": {"internal_device_id": new_id}}
             )
             assigned += int(result.modified_count or 0)
+            seen_internal_ids.add(new_id)
+        else:
+            seen_internal_ids.add(current)
 
         iccid = str(doc.get("iccid") or "").strip()
         claim_active = bool(
@@ -6365,6 +6371,14 @@ async def avs_ia_terminal_delete(
                 "archive_reason": "explicit_dvr_deletion",
             }},
             upsert=True,
+        )
+        await db.avs_ia_alertas.update_many(
+            {"terminal_id": terminal_id, "internal_device_id": {"$exists": False}},
+            {"$set": {"internal_device_id": old_internal_id}},
+        )
+        await db.telemetry.update_many(
+            {"terminal_id": terminal_id, "internal_device_id": {"$exists": False}},
+            {"$set": {"internal_device_id": old_internal_id}},
         )
     # Baja lógica con liberación explícita de la asignación.
     # Las alertas y la telemetría históricas no se tocan.
