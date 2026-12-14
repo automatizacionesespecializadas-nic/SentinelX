@@ -944,10 +944,10 @@ export function AvsIaPanel() {
   };
 
   const requestAlertVideo = async (alertId: string) => {
+    // Solicitar solo inicia la consulta/descarga en el DVR. No abrir el
+    // reproductor ni una pestaña de preparación hasta que el usuario pulse
+    // explícitamente "Ver video" cuando el archivo esté disponible.
     setVideoRequestBusyId(alertId);
-    // Abrir la pestaña durante el gesto del usuario, antes de esperar la API,
-    // para que el navegador no bloquee el popup.
-    void openAlertEvidence(alertId, "video");
     try {
       const token = await getToken();
       const result: any = await apiPost(
