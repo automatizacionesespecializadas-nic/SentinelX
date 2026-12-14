@@ -1103,11 +1103,43 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                 await writer.drain()
             except Exception:
                 logger.exception("[avs-ia] Could not ACK 0x1205 terminal=%s", terminal_id)
+        now = datetime.now(timezone.utc)
         query = await db["avs_ia_commands_pending"].find_one({
             "terminal_id": terminal_id, "cmd": "query_media",
-            "jt_msg_id": "0x9205", "jt_seq": query_seq,
+            "jt_msg_id": "0x9205",
+            "$or": [
+                {"jt_seq": query_seq},
+                {"jt_seq": str(query_seq)},
+                {"result.seq": query_seq},
+                {"result.seq": str(query_seq)},
+            ],
         })
-        now = datetime.now(timezone.utc)
+        if not query:
+            # Some Streamax firmware/protocol bridges rewrite the 0x9205
+            # transaction sequence before returning 0x1205. Correlate only
+            # with a still-sent query for this same terminal in a short window.
+            # The dispatcher marks a query completed as soon as its response
+            # is handled, so consecutive alerts won't reuse the same query.
+            recent_cutoff = now - timedelta(seconds=120)
+            query = await db["avs_ia_commands_pending"].find_one({
+                "terminal_id": terminal_id,
+                "cmd": "query_media",
+                "status": "sent",
+                "params.alert_id": {"$exists": True},
+                "sent_at": {"$gte": recent_cutoff},
+            }, sort=[("sent_at", -1)])
+            if query:
+                logger.warning(
+                    "[avs-ia] 0x1205 sequence mismatch; correlated to latest pending query "
+                    "terminal=%s response_seq=%s command_seq=%s alert=%s",
+                    terminal_id, query_seq, query.get("jt_seq"),
+                    (query.get("params") or {}).get("alert_id"),
+                )
+            else:
+                logger.error(
+                    "[avs-ia] 0x1205 has no matching 0x9205 query terminal=%s response_seq=%s",
+                    terminal_id, query_seq,
+                )
         if query:
             for resource in resources:
                 resource_doc = {**resource, "terminal_id": terminal_id,
