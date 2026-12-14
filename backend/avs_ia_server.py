@@ -6439,14 +6439,34 @@ async def avs_ia_ftp_auth(
         payload = await request.json()
     except Exception:
         payload = {}
-    username = str((payload or {}).get("username") or "").strip()
-    password = str((payload or {}).get("password") or "")
+    # Some Streamax AD Plus firmware versions include the C-string NUL
+    # terminator in FTP USER/PASS command arguments. Remove only terminal NULs
+    # before tenant lookup and password verification; preserve other bytes.
+    raw_username = str((payload or {}).get("username") or "")
+    raw_password = str((payload or {}).get("password") or "")
+    username = raw_username.rstrip("\x00").strip()
+    password = raw_password.rstrip("\x00")
     if not username or not password:
         raise HTTPException(status_code=401, detail="Credenciales FTP inválidas")
     db = request.app.state.db
     tenant_ftp = await db["avs_ia_tenant_ftp"].find_one({"tenant_id": username, "enabled": True})
-    if not tenant_ftp or not verify_secret(password, str(tenant_ftp.get("password_hash") or "")):
+    password_ok = bool(
+        tenant_ftp
+        and verify_secret(password, str(tenant_ftp.get("password_hash") or ""))
+    )
+    if not password_ok:
+        logger.warning(
+            "[avs-ia-ftp] auth rejected username_len=%s username_nul=%s "
+            "password_len=%s password_nul=%s tenant_found=%s",
+            len(raw_username), raw_username.endswith("\x00"),
+            len(raw_password), raw_password.endswith("\x00"),
+            bool(tenant_ftp),
+        )
         raise HTTPException(status_code=401, detail="Credenciales FTP inválidas")
+    logger.info(
+        "[avs-ia-ftp] auth accepted tenant=%s username_nul=%s password_nul=%s",
+        username, raw_username.endswith("\x00"), raw_password.endswith("\x00"),
+    )
     return {"ok": True, "tenant_id": username}
 
 
