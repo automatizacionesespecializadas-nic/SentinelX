@@ -330,11 +330,12 @@ async def _queue_event_evidence(db, terminal_id: str, alert_id: str, event_time_
 
     terminal_scope = await db.avs_ia_terminals.find_one(
         {"terminal_id": terminal_id},
-        {"_id": 0, "tenant_id": 1, "empresa_id": 1},
+        {"_id": 0, "tenant_id": 1, "empresa_id": 1, "internal_device_id": 1},
     ) or {}
     await db.avs_ia_alertas.update_one(
         {"_id": ObjectId(str(alert_id))},
         {"$set": {
+            "internal_device_id": terminal_scope.get("internal_device_id"),
             "tenant_id": terminal_scope.get("tenant_id"),
             "empresa_id": terminal_scope.get("empresa_id"),
             "evidence_required": True,
@@ -347,6 +348,7 @@ async def _queue_event_evidence(db, terminal_id: str, alert_id: str, event_time_
     )
     await db["avs_ia_commands_pending"].insert_one({
         "terminal_id": terminal_id,
+        "internal_device_id": terminal_scope.get("internal_device_id"),
         "cmd": "capture_photo",
         "params": {"alert_id": str(alert_id), "channel": int(channel)},
         "status": "pending",
@@ -356,6 +358,7 @@ async def _queue_event_evidence(db, terminal_id: str, alert_id: str, event_time_
     })
     await db["avs_ia_commands_pending"].insert_one({
         "terminal_id": terminal_id,
+        "internal_device_id": terminal_scope.get("internal_device_id"),
         "cmd": "query_media",
         "params": {
             "alert_id": str(alert_id), "channel": int(channel),
