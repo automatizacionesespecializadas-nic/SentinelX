@@ -350,7 +350,10 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
 
         # Backfill público e identidad física. Solo equipos activos; las bajas
         # conservan su identidad histórica y nunca se reactivan por un serial.
-        if not doc.get("deleted_at") and not doc.get("superseded_by"):
+        iccid_verified = bool(re.fullmatch(r"\d{18,22}", str(doc.get("iccid") or "").strip()))
+        # No reservar números DVR para terminales detectados pero no asignados.
+        if (not doc.get("deleted_at") and not doc.get("superseded_by")
+                and doc.get("tenant_id") and doc.get("empresa_id") and iccid_verified):
             now = datetime.now(timezone.utc)
             physical = await _get_or_create_hardware_identity(
                 db,
@@ -908,16 +911,11 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             {"terminal_id": old_id}, {"_id": 0, "internal_device_id": 1, "dvr_id": 1}
         ) if old_id else None
         fallback_internal_id = str((existing_terminal_identity or {}).get("internal_device_id") or uuid.uuid4())
-        physical_identity = await _get_or_create_hardware_identity(
-            db,
-            str(prop.get("manufacturer_id") or ""),
-            str(prop.get("terminal_id") or ""),
-            fallback_internal_id,
-            str((existing_terminal_identity or {}).get("dvr_id") or "") or None,
-            datetime.now(timezone.utc),
-        )
-        physical_internal_device_id = str(physical_identity.get("_id") or fallback_internal_id)
-        physical_dvr_id = str(physical_identity.get("dvr_id") or "")
+        # 0x0107 solo informa ICCID/propiedades: NO crea DVR ni DVR_ID.
+        # La identidad pública se genera en el alta autenticada, después de
+        # validar y reclamar la ICCID.
+        physical_internal_device_id = fallback_internal_id
+        physical_dvr_id = str((existing_terminal_identity or {}).get("dvr_id") or "")
 
         if new_id:
             # Rechazar ICCID ya reclamado por otro DVR activo. Nunca fusionar
@@ -6512,10 +6510,8 @@ async def avs_ia_terminal_assignment(
     elif not next_internal_device_id:
         next_internal_device_id = str(uuid.uuid4())
 
-    dvr_identity = await _get_or_create_dvr_identity(db, next_internal_device_id, now)
-    dvr_id = str(dvr_identity.get("dvr_id") or "").strip()
-    if not dvr_id:
-        raise HTTPException(status_code=500, detail="No se pudo generar el DVR_ID permanente")
+    # El DVR_ID se completa después de que el claim atómico de ICCID tenga éxito.
+    dvr_id = str(terminal.get("dvr_id") or "").strip()
 
     assignment_fields = {
         "dvr_id": dvr_id,
@@ -6579,6 +6575,15 @@ async def avs_ia_terminal_assignment(
     )
     if not claim_ok:
         raise HTTPException(status_code=409, detail="El ICCID ya está reclamado por otro DVR. No se modificó la asignación.")
+
+    # Crear DVR_ID únicamente después de validar y reclamar la ICCID.
+    dvr_identity = await _get_or_create_dvr_identity(db, next_internal_device_id, now)
+    dvr_id = str(dvr_identity.get("dvr_id") or "").strip()
+    if not dvr_id:
+        await _release_iccid_claim(db, iccid, next_internal_device_id, now, "dvr_id_creation_failed")
+        raise HTTPException(status_code=500, detail="No se pudo generar el DVR_ID permanente")
+    assignment_fields["dvr_id"] = dvr_id
+
     assignment_update_query = {
         "terminal_id": terminal_id,
         "superseded_by": {"$in": [None, ""]},
