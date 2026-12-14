@@ -30,7 +30,7 @@ import {
   Platform,
   Linking,
 } from "react-native";
-import { Camera, Wifi, WifiOff, Play, AlertTriangle, RefreshCw, CheckCircle2, XCircle, Trash2, Power } from "lucide-react-native";
+import { Camera, Wifi, WifiOff, Play, AlertTriangle, RefreshCw, CheckCircle2, XCircle, Trash2, Power, Pencil } from "lucide-react-native";
 import { colors, spacing, radius, typography } from "@/src/theme";
 import { getBaseUrl, TOKEN_KEY } from "@/src/api/client";
 import { storage } from "@/src/utils/storage";
@@ -1595,28 +1595,29 @@ export function AvsIaPanel() {
                         driver_id: t.driver_id || "",
                       });
                     }}
-                    style={styles.btnGhost}
+                    style={styles.btnDvrAction}
                     testID={`avs-ia-rename-${t.terminal_id}`}
                   >
-                    <Text style={styles.btnGhostText}>{isRenaming ? "Cancelar edición" : "✏️ Editar ficha"}</Text>
+                    <Pencil size={13} color={colors.text.secondary} />
+                    <Text style={styles.btnDvrActionText}>{isRenaming ? "Cancelar edición" : "Editar ficha"}</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
                     onPress={() => toggleDvrEnabled(t)}
                     disabled={dvrActionBusy === t.terminal_id}
-                    style={styles.btnGhost}
+                    style={styles.btnDvrAction}
                     testID={`avs-ia-toggle-${t.terminal_id}`}
                   >
-                    <Power size={12} color={disabled ? colors.tactical.safe : colors.text.secondary} />
-                    <Text style={styles.btnGhostText}>{dvrActionBusy === t.terminal_id ? "Procesando…" : disabled ? "Habilitar" : "Inhabilitar"}</Text>
+                    <Power size={13} color={disabled ? colors.tactical.safe : colors.text.secondary} />
+                    <Text style={styles.btnDvrActionText}>{dvrActionBusy === t.terminal_id ? "Procesando…" : disabled ? "Habilitar DVR" : "Inhabilitar DVR"}</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
                     onPress={() => setDeleteConfirmFor(deleteConfirmFor === t.terminal_id ? null : t.terminal_id)}
                     disabled={dvrActionBusy === t.terminal_id}
-                    style={[styles.btnGhost, { borderColor: colors.tactical.panic }]}
+                    style={[styles.btnDvrAction, { borderColor: colors.tactical.panic }]}
                     testID={`avs-ia-delete-${t.terminal_id}`}
                   >
-                    <Trash2 size={12} color={colors.tactical.panic} />
-                    <Text style={[styles.btnGhostText, { color: colors.tactical.panic }]}>Eliminar</Text>
+                    <Trash2 size={13} color={colors.tactical.panic} />
+                    <Text style={[styles.btnDvrActionText, { color: colors.tactical.panic }]}>Eliminar</Text>
                   </TouchableOpacity>
                   {deleteConfirmFor === t.terminal_id && (
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 8, borderWidth: 1, borderColor: colors.tactical.panic, borderRadius: 8 }}>
@@ -2169,6 +2170,25 @@ const styles = StyleSheet.create({
     borderColor: colors.surface.border,
   },
   btnGhostText: { color: colors.text.secondary, fontSize: 12, fontWeight: "600" },
+  btnDvrAction: {
+    width: 132,
+    minHeight: 34,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    paddingVertical: 6,
+    paddingHorizontal: 8,
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    borderColor: colors.surface.border,
+  },
+  btnDvrActionText: {
+    color: colors.text.secondary,
+    fontSize: 12,
+    fontWeight: "600",
+    textAlign: "center",
+  },
   btnPrimary: {
     flexDirection: "row",
     alignItems: "center",
