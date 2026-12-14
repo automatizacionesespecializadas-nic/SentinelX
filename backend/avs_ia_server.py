@@ -1232,6 +1232,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                     "terminal_id": terminal_id, "cmd": "download_video",
                                     "params.alert_id": str(alert_id),
                                     "status": {"$in": ["pending", "sent", "completed"]},
+                                    "ack_status": {"$ne": "rejected"},
                                 })
                                 if not existing_download and clip_end > clip_start:
                                     await db["avs_ia_commands_pending"].insert_one({
@@ -1246,6 +1247,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                             "resource_type": int(chosen.get("resource_type", 0)),
                                             "stream_type": int(chosen.get("stream_type", 0)),
                                             "storage_location": int(chosen.get("memory_type", 0)),
+                                            "retry_attempt": int((query.get("params") or {}).get("retry_attempt", 0)),
                                         },
                                         "status": "pending", "created_at": now,
                                         "created_by": "avs_ia_auto_video_recovery",
@@ -1278,6 +1280,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                     "terminal_id": terminal_id, "cmd": "download_video",
                                     "params.alert_id": str(alert_id),
                                     "status": {"$in": ["pending", "sent", "completed"]},
+                                    "ack_status": {"$ne": "rejected"},
                                 })
                                 if not existing_download and clip_end > clip_start:
                                     await db["avs_ia_commands_pending"].insert_one({
@@ -1290,6 +1293,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                             # Match the attributes used by the 0x9205 query.
                                             "resource_type": 2, "stream_type": 0,
                                             "storage_location": 0,
+                                            "retry_attempt": int(fallback_params.get("retry_attempt", 0)),
                                         },
                                         "status": "pending", "created_at": now,
                                         "created_by": "avs_ia_auto_video_recovery_direct_fallback",
