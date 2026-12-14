@@ -202,29 +202,6 @@ async def _get_or_create_hardware_identity(
         raise
 
 
-async def _get_or_create_plate_identity(db, vehicle_plate: str, tenant_id: str, fallback_internal_id: str, preferred_dvr_id: Optional[str], now: datetime) -> dict:
-    """Fallback provisional de identidad para equipos de prueba: tenant + placa; ICCID se valida aparte."""
-    from pymongo.errors import DuplicateKeyError
-    plate = re.sub(r"[^A-Z0-9]", "", str(vehicle_plate or "").upper())
-    tenant = str(tenant_id or "").strip()
-    if not plate or not tenant:
-        return await _get_or_create_dvr_identity(db, fallback_internal_id or str(uuid.uuid4()), now, preferred_dvr_id)
-    plate_key = f"{tenant}:{plate}"
-    await db.avs_ia_devices.create_index([("plate_key", 1)], unique=True, partialFilterExpression={"plate_key": {"$type": "string"}}, name="uniq_avs_ia_device_tenant_plate")
-    existing = await db.avs_ia_devices.find_one({"plate_key": plate_key, "status": "active"})
-    if existing:
-        return existing
-    identity = await _get_or_create_dvr_identity(db, fallback_internal_id or str(uuid.uuid4()), now, preferred_dvr_id)
-    try:
-        await db.avs_ia_devices.update_one({"_id": identity["_id"], "plate_key": {"$exists": False}}, {"$set": {"plate_key": plate_key, "vehicle_plate": plate, "tenant_id": tenant, "identity_match_method": "tenant_plate_test_fallback", "updated_at": now}})
-        return await db.avs_ia_devices.find_one({"_id": identity["_id"]}) or identity
-    except DuplicateKeyError:
-        winner = await db.avs_ia_devices.find_one({"plate_key": plate_key, "status": "active"})
-        if winner:
-            return winner
-        raise
-
-
 async def _claim_active_iccid(db, iccid: str, internal_device_id: str, terminal_id: str, tenant_id: Optional[str], now: datetime) -> bool:
     """Claim atómico por ICCID; un registro activo no puede ser desplazado por otro UUID."""
     if not re.fullmatch(r"\d{18,22}", str(iccid or "")) or not internal_device_id:
@@ -470,7 +447,6 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
     assigned = 0
     identity_eligible = 0
     identity_merges = 0
-    missing_plate = 0
     tenant_conflicts = 0
     cursor = db.avs_ia_terminals.find(
         {},
@@ -521,13 +497,11 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
             if manufacturer and re.fullmatch(r"[A-Z0-9_-]{4,7}", re.sub(r"[^A-Za-z0-9_-]", "", vendor_serial).upper()):
                 physical = await _get_or_create_hardware_identity(db, manufacturer, vendor_serial, current, str(doc.get("dvr_id") or "") or None, now)
             else:
-                # En pruebas, una placa dentro del mismo tenant identifica la unidad.
-                # El cursor prioriza la terminal con actividad más reciente, para que
-                # el DVR_ID vigente sea el canónico cuando se consoliden SIM históricas.
-                plate_value = str(doc.get("vehicle_plate") or doc.get("placa") or "").strip()
-                if not re.sub(r"[^A-Z0-9]", "", plate_value.upper()):
-                    missing_plate += 1
-                physical = await _get_or_create_plate_identity(db, plate_value, tenant_key, current, str(doc.get("dvr_id") or "") or None, now)
+                # Sin serial de fábrica verificable no inferimos identidad física
+                # por placa, ICCID, conductor ni tenant: conservamos UUID propio.
+                physical = await _get_or_create_dvr_identity(
+                    db, current, now, str(doc.get("dvr_id") or "") or None
+                )
             physical_id = str(physical.get("_id") or current)
             public_id = str(physical.get("dvr_id") or "")
             if public_id:
@@ -638,14 +612,14 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
                 )
     explicit_pair_merge = await _consolidate_known_test_dvr_pair(db, datetime.now(timezone.utc))
     logger.info(
-        "[avs-ia][identity] UUID migration scanned=%s assigned=%s duplicate_iccids=%s eligible=%s consolidated=%s missing_plate=%s tenant_conflicts=%s explicit_test_pair=%s",
+        "[avs-ia][identity] UUID migration scanned=%s assigned=%s duplicate_iccids=%s eligible=%s consolidated=%s tenant_conflicts=%s explicit_test_pair=%s",
         scanned, assigned, len(duplicate_claims), identity_eligible, identity_merges,
-        missing_plate, tenant_conflicts, explicit_pair_merge,
+        tenant_conflicts, explicit_pair_merge,
     )
     return {
         "scanned": scanned, "assigned": assigned, "duplicate_iccids": duplicate_claims,
         "eligible": identity_eligible, "consolidated": identity_merges,
-        "missing_plate": missing_plate, "tenant_conflicts": tenant_conflicts,
+        "tenant_conflicts": tenant_conflicts,
         "explicit_test_pair_merge": explicit_pair_merge,
     }
 
