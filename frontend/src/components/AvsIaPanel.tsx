@@ -112,6 +112,10 @@ interface AvsIaAlert {
   evidence_status?: "pending" | "uploaded" | "failed" | null;
   evidence_content_type?: string | null;
   photo_key?: string | null;
+  video_status?: string | null;
+  video_completo_key?: string | null;
+  video_antes_key?: string | null;
+  video_despues_key?: string | null;
 }
 
 interface StatusRes {
@@ -948,12 +952,9 @@ export function AvsIaPanel() {
         await openAlertEvidence(alertId, "video");
       } else {
         pushDbg(`↻ Solicitud de video encolada para evento ${alertId} · DVR ${result?.terminal_id || "asociado"} · CH${result?.channel || "?"}`);
-        Alert.alert(
-          "Video solicitado",
-          result?.already_queued
-            ? "La descarga de este evento ya está en proceso."
-            : "La solicitud fue enviada a la cola. El DVR intentará subir el clip al Bucket por FTP.",
-        );
+        // Abrimos la página desde el primer clic. El reproductor queda esperando
+        // mientras el backend y el DVR completan la transferencia FTP.
+        void openAlertEvidence(alertId, "video");
       }
     } catch (e: any) {
       const message = e?.message || String(e);
@@ -1894,23 +1895,28 @@ function AlertInlineDetail({
         >
           <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver foto</Text>
         </TouchableOpacity>
-        <TouchableOpacity
-          onPress={onViewVideo}
-          style={{ backgroundColor: "#2563EB", borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8 }}
-          testID={`avs-ia-alert-video-${alert.id || "unknown"}`}
-        >
-          <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver video</Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          onPress={onRequestVideo}
-          disabled={requestVideoBusy}
-          style={{ backgroundColor: requestVideoBusy ? "#64748B" : "#B45309", borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8, opacity: requestVideoBusy ? 0.7 : 1 }}
-          testID={`avs-ia-alert-request-video-${alert.id || "unknown"}`}
-        >
-          <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>
-            {requestVideoBusy ? "Solicitando..." : "Solicitar video"}
-          </Text>
-        </TouchableOpacity>
+        {(() => {
+          const videoReady = alert.video_status === "uploaded" || !!alert.video_completo_key || !!alert.video_antes_key || !!alert.video_despues_key;
+          const videoFailed = ["ftp_failed", "ftp_not_configured", "no_recording"].includes(String(alert.video_status || ""));
+          const stage = String(alert.video_status || "");
+          const progress = videoReady ? 100 : stage === "ftp_received" ? 78 : stage === "download_queued" ? 42 : stage === "resource_found" ? 28 : stage === "query_pending" ? 16 : requestVideoBusy ? 10 : 0;
+          const label = requestVideoBusy ? "Enviando solicitud…" : videoReady ? "Ver video" : videoFailed ? "Reintentar video" : progress > 0 ? (stage === "ftp_received" ? "Guardando video…" : stage === "download_queued" ? "DVR preparando video…" : "Buscando video…") : "Solicitar video";
+          const action = videoReady ? onViewVideo : onRequestVideo;
+          const disabled = requestVideoBusy || (!videoReady && progress > 0 && !videoFailed);
+          return (
+            <TouchableOpacity
+              onPress={action}
+              disabled={disabled}
+              style={{ backgroundColor: videoReady ? "#15803D" : videoFailed ? "#B45309" : "#64748B", borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8, minWidth: 132, overflow: "hidden", opacity: disabled && !videoReady ? 0.88 : 1 }}
+              testID={`avs-ia-alert-video-${alert.id || "unknown"}`}
+            >
+              {progress > 0 && !videoReady && (
+                <View pointerEvents="none" style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: `${progress}%`, backgroundColor: "#16A34A", opacity: 0.95 }} />
+              )}
+              <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700", textAlign: "center" }}>{label}</Text>
+            </TouchableOpacity>
+          );
+        })()}
       </View>
       {alert.raw_hex && (
         <>
