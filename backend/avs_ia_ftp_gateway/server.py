@@ -56,10 +56,27 @@ def _normalize_streamax_ftp_username(username):
         flags=re.DOTALL,
     ))
     matches = canonical or compact
+    # Some firmware revisions replace one UUID separator with a non-ASCII
+    # byte. If the USER field begins with the tenant UUID, recover the first
+    # 32 hexadecimal characters while ignoring separators. The backend still
+    # verifies the exact tenant account and password; ambiguous input fails closed.
+    if not matches and re.match(r"^[0-9a-fA-F]{8}", raw):
+        hex_prefix = "".join(ch for ch in raw if ch in "0123456789abcdefABCDEF")[:32]
+        if len(hex_prefix) == 32:
+            token = hex_prefix
+            tenant_id = (
+                token[0:8] + "-" + token[8:12] + "-" + token[12:16] + "-" +
+                token[16:20] + "-" + token[20:32]
+            )
+            log.warning(
+                "Streamax FTP USER recovered tenant UUID from separator-variant prefix; raw_user_chars=%s ascii_hyphens=%s hex_prefix_chars=%s",
+                len(raw), raw.count("-"), len(hex_prefix),
+            )
+            return tenant_id
     if len(matches) != 1:
         log.warning(
-            "Streamax FTP USER UUID not uniquely recognized; raw_user_chars=%s canonical_candidates=%s compact_candidates=%s prefix_hex=%s",
-            len(raw), len(canonical), len(compact),
+            "Streamax FTP USER UUID not uniquely recognized; raw_user_chars=%s canonical_candidates=%s compact_candidates=%s ascii_hyphens=%s prefix_hex=%s",
+            len(raw), len(canonical), len(compact), raw.count("-"),
             " ".join(f"{ord(ch):02x}" for ch in raw[:8]),
         )
         return raw
