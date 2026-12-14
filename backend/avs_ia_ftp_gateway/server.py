@@ -33,29 +33,28 @@ UPLOADS=set()
 LOCK=threading.Lock()
 
 def _normalize_streamax_ftp_username(username):
-    """Recover the tenant UUID when AD Plus appends the 0x9206 password-length byte to USER."""
+    """Return the tenant UUID prefix; Streamax AD Plus may append packed 0x9206 fields to USER."""
     raw = str(username or "").strip()
     match = re.match(
-        r"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(.*)$",
+        r"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
         raw,
         flags=re.DOTALL,
     )
     if not match:
         return raw
-    tenant_id, suffix = match.groups()
-    if not suffix:
-        return tenant_id
-    first = suffix[0]
-    # 0x9206 uses a one-byte password length. 0x2B (43) appeared as '+'
-    # with the legacy 43-byte password; 20 bytes appears as a control byte.
-    if first == "+" or ord(first) < 0x20:
-        log.warning(
-            "Streamax FTP USER normalized tenant UUID prefix; raw_user_chars=%s suffix_chars=%s marker=0x%02x",
-            len(raw), len(suffix), ord(first),
-        )
-        return tenant_id
-    return raw
 
+    # The only valid AVS-IA FTP username is the tenant UUID. Do not try to
+    # interpret trailing bytes: firmware variants may append the packed
+    # password-length/password/path fields to USER instead of delimiting them.
+    tenant_id = match.group(1)
+    suffix = raw[len(tenant_id):]
+    if suffix:
+        marker = " ".join(f"{ord(ch):02x}" for ch in suffix[:4])
+        log.warning(
+            "Streamax FTP USER reduced to tenant UUID; raw_user_chars=%s suffix_chars=%s suffix_prefix_hex=%s",
+            len(raw), len(suffix), marker,
+        )
+    return tenant_id
 
 class TenantAuthorizer(DummyAuthorizer):
     def has_user(self, username): return bool(username)
