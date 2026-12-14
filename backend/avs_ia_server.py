@@ -2431,7 +2431,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     event_label = streamax_adas_event_text.get(event_name, f"Evento ADAS desconocido (código {alarm_type})")
                     event_category = "ADAS"
                 event_key = {"terminal_id": terminal_id,
-                             "internal_device_id": terminal_scope.get("internal_device_id"),
+                             "internal_device_id": assigned_terminal.get("internal_device_id"),
                              "tlv_id": int(tlv_id), "alarm_id": int(alarm_id)}
                 now = datetime.now(timezone.utc)
                 terminal_scope = await db.avs_ia_terminals.find_one(
