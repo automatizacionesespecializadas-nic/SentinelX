@@ -1549,6 +1549,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                 if not existing_download and clip_end > clip_start:
                                     await db["avs_ia_commands_pending"].insert_one({
                                         "terminal_id": terminal_id,
+                                        "internal_device_id": media_uuid,
                                         "cmd": "download_video",
                                         "params": {
                                             "alert_id": str(alert_id), "channel": int(chosen["channel"]),
@@ -1598,6 +1599,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                 if not existing_download and clip_end > clip_start:
                                     await db["avs_ia_commands_pending"].insert_one({
                                         "terminal_id": terminal_id,
+                                        "internal_device_id": media_uuid,
                                         "cmd": "download_video",
                                         "params": {
                                             "alert_id": str(alert_id), "channel": fallback_channel,
