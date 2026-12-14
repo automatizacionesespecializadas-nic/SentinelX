@@ -6675,8 +6675,9 @@ async def avs_ia_terminal_assignment(
     elif not next_internal_device_id:
         next_internal_device_id = str(uuid.uuid4())
 
-    # Correlación por serial JT808 si existe; en este entorno de pruebas, fallback
-    # por tenant + placa. Cada ICCID individual ya fue validada arriba.
+    # La identidad física solo se correlaciona con un serial de fábrica verificable.
+    # La placa, el VIN, el conductor y el ICCID son propiedades/credenciales, nunca
+    # claves para fusionar dos grabadores.
     manufacturer_key = re.sub(r"[^A-Za-z0-9_-]", "", str(terminal.get("manufacturer") or "").strip()).upper()
     vendor_serial_key = re.sub(r"[^A-Za-z0-9_-]", "", str(terminal.get("vendor_terminal_id") or terminal.get("serial_number") or "").strip()).upper()
     hardware_key = (
@@ -6685,14 +6686,15 @@ async def avs_ia_terminal_assignment(
         else None
     )
     matched_physical_device = None
-    if not released:
-        if hardware_key:
-            await db.avs_ia_devices.create_index([("hardware_key", 1)], unique=True, partialFilterExpression={"hardware_key": {"$type": "string"}}, name="uniq_avs_ia_device_hardware_key")
-            matched_physical_device = await db.avs_ia_devices.find_one({"hardware_key": hardware_key, "status": "active"})
-        if not matched_physical_device and vehicle_plate:
-            plate_key = f"{tenant_id}:{re.sub(r'[^A-Z0-9]', '', vehicle_plate.upper())}"
-            await db.avs_ia_devices.create_index([("plate_key", 1)], unique=True, partialFilterExpression={"plate_key": {"$type": "string"}}, name="uniq_avs_ia_device_tenant_plate")
-            matched_physical_device = await db.avs_ia_devices.find_one({"plate_key": plate_key, "status": "active"})
+    if not released and hardware_key:
+        await db.avs_ia_devices.create_index(
+            [("hardware_key", 1)], unique=True,
+            partialFilterExpression={"hardware_key": {"$type": "string"}},
+            name="uniq_avs_ia_device_hardware_key",
+        )
+        matched_physical_device = await db.avs_ia_devices.find_one(
+            {"hardware_key": hardware_key, "status": "active"}
+        )
         if matched_physical_device:
             physical_tenant = str(matched_physical_device.get("tenant_id") or "")
             if physical_tenant and physical_tenant != tenant_id:
@@ -6784,18 +6786,6 @@ async def avs_ia_terminal_assignment(
             # identidad ganadora ya persistida.
             await _release_iccid_claim(db, iccid, next_internal_device_id, now, "hardware_identity_race")
             raise HTTPException(status_code=409, detail="El DVR físico se registró simultáneamente. Actualizá y repetí la asignación.")
-    elif vehicle_plate and not matched_physical_device:
-        try:
-            await db.avs_ia_devices.update_one(
-                {"_id": next_internal_device_id, "plate_key": {"$exists": False}},
-                {"$set": {"plate_key": f"{tenant_id}:{re.sub(r'[^A-Z0-9]', '', vehicle_plate.upper())}",
-                          "vehicle_plate": re.sub(r"[^A-Z0-9]", "", vehicle_plate.upper()),
-                          "tenant_id": tenant_id, "identity_match_method": "tenant_plate_test_fallback",
-                          "updated_at": now}},
-            )
-        except Exception:
-            await _release_iccid_claim(db, iccid, next_internal_device_id, now, "plate_identity_race")
-            raise HTTPException(status_code=409, detail="La placa ya está asociada a otra identidad física. Actualizá y repetí la asignación.")
 
     assignment_update_query = {
         "terminal_id": terminal_id,
