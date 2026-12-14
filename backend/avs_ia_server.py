@@ -290,6 +290,138 @@ def _assert_current_dvr_alert_identity(terminal: dict, alert: dict) -> str:
     return terminal_uuid
 
 
+async def _consolidate_known_test_dvr_pair(db, now: datetime) -> dict:
+    """Une los dos registros de prueba confirmados como el mismo DVR físico.
+
+    La operación es deliberadamente cerrada: IDs JT808 y DVR_ID exactos,
+    dos ICCID válidos distintos y mismo tenant/empresa. Conserva terminal_id,
+    eventos, telemetría y el documento DVR-000001 como histórico.
+    """
+    migration_id = "test_pair_89505039106061652316_to_89505303105485168716_v1"
+    migrations = db["avs_ia_identity_migrations"]
+    if await migrations.find_one({"_id": migration_id}):
+        return {"merged": False, "already_applied": True}
+
+    historical_terminal_id = "89505039106061652316"  # Kia / DVR-000001
+    canonical_terminal_id = "89505303105485168716"   # Suzuki / DVR-000002
+    historical = await db.avs_ia_terminals.find_one({"terminal_id": historical_terminal_id})
+    canonical = await db.avs_ia_terminals.find_one({"terminal_id": canonical_terminal_id})
+    if not historical or not canonical:
+        return {"merged": False, "reason": "test_pair_not_found"}
+
+    def _tenant(doc: dict) -> tuple[str, bool]:
+        tenant = str(doc.get("tenant_id") or doc.get("empresa_id") or "").strip()
+        company = str(doc.get("empresa_id") or doc.get("tenant_id") or "").strip()
+        consistent = not (doc.get("tenant_id") and doc.get("empresa_id")
+                          and str(doc.get("tenant_id")).strip() != str(doc.get("empresa_id")).strip())
+        return tenant, consistent and bool(tenant) and tenant == company
+
+    historical_tenant, historical_ok = _tenant(historical)
+    canonical_tenant, canonical_ok = _tenant(canonical)
+    if (not historical_ok or not canonical_ok or historical_tenant != canonical_tenant
+            or historical.get("deleted_at") or canonical.get("deleted_at")
+            or historical.get("superseded_by") or canonical.get("superseded_by")):
+        return {"merged": False, "reason": "tenant_or_lifecycle_validation_failed"}
+
+    historical_iccid = str(historical.get("iccid") or "").strip()
+    canonical_iccid = str(canonical.get("iccid") or "").strip()
+    if (not re.fullmatch(r"\\d{18,22}", historical_iccid)
+            or not re.fullmatch(r"\\d{18,22}", canonical_iccid)
+            or historical_iccid == canonical_iccid):
+        return {"merged": False, "reason": "iccid_validation_failed"}
+
+    if str(canonical.get("dvr_id") or "").strip() != "DVR-000002":
+        return {"merged": False, "reason": "canonical_dvr_id_mismatch"}
+    if str(historical.get("dvr_id") or "").strip() not in ("DVR-000001", "DVR-000002"):
+        return {"merged": False, "reason": "historical_dvr_id_mismatch"}
+
+    canonical_uuid = str(canonical.get("internal_device_id") or "").strip()
+    canonical_device = await db.avs_ia_devices.find_one({"_id": canonical_uuid}) if canonical_uuid else None
+    historical_device = await db.avs_ia_devices.find_one({"dvr_id": "DVR-000001"})
+    if (not canonical_device or str(canonical_device.get("dvr_id") or "") != "DVR-000002"
+            or not historical_device):
+        return {"merged": False, "reason": "device_identity_record_missing"}
+
+    historical_uuid = str(historical_device.get("_id") or "").strip()
+    if not canonical_uuid or not historical_uuid:
+        return {"merged": False, "reason": "uuid_missing"}
+    if historical_uuid != canonical_uuid:
+        other_terminal = await db.avs_ia_terminals.find_one({
+            "internal_device_id": historical_uuid,
+            "terminal_id": {"$ne": historical_terminal_id},
+        }, {"_id": 1})
+        if other_terminal:
+            return {"merged": False, "reason": "historical_uuid_shared_with_other_terminal"}
+
+        evidence_filter = {
+            "terminal_id": historical_terminal_id,
+            "internal_device_id": historical_uuid,
+        }
+        await db.avs_ia_alertas.update_many(
+            evidence_filter,
+            {"$set": {"internal_device_id": canonical_uuid, "dvr_id": "DVR-000002"}},
+        )
+        await db.telemetry.update_many(
+            evidence_filter,
+            {"$set": {"internal_device_id": canonical_uuid, "dvr_id": "DVR-000002"}},
+        )
+        await db.avs_ia_iccid_claims.update_many(
+            {"terminal_id": historical_terminal_id, "internal_device_id": historical_uuid},
+            {"$set": {"internal_device_id": canonical_uuid}},
+        )
+        await db.avs_ia_commands_pending.update_many(
+            {"terminal_id": historical_terminal_id, "internal_device_id": historical_uuid,
+             "status": {"$in": ["pending", "sent"]}},
+            {"$set": {"internal_device_id": canonical_uuid}},
+        )
+
+    await db.avs_ia_terminals.update_one(
+        {"_id": historical["_id"], "terminal_id": historical_terminal_id},
+        {"$set": {
+            "internal_device_id": canonical_uuid,
+            "dvr_id": "DVR-000002",
+            "merged_from_dvr_id": "DVR-000001",
+            "identity_match_method": "confirmed_test_physical_dvr_pair",
+            "identity_merged_at": now,
+        }},
+    )
+    await db.avs_ia_devices.update_one(
+        {"_id": canonical_uuid},
+        {"$addToSet": {"terminal_ids": historical_terminal_id},
+         "$set": {"tenant_id": canonical_tenant, "empresa_id": canonical_tenant,
+                  "updated_at": now}},
+    )
+    await db.avs_ia_devices.update_one(
+        {"_id": historical_uuid},
+        {"$set": {
+            "status": "merged",
+            "merged_into_internal_device_id": canonical_uuid,
+            "merged_into_dvr_id": "DVR-000002",
+            "merged_at": now,
+            "updated_at": now,
+        }},
+    )
+    await migrations.update_one(
+        {"_id": migration_id},
+        {"$setOnInsert": {
+            "historical_terminal_id": historical_terminal_id,
+            "canonical_terminal_id": canonical_terminal_id,
+            "historical_dvr_id": "DVR-000001",
+            "canonical_dvr_id": "DVR-000002",
+            "tenant_id": canonical_tenant,
+            "canonical_internal_device_id": canonical_uuid,
+            "applied_at": now,
+        }},
+        upsert=True,
+    )
+    logger.info(
+        "[avs-ia][identity] confirmed test DVR pair merged historical=%s canonical=%s tenant=%s uuid=%s",
+        historical_terminal_id, canonical_terminal_id, canonical_tenant, canonical_uuid,
+    )
+    return {"merged": True, "historical_dvr_id": "DVR-000001",
+            "canonical_dvr_id": "DVR-000002", "internal_device_id": canonical_uuid}
+
+
 async def ensure_internal_device_ids(db) -> dict:
     """Ejecuta la migración bajo un lock Mongo compartido entre workers."""
     from pymongo import ReturnDocument
@@ -510,15 +642,17 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
                     "[avs-ia][identity] ICCID claim registry conflict iccid=%s terminal=%s uuid=%s",
                     claim.get("iccid"), claim.get("terminal_id"), claim.get("internal_device_id"),
                 )
+    explicit_pair_merge = await _consolidate_known_test_dvr_pair(db, datetime.now(timezone.utc))
     logger.info(
-        "[avs-ia][identity] UUID migration scanned=%s assigned=%s duplicate_iccids=%s eligible=%s consolidated=%s missing_plate=%s tenant_conflicts=%s",
+        "[avs-ia][identity] UUID migration scanned=%s assigned=%s duplicate_iccids=%s eligible=%s consolidated=%s missing_plate=%s tenant_conflicts=%s explicit_test_pair=%s",
         scanned, assigned, len(duplicate_claims), identity_eligible, identity_merges,
-        missing_plate, tenant_conflicts,
+        missing_plate, tenant_conflicts, explicit_pair_merge,
     )
     return {
         "scanned": scanned, "assigned": assigned, "duplicate_iccids": duplicate_claims,
         "eligible": identity_eligible, "consolidated": identity_merges,
         "missing_plate": missing_plate, "tenant_conflicts": tenant_conflicts,
+        "explicit_test_pair_merge": explicit_pair_merge,
     }
 
 
