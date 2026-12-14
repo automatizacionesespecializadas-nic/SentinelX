@@ -26,10 +26,11 @@ def _load_identity_helpers():
     source = SERVER_FILE.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(SERVER_FILE))
     wanted = {"_get_or_create_dvr_identity", "_get_or_create_hardware_identity",
-"_claim_active_iccid", "_release_iccid_claim",
+              "_claim_active_iccid", "_release_iccid_claim",
               "_consolidate_known_test_dvr_pair", "_ensure_internal_device_ids_locked",
-              "ensure_internal_device_ids"}
-    nodes = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name in wanted]
+              "ensure_internal_device_ids", "_collapse_dvr_terminal_rows"}
+    nodes = [node for node in tree.body
+             if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)) and node.name in wanted]
     assert {node.name for node in nodes} == wanted
     module = ast.Module(body=nodes, type_ignores=[])
     namespace = {
@@ -123,6 +124,39 @@ def test_same_plate_does_not_merge_distinct_physical_dvrs():
             client.close()
 
     _run(scenario())
+
+
+def test_terminal_list_collapses_same_physical_dvr_and_keeps_sim_history():
+    old_sim = {
+        "terminal_id": "SIM-OLD", "iccid": "89505000000000000001",
+        "internal_device_id": "physical-uuid", "dvr_id": "DVR-000001",
+        "vehicle_plate": "ABC-123", "online": False,
+        "last_seen_at": "2026-11-30T10:00:00+00:00",
+    }
+    current_sim = {
+        "terminal_id": "SIM-CURRENT", "iccid": "89505000000000000002",
+        "internal_device_id": "physical-uuid", "dvr_id": "DVR-000001",
+        "vehicle_plate": "XYZ-789", "online": True,
+        "last_seen_at": "2026-12-14T10:00:00+00:00",
+    }
+    other_dvr = {
+        "terminal_id": "SIM-OTHER", "iccid": "89505000000000000003",
+        "internal_device_id": "other-uuid", "dvr_id": "DVR-000002",
+        "vehicle_plate": "XYZ-789", "online": False,
+        "last_seen_at": "2026-12-13T10:00:00+00:00",
+    }
+
+    collapsed = HELPERS["_collapse_dvr_terminal_rows"]([
+        old_sim, current_sim, other_dvr,
+    ])
+    assert len(collapsed) == 2
+    physical = next(row for row in collapsed if row["internal_device_id"] == "physical-uuid")
+    assert physical["terminal_id"] == "SIM-CURRENT"
+    assert physical["active_iccid"] == "89505000000000000002"
+    assert physical["sim_count"] == 2
+    assert set(physical["terminal_ids"]) == {"SIM-OLD", "SIM-CURRENT"}
+    assert {sim["terminal_id"] for sim in physical["sim_terminals"] if sim["is_current"]} == {"SIM-CURRENT"}
+    assert other_dvr["internal_device_id"] != physical["internal_device_id"]
 
 
 def test_iccid_claim_is_atomic_and_reuse_requires_release():
