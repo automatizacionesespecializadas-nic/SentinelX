@@ -117,6 +117,42 @@ _server_seq_by_terminal: Dict[str, int] = {}
 _tcp_server: Optional[asyncio.base_events.Server] = None
 
 
+async def _get_or_create_dvr_identity(db, internal_device_id: str, now: datetime) -> dict:
+    """Crea una identidad pública DVR-xxxxxx estable para el ciclo de vida del equipo."""
+    from pymongo import ReturnDocument
+    from pymongo.errors import DuplicateKeyError
+
+    await db.avs_ia_devices.create_index(
+        [("dvr_id", 1)], unique=True, name="uniq_avs_ia_devices_dvr_id"
+    )
+    device = await db.avs_ia_devices.find_one({"_id": internal_device_id})
+    if device:
+        return device
+
+    counter = await db.avs_ia_counters.find_one_and_update(
+        {"_id": "dvr_id"},
+        {"$inc": {"seq": 1}, "$setOnInsert": {"created_at": now}},
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+    candidate = {
+        "_id": internal_device_id,
+        "dvr_id": f"DVR-{int((counter or {}).get('seq') or 1):06d}",
+        "status": "active",
+        "created_at": now,
+        "updated_at": now,
+    }
+    try:
+        await db.avs_ia_devices.insert_one(candidate)
+        return candidate
+    except DuplicateKeyError:
+        # Otra petición concurrente pudo crear la misma identidad.
+        device = await db.avs_ia_devices.find_one({"_id": internal_device_id})
+        if device:
+            return device
+        raise
+
+
 async def _claim_active_iccid(db, iccid: str, internal_device_id: str, terminal_id: str, tenant_id: Optional[str], now: datetime) -> bool:
     """Claim atómico por ICCID; un registro activo no puede ser desplazado por otro UUID."""
     if not re.fullmatch(r"\d{18,22}", str(iccid or "")) or not internal_device_id:
@@ -6364,7 +6400,13 @@ async def avs_ia_terminal_assignment(
     elif not next_internal_device_id:
         next_internal_device_id = str(uuid.uuid4())
 
+    dvr_identity = await _get_or_create_dvr_identity(db, next_internal_device_id, now)
+    dvr_id = str(dvr_identity.get("dvr_id") or "").strip()
+    if not dvr_id:
+        raise HTTPException(status_code=500, detail="No se pudo generar el DVR_ID permanente")
+
     assignment_fields = {
+        "dvr_id": dvr_id,
         "internal_device_id": next_internal_device_id,
         "iccid_claim_active": True,
         "tenant_id": tenant_id, "empresa_id": tenant_id, "cliente_id": None,
@@ -6477,7 +6519,15 @@ async def avs_ia_terminal_assignment(
                         terminal_id, assigned_driver_name, local_day, welcome_queued)
         except Exception:
             logger.exception("[avs-ia][welcome] No se pudo encolar saludo terminal=%s", terminal_id)
+    await db.avs_ia_devices.update_one(
+        {"_id": next_internal_device_id},
+        {"$set": {"tenant_id": tenant_id, "empresa_id": tenant_id, "alias": alias,
+                  "vehicle_plate": vehicle_plate or None, "vin": vehicle_vin or None,
+                  "status": "active", "updated_at": now},
+         "$addToSet": {"terminal_ids": terminal_id}},
+    )
     return {"ok": True, "message": "DVR vinculado correctamente a la empresa", "terminal_id": terminal_id,
+            "dvr_id": dvr_id,
             "internal_device_id": next_internal_device_id,
             "tenant_id": tenant_id, "empresa_id": tenant_id, "cliente_id": None,
             "cliente_nombre": None, "alias": alias,
