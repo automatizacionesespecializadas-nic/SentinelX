@@ -6448,6 +6448,12 @@ async def avs_ia_terminal_delete(
     if not terminal_to_release:
         raise HTTPException(status_code=404, detail="DVR no encontrado en este tenant")
     old_internal_id = str(terminal_to_release.get("internal_device_id") or "").strip()
+    if not old_internal_id:
+        old_internal_id = str(uuid.uuid4())
+        await db.avs_ia_terminals.update_one(
+            {"_id": terminal_to_release["_id"]},
+            {"$set": {"internal_device_id": old_internal_id}},
+        )
     if old_internal_id:
         await db.avs_ia_terminal_identity_history.create_index(
             [("internal_device_id", 1)], unique=True,
