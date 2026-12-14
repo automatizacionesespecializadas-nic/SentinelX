@@ -255,7 +255,6 @@ async def _queue_rejected_clip_retries(db) -> int:
     commands = db["avs_ia_commands_pending"]
     cursor = commands.find({
         "cmd": "download_video",
-        "status": "sent",
         "ack_status": "rejected",
         "created_at": {"$gte": cutoff},
         "params.retry_attempt": {"$ne": 1},
@@ -266,7 +265,7 @@ async def _queue_rejected_clip_retries(db) -> int:
         params = failed.get("params") or {}
         alert_id = str(params.get("alert_id") or "").strip()
         terminal_id = str(failed.get("terminal_id") or "").strip()
-        if not alert_id or not terminal_id or terminal_id not in active_connections:
+        if not alert_id or not terminal_id:
             continue
 
         # Retry only when the original inventory actually advertised a file.
@@ -275,7 +274,6 @@ async def _queue_rejected_clip_retries(db) -> int:
             "cmd": "query_media",
             "params.alert_id": alert_id,
             "resources_total": {"$gt": 0},
-            "resources_received": {"$gt": 0},
         })
         if not known_resource:
             await commands.update_one({"_id": failed["_id"]}, {
