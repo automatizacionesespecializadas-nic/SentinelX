@@ -7911,7 +7911,15 @@ async def send_media_file_upload_cmd(
     except OSError as exc:
         raise ValueError(f"Could not resolve FTP server host: {server_host}") from exc
     host_b = ftp_server_ip.encode("ascii")
-    user_b = str(username).encode("utf-8")
+    # Streamax AD Plus truncates the FTP USER field at 32 bytes. A canonical
+    # UUID is 36 chars, so always transmit UUIDs in compact 32-hex form.
+    username_text = str(username).strip()
+    try:
+        import uuid as _uuid
+        username_uuid = _uuid.UUID(username_text)
+        user_b = username_uuid.hex.encode("ascii")
+    except (ValueError, AttributeError):
+        user_b = username_text.encode("ascii")
     pass_b = str(password).encode("utf-8")
     path_b = str(file_path).encode("utf-8")
     if any(len(v) > 255 for v in (host_b, user_b, pass_b, path_b)):
