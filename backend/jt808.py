@@ -136,6 +136,54 @@ def build_general_ack(term_bcd: bytes, server_seq: int, client_seq: int, client_
     return build_packet(0x8001, term_bcd, server_seq, body)
 
 
+
+def parse_parameter_query_response(body: bytes) -> dict:
+    """Parse JT/T 808 0x0104 parameter-query response without losing raw values.
+
+    Body: response_seq(2), parameter_count(1), then repeated
+    parameter_id(4), value_length(1), value(value_length).
+    """
+    result = {"raw_body_hex": body.hex(), "parameters": [], "parse_errors": []}
+    if len(body) < 3:
+        result["parse_errors"].append("body_shorter_than_3_bytes")
+        return result
+    result["response_seq"] = int.from_bytes(body[0:2], "big")
+    count = body[2]
+    result["declared_count"] = count
+    offset = 3
+    for index in range(count):
+        if offset + 5 > len(body):
+            result["parse_errors"].append(f"parameter_{index}_header_truncated")
+            break
+        param_id = int.from_bytes(body[offset:offset + 4], "big")
+        value_len = body[offset + 4]
+        offset += 5
+        if offset + value_len > len(body):
+            result["parse_errors"].append(
+                f"parameter_{index}_value_truncated:id=0x{param_id:08X}:declared={value_len}:available={len(body)-offset}"
+            )
+            break
+        value = body[offset:offset + value_len]
+        offset += value_len
+        item = {"id": param_id, "id_hex": f"0x{param_id:08X}",
+                "length": value_len, "raw_hex": value.hex()}
+        if value_len == 6:
+            first = value[0]
+            item["mac_candidate"] = ":".join(f"{b:02X}" for b in value)
+            item["mac_candidate_valid_unicast"] = bool(not (first & 1) and any(value) and any(value))
+        try:
+            decoded = value.rstrip(b"\\x00").decode("ascii")
+            if decoded and all(32 <= ord(ch) <= 126 for ch in decoded):
+                item["ascii_candidate"] = decoded
+        except UnicodeDecodeError:
+            pass
+        result["parameters"].append(item)
+    if offset < len(body):
+        result["trailing_hex"] = body[offset:].hex()
+    result["parsed_count"] = len(result["parameters"])
+    return result
+
+
 def build_query_property(term_bcd: bytes, server_seq: int) -> bytes:
     """Mensaje 0x8107 — Query Terminal Property.
 
@@ -165,7 +213,7 @@ def parse_terminal_property(body: bytes) -> dict:
     """
     result: dict = {}
     try:
-        if len(body) < 34:
+        if len(body) < 44:
             return result
         off = 0
         result["terminal_type"] = struct.unpack(">H", body[off:off + 2])[0]
