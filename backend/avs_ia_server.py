@@ -325,30 +325,28 @@ async def _consolidate_known_test_dvr_pair(db, now: datetime) -> dict:
 
     historical_iccid = str(historical.get("iccid") or "").strip()
     canonical_iccid = str(canonical.get("iccid") or "").strip()
-    if (not re.fullmatch(r"\\d{18,22}", historical_iccid)
-            or not re.fullmatch(r"\\d{18,22}", canonical_iccid)
+    if (not re.fullmatch(r"\d{18,22}", historical_iccid)
+            or not re.fullmatch(r"\d{18,22}", canonical_iccid)
             or historical_iccid == canonical_iccid):
         return {"merged": False, "reason": "iccid_validation_failed"}
 
-    if str(canonical.get("dvr_id") or "").strip() != "DVR-000002":
-        return {"merged": False, "reason": "canonical_dvr_id_mismatch"}
-    if str(historical.get("dvr_id") or "").strip() not in ("DVR-000001", "DVR-000002"):
-        return {"merged": False, "reason": "historical_dvr_id_mismatch"}
-
-    canonical_uuid = str(canonical.get("internal_device_id") or "").strip()
-    canonical_device = await db.avs_ia_devices.find_one({"_id": canonical_uuid}) if canonical_uuid else None
+    canonical_device = await db.avs_ia_devices.find_one({"dvr_id": "DVR-000002"})
     historical_device = await db.avs_ia_devices.find_one({"dvr_id": "DVR-000001"})
-    if (not canonical_device or str(canonical_device.get("dvr_id") or "") != "DVR-000002"
-            or not historical_device):
+    if not canonical_device or not historical_device:
         return {"merged": False, "reason": "device_identity_record_missing"}
-
+    canonical_uuid = str(canonical_device.get("_id") or "").strip()
     historical_uuid = str(historical_device.get("_id") or "").strip()
     if not canonical_uuid or not historical_uuid:
         return {"merged": False, "reason": "uuid_missing"}
+    for device in (canonical_device, historical_device):
+        device_tenant = str(device.get("tenant_id") or device.get("empresa_id") or "").strip()
+        if device_tenant and device_tenant != canonical_tenant:
+            return {"merged": False, "reason": "device_tenant_mismatch"}
+
     if historical_uuid != canonical_uuid:
         other_terminal = await db.avs_ia_terminals.find_one({
             "internal_device_id": historical_uuid,
-            "terminal_id": {"$ne": historical_terminal_id},
+            "terminal_id": {"$nin": [historical_terminal_id, canonical_terminal_id]},
         }, {"_id": 1})
         if other_terminal:
             return {"merged": False, "reason": "historical_uuid_shared_with_other_terminal"}
@@ -375,6 +373,10 @@ async def _consolidate_known_test_dvr_pair(db, now: datetime) -> dict:
             {"$set": {"internal_device_id": canonical_uuid}},
         )
 
+    await db.avs_ia_terminals.update_one(
+        {"_id": canonical["_id"], "terminal_id": canonical_terminal_id},
+        {"$set": {"internal_device_id": canonical_uuid, "dvr_id": "DVR-000002"}},
+    )
     await db.avs_ia_terminals.update_one(
         {"_id": historical["_id"], "terminal_id": historical_terminal_id},
         {"$set": {
