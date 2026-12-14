@@ -69,6 +69,16 @@ interface Terminal {
   driver_id?: string | null;
   driver_name?: string | null;
   driver_code?: string | null;
+  active_iccid?: string | null;
+  active_terminal_id?: string | null;
+  sim_count?: number;
+  sim_terminals?: Array<{
+    terminal_id: string;
+    iccid?: string | null;
+    is_current?: boolean;
+    online?: boolean;
+    last_seen_at?: string | null;
+  }>;
   enabled?: boolean;
   deleted_at?: string | null;
 }
@@ -312,6 +322,7 @@ export function AvsIaPanel() {
   const [dvrPlateInput, setDvrPlateInput] = useState("");
   const [dvrVinInput, setDvrVinInput] = useState("");
   const [dvrDriverIdInput, setDvrDriverIdInput] = useState("");
+  const [existingDvrIdInput, setExistingDvrIdInput] = useState("");
   const [dvrLinking, setDvrLinking] = useState(false);
   const [dvrLinkMessage, setDvrLinkMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [dvrResolvedTerminal, setDvrResolvedTerminal] = useState<any>(null);
@@ -452,14 +463,24 @@ export function AvsIaPanel() {
       const result: any = await apiPut(
         `/api/avs-ia/terminals/${encodeURIComponent(terminalId)}/assignment`,
         token,
-        { alias: dvrNameInput.trim(), vehicle_plate: dvrPlateInput.trim(), vin: dvrVinInput.trim(), driver_id: dvrDriverIdInput || null },
+        {
+          alias: dvrNameInput.trim(), vehicle_plate: dvrPlateInput.trim(),
+          vin: dvrVinInput.trim(), driver_id: dvrDriverIdInput || null,
+          existing_dvr_id: existingDvrIdInput || null,
+        },
       );
-      setDvrLinkMessage({ ok: true, text: `¡Vinculación exitosa! ${result?.dvr_id || "DVR registrado"} · ${result?.terminal_id || terminalId} quedó asignado automáticamente a tu empresa.` });
+      setDvrLinkMessage({
+        ok: true,
+        text: result?.linked_to_existing_dvr
+          ? `SIM asociada al grabador existente ${result?.dvr_id || existingDvrIdInput} · ${result?.terminal_id || terminalId}.`
+          : `¡Nuevo grabador creado! ${result?.dvr_id || "DVR registrado"} · ${result?.terminal_id || terminalId} quedó asignado a tu empresa.`,
+      });
       setDvrIdInput("");
       setDvrNameInput("");
       setDvrPlateInput("");
       setDvrVinInput("");
       setDvrDriverIdInput("");
+      setExistingDvrIdInput("");
       setDvrLinkOpen(false);
       await load();
     } catch (e: any) {
@@ -1328,6 +1349,35 @@ export function AvsIaPanel() {
             <Text style={[styles.metaTxt, { marginBottom: spacing.sm }]}>
               Ingresá los 6 dígitos identificadores del SIM (sin el último dígito que no aparece impreso). Validaremos que coincidan con un Terminal ID recibido por AVS-IA antes de permitir el registro. Solo aparecerán empleados cuyo rol o cargo sea Conductor.
             </Text>
+            <View style={{ marginBottom: spacing.sm }}>
+              <Text style={[styles.metaTxt, { marginBottom: 5, fontWeight: "700", color: colors.text.primary }]}>
+                Identidad del grabador
+              </Text>
+              <SearchableRefSelect
+                value={existingDvrIdInput}
+                options={terminals.filter((item) => !!item.dvr_id).map((item) => ({
+                  id: item.dvr_id,
+                  nombre: `${item.dvr_id} · ${item.alias || item.terminal_id.slice(-6)}`,
+                }))}
+                labelKey="nombre"
+                placeholder="Crear DVR nuevo o asociar a uno existente…"
+                onChange={(value) => {
+                  const selectedId = String(value || "");
+                  setExistingDvrIdInput(selectedId);
+                  const selected = terminals.find((item) => item.dvr_id === selectedId);
+                  if (selected) {
+                    setDvrNameInput(selected.alias || "");
+                    setDvrPlateInput(selected.vehicle_plate || "");
+                    setDvrVinInput(selected.vin || "");
+                    setDvrDriverIdInput(selected.driver_id || "");
+                  }
+                }}
+                testID="avs-ia-existing-dvr-select"
+              />
+              <Text style={[styles.metaTxt, { marginTop: 5 }]}>
+                Si esta SIM pertenece a un grabador ya registrado, seleccioná su DVR_ID. Si lo dejás vacío, SentinelX creará una identidad nueva. Nunca se asociará por placa ni por identificador JT808.
+              </Text>
+            </View>
             {[
               { label: "Identificador del SIM (6 dígitos)", value: dvrIdInput, setter: (value: string) => { setDvrIdInput(value.replace(/\D/g, "").slice(0, 6)); setDvrResolvedTerminal(null); setDvrLinkMessage(null); }, placeholder: "Ej. 123456", required: true, autoCap: "none" as const },
               { label: "Nombre del DVR / vehículo", value: dvrNameInput, setter: setDvrNameInput, placeholder: "Ej. Unidad 01 · Camión Toyota", required: true, autoCap: "words" as const },
@@ -1490,6 +1540,11 @@ export function AvsIaPanel() {
                     {t.dvr_id}
                   </Text>
                 ) : null}
+                {Number(t.sim_count || 0) > 1 ? (
+                  <Text style={[styles.metaTxt, { fontSize: 11, fontWeight: "700" }]}>
+                    {t.sim_count} SIM vinculadas · activa {shortId(t.active_iccid || t.terminal_id)}
+                  </Text>
+                ) : null}
                 <Text style={styles.termMeta}>
                   {t.last_register_at || t.last_seen_at
                     ? `Última actividad: ${fmtDateTime(t.last_seen_at || t.last_register_at)}`
@@ -1501,6 +1556,21 @@ export function AvsIaPanel() {
                   {t.driver_name ? ` · Conductor: ${t.driver_name}${t.driver_code ? " (" + t.driver_code + ")" : ""}` : ""}
                 </Text>
               </TouchableOpacity>
+
+              {isExpanded && (t.sim_terminals?.length || 0) > 1 && (
+                <View style={{ marginTop: spacing.sm, padding: spacing.sm, borderWidth: 1, borderColor: colors.surface.border, borderRadius: 8 }}>
+                  <Text style={[styles.metaTxt, { fontWeight: "800", marginBottom: 5 }]}>
+                    SIM asociadas al grabador
+                  </Text>
+                  {t.sim_terminals!.map((sim) => (
+                    <Text key={sim.terminal_id} style={[styles.metaTxt, { marginBottom: 3 }]}>
+                      • {shortId(sim.iccid || sim.terminal_id)}
+                      {sim.is_current ? " · ACTIVA" : " · Histórica"}
+                      {sim.online ? " · En línea" : ""}
+                    </Text>
+                  ))}
+                </View>
+              )}
 
               {/* Si estamos eligiendo este terminal como destino de un merge */}
               {mergeMode && mergeMode.obsolete !== t.terminal_id && !isPending && (
