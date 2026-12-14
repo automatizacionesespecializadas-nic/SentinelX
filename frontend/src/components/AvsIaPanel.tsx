@@ -309,6 +309,7 @@ export function AvsIaPanel() {
   // (que en React Native Web dentro de iframe puede estar bloqueado).
   const [dbgLines, setDbgLines] = useState<string[]>([]);
   const [expandedAlertId, setExpandedAlertId] = useState<string | null>(null);
+  const [videoRequestBusyId, setVideoRequestBusyId] = useState<string | null>(null);
   const [cfgGenOpen, setCfgGenOpen] = useState(false);
   const [renameFor, setRenameFor] = useState<string | null>(null);
   const [editDvrValues, setEditDvrValues] = useState({ alias: "", vehicle_plate: "", vin: "", driver_id: "" });
@@ -930,6 +931,36 @@ export function AvsIaPanel() {
     } catch (e: any) {
       if (popup) popup.close();
       Alert.alert("Evidencia de alerta", e?.message || `La ${kind === "photo" ? "foto" : "evidencia"} todavía no está disponible`);
+    }
+  };
+
+  const requestAlertVideo = async (alertId: string) => {
+    setVideoRequestBusyId(alertId);
+    try {
+      const token = await getToken();
+      const result: any = await apiPost(
+        `/api/avs-ia/alerts/${encodeURIComponent(alertId)}/request-video`,
+        token,
+        {},
+      );
+      if (result?.already_available) {
+        pushDbg(`✓ El video del evento ${alertId} ya está en Bucket`);
+        await openAlertEvidence(alertId, "video");
+      } else {
+        pushDbg(`↻ Solicitud de video encolada para evento ${alertId} · DVR ${result?.terminal_id || "asociado"} · CH${result?.channel || "?"}`);
+        Alert.alert(
+          "Video solicitado",
+          result?.already_queued
+            ? "La descarga de este evento ya está en proceso."
+            : "La solicitud fue enviada a la cola. El DVR intentará subir el clip al Bucket por FTP.",
+        );
+      }
+    } catch (e: any) {
+      const message = e?.message || String(e);
+      pushDbg(`✗ No se pudo solicitar el video ${alertId}: ${message}`);
+      Alert.alert("No se pudo solicitar el video", message);
+    } finally {
+      setVideoRequestBusyId((current) => current === alertId ? null : current);
     }
   };
 
@@ -1747,6 +1778,8 @@ export function AvsIaPanel() {
                               termLabel={display}
                               onViewPhoto={() => a.id && openAlertEvidence(a.id, "photo")}
                               onViewVideo={() => a.id && openAlertEvidence(a.id, "video")}
+                              onRequestVideo={() => a.id && requestAlertVideo(a.id)}
+                              requestVideoBusy={videoRequestBusyId === a.id}
                               onViewCamera={() => startStream(t.terminal_id, getAvsIaEventChannel(a))}
                               cameraChannel={getAvsIaEventChannel(a)}
                             />
@@ -1780,6 +1813,8 @@ function AlertInlineDetail({
   termLabel,
   onViewPhoto,
   onViewVideo,
+  onRequestVideo,
+  requestVideoBusy,
   onViewCamera,
   cameraChannel,
 }: {
@@ -1789,6 +1824,8 @@ function AlertInlineDetail({
   termLabel: string;
   onViewPhoto: () => void;
   onViewVideo: () => void;
+  onRequestVideo: () => void;
+  requestVideoBusy: boolean;
   onViewCamera: () => void;
   cameraChannel: number;
 }) {
@@ -1863,6 +1900,16 @@ function AlertInlineDetail({
           testID={`avs-ia-alert-video-${alert.id || "unknown"}`}
         >
           <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver video</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          onPress={onRequestVideo}
+          disabled={requestVideoBusy}
+          style={{ backgroundColor: requestVideoBusy ? "#64748B" : "#B45309", borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8, opacity: requestVideoBusy ? 0.7 : 1 }}
+          testID={`avs-ia-alert-request-video-${alert.id || "unknown"}`}
+        >
+          <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>
+            {requestVideoBusy ? "Solicitando..." : "Solicitar video"}
+          </Text>
         </TouchableOpacity>
       </View>
       {alert.raw_hex && (
