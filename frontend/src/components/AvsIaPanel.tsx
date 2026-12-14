@@ -1582,7 +1582,7 @@ export function AvsIaPanel() {
                         vehicle_plate: t.vehicle_plate || "",
                         vin: t.vin || "",
                         driver_id: t.driver_id || "",
-                        sim_display_id: t.active_sim_display_id || t.sim_terminals?.find((sim) => sim.is_current)?.sim_display_id || "",
+                        sim_display_id: t.active_sim_display_id || t.sim_terminals?.find((sim) => sim.is_current)?.sim_display_id || shortId(t.active_iccid || t.sim_terminals?.find((sim) => sim.is_current)?.iccid || t.iccid || ""),
                       });
                     }}
                     style={styles.btnDvrAction}
