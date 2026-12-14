@@ -202,6 +202,29 @@ async def _get_or_create_hardware_identity(
         raise
 
 
+async def _get_or_create_plate_identity(db, vehicle_plate: str, tenant_id: str, fallback_internal_id: str, preferred_dvr_id: Optional[str], now: datetime) -> dict:
+    """Fallback provisional de identidad para equipos de prueba: tenant + placa; ICCID se valida aparte."""
+    from pymongo.errors import DuplicateKeyError
+    plate = re.sub(r"[^A-Z0-9]", "", str(vehicle_plate or "").upper())
+    tenant = str(tenant_id or "").strip()
+    if not plate or not tenant:
+        return await _get_or_create_dvr_identity(db, fallback_internal_id or str(uuid.uuid4()), now, preferred_dvr_id)
+    plate_key = f"{tenant}:{plate}"
+    await db.avs_ia_devices.create_index([("plate_key", 1)], unique=True, partialFilterExpression={"plate_key": {"$type": "string"}}, name="uniq_avs_ia_device_tenant_plate")
+    existing = await db.avs_ia_devices.find_one({"plate_key": plate_key, "status": "active"})
+    if existing:
+        return existing
+    identity = await _get_or_create_dvr_identity(db, fallback_internal_id or str(uuid.uuid4()), now, preferred_dvr_id)
+    try:
+        await db.avs_ia_devices.update_one({"_id": identity["_id"], "plate_key": {"$exists": False}}, {"$set": {"plate_key": plate_key, "vehicle_plate": plate, "tenant_id": tenant, "identity_match_method": "tenant_plate_test_fallback", "updated_at": now}})
+        return await db.avs_ia_devices.find_one({"_id": identity["_id"]}) or identity
+    except DuplicateKeyError:
+        winner = await db.avs_ia_devices.find_one({"plate_key": plate_key, "status": "active"})
+        if winner:
+            return winner
+        raise
+
+
 async def _claim_active_iccid(db, iccid: str, internal_device_id: str, terminal_id: str, tenant_id: Optional[str], now: datetime) -> bool:
     """Claim atómico por ICCID; un registro activo no puede ser desplazado por otro UUID."""
     if not re.fullmatch(r"\d{18,22}", str(iccid or "")) or not internal_device_id:
@@ -323,7 +346,7 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
         {},
         {"_id": 1, "internal_device_id": 1, "dvr_id": 1, "iccid": 1, "deleted_at": 1,
          "superseded_by": 1, "manufacturer": 1, "vendor_terminal_id": 1,
-         "serial_number": 1, "terminal_id": 1, "tenant_id": 1, "empresa_id": 1},
+         "serial_number": 1, "terminal_id": 1, "tenant_id": 1, "empresa_id": 1,\n          "vehicle_plate": 1, "placa": 1},
     )
     async for doc in cursor:
         scanned += 1
@@ -355,14 +378,12 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
         if (not doc.get("deleted_at") and not doc.get("superseded_by")
                 and doc.get("tenant_id") and doc.get("empresa_id") and iccid_verified):
             now = datetime.now(timezone.utc)
-            physical = await _get_or_create_hardware_identity(
-                db,
-                str(doc.get("manufacturer") or ""),
-                str(doc.get("vendor_terminal_id") or doc.get("serial_number") or ""),
-                current,
-                str(doc.get("dvr_id") or "") or None,
-                now,
-            )
+            manufacturer = str(doc.get("manufacturer") or "")
+            vendor_serial = str(doc.get("vendor_terminal_id") or doc.get("serial_number") or "")
+            if manufacturer and re.fullmatch(r"[A-Z0-9_-]{4,7}", re.sub(r"[^A-Za-z0-9_-]", "", vendor_serial).upper()):
+                physical = await _get_or_create_hardware_identity(db, manufacturer, vendor_serial, current, str(doc.get("dvr_id") or "") or None, now)
+            else:
+                physical = await _get_or_create_plate_identity(db, str(doc.get("vehicle_plate") or doc.get("placa") or ""), str(doc.get("tenant_id") or doc.get("empresa_id") or ""), current, str(doc.get("dvr_id") or "") or None, now)
             physical_id = str(physical.get("_id") or current)
             public_id = str(physical.get("dvr_id") or "")
             if public_id:
@@ -6510,9 +6531,8 @@ async def avs_ia_terminal_assignment(
     elif not next_internal_device_id:
         next_internal_device_id = str(uuid.uuid4())
 
-    # Correlación opcional por serial de fábrica JT808 (nunca por ICCID, placa o IP).
-    # Se consulta después de validar la ICCID y antes del claim para que dos SIM
-    # del mismo DVR físico compartan el mismo UUID/DVR_ID.
+    # Correlación por serial JT808 si existe; en este entorno de pruebas, fallback
+    # por tenant + placa. Cada ICCID individual ya fue validada arriba.
     manufacturer_key = re.sub(r"[^A-Za-z0-9_-]", "", str(terminal.get("manufacturer") or "").strip()).upper()
     vendor_serial_key = re.sub(r"[^A-Za-z0-9_-]", "", str(terminal.get("vendor_terminal_id") or terminal.get("serial_number") or "").strip()).upper()
     hardware_key = (
@@ -6521,19 +6541,18 @@ async def avs_ia_terminal_assignment(
         else None
     )
     matched_physical_device = None
-    if hardware_key and not released:
-        await db.avs_ia_devices.create_index(
-            [("hardware_key", 1)], unique=True,
-            partialFilterExpression={"hardware_key": {"$type": "string"}},
-            name="uniq_avs_ia_device_hardware_key",
-        )
-        matched_physical_device = await db.avs_ia_devices.find_one(
-            {"hardware_key": hardware_key, "status": "active"}
-        )
+    if not released:
+        if hardware_key:
+            await db.avs_ia_devices.create_index([("hardware_key", 1)], unique=True, partialFilterExpression={"hardware_key": {"$type": "string"}}, name="uniq_avs_ia_device_hardware_key")
+            matched_physical_device = await db.avs_ia_devices.find_one({"hardware_key": hardware_key, "status": "active"})
+        if not matched_physical_device and vehicle_plate:
+            plate_key = f"{tenant_id}:{re.sub(r'[^A-Z0-9]', '', vehicle_plate.upper())}"
+            await db.avs_ia_devices.create_index([("plate_key", 1)], unique=True, partialFilterExpression={"plate_key": {"$type": "string"}}, name="uniq_avs_ia_device_tenant_plate")
+            matched_physical_device = await db.avs_ia_devices.find_one({"plate_key": plate_key, "status": "active"})
         if matched_physical_device:
             physical_tenant = str(matched_physical_device.get("tenant_id") or "")
             if physical_tenant and physical_tenant != tenant_id:
-                raise HTTPException(status_code=409, detail="El serial físico ya está asociado a otro tenant; no se mezcló el historial.")
+                raise HTTPException(status_code=409, detail="La identidad física está asociada a otro tenant; no se mezcló el historial.")
             next_internal_device_id = str(matched_physical_device["_id"])
 
     # El DVR_ID se completa después de que el claim atómico de ICCID tenga éxito.
@@ -6621,6 +6640,18 @@ async def avs_ia_terminal_assignment(
             # identidad ganadora ya persistida.
             await _release_iccid_claim(db, iccid, next_internal_device_id, now, "hardware_identity_race")
             raise HTTPException(status_code=409, detail="El DVR físico se registró simultáneamente. Actualizá y repetí la asignación.")
+    elif vehicle_plate and not matched_physical_device:
+        try:
+            await db.avs_ia_devices.update_one(
+                {"_id": next_internal_device_id, "plate_key": {"$exists": False}},
+                {"$set": {"plate_key": f"{tenant_id}:{re.sub(r'[^A-Z0-9]', '', vehicle_plate.upper())}",
+                          "vehicle_plate": re.sub(r"[^A-Z0-9]", "", vehicle_plate.upper()),
+                          "tenant_id": tenant_id, "identity_match_method": "tenant_plate_test_fallback",
+                          "updated_at": now}},
+            )
+        except Exception:
+            await _release_iccid_claim(db, iccid, next_internal_device_id, now, "plate_identity_race")
+            raise HTTPException(status_code=409, detail="La placa ya está asociada a otra identidad física. Actualizá y repetí la asignación.")
 
     assignment_update_query = {
         "terminal_id": terminal_id,
