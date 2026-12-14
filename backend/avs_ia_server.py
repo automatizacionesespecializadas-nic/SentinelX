@@ -9262,9 +9262,9 @@ async def send_media_file_upload_cmd(
     # prefixes authoritative, but include a trailing NUL inside each
     # declared string length so USER, PASS and the remote path cannot bleed
     # into the following field on those devices.
-    user_b = str(username).encode("utf-8") + b"\\x00"
-    pass_b = str(password).encode("utf-8") + b"\\x00"
-    path_b = str(file_path).encode("utf-8") + b"\\x00"
+    user_b = str(username).encode("utf-8") + b"\x00"
+    pass_b = str(password).encode("utf-8") + b"\x00"
+    path_b = str(file_path).encode("utf-8") + b"\x00"
     if any(len(v) > 255 for v in (host_b, user_b, pass_b, path_b)):
         raise ValueError("FTP host, username, password and path must each be <=255 bytes")
     start_bcd = _media_time_to_bcd6(start_time)
