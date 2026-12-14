@@ -35,6 +35,13 @@ LOCK=threading.Lock()
 def _normalize_streamax_ftp_username(username):
     """Return the tenant UUID prefix; Streamax AD Plus may append packed 0x9206 fields to USER."""
     raw = str(username or "").strip()
+    # Some AD Plus firmware embeds NUL/control bytes in the USER field.
+    # Remove only non-printable ASCII before looking for the tenant UUID.
+    cleaned = "".join(ch for ch in raw if 32 <= ord(ch) <= 126)
+    removed = len(raw) - len(cleaned)
+    if removed:
+        log.warning("Streamax FTP USER contained non-printable bytes; raw_chars=%s removed_control_bytes=%s", len(raw), removed)
+    raw = cleaned
     # Some AD Plus firmware prepends packed bytes as well as appending
     # fields to USER. Accept only one canonical UUID anywhere in the field;
     # ambiguous or absent UUIDs remain rejected by the normal auth endpoint.
