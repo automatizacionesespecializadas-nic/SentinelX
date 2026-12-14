@@ -54,6 +54,7 @@ console.log("[AvsIaPanel] BACKEND_URL =", BACKEND_URL || "(EMPTY → fetch será
 
 interface Terminal {
   terminal_id: string;
+  dvr_id?: string | null;
   last_register_at?: string | null;
   last_seen_at?: string | null;
   last_peer?: string | null;
@@ -453,7 +454,7 @@ export function AvsIaPanel() {
         token,
         { alias: dvrNameInput.trim(), vehicle_plate: dvrPlateInput.trim(), vin: dvrVinInput.trim(), driver_id: dvrDriverIdInput || null },
       );
-      setDvrLinkMessage({ ok: true, text: `¡Vinculación exitosa! El DVR ${result?.terminal_id || terminalId} quedó asignado automáticamente a tu empresa.` });
+      setDvrLinkMessage({ ok: true, text: `¡Vinculación exitosa! ${result?.dvr_id || "DVR registrado"} · ${result?.terminal_id || terminalId} quedó asignado automáticamente a tu empresa.` });
       setDvrIdInput("");
       setDvrNameInput("");
       setDvrPlateInput("");
@@ -1484,6 +1485,11 @@ export function AvsIaPanel() {
                     {isExpanded ? "▼" : "▶"}
                   </Text>
                 </View>
+                {t.dvr_id ? (
+                  <Text style={[styles.metaTxt, { fontSize: 11, fontWeight: "800", color: colors.tactical.telemetry }]}>
+                    {t.dvr_id}
+                  </Text>
+                ) : null}
                 <Text style={styles.termMeta}>
                   {t.last_register_at || t.last_seen_at
                     ? `Última actividad: ${fmtDateTime(t.last_seen_at || t.last_register_at)}`
