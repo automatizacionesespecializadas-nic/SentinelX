@@ -1492,13 +1492,6 @@ export function AvsIaPanel() {
               >
                 <View style={styles.rowBetween}>
                   <View style={[styles.rowAlign, { flex: 1, flexWrap: "wrap" }]}>
-                    {t.online ? (
-                      <CheckCircle2 size={16} color={colors.tactical.safe} />
-                    ) : recentlyActive ? (
-                      <Wifi size={16} color={colors.tactical.telemetry} />
-                    ) : (
-                      <XCircle size={16} color={colors.text.muted} />
-                    )}
                     <Text style={styles.termId}>{display}</Text>
                     <Text
                       style={{
@@ -1510,14 +1503,21 @@ export function AvsIaPanel() {
                     >
                       {statusLabel}
                     </Text>
+                    {t.dvr_id ? (
+                      <Text style={[styles.metaTxt, { marginLeft: spacing.sm, fontSize: 11, fontWeight: "800", color: colors.tactical.telemetry }]}>
+                        DVR-ID: {t.dvr_id}
+                      </Text>
+                    ) : null}
+                  </View>
+                  <View style={[styles.rowAlign, { gap: spacing.sm }]}>
+                    <Text style={[styles.metaTxt, { fontSize: 11 }]}>{isExpanded ? "▼" : "▶"}</Text>
                     {camAlerts.length > 0 && (
                       <View
                         style={{
-                          marginLeft: spacing.sm,
                           backgroundColor: colors.tactical.panic,
                           borderRadius: 10,
                           paddingHorizontal: 8,
-                          paddingVertical: 2,
+                          paddingVertical: 3,
                         }}
                       >
                         <Text style={{ color: "#fff", fontSize: 11, fontWeight: "700" }}>
@@ -1525,26 +1525,8 @@ export function AvsIaPanel() {
                         </Text>
                       </View>
                     )}
-                    {t.alias && (
-                      <Text style={[styles.metaTxt, { marginLeft: spacing.xs, fontSize: 10 }]}>
-                        · ID: {shortId(t.terminal_id)}
-                      </Text>
-                    )}
                   </View>
-                  <Text style={[styles.metaTxt, { fontSize: 11 }]}>
-                    {isExpanded ? "▼" : "▶"}
-                  </Text>
                 </View>
-                {t.dvr_id ? (
-                  <Text style={[styles.metaTxt, { fontSize: 11, fontWeight: "800", color: colors.tactical.telemetry }]}>
-                    {t.dvr_id}
-                  </Text>
-                ) : null}
-                {Number(t.sim_count || 0) > 1 ? (
-                  <Text style={[styles.metaTxt, { fontSize: 11, fontWeight: "700" }]}>
-                    {t.sim_count} SIM vinculadas · activa {shortId(t.active_iccid || t.terminal_id)}
-                  </Text>
-                ) : null}
                 <Text style={styles.termMeta}>
                   {t.last_register_at || t.last_seen_at
                     ? `Última actividad: ${fmtDateTime(t.last_seen_at || t.last_register_at)}`
@@ -1583,7 +1565,7 @@ export function AvsIaPanel() {
               )}
 
               {/* Botones de acción cuando expandida */}
-              {isExpanded && !mergeMode && (
+              {!mergeMode && (
                 <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: spacing.sm }}>
                   <TouchableOpacity
                     onPress={() => {
