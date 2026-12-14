@@ -136,7 +136,7 @@ async def _queue_stale_media_fallbacks(db) -> int:
         params = query.get("params") or {}
         alert_id = str(params.get("alert_id") or "").strip()
         terminal_id = str(query.get("terminal_id") or "").strip()
-        if not alert_id or not terminal_id:
+        if not alert_id or not terminal_id or terminal_id not in active_connections:
             continue
 
         existing = await commands.find_one({
@@ -258,7 +258,6 @@ async def _queue_rejected_clip_retries(db) -> int:
         "ack_status": "rejected",
         "created_at": {"$gte": cutoff},
         "params.retry_attempt": {"$ne": 1},
-        "params.retry_inventory_queued": {"$ne": True},
     }).sort("created_at", 1).limit(20)
     queued = 0
     async for failed in cursor:
@@ -336,7 +335,8 @@ async def _queue_rejected_clip_retries(db) -> int:
             "created_by": "avs_ia_recover_rejected_clip_once",
         })
         await commands.update_one({"_id": failed["_id"]}, {
-            "$set": {"params.retry_inventory_queued": True, "retry_queued_at": now}
+            "$set": {"params.retry_inventory_queued": True, "params.retry_attempt": 1,
+                     "retry_queued_at": now}
         })
         await db["avs_ia_alertas"].update_one({"_id": ObjectId(alert_id)}, {
             "$set": {"video_status": "query_pending", "video_retry_count": 1,
