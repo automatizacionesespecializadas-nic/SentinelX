@@ -1,4 +1,4 @@
-name: AVS-IA identity guard syntax
+name: AVS-IA identity guard tests
 
 on:
   push:
@@ -7,15 +7,32 @@ on:
     paths:
       - "backend/avs_ia_server.py"
       - "backend/avs_ia_standalone.py"
+      - "backend/tests/test_immutable_dvr_identity.py"
       - ".github/workflows/avs-ia-identity-syntax.yml"
 
 jobs:
-  python-compile:
+  identity-tests:
     runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongo:7.0
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ ping: 1 }).ok'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      MONGO_TEST_URL: mongodb://127.0.0.1:27017
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Install isolated test dependencies
+        run: python -m pip install motor==3.3.1 pymongo==4.5.0 pytest==9.0.3
       - name: Compile modified AVS-IA modules
         run: python -m py_compile backend/avs_ia_server.py backend/avs_ia_standalone.py
+      - name: Test UUID migration and atomic ICCID lifecycle
+        run: pytest -q backend/tests/test_immutable_dvr_identity.py
