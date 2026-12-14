@@ -117,6 +117,48 @@ _server_seq_by_terminal: Dict[str, int] = {}
 _tcp_server: Optional[asyncio.base_events.Server] = None
 
 
+async def _claim_active_iccid(db, iccid: str, internal_device_id: str, terminal_id: str, tenant_id: Optional[str], now: datetime) -> bool:
+    """Claim atómico por ICCID; un registro activo no puede ser desplazado por otro UUID."""
+    if not re.fullmatch(r"\d{18,22}", str(iccid or "")) or not internal_device_id:
+        return False
+    from pymongo.errors import DuplicateKeyError
+    try:
+        await db.avs_ia_iccid_claims.update_one(
+            {
+                "_id": iccid,
+                "$or": [
+                    {"status": "released"},
+                    {"internal_device_id": internal_device_id},
+                ],
+            },
+            {
+                "$set": {
+                    "iccid": iccid,
+                    "internal_device_id": internal_device_id,
+                    "terminal_id": terminal_id,
+                    "tenant_id": tenant_id,
+                    "status": "active",
+                    "claimed_at": now,
+                },
+                "$setOnInsert": {"created_at": now},
+            },
+            upsert=True,
+        )
+        return True
+    except DuplicateKeyError:
+        return False
+
+
+async def _release_iccid_claim(db, iccid: Optional[str], internal_device_id: Optional[str], now: datetime, reason: str) -> None:
+    """Libera solo el claim que todavía pertenece al UUID que se está dando de baja."""
+    if not iccid or not internal_device_id:
+        return
+    await db.avs_ia_iccid_claims.update_one(
+        {"_id": iccid, "internal_device_id": internal_device_id, "status": "active"},
+        {"$set": {"status": "released", "released_at": now, "release_reason": reason}},
+    )
+
+
 async def ensure_internal_device_ids(db) -> dict:
     """Garantiza UUID v4 permanente y prepara claims de ICCID sin mover historial."""
     scanned = 0
