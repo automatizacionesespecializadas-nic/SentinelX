@@ -6741,8 +6741,6 @@ async def avs_ia_terminal_assignment(
 
     # ICCID, placa, VIN, conductor y terminal_id JT808 son datos variables.
     # Sin una asociación física explícita, esta alta conserva su propio UUID.
-    matched_physical_device = None
-
     # El DVR_ID se completa después de que el claim atómico de ICCID tenga éxito.
     dvr_id = str(terminal.get("dvr_id") or "").strip()
 
@@ -7111,7 +7109,7 @@ async def avs_ia_terminal_delete(
             {"_id": old_internal_id},
             {"$set": {"status": "retired", "retired_at": now,
                       "retired_by": user.user_id, "updated_at": now},
-             "$unset": {}},
+            },
         )
     await _release_iccid_claim(
         db, str(terminal_to_release.get("iccid") or terminal_id), old_internal_id,
