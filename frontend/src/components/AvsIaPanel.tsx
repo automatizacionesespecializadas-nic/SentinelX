@@ -116,6 +116,9 @@ interface AvsIaAlert {
   video_completo_key?: string | null;
   video_antes_key?: string | null;
   video_despues_key?: string | null;
+  video_requested_at?: string | null;
+  video_query_requested_at?: string | null;
+  video_resource_query_at?: string | null;
 }
 
 interface StatusRes {
