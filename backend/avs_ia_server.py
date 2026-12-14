@@ -228,6 +228,23 @@ async def ensure_internal_device_ids(db) -> dict:
             partialFilterExpression={"iccid_claim_active": True},
             name="uniq_active_dvr_iccid",
         )
+        active_claims = db.avs_ia_terminals.find(
+            {"iccid_claim_active": True},
+            {"_id": 0, "iccid": 1, "internal_device_id": 1, "terminal_id": 1, "tenant_id": 1},
+        )
+        async for claim in active_claims:
+            ok = await _claim_active_iccid(
+                db, str(claim.get("iccid") or ""),
+                str(claim.get("internal_device_id") or ""),
+                str(claim.get("terminal_id") or ""),
+                str(claim.get("tenant_id") or "") or None,
+                datetime.now(timezone.utc),
+            )
+            if not ok:
+                logger.error(
+                    "[avs-ia][identity] ICCID claim registry conflict iccid=%s terminal=%s uuid=%s",
+                    claim.get("iccid"), claim.get("terminal_id"), claim.get("internal_device_id"),
+                )
     logger.info(
         "[avs-ia][identity] UUID migration scanned=%s assigned=%s duplicate_iccids=%s",
         scanned, assigned, len(duplicate_claims),
