@@ -347,8 +347,8 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
         {"_id": 1, "internal_device_id": 1, "dvr_id": 1, "iccid": 1, "deleted_at": 1,
          "superseded_by": 1, "manufacturer": 1, "vendor_terminal_id": 1,
          "serial_number": 1, "terminal_id": 1, "tenant_id": 1, "empresa_id": 1,
-          "vehicle_plate": 1, "placa": 1},
-    )
+         "vehicle_plate": 1, "placa": 1, "last_seen_at": 1, "last_register_at": 1},
+    ).sort([("last_seen_at", -1), ("last_register_at", -1)])
     async for doc in cursor:
         scanned += 1
         current = str(doc.get("internal_device_id") or "").strip()
@@ -376,15 +376,22 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
         # conservan su identidad histórica y nunca se reactivan por un serial.
         iccid_verified = bool(re.fullmatch(r"\d{18,22}", str(doc.get("iccid") or "").strip()))
         # No reservar números DVR para terminales detectados pero no asignados.
+        tenant_key = str(doc.get("tenant_id") or doc.get("empresa_id") or "").strip()
+        company_key = str(doc.get("empresa_id") or doc.get("tenant_id") or "").strip()
+        tenant_consistent = not (doc.get("tenant_id") and doc.get("empresa_id")
+                                 and str(doc.get("tenant_id")).strip() != str(doc.get("empresa_id")).strip())
         if (not doc.get("deleted_at") and not doc.get("superseded_by")
-                and doc.get("tenant_id") and doc.get("empresa_id") and iccid_verified):
+                and tenant_key and tenant_consistent and iccid_verified):
             now = datetime.now(timezone.utc)
             manufacturer = str(doc.get("manufacturer") or "")
             vendor_serial = str(doc.get("vendor_terminal_id") or doc.get("serial_number") or "")
             if manufacturer and re.fullmatch(r"[A-Z0-9_-]{4,7}", re.sub(r"[^A-Za-z0-9_-]", "", vendor_serial).upper()):
                 physical = await _get_or_create_hardware_identity(db, manufacturer, vendor_serial, current, str(doc.get("dvr_id") or "") or None, now)
             else:
-                physical = await _get_or_create_plate_identity(db, str(doc.get("vehicle_plate") or doc.get("placa") or ""), str(doc.get("tenant_id") or doc.get("empresa_id") or ""), current, str(doc.get("dvr_id") or "") or None, now)
+                # En pruebas, una placa dentro del mismo tenant identifica la unidad.
+                # El cursor prioriza la terminal con actividad más reciente, para que
+                # el DVR_ID vigente sea el canónico cuando se consoliden SIM históricas.
+                physical = await _get_or_create_plate_identity(db, str(doc.get("vehicle_plate") or doc.get("placa") or ""), tenant_key, current, str(doc.get("dvr_id") or "") or None, now)
             physical_id = str(physical.get("_id") or current)
             public_id = str(physical.get("dvr_id") or "")
             if public_id:
@@ -393,8 +400,23 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
                     {"$set": {"internal_device_id": physical_id, "dvr_id": public_id}},
                 )
             if physical_id != current:
-                # Correlación demostrada por fabricante + serial físico:
-                # trasladamos solo la clave de identidad, nunca tenant ni evidencia.
+                # Reasignar la SIM histórica al UUID canónico sin alterar terminal_id,
+                # tenant, timestamps ni rutas de evidencia.
+                other_terminal = await db.avs_ia_terminals.find_one(
+                    {"internal_device_id": current, "_id": {"$ne": doc["_id"]}},
+                    {"_id": 1},
+                )
+                if not other_terminal:
+                    await db.avs_ia_devices.update_one(
+                        {"_id": current},
+                        {"$set": {
+                            "status": "merged",
+                            "merged_into_internal_device_id": physical_id,
+                            "merged_into_dvr_id": public_id,
+                            "merged_at": now,
+                            "updated_at": now,
+                        }},
+                    )
                 await db.avs_ia_alertas.update_many(
                     {"terminal_id": doc.get("terminal_id"), "internal_device_id": current},
                     {"$set": {"internal_device_id": physical_id}},
@@ -414,8 +436,9 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
                 )
             await db.avs_ia_devices.update_one(
                 {"_id": physical_id},
-                {"$set": {"tenant_id": doc.get("tenant_id"), "empresa_id": doc.get("empresa_id"),
-                          "updated_at": now}},
+                {"$set": {"tenant_id": tenant_key, "empresa_id": company_key,
+                          "updated_at": now},
+                 "$addToSet": {"terminal_ids": doc.get("terminal_id")}},
             )
 
         iccid = str(doc.get("iccid") or "").strip()
