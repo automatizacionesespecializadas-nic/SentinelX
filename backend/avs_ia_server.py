@@ -6614,6 +6614,132 @@ async def avs_ia_alerts(
 
 
 
+@avs_ia_router.post("/alerts/{alert_id}/request-video")
+async def avs_ia_request_alert_video(
+    alert_id: str,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Encola una solicitud manual de video para una alerta y deja que el
+    flujo existente 0x9205 -> 0x1205 -> 0x9206 -> FTP complete la transferencia.
+    """
+    from bson import ObjectId
+
+    try:
+        alert_oid = ObjectId(alert_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="alert_id inválido")
+
+    db = request.app.state.db
+    alert = await db.avs_ia_alertas.find_one({"_id": alert_oid})
+    if not alert:
+        raise HTTPException(status_code=404, detail="Alerta no encontrada")
+
+    terminal_id = str(alert.get("terminal_id") or "").strip()
+    if not terminal_id:
+        raise HTTPException(status_code=422, detail="La alerta no tiene terminal asociado")
+
+    terminal = await db.avs_ia_terminals.find_one({
+        "terminal_id": terminal_id,
+        "superseded_by": {"$exists": False},
+        "deleted_at": None,
+    })
+    if not terminal:
+        raise HTTPException(status_code=404, detail="DVR no encontrado o no está asignado")
+
+    # Reutilizar exactamente el aislamiento multiempresa del listado de alertas.
+    user_company = str(getattr(user, "empresa_id", "") or "")
+    alert_tenant = str(alert.get("tenant_id") or "")
+    alert_company = str(alert.get("empresa_id") or "")
+    terminal_company = str(terminal.get("empresa_id") or "")
+    terminal_tenant = str(terminal.get("tenant_id") or "")
+    if user.role != "super_admin" and user_company not in {
+        alert_tenant, alert_company, terminal_company, terminal_tenant
+    }:
+        raise HTTPException(status_code=404, detail="Alerta no encontrada")
+
+    ftp_host = str(os.environ.get("AVS_IA_FTP_HOST", "")).strip()
+    if not ftp_host:
+        raise HTTPException(status_code=503, detail="El servidor FTP AVS-IA no está configurado")
+
+    event_time = alert.get("device_time") or alert.get("received_at")
+    if isinstance(event_time, str):
+        try:
+            event_time = datetime.fromisoformat(event_time.replace("Z", "+00:00"))
+        except Exception:
+            event_time = None
+    if not isinstance(event_time, datetime):
+        event_time = datetime.now(timezone.utc)
+    if event_time.tzinfo is None:
+        event_time = event_time.replace(tzinfo=timezone.utc)
+    event_time = event_time.astimezone(timezone.utc)
+
+    channel = int(alert.get("evidence_channel") or alert.get("channel") or 2)
+    if not 1 <= channel <= 255:
+        raise HTTPException(status_code=422, detail="Canal de video inválido")
+
+    # Ventana centrada en el evento. El flujo existente buscará el recurso
+    # histórico y, si el inventario llega vacío, ejecutará su fallback directo 0x9206.
+    clip_start = (event_time - timedelta(seconds=5)).isoformat()
+    clip_end = (event_time + timedelta(seconds=5)).isoformat()
+    now = datetime.now(timezone.utc)
+
+    existing = await db["avs_ia_commands_pending"].find_one({
+        "terminal_id": terminal_id,
+        "cmd": "query_media",
+        "params.alert_id": alert_id,
+        "status": {"$in": ["pending", "sent"]},
+    })
+    if existing:
+        return {
+            "ok": True,
+            "status": "already_queued",
+            "command_id": str(existing.get("_id")),
+            "terminal_id": terminal_id,
+            "channel": channel,
+        }
+
+    command = {
+        "terminal_id": terminal_id,
+        "cmd": "query_media",
+        "params": {
+            "alert_id": alert_id,
+            "channel": channel,
+            "start_time": clip_start,
+            "end_time": clip_end,
+        },
+        "status": "pending",
+        "created_at": now,
+        "not_before": now,
+        "created_by": "manual_alert_request_video",
+    }
+    inserted = await db["avs_ia_commands_pending"].insert_one(command)
+    await db.avs_ia_alertas.update_one(
+        {"_id": alert_oid},
+        {"$set": {
+            "video_status": "query_pending",
+            "video_query_requested_at": now,
+            "video_request_source": "manual",
+            "video_requested_channel": channel,
+            "video_requested_start": clip_start,
+            "video_requested_end": clip_end,
+        }},
+    )
+    logger.info(
+        "[avs-ia] manual alert video request queued alert=%s terminal=%s channel=%s command=%s",
+        alert_id, terminal_id, channel, inserted.inserted_id,
+    )
+    return {
+        "ok": True,
+        "status": "queued",
+        "command_id": str(inserted.inserted_id),
+        "terminal_id": terminal_id,
+        "channel": channel,
+        "start_time": clip_start,
+        "end_time": clip_end,
+    }
+
+
 @avs_ia_router.post("/alerts/{alert_id}/evidence")
 async def avs_ia_upload_alert_evidence(
     alert_id: str,
