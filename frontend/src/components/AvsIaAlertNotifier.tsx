@@ -47,10 +47,14 @@ type AvsAlert = {
 };
 
 
-/** Identificador visual único: últimos seis dígitos numéricos del Terminal ID. */
+/**
+ * Identificador visual del DVR: son los mismos seis dígitos impresos en la SIM.
+ * La SIM muestra los siete últimos dígitos del Terminal ID omitiendo el último;
+ * por eso se toman los seis inmediatamente anteriores al dígito final.
+ */
 export function getAvsIaTerminalSuffix(terminalId: string | null | undefined): string {
   const digits = String(terminalId || "").replace(/\D/g, "");
-  return digits.slice(-6);
+  return digits.slice(-7, -1);
 }
 
 /** Canal físico por categoría: DMS/FR = cabina CH2; ADAS = frontal CH1. */
