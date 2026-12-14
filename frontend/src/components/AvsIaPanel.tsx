@@ -437,9 +437,11 @@ export function AvsIaPanel() {
   };
 
   const linkDvrToTenant = async () => {
-    const terminalId = dvrIdInput.trim();
+    // La búsqueda usa seis dígitos, pero la asignación siempre usa el
+    // Terminal ID completo devuelto y validado por el backend.
+    const terminalId = String(dvrResolvedTerminal?.terminal_id || "").trim();
     if (!terminalId) {
-      setDvrLinkMessage({ ok: false, text: "Escribí el ID del DVR para buscarlo en AVS-IA." });
+      setDvrLinkMessage({ ok: false, text: "Primero validá los seis dígitos del SIM para identificar el Terminal ID completo." });
       return;
     }
     setDvrLinking(true);
