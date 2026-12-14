@@ -27,7 +27,8 @@ def _load_identity_helpers():
     tree = ast.parse(source, filename=str(SERVER_FILE))
     wanted = {"_get_or_create_dvr_identity", "_get_or_create_hardware_identity",
               "_get_or_create_plate_identity", "_claim_active_iccid", "_release_iccid_claim",
-              "_ensure_internal_device_ids_locked", "ensure_internal_device_ids"}
+              "_consolidate_known_test_dvr_pair", "_ensure_internal_device_ids_locked",
+              "ensure_internal_device_ids"}
     nodes = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name in wanted]
     assert {node.name for node in nodes} == wanted
     module = ast.Module(body=nodes, type_ignores=[])
@@ -260,6 +261,78 @@ def test_migration_consolidates_same_tenant_plate_under_most_recent_dvr_and_keep
             assert telemetry["terminal_id"] == "89505039106061652316"
             assert telemetry["internal_device_id"] == active_uuid
             assert result["scanned"] == 2
+        finally:
+            await client.drop_database(db.name)
+            client.close()
+
+    _run(scenario())
+
+
+
+def test_confirmed_test_dvr_pair_merges_to_dvr_000002_and_preserves_history():
+    async def scenario():
+        client, db = _new_db()
+        try:
+            await db.command("ping")
+            now = datetime.now(timezone.utc)
+            canonical_uuid, historical_uuid = str(uuid.uuid4()), str(uuid.uuid4())
+            await db.avs_ia_devices.insert_many([
+                {"_id": canonical_uuid, "dvr_id": "DVR-000002", "status": "active",
+                 "tenant_id": "tenant-A", "empresa_id": "tenant-A"},
+                {"_id": historical_uuid, "dvr_id": "DVR-000001", "status": "active",
+                 "tenant_id": "tenant-A", "empresa_id": "tenant-A"},
+            ])
+            await db.avs_ia_terminals.insert_many([
+                {"terminal_id": "89505303105485168716", "internal_device_id": canonical_uuid,
+                 "dvr_id": "DVR-000002", "iccid": "89505303105485168716",
+                 "tenant_id": "tenant-A", "empresa_id": "tenant-A"},
+                {"terminal_id": "89505039106061652316", "internal_device_id": historical_uuid,
+                 "dvr_id": "DVR-000001", "iccid": "89505039106061652316",
+                 "tenant_id": "tenant-A", "empresa_id": "tenant-A"},
+            ])
+            await db.avs_ia_alertas.insert_one({
+                "terminal_id": "89505039106061652316",
+                "internal_device_id": historical_uuid,
+                "tenant_id": "tenant-A", "empresa_id": "tenant-A",
+            })
+            await db.telemetry.insert_one({
+                "terminal_id": "89505039106061652316",
+                "internal_device_id": historical_uuid,
+            })
+            await db.avs_ia_iccid_claims.insert_one({
+                "_id": "89505039106061652316", "terminal_id": "89505039106061652316",
+                "internal_device_id": historical_uuid, "status": "active",
+            })
+
+            result = await HELPERS["_consolidate_known_test_dvr_pair"](db, now)
+            assert result["merged"] is True
+            historical = await db.avs_ia_terminals.find_one(
+                {"terminal_id": "89505039106061652316"}
+            )
+            canonical = await db.avs_ia_terminals.find_one(
+                {"terminal_id": "89505303105485168716"}
+            )
+            assert historical["dvr_id"] == "DVR-000002"
+            assert historical["internal_device_id"] == canonical_uuid
+            assert canonical["dvr_id"] == "DVR-000002"
+            assert canonical["internal_device_id"] == canonical_uuid
+            assert historical["merged_from_dvr_id"] == "DVR-000001"
+
+            old_device = await db.avs_ia_devices.find_one({"_id": historical_uuid})
+            assert old_device["dvr_id"] == "DVR-000001"
+            assert old_device["status"] == "merged"
+            assert old_device["merged_into_dvr_id"] == "DVR-000002"
+
+            alert = await db.avs_ia_alertas.find_one({})
+            telemetry = await db.telemetry.find_one({})
+            claim = await db.avs_ia_iccid_claims.find_one({})
+            assert alert["terminal_id"] == "89505039106061652316"
+            assert alert["internal_device_id"] == canonical_uuid
+            assert telemetry["internal_device_id"] == canonical_uuid
+            assert claim["internal_device_id"] == canonical_uuid
+
+            again = await HELPERS["_consolidate_known_test_dvr_pair"](db, now)
+            assert again["already_applied"] is True
         finally:
             await client.drop_database(db.name)
             client.close()
