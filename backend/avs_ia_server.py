@@ -1663,9 +1663,14 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     f"ack_msg=0x{ans_msg:04X} ack_seq={ans_seq} result={result_text}"
                 )
                 ack_at = datetime.now(timezone.utc)
+                ack_terminal = await db.avs_ia_terminals.find_one(
+                    {"terminal_id": terminal_id}, {"_id": 0, "internal_device_id": 1}
+                ) or {}
+                ack_uuid = str(ack_terminal.get("internal_device_id") or "").strip()
                 try:
                     await db["avs_ia_dvr_responses"].insert_one({
                         "terminal_id": terminal_id,
+                        "internal_device_id": ack_uuid or None,
                         "acked_msg_id": f"0x{ans_msg:04X}",
                         "acked_seq": ans_seq,
                         "result_code": int(result),
@@ -1678,6 +1683,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     ack_update = await db["avs_ia_commands_pending"].update_one(
                         {
                             "terminal_id": terminal_id,
+                            "internal_device_id": ack_uuid,
                             "jt_msg_id": f"0x{ans_msg:04X}",
                             "jt_seq": ans_seq,
                             "ack_status": "pending",
@@ -1691,7 +1697,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     )
                     if ans_msg == 0x9208:
                         subiao_cmd = await db["avs_ia_commands_pending"].find_one({
-                            "terminal_id": terminal_id, "jt_msg_id": "0x9208",
+                            "terminal_id": terminal_id, "internal_device_id": ack_uuid,
+                            "jt_msg_id": "0x9208",
                             "jt_seq": ans_seq,
                         }, sort=[("created_at", -1)])
                         subiao_alert_id = (subiao_cmd or {}).get("params", {}).get("alert_id")
@@ -7560,10 +7567,17 @@ class TalkbackReq(BaseModel):
 async def _wait_for_previous_talkback_stop(db, terminal_id: str, channel: int, timeout_seconds: float = 12.0) -> None:
     """No abrir otra sesión de intercom hasta confirmar el cierre JT1078 anterior."""
     coll = db["avs_ia_commands_pending"]
+    terminal = await db.avs_ia_terminals.find_one(
+        {"terminal_id": terminal_id}, {"_id": 0, "internal_device_id": 1}
+    ) or {}
+    current_uuid = str(terminal.get("internal_device_id") or "").strip()
+    if not current_uuid:
+        raise HTTPException(status_code=409, detail="El DVR no tiene UUID activo; no se puede validar el cierre anterior.")
     cutoff = datetime.now(timezone.utc) - timedelta(seconds=120)
     previous = await coll.find_one(
         {
             "terminal_id": terminal_id,
+            "internal_device_id": current_uuid,
             "cmd": "stop_stream",
             "is_talkback": True,
             "params.channel": int(channel),
