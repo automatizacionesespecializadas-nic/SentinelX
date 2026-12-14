@@ -34,6 +34,7 @@ import secrets
 import socket
 import struct
 import unicodedata
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
@@ -99,7 +100,7 @@ for _name in ("asyncio", "uvicorn.error"):
 # que afecta el flujo de resolución de identidad. Se publica en el
 # heartbeat y en /debug/identity-resolve-open para que pueda confirmarse
 # sin ambigüedades qué versión está corriendo en Railway.
-HANDLER_VERSION = "v4.12-jt808-8104-identity-diagnostic"
+HANDLER_VERSION = "v4.13-immutable-device-uuid"
 
 # terminal_id (12 dígitos BCD en hex str) → StreamWriter
 active_connections: Dict[str, asyncio.StreamWriter] = {}
@@ -114,6 +115,40 @@ _server_seq_by_terminal: Dict[str, int] = {}
 
 # Objeto Server del asyncio para cerrar en shutdown
 _tcp_server: Optional[asyncio.base_events.Server] = None
+
+
+async def ensure_internal_device_ids(db) -> dict:
+    """Garantiza un UUID v4 independiente e inmutable por registro DVR.
+
+    Reemplaza los valores históricos que eran alias de terminal_id/ICCID.
+    No modifica terminal_id, ICCID, placa, tenant ni documentos históricos.
+    """
+    scanned = 0
+    assigned = 0
+    cursor = db.avs_ia_terminals.find({}, {"_id": 1, "internal_device_id": 1})
+    async for doc in cursor:
+        scanned += 1
+        current = str(doc.get("internal_device_id") or "").strip()
+        try:
+            parsed = uuid.UUID(current)
+            if parsed.version == 4 and str(parsed) == current.lower():
+                continue
+        except (ValueError, AttributeError, TypeError):
+            pass
+
+        new_id = str(uuid.uuid4())
+        query = {"_id": doc["_id"]}
+        if "internal_device_id" in doc:
+            query["internal_device_id"] = doc.get("internal_device_id")
+        else:
+            query["internal_device_id"] = {"$exists": False}
+        result = await db.avs_ia_terminals.update_one(query, {"$set": {"internal_device_id": new_id}})
+        assigned += int(result.modified_count or 0)
+
+    # La restricción también cubre DVR eliminados: su historial conserva identidad.
+    await db.avs_ia_terminals.create_index([("internal_device_id", 1)], unique=True, name="uniq_avs_ia_internal_device_id")
+    logger.info("[avs-ia][identity] UUID migration complete scanned=%s assigned=%s", scanned, assigned)
+    return {"scanned": scanned, "assigned": assigned}
 
 
 def _next_server_seq(terminal_id: str) -> int:
@@ -407,7 +442,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     "$set": set_fields,
                     "$setOnInsert": {
                         "first_seen_at": datetime.now(timezone.utc),
-                        "internal_device_id": resolved_id,  # alias para SentinelX
+                        "internal_device_id": str(uuid.uuid4()),  # UUID v4 independiente del ICCID
                     },
                 },
                 upsert=True,
@@ -650,7 +685,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     "$set": set_fields,
                     "$setOnInsert": {
                         "first_seen_at": datetime.now(timezone.utc),
-                        "internal_device_id": canonical_id,
+                        "internal_device_id": str(uuid.uuid4()),
                         "protocol": "JT808-2013",
                     },
                 },
@@ -2638,6 +2673,9 @@ async def start_avs_ia_server(app, db) -> None:
     es aceptable; si se vuelve problema movemos `active_connections` a
     Redis / IPC.
     """
+    # Backfill idempotente antes de aceptar conexiones JT808.
+    # No reescribe terminal_id ni mueve alertas/telemetría históricas.
+    await ensure_internal_device_ids(db)
     import socket
     global _tcp_server
     if _tcp_server is not None:
