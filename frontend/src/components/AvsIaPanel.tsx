@@ -313,6 +313,8 @@ export function AvsIaPanel() {
   const [dvrDriverIdInput, setDvrDriverIdInput] = useState("");
   const [dvrLinking, setDvrLinking] = useState(false);
   const [dvrLinkMessage, setDvrLinkMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [dvrResolvedTerminal, setDvrResolvedTerminal] = useState<any>(null);
+  const [dvrValidating, setDvrValidating] = useState(false);
 
   // Tenant timezone — toda hora que se muestra al usuario tiene que ir
   // en la TZ configurada en Empresa (no en la del navegador). Si la
@@ -402,6 +404,37 @@ export function AvsIaPanel() {
     const id = setInterval(load, 8000);
     return () => clearInterval(id);
   }, [load]);
+
+  const validateDvrSimDigits = async () => {
+    const digits = dvrIdInput.replace(/\\D/g, "");
+    setDvrResolvedTerminal(null);
+    setDvrLinkMessage(null);
+    if (!/^\\d{6}$/.test(digits)) {
+      setDvrLinkMessage({ ok: false, text: "Ingresá exactamente los 6 dígitos identificadores del SIM." });
+      return;
+    }
+    setDvrValidating(true);
+    try {
+      const token = await getToken();
+      const result: any = await apiGet(
+        `/api/avs-ia/terminals/resolve-by-sim?digits=${encodeURIComponent(digits)}`,
+        token,
+      );
+      if (!result?.ok || result?.status !== "matched" || !result?.terminal_id) {
+        setDvrLinkMessage({ ok: false, text: result?.message || "No se pudo validar el DVR." });
+        return;
+      }
+      setDvrResolvedTerminal(result);
+      setDvrLinkMessage({
+        ok: true,
+        text: `DVR encontrado y validado: ${result.terminal_id}${result.model ? " · " + result.model : ""}${result.vehicle_plate ? " · Placa " + result.vehicle_plate : ""}`,
+      });
+    } catch (e: any) {
+      setDvrLinkMessage({ ok: false, text: (e?.message || String(e)).replace(/^HTTP \\d+: /, "") });
+    } finally {
+      setDvrValidating(false);
+    }
+  };
 
   const linkDvrToTenant = async () => {
     const terminalId = dvrIdInput.trim();
@@ -1289,10 +1322,10 @@ export function AvsIaPanel() {
           <View style={{ marginTop: spacing.sm, padding: spacing.md, borderRadius: 10, borderWidth: 1, borderColor: colors.surface.border, backgroundColor: colors.surface.card }}>
             <Text style={[styles.sectionTitle, { marginBottom: 4 }]}>Registrar DVR / vehículo en mi empresa</Text>
             <Text style={[styles.metaTxt, { marginBottom: spacing.sm }]}>
-              Ingresá el ID exacto que el DVR reporta a AVS-IA, asignale un nombre y completá los datos del vehículo. Solo aparecerán empleados cuyo rol o cargo sea Conductor.
+              Ingresá los 6 dígitos identificadores del SIM (sin el último dígito que no aparece impreso). Validaremos que coincidan con un Terminal ID recibido por AVS-IA antes de permitir el registro. Solo aparecerán empleados cuyo rol o cargo sea Conductor.
             </Text>
             {[
-              { label: "ID del DVR (Terminal ID)", value: dvrIdInput, setter: setDvrIdInput, placeholder: "ID que reporta el equipo a AVS-IA", required: true, autoCap: "characters" as const },
+              { label: "Identificador del SIM (6 dígitos)", value: dvrIdInput, setter: (value: string) => { setDvrIdInput(value.replace(/\\D/g, "").slice(0, 6)); setDvrResolvedTerminal(null); setDvrLinkMessage(null); }, placeholder: "Ej. 123456", required: true, autoCap: "none" as const },
               { label: "Nombre del DVR / vehículo", value: dvrNameInput, setter: setDvrNameInput, placeholder: "Ej. Unidad 01 · Camión Toyota", required: true, autoCap: "words" as const },
               { label: "Placa del vehículo", value: dvrPlateInput, setter: setDvrPlateInput, placeholder: "Ej. M 123456", required: false, autoCap: "characters" as const },
               { label: "VIN del vehículo", value: dvrVinInput, setter: setDvrVinInput, placeholder: "Número de chasis / VIN", required: false, autoCap: "characters" as const },
@@ -1334,14 +1367,30 @@ export function AvsIaPanel() {
                 </Text>
               </View>
             )}
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginBottom: spacing.sm }}>
+              <TouchableOpacity
+                onPress={validateDvrSimDigits}
+                disabled={dvrValidating || dvrLinking || dvrIdInput.replace(/\\D/g, "").length !== 6}
+                style={[styles.btnGhost, { opacity: dvrValidating || dvrLinking || dvrIdInput.replace(/\\D/g, "").length !== 6 ? 0.55 : 1 }]}
+                testID="avs-ia-validate-sim"
+              >
+                {dvrValidating ? <ActivityIndicator size="small" color={colors.text.primary} /> : <Text style={styles.btnGhostText}>Validar</Text>}
+              </TouchableOpacity>
+              {dvrResolvedTerminal ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <CheckCircle2 size={18} color="#16A34A" />
+                  <Text style={{ color: "#15803D", fontSize: 12, fontWeight: "700" }}>Terminal ID validado</Text>
+                </View>
+              ) : null}
+            </View>
             <TouchableOpacity
               onPress={linkDvrToTenant}
-              disabled={dvrLinking || !dvrIdInput.trim() || !dvrNameInput.trim()}
-              style={[styles.btnPrimary, { alignSelf: "flex-start", opacity: dvrLinking || !dvrIdInput.trim() || !dvrNameInput.trim() ? 0.55 : 1, flexDirection: "row", alignItems: "center", gap: 8 }]}
+              disabled={dvrLinking || dvrValidating || !dvrResolvedTerminal?.terminal_id || !dvrNameInput.trim()}
+              style={[styles.btnPrimary, { alignSelf: "flex-start", opacity: dvrLinking || dvrValidating || !dvrResolvedTerminal?.terminal_id || !dvrNameInput.trim() ? 0.55 : 1, flexDirection: "row", alignItems: "center", gap: 8 }]}
               testID="avs-ia-link-dvr"
             >
               {dvrLinking ? <ActivityIndicator size="small" color="#fff" /> : <CheckCircle2 size={15} color="#fff" />}
-              <Text style={styles.btnPrimaryText}>{dvrLinking ? "Buscando y vinculando…" : "Buscar y vincular DVR"}</Text>
+              <Text style={styles.btnPrimaryText}>{dvrLinking ? "Vinculando DVR…" : "Agregar DVR a mi empresa"}</Text>
             </TouchableOpacity>
           </View>
         )}
