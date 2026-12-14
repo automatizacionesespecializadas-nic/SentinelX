@@ -98,7 +98,7 @@ for _name in ("asyncio", "uvicorn.error"):
 # que afecta el flujo de resolución de identidad. Se publica en el
 # heartbeat y en /debug/identity-resolve-open para que pueda confirmarse
 # sin ambigüedades qué versión está corriendo en Railway.
-HANDLER_VERSION = "v4.8-retry-until-canonical"
+HANDLER_VERSION = "v4.9-ignore-unregistered-alerts"
 
 # terminal_id (12 dígitos BCD en hex str) → StreamWriter
 active_connections: Dict[str, asyncio.StreamWriter] = {}
@@ -1321,6 +1321,45 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             except Exception:
                 logger.exception("Error enviando 0x8107 post-0x0102")
 
+        # BLOQUEO DE EVENTOS/GPS DE TERMINALES DESCONOCIDAS:
+        # 0x0200 puede transportar TLV DMS/ADAS y alarm_flag. Solo se
+        # procesa si el DVR ya está registrado y asignado a una empresa.
+        # No crear telemetría, alertas, evidencias ni comandos pendientes
+        # para terminales sin asignación. El ACK ya fue enviado arriba.
+        if msg_id == 0x0200:
+            assigned_terminal = await db.avs_ia_terminals.find_one(
+                {
+                    "terminal_id": terminal_id,
+                    "tenant_id": {"$nin": [None, ""]},
+                    "empresa_id": {"$nin": [None, ""]},
+                    "deleted_at": None,
+                    "superseded_by": {"$in": [None, ""]},
+                    "enabled": {"$ne": False},
+                },
+                {"_id": 0, "terminal_id": 1},
+            )
+            # Algunas instalaciones guardan solo tenant_id o solo empresa_id.
+            if not assigned_terminal:
+                assigned_terminal = await db.avs_ia_terminals.find_one(
+                    {
+                        "terminal_id": terminal_id,
+                        "$or": [
+                            {"tenant_id": {"$nin": [None, ""]}},
+                            {"empresa_id": {"$nin": [None, ""]}},
+                        ],
+                        "deleted_at": None,
+                        "superseded_by": {"$in": [None, ""]},
+                        "enabled": {"$ne": False},
+                    },
+                    {"_id": 0, "terminal_id": 1},
+                )
+            if not assigned_terminal:
+                logger.warning(
+                    "[avs-ia] ALERT_IGNORED_UNREGISTERED terminal=%s source=0x0200",
+                    terminal_id,
+                )
+                return
+
         # Auto-registro: muchas cámaras se "recuerdan" autenticadas y NO
         # vuelven a mandar 0x0100 al reconectar. Para que aparezcan en
         # el panel igualmente, hacemos upsert en `avs_ia_terminals` en
@@ -1690,7 +1729,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         # Solo aceptar eventos de DVR previamente registrado y asignado.
         # Un paquete 0x0B12 nunca debe crear un DVR fantasma en el panel.
         registered_terminal = await db.avs_ia_terminals.find_one(
-            {"terminal_id": terminal_id, "superseded_by": {"$exists": False}, "deleted_at": None},
+            {"terminal_id": terminal_id, "superseded_by": {"$in": [None, ""]}, "deleted_at": None},
             {"_id": 0, "tenant_id": 1, "empresa_id": 1, "cliente_id": 1,
              "terminal_id": 1, "alias": 1, "placa": 1, "vehicle_plate": 1,
              "vehicle_name": 1, "nombre_vehiculo": 1, "vin": 1,
