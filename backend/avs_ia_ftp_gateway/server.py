@@ -38,16 +38,31 @@ def _normalize_streamax_ftp_username(username):
     # Some AD Plus firmware prepends packed bytes as well as appending
     # fields to USER. Accept only one canonical UUID anywhere in the field;
     # ambiguous or absent UUIDs remain rejected by the normal auth endpoint.
-    matches = list(re.finditer(
+    canonical = list(re.finditer(
         r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
         raw,
         flags=re.DOTALL,
     ))
+    compact = [] if canonical else list(re.finditer(
+        r"([0-9a-fA-F]{32})",
+        raw,
+        flags=re.DOTALL,
+    ))
+    matches = canonical or compact
     if len(matches) != 1:
+        log.warning(
+            "Streamax FTP USER UUID not uniquely recognized; raw_user_chars=%s canonical_candidates=%s compact_candidates=%s prefix_hex=%s",
+            len(raw), len(canonical), len(compact),
+            " ".join(f"{ord(ch):02x}" for ch in raw[:8]),
+        )
         return raw
 
     match = matches[0]
-    tenant_id = match.group(1)
+    token = match.group(1)
+    tenant_id = token if "-" in token else (
+        token[0:8] + "-" + token[8:12] + "-" + token[12:16] + "-" +
+        token[16:20] + "-" + token[20:32]
+    )
     prefix = raw[:match.start()]
     suffix = raw[match.end():]
     if prefix or suffix:
