@@ -4097,6 +4097,7 @@ async def avs_ia_stream_stop(
     # cambio de calidad, y el frontend lo ignoraba). Usar el mismo db que
     # /stream/start.
     db = request.app.state.db
+    terminal_identity = await _require_active_dvr_identity(db, terminal_id)
     # JT/T 1078 0x9102 = [canal, control, tipo A/V a cerrar, tipo de stream].
     # send_stream_stop_cmd arma [canal, close_type, stream_type, data_type],
     # así que para cerrar AUDIO+VIDEO (byte 3 = 0) ponemos stream_type=0 y
@@ -4105,6 +4106,7 @@ async def avs_ia_stream_stop(
     try:
         await db.avs_ia_commands_pending.insert_one({
             "terminal_id": terminal_id,
+            "internal_device_id": terminal_identity["internal_device_id"],
             "cmd": "stop_stream",
             "params": {
                 "channel": channel,
@@ -4147,6 +4149,7 @@ async def avs_ia_stream_audio_start(
     audio_stream_type = int(body.get("stream_type") or 0)
     # BUG FIX: get_db() no existe (NameError → 500 → nunca se encolaba el comando).
     db = request.app.state.db
+    terminal_identity = await _require_active_dvr_identity(db, terminal_id)
     # Insertamos un comando pending que el TCP standalone va a drenar
     # al próximo heartbeat 0x0002 de la cámara. data_type=2 = SOLO AUDIO.
     # IMPORTANTE: el dispatcher lee desde doc["params"], así que TODOS
@@ -4156,6 +4159,7 @@ async def avs_ia_stream_audio_start(
     try:
         await db.avs_ia_commands_pending.insert_one({
             "terminal_id": terminal_id,
+            "internal_device_id": terminal_identity["internal_device_id"],
             "cmd": "start_stream",
             "params": {
                 "channel": channel,
@@ -5239,9 +5243,11 @@ async def avs_ia_debug_stream_try(
       channel=1 data_type=2 stream_type=0   → solo audio (talkback)
     """
     db = request.app.state.db
+    terminal_identity = await _require_active_dvr_identity(db, terminal_id)
     effective_id, reason = await _resolve_active_terminal_id(db, terminal_id)
     doc = {
         "terminal_id": effective_id,
+        "internal_device_id": terminal_identity["internal_device_id"],
         "cmd": "start_stream",
         "params": {
             "server_ip": server_ip,
@@ -7362,6 +7368,8 @@ async def avs_ia_stream_start(
     Esto evita el bug que resultaba en 404 "Terminal no conectado"
     cuando las env vars no estaban correctamente configuradas.
     """
+    db = request.app.state.db
+    terminal_identity = await _require_active_dvr_identity(db, req.terminal_id)
     # Detectar modo
     use_queue = os.environ.get("AVS_IA_USE_PENDING_QUEUE", "").strip().lower() in ("true", "1", "yes", "on")
     tcp_enabled = os.environ.get("AVS_IA_TCP_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
@@ -7389,7 +7397,6 @@ async def avs_ia_stream_start(
 
     if distributed_mode:
         # MODO DISTRIBUIDO → encolar en Mongo
-        db = request.app.state.db
         # CRÍTICO: traducimos el terminal_id al que el standalone realmente
         # tiene activo (puede ser "unknown-*" si corre código viejo).
         effective_id, reason = await _resolve_active_terminal_id(db, req.terminal_id)
@@ -7398,6 +7405,7 @@ async def avs_ia_stream_start(
         )
         doc = {
             "terminal_id": effective_id,
+            "internal_device_id": terminal_identity["internal_device_id"],
             "cmd": "start_stream",
             "params": {
                 "server_ip": req.server_ip,
@@ -7466,6 +7474,7 @@ async def avs_ia_stream_start(
         db_fb = request.app.state.db
         doc = {
             "terminal_id": req.terminal_id,
+            "internal_device_id": terminal_identity["internal_device_id"],
             "cmd": "start_stream",
             "params": {
                 "server_ip": req.server_ip,
@@ -7576,6 +7585,8 @@ async def avs_ia_talkback_start(
     No reutiliza un source anterior: el source debe haber aparecido después
     de emitir el 0x9101 data_type=2 para esta sesión.
     """
+    db = request.app.state.db
+    terminal_identity = await _require_active_dvr_identity(db, req.terminal_id)
     use_queue = os.environ.get("AVS_IA_USE_PENDING_QUEUE", "").strip().lower() in ("true", "1", "yes", "on")
     tcp_enabled = os.environ.get("AVS_IA_TCP_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
     distributed_mode = use_queue or not tcp_enabled
@@ -7606,7 +7617,6 @@ async def avs_ia_talkback_start(
     baseline_ids = set(baseline_state)
 
     if distributed_mode:
-        db = request.app.state.db
         effective_id, reason = await _resolve_active_terminal_id(db, req.terminal_id)
         logger.info(
             f"[avs-ia] talkback/start: requested={req.terminal_id} effective={effective_id} reason={reason} "
@@ -7639,6 +7649,7 @@ async def avs_ia_talkback_start(
             return {"ok": True, "reused_active_source": True, **active_source}
         doc = {
             "terminal_id": effective_id,
+            "internal_device_id": terminal_identity["internal_device_id"],
             "cmd": "start_stream",
             "params": {
                 "server_ip": req.server_ip,
@@ -7717,6 +7728,7 @@ async def avs_ia_talkback_start(
         db_fb = request.app.state.db
         doc = {
             "terminal_id": req.terminal_id,
+            "internal_device_id": terminal_identity["internal_device_id"],
             "cmd": "start_stream",
             "params": {
                 "server_ip": req.server_ip,
