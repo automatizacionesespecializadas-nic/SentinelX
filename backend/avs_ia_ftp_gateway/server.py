@@ -210,7 +210,9 @@ class Handler(FTPHandler):
         try: return socket.gethostbyname(host)
         except Exception: return host
     def ftp_PASV(self, line):
-        resp=self._make_eport()
+        # PASV must create a passive listener; _make_eport is for active PORT.
+        # Railway maps external PASV_PORT to the internal passive_ports listener.
+        self._make_epasv(extmode=False)
         ip=self._pasv_address()
         nums=ip.split(".")
         if len(nums)!=4: return self.respond("522 Network protocol not supported")
