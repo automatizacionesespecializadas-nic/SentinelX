@@ -1380,7 +1380,7 @@ export function AvsIaPanel() {
             </View>
             {[
               { label: "Identificador del SIM (6 dígitos)", value: dvrIdInput, setter: (value: string) => { setDvrIdInput(value.replace(/\D/g, "").slice(0, 6)); setDvrResolvedTerminal(null); setDvrLinkMessage(null); }, placeholder: "Ej. 123456", required: true, autoCap: "none" as const },
-              { label: "Nombre del DVR / vehículo", value: dvrNameInput, setter: setDvrNameInput, placeholder: "Ej. Unidad 01 · Camión Toyota", required: true, autoCap: "words" as const },
+              { label: "Marca y modelo del vehículo", value: dvrNameInput, setter: setDvrNameInput, placeholder: "Ej. Suzuki Dzire", required: true, autoCap: "words" as const },
               { label: "Placa del vehículo", value: dvrPlateInput, setter: setDvrPlateInput, placeholder: "Ej. M 123456", required: false, autoCap: "characters" as const },
               { label: "VIN del vehículo", value: dvrVinInput, setter: setDvrVinInput, placeholder: "Número de chasis / VIN", required: false, autoCap: "characters" as const },
             ].map((field) => (
@@ -1665,7 +1665,7 @@ export function AvsIaPanel() {
               {isRenaming && (
                 <View style={{ marginTop: spacing.sm, padding: spacing.sm, borderWidth: 1, borderColor: colors.surface.border, borderRadius: 8, gap: 8 }}>
                   {[
-                    { key: "alias", label: "Nombre del DVR", placeholder: "Ej. Unidad 01 · Camión Toyota", max: 80 },
+                    { key: "alias", label: "Marca y modelo del vehículo", placeholder: "Ej. Suzuki Dzire", max: 80 },
                     { key: "vehicle_plate", label: "Placa", placeholder: "Ej. M 123456", max: 20 },
                     { key: "vin", label: "VIN", placeholder: "Número de chasis / VIN", max: 32 },
                   ].map((field) => (
@@ -1806,10 +1806,9 @@ function AlertInlineDetail({
     if (v !== null && v !== undefined && v !== "" && v !== "?") rows.push([k, String(v)]);
   };
   addRow("ID de evento", alert.id);
-  addRow("Cámara", termLabel);
+  addRow("Vehículo", termLabel);
   addRow("Identificador DVR", getAvsIaTerminalSuffix(alert.terminal_id) || "?");
   addRow("Recibida", fmtDateTime(alert.received_at));
-  addRow("Hora dispositivo", fmtDateTime(alert.device_time));
   if (typeof alert.alarm_state === "number") {
     addRow(
       "Estado del evento",
