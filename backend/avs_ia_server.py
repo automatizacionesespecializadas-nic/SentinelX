@@ -6814,7 +6814,7 @@ async def avs_ia_terminal_assignment(
         await _release_iccid_claim(db, iccid, next_internal_device_id, now, "dvr_id_creation_failed")
         raise HTTPException(status_code=500, detail="No se pudo generar el DVR_ID permanente")
     assignment_fields["dvr_id"] = dvr_id
-    assignment_update_query = {    assignment_update_query = {
+    assignment_update_query = {
         "terminal_id": terminal_id,
         "superseded_by": {"$in": [None, ""]},
         "internal_device_id": terminal.get("internal_device_id"),
