@@ -35,24 +35,27 @@ LOCK=threading.Lock()
 def _normalize_streamax_ftp_username(username):
     """Return the tenant UUID prefix; Streamax AD Plus may append packed 0x9206 fields to USER."""
     raw = str(username or "").strip()
-    match = re.match(
-        r"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
+    # Some AD Plus firmware prepends packed bytes as well as appending
+    # fields to USER. Accept only one canonical UUID anywhere in the field;
+    # ambiguous or absent UUIDs remain rejected by the normal auth endpoint.
+    matches = list(re.finditer(
+        r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
         raw,
         flags=re.DOTALL,
-    )
-    if not match:
+    ))
+    if len(matches) != 1:
         return raw
 
-    # The only valid AVS-IA FTP username is the tenant UUID. Do not try to
-    # interpret trailing bytes: firmware variants may append the packed
-    # password-length/password/path fields to USER instead of delimiting them.
+    match = matches[0]
     tenant_id = match.group(1)
-    suffix = raw[len(tenant_id):]
-    if suffix:
-        marker = " ".join(f"{ord(ch):02x}" for ch in suffix[:4])
+    prefix = raw[:match.start()]
+    suffix = raw[match.end():]
+    if prefix or suffix:
+        prefix_hex = " ".join(f"{ord(ch):02x}" for ch in prefix[:4])
+        suffix_hex = " ".join(f"{ord(ch):02x}" for ch in suffix[:4])
         log.warning(
-            "Streamax FTP USER reduced to tenant UUID; raw_user_chars=%s suffix_chars=%s suffix_prefix_hex=%s",
-            len(raw), len(suffix), marker,
+            "Streamax FTP USER reduced to unique tenant UUID; raw_user_chars=%s uuid_offset=%s prefix_chars=%s suffix_chars=%s prefix_hex=%s suffix_hex=%s",
+            len(raw), match.start(), len(prefix), len(suffix), prefix_hex, suffix_hex,
         )
     return tenant_id
 
