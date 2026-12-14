@@ -147,7 +147,7 @@ async def ensure_internal_device_ids(db) -> dict:
 
     # Claim ICCID activo: solo registros no eliminados ni superseded.
     claim_active = bool(
-        re.fullmatch(r"\\d{18,22}", str(doc.get("iccid") or "").strip())
+        re.fullmatch(r"\d{18,22}", str(doc.get("iccid") or "").strip())
         and not doc.get("deleted_at")
         and not doc.get("superseded_by")
     )
@@ -712,7 +712,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             "last_peer": f"{peer[0]}:{peer[1]}" if peer else None,
             "peer_ip": peer[0] if peer else None,
             "connection_status": "online",
-            "iccid_claim_active": True if iccid and re.fullmatch(r"\\d{18,22}", iccid) else False,
+            "iccid_claim_active": True if iccid and re.fullmatch(r"\d{18,22}", iccid) else False,
         }
         for src, dst in [
             ("iccid", "iccid"),
@@ -6006,7 +6006,7 @@ async def avs_ia_terminal_assignment(
             raise HTTPException(status_code=409, detail="Este DVR ya está vinculado a otro tenant. Solicite la reasignación a un super administrador.")
         raise HTTPException(status_code=409, detail="Este DVR ya está registrado en tu empresa. Eliminá primero el registro existente para liberar su ID de SIM.")
     iccid = str(terminal.get("iccid") or "").strip()
-    if not re.fullmatch(r"\\d{18,22}", iccid):
+    if not re.fullmatch(r"\d{18,22}", iccid):
         raise HTTPException(status_code=409, detail="El DVR todavía no tiene un ICCID verificado por JT808. No se puede asignar.")
     iccid_conflict = await db.avs_ia_terminals.find_one(
         {
