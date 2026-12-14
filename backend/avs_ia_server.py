@@ -1863,7 +1863,9 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     event_name = streamax_adas_event_labels.get(alarm_type, f"unknown_adas_{alarm_type}")
                     event_label = streamax_adas_event_text.get(event_name, f"Evento ADAS desconocido (código {alarm_type})")
                     event_category = "ADAS"
-                event_key = {"terminal_id": terminal_id, "tlv_id": int(tlv_id), "alarm_id": int(alarm_id)}
+                event_key = {"terminal_id": terminal_id,
+                             "internal_device_id": terminal_scope.get("internal_device_id"),
+                             "tlv_id": int(tlv_id), "alarm_id": int(alarm_id)}
                 now = datetime.now(timezone.utc)
                 terminal_scope = await db.avs_ia_terminals.find_one(
                     {"terminal_id": terminal_id},
@@ -1949,6 +1951,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         end_time = (event_time + timedelta(minutes=2)).isoformat()
                         await db["avs_ia_commands_pending"].insert_one({
                             "terminal_id": terminal_id,
+                            "internal_device_id": terminal_scope.get("internal_device_id"),
                             "cmd": "capture_photo",
                             "params": {"alert_id": event_alert_id, "channel": event_fields["evidence_channel"]},
                             "status": "pending",
@@ -1958,6 +1961,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         })
                         await db["avs_ia_commands_pending"].insert_one({
                             "terminal_id": terminal_id,
+                            "internal_device_id": terminal_scope.get("internal_device_id"),
                             "cmd": "query_media",
                             "params": {"alert_id": event_alert_id, "channel": event_fields["evidence_channel"],
                                        "start_time": start_time, "end_time": end_time},
