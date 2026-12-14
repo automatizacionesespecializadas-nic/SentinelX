@@ -938,8 +938,53 @@ export function AvsIaPanel() {
         }
       }
       if (!result?.url) throw lastError || new Error("La evidencia todavía no está disponible");
-      if (popup) popup.location.href = result.url;
-      else await Linking.openURL(result.url);
+      if (popup) {
+        // Reproducir dentro de un reproductor HTML propio. Navegar directamente
+        // a la URL firmada depende del visor nativo del navegador y puede dejar
+        // una pestaña en blanco cuando el objeto se entrega como descarga.
+        const mediaUrl = JSON.stringify(String(result.url));
+        popup.document.open();
+        popup.document.write(`<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Video del evento</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0b1220;color:#f8fafc;font:15px system-ui, sans-serif;min-height:100vh;display:flex;flex-direction:column}
+header{padding:14px 18px;background:#111c2e;border-bottom:1px solid #263449;font-weight:700}
+main{flex:1;display:grid;place-items:center;padding:18px}
+.player{width:min(1100px,100%)}video{display:block;width:100%;max-height:calc(100vh - 130px);background:#000;aspect-ratio:16/9;object-fit:contain;border-radius:8px}
+#status{color:#cbd5e1;margin:12px 0;text-align:center}#fallback{display:none;margin:12px auto 0;padding:9px 14px;border:0;border-radius:6px;background:#334155;color:white;cursor:pointer}
+</style>
+</head>
+<body>
+<header>Video del evento AVS-IA</header>
+<main><section class="player">
+<video id="event-video" controls autoplay playsinline preload="metadata"></video>
+<div id="status">Cargando video…</div>
+<button id="fallback" type="button">Abrir archivo directamente</button>
+</section></main>
+<script>
+const src=${mediaUrl};
+const video=document.getElementById('event-video');
+const status=document.getElementById('status');
+const fallback=document.getElementById('fallback');
+video.src=src;
+video.addEventListener('loadedmetadata',()=>{status.textContent='Video listo';});
+video.addEventListener('canplay',()=>{status.textContent='';});
+video.addEventListener('error',()=>{
+ status.textContent='No se pudo reproducir el archivo. Puede ser un problema de lectura o un códec no compatible con este navegador.';
+ fallback.style.display='block';
+});
+fallback.addEventListener('click',()=>window.location.href=src);
+</script>
+</body>
+</html>`);
+        popup.document.close();
+      } else {
+        await Linking.openURL(result.url);
+      }
     } catch (e: any) {
       if (popup) popup.close();
       Alert.alert("Evidencia de alerta", e?.message || `La ${kind === "photo" ? "foto" : "evidencia"} todavía no está disponible`);
