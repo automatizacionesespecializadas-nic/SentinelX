@@ -6337,9 +6337,38 @@ async def avs_ia_terminal_delete(
         company_id = str(user.empresa_id)
         q["$or"] = [{"empresa_id": company_id}, {"tenant_id": company_id}]
     now = datetime.now(timezone.utc)
+    db = request.app.state.db
+    terminal_to_release = await db.avs_ia_terminals.find_one(q)
+    if not terminal_to_release:
+        raise HTTPException(status_code=404, detail="DVR no encontrado en este tenant")
+    old_internal_id = str(terminal_to_release.get("internal_device_id") or "").strip()
+    if old_internal_id:
+        await db.avs_ia_terminal_identity_history.create_index(
+            [("internal_device_id", 1)], unique=True,
+            name="uniq_terminal_identity_history_uuid",
+        )
+        await db.avs_ia_terminal_identity_history.update_one(
+            {"internal_device_id": old_internal_id},
+            {"$setOnInsert": {
+                "internal_device_id": old_internal_id,
+                "terminal_id": terminal_id,
+                "iccid": terminal_to_release.get("iccid"),
+                "tenant_id": terminal_to_release.get("tenant_id"),
+                "empresa_id": terminal_to_release.get("empresa_id"),
+                "vehicle_plate": terminal_to_release.get("vehicle_plate"),
+                "alias": terminal_to_release.get("alias"),
+                "first_seen_at": terminal_to_release.get("first_seen_at"),
+                "first_assigned_at": terminal_to_release.get("first_assigned_at"),
+                "deleted_at": now,
+                "deleted_by": user.user_id,
+                "archived_at": now,
+                "archive_reason": "explicit_dvr_deletion",
+            }},
+            upsert=True,
+        )
     # Baja lógica con liberación explícita de la asignación.
     # Las alertas y la telemetría históricas no se tocan.
-    res = await request.app.state.db.avs_ia_terminals.update_one(
+    res = await db.avs_ia_terminals.update_one(
         q, {
             "$set": {
                 "deleted_at": now, "deleted_by": user.user_id,
@@ -6353,7 +6382,7 @@ async def avs_ia_terminal_delete(
     )
     if not res.matched_count:
         raise HTTPException(status_code=404, detail="DVR no encontrado en este tenant")
-    await request.app.state.db["avs_ia_commands_pending"].update_many(
+    await db["avs_ia_commands_pending"].update_many(
         {"terminal_id": terminal_id, "status": {"$in": ["pending", "sent"]}},
         {"$set": {"status": "cancelled", "cancelled_at": now,
                   "cancel_reason": "dvr_deleted_and_iccid_released"}},
