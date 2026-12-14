@@ -109,6 +109,144 @@ def _prepare_ftp_directory(host: str, port: int, username: str, password: str, r
             ftp.close()
 
 
+async def _queue_stale_media_fallbacks(db) -> int:
+    """Si el DVR no responde 0x9205/0x1205, solicita el clip por tiempo con 0x9206.
+
+    Algunos firmwares Streamax no devuelven el inventario histórico aunque sí
+    aceptan la descarga directa. No dejamos la evidencia bloqueada esperando
+    indefinidamente una respuesta 0x1205.
+    """
+    if not str(os.environ.get("AVS_IA_FTP_HOST", "")).strip():
+        return 0
+
+    now = _utcnow()
+    timeout_sec = max(20, int(os.environ.get("AVS_IA_MEDIA_QUERY_TIMEOUT_SEC", "35")))
+    cutoff = now - timedelta(seconds=timeout_sec)
+    commands = db["avs_ia_commands_pending"]
+    cursor = commands.find({
+        "cmd": "query_media",
+        "status": "sent",
+        "sent_at": {"$lte": cutoff},
+        "fallback_queued_at": {"$exists": False},
+    }).sort("sent_at", 1).limit(50)
+
+    queued = 0
+    async for query in cursor:
+        params = query.get("params") or {}
+        alert_id = str(params.get("alert_id") or "").strip()
+        terminal_id = str(query.get("terminal_id") or "").strip()
+        if not alert_id or not terminal_id:
+            continue
+
+        existing = await commands.find_one({
+            "terminal_id": terminal_id,
+            "cmd": "download_video",
+            "params.alert_id": alert_id,
+        })
+        if existing:
+            await commands.update_one(
+                {"_id": query["_id"]},
+                {"$set": {"fallback_queued_at": now, "fallback_skip_reason": "download_already_exists"}},
+            )
+            continue
+
+        from bson import ObjectId
+        try:
+            alert_oid = ObjectId(alert_id)
+        except Exception:
+            await commands.update_one(
+                {"_id": query["_id"]},
+                {"$set": {"fallback_queued_at": now, "fallback_skip_reason": "invalid_alert_id"}},
+            )
+            continue
+
+        alert = await db["avs_ia_alertas"].find_one({"_id": alert_oid})
+        terminal = await db["avs_ia_terminals"].find_one({
+            "terminal_id": terminal_id,
+            "assignment_status": "assigned",
+            "superseded_by": {"$exists": False},
+        })
+        if not alert or not terminal or not terminal.get("tenant_id") or not terminal.get("empresa_id"):
+            await commands.update_one(
+                {"_id": query["_id"]},
+                {"$set": {"fallback_queued_at": now, "fallback_skip_reason": "alert_or_assignment_missing"}},
+            )
+            continue
+
+        raw_event_time = alert.get("received_at") or alert.get("device_time") or now
+        if isinstance(raw_event_time, datetime):
+            event_time = raw_event_time
+        else:
+            try:
+                event_time = datetime.fromisoformat(str(raw_event_time).replace("Z", "+00:00"))
+            except Exception:
+                event_time = now
+        if event_time.tzinfo is None:
+            event_time = event_time.replace(tzinfo=timezone.utc)
+        else:
+            event_time = event_time.astimezone(timezone.utc)
+
+        def _as_utc(value):
+            if not value:
+                return None
+            if isinstance(value, datetime):
+                parsed = value
+            else:
+                try:
+                    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+                except Exception:
+                    return None
+            return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+
+        event_start = _as_utc(alert.get("started_at")) or event_time
+        event_end = _as_utc(alert.get("ended_at")) or event_time
+        clip_start = event_start - timedelta(seconds=3)
+        clip_end = event_end + timedelta(seconds=3)
+        safe_part = lambda value: re.sub(r"[^A-Za-z0-9_.-]+", "-", str(value or "x")).strip("-") or "x"
+        ftp_path = (
+            f"/{safe_part(terminal['tenant_id'])}/{safe_part(terminal['empresa_id'])}/AVS_IA/"
+            f"{safe_part(terminal_id)}/{event_time.strftime('%Y-%m-%d')}/{safe_part(alert_id)}/video_completo/"
+        )
+
+        await commands.insert_one({
+            "terminal_id": terminal_id,
+            "cmd": "download_video",
+            "params": {
+                "alert_id": alert_id,
+                "channel": int(params.get("channel", alert.get("evidence_channel", 2))),
+                "file_path": ftp_path,
+                "start_time": clip_start.isoformat(),
+                "end_time": clip_end.isoformat(),
+                "resource_type": 2,
+                "stream_type": 0,
+                "storage_location": 0,
+            },
+            "status": "pending",
+            "created_at": now,
+            "created_by": "avs_ia_media_query_timeout_fallback",
+        })
+        await db["avs_ia_alertas"].update_one(
+            {"_id": alert_oid},
+            {"$set": {
+                "video_status": "download_queued",
+                "video_request_mode": "direct_after_inventory_timeout",
+                "video_requested_start": clip_start,
+                "video_requested_end": clip_end,
+                "video_ftp_path": ftp_path,
+            }},
+        )
+        await commands.update_one(
+            {"_id": query["_id"]},
+            {"$set": {"status": "fallback_queued", "fallback_queued_at": now}},
+        )
+        queued += 1
+        log.warning(
+            "0x9205 inventory timeout; queued direct 0x9206 FTP clip terminal=%s alert=%s channel=%s",
+            terminal_id, alert_id, params.get("channel", 2),
+        )
+    return queued
+
+
 async def _dispatch_pending_commands(db) -> None:
     """Polling loop: lee `avs_ia_commands_pending` y despacha a cámaras
     conectadas localmente. El backend principal inserta documentos tipo:
@@ -131,6 +269,7 @@ async def _dispatch_pending_commands(db) -> None:
 
     while True:
         try:
+            await _queue_stale_media_fallbacks(db)
             cursor = coll.find({"status": "pending", "$or": [{"not_before": {"$exists": False}}, {"not_before": {"$lte": _utcnow()}}]}).sort("created_at", 1).limit(32)
             async for doc in cursor:
                 try:
