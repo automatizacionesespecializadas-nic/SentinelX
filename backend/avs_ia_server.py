@@ -7693,12 +7693,32 @@ async def avs_ia_request_alert_video(
         f"{date_part}/{safe_part(alert_id)}/video_completo/"
     )
     commands = db["avs_ia_commands_pending"]
+    now = datetime.now(timezone.utc)
+    # A sent 0x9206 that never completed is not an active duplicate forever.
+    # The terminal's 0x1206 failure notification may predate this handler
+    # deployment; expire stale sends so an operator can retry the same alert.
+    stale_cutoff = now - timedelta(minutes=2)
+    await commands.update_many({
+        "terminal_id": terminal_id,
+        "internal_device_id": terminal_identity,
+        "cmd": "download_video",
+        "params.alert_id": str(alert_id),
+        "status": "sent",
+        "sent_at": {"$lt": stale_cutoff},
+    }, {"$set": {
+        "status": "error",
+        "error": "stale_9206_without_completed_ftp_upload",
+        "errored_at": now,
+    }})
     existing = await commands.find_one({
         "terminal_id": terminal_id,
         "internal_device_id": terminal_identity,
         "cmd": "download_video",
         "params.alert_id": str(alert_id),
-        "status": {"$in": ["pending", "sent"]},
+        "$or": [
+            {"status": "pending"},
+            {"status": "sent", "sent_at": {"$gte": stale_cutoff}},
+        ],
         "ack_status": {"$ne": "rejected"},
     })
     if existing:
@@ -7710,7 +7730,6 @@ async def avs_ia_request_alert_video(
             "video_status": "download_queued",
         }
 
-    now = datetime.now(timezone.utc)
     command = {
         "terminal_id": terminal_id,
         "internal_device_id": terminal_identity,
