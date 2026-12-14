@@ -408,10 +408,9 @@ async def _process_pending_doc(coll, doc) -> None:
 
     # ---------- Comando de debug: kick_all ----------
     if cmd == "kick_all":
-        try:
-            from avs_ia_server import active_connections  # type: ignore
-        except Exception:
-            active_connections = {}
+        # Use the module-level active_connections imported above. A local
+        # import here shadows that name throughout this function and causes
+        # UnboundLocalError in download_video before this branch is reached.
         kicked = 0
         # `active_connections` map es {terminal_id -> StreamWriter}
         # (NO tuplas). Iteramos sobre writers directamente.
