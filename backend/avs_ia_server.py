@@ -299,6 +299,7 @@ async def _consolidate_known_test_dvr_pair(db, now: datetime) -> dict:
         return tenant, consistent and bool(tenant) and tenant == company
 
     tenant_values = []
+    iccid_values = {}
     for terminal_id in terminal_ids:
         doc = by_id[terminal_id]
         tenant, valid_tenant = _tenant(doc)
@@ -307,8 +308,29 @@ async def _consolidate_known_test_dvr_pair(db, now: datetime) -> dict:
                 or not re.fullmatch(r"\d{18,22}", iccid)):
             return {"merged": False, "reason": "terminal_validation_failed"}
         tenant_values.append(tenant)
+        iccid_values[terminal_id] = iccid
     if tenant_values[0] != tenant_values[1]:
         return {"merged": False, "reason": "tenant_mismatch"}
+    if len(set(iccid_values.values())) != 2:
+        return {"merged": False, "reason": "duplicate_test_iccid"}
+    active_terminal = max(
+        (by_id[terminal_id] for terminal_id in terminal_ids),
+        key=lambda item: (
+            str(item.get("last_seen_at") or item.get("last_register_at") or ""),
+            str(item.get("terminal_id") or ""),
+        ),
+    )
+    active_terminal_id = str(active_terminal.get("terminal_id") or "")
+    active_iccid = iccid_values[active_terminal_id]
+    iccid_history = [
+        {
+            "iccid": iccid_values[terminal_id],
+            "terminal_id": terminal_id,
+            "assigned_at": by_id[terminal_id].get("first_assigned_at")
+                           or by_id[terminal_id].get("last_seen_at") or now,
+        }
+        for terminal_id in terminal_ids
+    ]
 
     dvr1 = await db.avs_ia_devices.find_one({"dvr_id": "DVR-000001"})
     dvr2 = await db.avs_ia_devices.find_one({"dvr_id": "DVR-000002"})
@@ -331,9 +353,15 @@ async def _consolidate_known_test_dvr_pair(db, now: datetime) -> dict:
             and str(by_id[terminal_id].get("dvr_id") or "") == "DVR-000001"
             for terminal_id in terminal_ids
         )
+        existing_history_iccids = {
+            str(item.get("iccid") or "") for item in (dvr1.get("iccid_history") or [])
+        }
         canonical_state_ok = (
             dvr1.get("status") == "active"
             and set(dvr1.get("terminal_ids") or []) == set(terminal_ids)
+            and str(dvr1.get("active_terminal_id") or "") == active_terminal_id
+            and str(dvr1.get("active_iccid") or "") == active_iccid
+            and set(iccid_values.values()).issubset(existing_history_iccids)
         )
         superseded_state_ok = (
             dvr2.get("status") == "merged"
@@ -405,8 +433,12 @@ async def _consolidate_known_test_dvr_pair(db, now: datetime) -> dict:
             "tenant_id": tenant_values[0],
             "empresa_id": tenant_values[0],
             "terminal_ids": terminal_ids,
+            "active_terminal_id": active_terminal_id,
+            "active_iccid": active_iccid,
+            "iccid_updated_at": now,
             "updated_at": now,
         },
+         "$addToSet": {"iccid_history": {"$each": iccid_history}},
          "$unset": {
             "merged_into_internal_device_id": "",
             "merged_into_dvr_id": "",
