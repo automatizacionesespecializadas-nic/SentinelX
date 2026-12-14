@@ -54,7 +54,7 @@ def _load_endpoint_functions():
         "secrets": secrets, "logger": logging.getLogger("dvr-lifecycle-tests"),
         "HTTPException": EndpointError,
     }
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SERVER_FILE), "exec"), namespace)
+    module = ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[]))\n    exec(compile(module, str(SERVER_FILE), "exec"), namespace)
     return namespace
 
 
