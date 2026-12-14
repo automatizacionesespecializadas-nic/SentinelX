@@ -6040,7 +6040,7 @@ async def avs_ia_terminal_resolve_by_sim(
             "superseded_by": {"$in": [None, ""]},
         },
         {
-            "_id": 0, "terminal_id": 1, "alias": 1, "model": 1,
+            "_id": 0, "terminal_id": 1, "internal_device_id": 1, "alias": 1, "model": 1,
             "manufacturer": 1, "vehicle_plate": 1, "tenant_id": 1,
             "empresa_id": 1, "assignment_status": 1, "deleted_at": 1,
             "last_seen_at": 1, "last_register_at": 1,
@@ -6064,6 +6064,7 @@ async def avs_ia_terminal_resolve_by_sim(
         return {"ok": False, "status": "already_assigned", "message": "Este DVR ya está registrado en tu empresa. Para volver a asignarlo, primero eliminá el DVR existente; así se libera su ID de SIM."}
     return {
         "ok": True, "status": "matched", "terminal_id": terminal["terminal_id"],
+        "internal_device_id": terminal.get("internal_device_id"),
         "alias": terminal.get("alias"), "model": terminal.get("model"),
         "manufacturer": terminal.get("manufacturer"),
         "vehicle_plate": terminal.get("vehicle_plate"),
