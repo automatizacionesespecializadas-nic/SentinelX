@@ -286,10 +286,12 @@ def test_confirmed_test_dvr_pair_merges_to_dvr_000001_and_preserves_history():
             await db.avs_ia_terminals.insert_many([
                 {"terminal_id": "89505303105485168716", "internal_device_id": superseded_uuid,
                  "dvr_id": "DVR-000002", "iccid": "89505303105485168716",
-                 "tenant_id": "tenant-A", "empresa_id": "tenant-A"},
+                 "tenant_id": "tenant-A", "empresa_id": "tenant-A",
+                 "last_seen_at": now},
                 {"terminal_id": "89505039106061652316", "internal_device_id": canonical_uuid,
                  "dvr_id": "DVR-000001", "iccid": "89505039106061652316",
-                 "tenant_id": "tenant-A", "empresa_id": "tenant-A"},
+                 "tenant_id": "tenant-A", "empresa_id": "tenant-A",
+                 "last_seen_at": now - timedelta(hours=1)},
             ])
             for terminal_id, old_uuid in [
                 ("89505039106061652316", canonical_uuid),
@@ -322,6 +324,11 @@ def test_confirmed_test_dvr_pair_merges_to_dvr_000001_and_preserves_history():
             assert canonical["dvr_id"] == "DVR-000001"
             assert canonical["status"] == "active"
             assert set(canonical["terminal_ids"]) == {
+                "89505039106061652316", "89505303105485168716"
+            }
+            assert canonical["active_terminal_id"] == "89505303105485168716"
+            assert canonical["active_iccid"] == "89505303105485168716"
+            assert {item["iccid"] for item in canonical["iccid_history"]} == {
                 "89505039106061652316", "89505303105485168716"
             }
             assert superseded["dvr_id"] == "DVR-000002"
