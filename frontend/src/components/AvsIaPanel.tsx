@@ -459,6 +459,7 @@ export function AvsIaPanel() {
       setDvrPlateInput("");
       setDvrVinInput("");
       setDvrDriverIdInput("");
+      setDvrLinkOpen(false);
       await load();
     } catch (e: any) {
       const message = e?.message || String(e);
