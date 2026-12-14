@@ -6109,6 +6109,8 @@ async def avs_ia_terminal_assignment(
         "assignment_updated_at": now, "assignment_updated_by": user.user_id,
         "alias": alias, "enabled": True, "deleted_at": None,
     }
+    if released:
+        assignment_fields.update({"first_seen_at": now, "first_assigned_at": now})
     if vehicle_plate:
         assignment_fields["vehicle_plate"] = vehicle_plate
     else:
