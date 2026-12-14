@@ -591,7 +591,8 @@ async def _process_pending_doc(coll, doc) -> None:
                 terminal_id=tid,
                 server_host=ftp_host,
                 server_port=ftp_port,
-                username=tenant_id,
+                # Streamax AD Plus truncates FTP USER to 32 bytes; send compact UUID.
+                username=str(tenant_id).replace("-", ""),
                 password=ftp_password,
                 file_path=remote_path,
                 channel=int(params.get("channel", 2)),
