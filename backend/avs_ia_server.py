@@ -1407,8 +1407,15 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             except Exception:
                 logger.exception("[avs-ia] Could not ACK 0x1205 terminal=%s", terminal_id)
         now = datetime.now(timezone.utc)
+        media_terminal = await db.avs_ia_terminals.find_one(
+            {"terminal_id": terminal_id}, {"_id": 0, "internal_device_id": 1}
+        ) or {}
+        media_uuid = str(media_terminal.get("internal_device_id") or "").strip()
+        if not media_uuid:
+            logger.error("[avs-ia] 0x1205 withheld: no immutable DVR identity terminal=%s", terminal_id)
+            return
         query = await db["avs_ia_commands_pending"].find_one({
-            "terminal_id": terminal_id, "cmd": "query_media",
+            "terminal_id": terminal_id, "internal_device_id": media_uuid, "cmd": "query_media",
             "jt_msg_id": "0x9205",
             "$or": [
                 {"jt_seq": query_seq},
@@ -1425,7 +1432,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             # is handled, so consecutive alerts won't reuse the same query.
             recent_cutoff = now - timedelta(seconds=120)
             query = await db["avs_ia_commands_pending"].find_one({
-                "terminal_id": terminal_id,
+                "terminal_id": terminal_id, "internal_device_id": media_uuid,
                 "cmd": "query_media",
                 "status": "sent",
                 "params.alert_id": {"$exists": True},
@@ -1446,12 +1453,13 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         if query:
             for resource in resources:
                 resource_doc = {**resource, "terminal_id": terminal_id,
+                                "internal_device_id": media_uuid,
                                 "query_command_id": str(query.get("_id")),
                                 "alert_id": (query.get("params") or {}).get("alert_id"),
                                 "received_at": now}
                 await db["avs_ia_media_resources"].update_one({
-                    "terminal_id": terminal_id, "channel": resource["channel"],
-                    "start_time": resource["start_time"], "end_time": resource["end_time"],
+                    "terminal_id": terminal_id, "internal_device_id": media_uuid,
+                    "channel": resource["channel"], "start_time": resource["start_time"], "end_time": resource["end_time"],
                     "file_size": resource["file_size"],
                 }, {"$set": resource_doc}, upsert=True)
             await db["avs_ia_commands_pending"].update_one({"_id": query["_id"]}, {"$set": {
@@ -1532,7 +1540,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                     f"{safe_part(terminal_id)}/{date_part}/{safe_part(alert_id)}/video_completo/"
                                 )
                                 existing_download = await db["avs_ia_commands_pending"].find_one({
-                                    "terminal_id": terminal_id, "cmd": "download_video",
+                                    "terminal_id": terminal_id, "internal_device_id": media_uuid,
+                                    "cmd": "download_video",
                                     "params.alert_id": str(alert_id),
                                     "status": {"$in": ["pending", "sent", "completed"]},
                                     "ack_status": {"$ne": "rejected"},
@@ -1580,7 +1589,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                     f"{safe_part(terminal_id)}/{date_part}/{safe_part(alert_id)}/video_completo/"
                                 )
                                 existing_download = await db["avs_ia_commands_pending"].find_one({
-                                    "terminal_id": terminal_id, "cmd": "download_video",
+                                    "terminal_id": terminal_id, "internal_device_id": media_uuid,
+                                    "cmd": "download_video",
                                     "params.alert_id": str(alert_id),
                                     "status": {"$in": ["pending", "sent", "completed"]},
                                     "ack_status": {"$ne": "rejected"},
