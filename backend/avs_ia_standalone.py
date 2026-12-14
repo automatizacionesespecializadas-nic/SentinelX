@@ -471,10 +471,9 @@ async def _process_pending_doc(coll, doc) -> None:
 
     # ---------- Comando de debug: kick_all ----------
     if cmd == "kick_all":
-        try:
-            from avs_ia_server import active_connections  # type: ignore
-        except Exception:
-            active_connections = {}
+        # Reuse the module-level active_connections imported from avs_ia_server.
+        # A local import here would make the name local to this whole function
+        # and break the identity guard before any pending command is dispatched.
         kicked = 0
         # `active_connections` map es {terminal_id -> StreamWriter}
         # (NO tuplas). Iteramos sobre writers directamente.
