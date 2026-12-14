@@ -1209,8 +1209,6 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     "$set": set_fields,
                     "$setOnInsert": {
                         "first_seen_at": datetime.now(timezone.utc),
-                        "internal_device_id": physical_internal_device_id,
-                        "dvr_id": physical_dvr_id,
                         "protocol": "JT808-2013",
                     },
                 },
