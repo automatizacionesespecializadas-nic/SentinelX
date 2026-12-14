@@ -229,8 +229,16 @@ def _collapse_dvr_terminal_rows(rows: list) -> list:
         if terminal_id and terminal_id not in current["terminal_ids"]:
             current["terminal_ids"].append(terminal_id)
         current["sim_count"] = len(current["sim_terminals"])
-        current_rank = (bool(current.get("online")), str(current.get("last_seen_at") or ""))
-        candidate_rank = (bool(row.get("online")), str(row.get("last_seen_at") or ""))
+        current_rank = (
+            bool(current.get("active_terminal_id")
+                 and current.get("terminal_id") == current.get("active_terminal_id")),
+            bool(current.get("online")), str(current.get("last_seen_at") or ""),
+        )
+        candidate_rank = (
+            bool(row.get("active_terminal_id")
+                 and row.get("terminal_id") == row.get("active_terminal_id")),
+            bool(row.get("online")), str(row.get("last_seen_at") or ""),
+        )
         if candidate_rank > current_rank:
             row["sim_terminals"] = current["sim_terminals"]
             row["sim_count"] = current["sim_count"]
@@ -239,10 +247,10 @@ def _collapse_dvr_terminal_rows(rows: list) -> list:
 
     result = list(grouped.values())
     for row in result:
-        selected_terminal_id = str(row.get("terminal_id") or "")
+        selected_terminal_id = str(row.get("active_terminal_id") or row.get("terminal_id") or "")
         for sim in row.get("sim_terminals") or []:
             sim["is_current"] = sim.get("terminal_id") == selected_terminal_id
-        row["active_iccid"] = row.get("iccid")
+        row["active_iccid"] = row.get("active_iccid") or row.get("iccid")
     return result
 
 
@@ -3591,14 +3599,16 @@ async def avs_ia_terminals(request: Request, user: CurrentUser = Depends(get_cur
             async for device in db.avs_ia_devices.find(
                 {"_id": {"$in": identity_ids}},
                 {"_id": 1, "dvr_id": 1, "alias": 1, "vehicle_plate": 1, "vin": 1,
-                 "driver_id": 1, "driver_name": 1, "driver_code": 1},
+                 "driver_id": 1, "driver_name": 1, "driver_code": 1,
+                 "active_iccid": 1, "active_terminal_id": 1, "iccid_history": 1},
             )
         }
         for row in rows:
             device = devices_by_id.get(str(row.get("internal_device_id") or "").strip())
             if device:
                 for field in ("dvr_id", "alias", "vehicle_plate", "vin",
-                              "driver_id", "driver_name", "driver_code"):
+                              "driver_id", "driver_name", "driver_code",
+                              "active_iccid", "active_terminal_id", "iccid_history"):
                     if field in device:
                         row[field] = device[field]
     # PROXY ONLINE: si una cámara canónica (ICCID) no está directamente en
@@ -6618,6 +6628,10 @@ async def avs_ia_terminal_resolve_by_sim(
     company_id = str(user.empresa_id or "").strip()
     assigned_tenant = str(terminal.get("tenant_id") or terminal.get("empresa_id") or "").strip()
     released = bool(terminal.get("deleted_at") or terminal.get("assignment_status") in ("deleted", "released"))
+    if existing_dvr_id and not re.fullmatch(r"DVR-\d{6}", existing_dvr_id):
+        raise HTTPException(status_code=400, detail="existing_dvr_id debe ser un DVR_ID válido")
+    if existing_dvr_id and released:
+        raise HTTPException(status_code=409, detail="Un DVR dado de baja inicia un ciclo nuevo; no se puede reutilizar su identidad anterior.")
     if assigned_tenant and not released:
         if assigned_tenant != company_id and user.role != "super_admin":
             return {"ok": False, "status": "assigned_elsewhere", "message": "El DVR encontrado ya está vinculado a otra empresa. Contactá a un super administrador para reasignarlo."}
@@ -6654,6 +6668,7 @@ async def avs_ia_terminal_assignment(
     vehicle_vin = str((payload or {}).get("vin") or "").strip().upper()
     alias = str((payload or {}).get("alias") or "").strip()[:80]
     driver_id = str((payload or {}).get("driver_id") or "").strip()
+    existing_dvr_id = str((payload or {}).get("existing_dvr_id") or "").strip().upper()
     if user.role != "super_admin" and requested_tenant_id and requested_tenant_id != tenant_id:
         raise HTTPException(status_code=403, detail="No puede asignar cámaras a otro tenant")
     if not tenant_id:
@@ -6739,6 +6754,19 @@ async def avs_ia_terminal_assignment(
     elif not next_internal_device_id:
         next_internal_device_id = str(uuid.uuid4())
 
+    linked_to_existing_dvr = False
+    if existing_dvr_id:
+        existing_device = await db.avs_ia_devices.find_one({
+            "dvr_id": existing_dvr_id, "status": "active",
+        })
+        if not existing_device:
+            raise HTTPException(status_code=404, detail="El DVR de destino no existe o ya fue dado de baja.")
+        existing_tenant = str(existing_device.get("tenant_id") or existing_device.get("empresa_id") or "").strip()
+        if existing_tenant != tenant_id:
+            raise HTTPException(status_code=409, detail="No se puede asociar una SIM a un DVR de otra empresa.")
+        next_internal_device_id = str(existing_device["_id"])
+        linked_to_existing_dvr = True
+
     # ICCID, placa, VIN, conductor y terminal_id JT808 son datos variables.
     # Sin una asociación física explícita, esta alta conserva su propio UUID.
     # El DVR_ID se completa después de que el claim atómico de ICCID tenga éxito.
@@ -6755,6 +6783,9 @@ async def avs_ia_terminal_assignment(
     }
     if released:
         assignment_fields.update({"first_seen_at": now, "first_assigned_at": now})
+    if linked_to_existing_dvr:
+        assignment_fields["identity_match_method"] = "explicit_existing_dvr"
+        assignment_fields["identity_linked_at"] = now
     if vehicle_plate:
         assignment_fields["vehicle_plate"] = vehicle_plate
     else:
@@ -6873,8 +6904,13 @@ async def avs_ia_terminal_assignment(
                   "driver_id": assignment_fields.get("driver_id"),
                   "driver_name": assignment_fields.get("driver_name"),
                   "driver_code": assignment_fields.get("driver_code"),
+                  "active_iccid": iccid, "active_terminal_id": terminal_id,
+                  "iccid_updated_at": now,
                   "status": "active", "updated_at": now},
-         "$addToSet": {"terminal_ids": terminal_id}},
+         "$addToSet": {
+             "terminal_ids": terminal_id,
+             "iccid_history": {"iccid": iccid, "terminal_id": terminal_id, "assigned_at": now},
+         }},
     )
     return {"ok": True, "message": "DVR vinculado correctamente a la empresa", "terminal_id": terminal_id,
             "dvr_id": dvr_id,
@@ -6883,6 +6919,7 @@ async def avs_ia_terminal_assignment(
             "cliente_nombre": None, "alias": alias,
             "vehicle_plate": vehicle_plate, "vin": vehicle_vin,
             "driver_id": driver_id or None, "assignment_status": "assigned",
+            "linked_to_existing_dvr": linked_to_existing_dvr,
             "welcome_greeting_queued": welcome_queued}
 
 
