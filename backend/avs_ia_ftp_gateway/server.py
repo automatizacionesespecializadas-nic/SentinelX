@@ -7,6 +7,20 @@ from pyftpdlib.servers import FTPServer
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL","INFO"))
 log=logging.getLogger("avs-ia-ftp")
+
+class _RedactMalformedFTPLogin(logging.Filter):
+    """Prevent pyftpdlib from logging credentials embedded in malformed USER lines."""
+    def filter(self, record):
+        try:
+            message = record.getMessage()
+            if "USER " in message and "failed login" in message:
+                record.msg = "FTP USER authentication failed (username payload redacted)"
+                record.args = ()
+        except Exception:
+            pass
+        return True
+
+logging.getLogger("pyftpdlib").addFilter(_RedactMalformedFTPLogin())
 DATA=Path(os.getenv("FTP_ROOT","/data")).resolve()
 DATA.mkdir(parents=True,exist_ok=True)
 BACKEND=os.environ["BACKEND_URL"].rstrip("/")
