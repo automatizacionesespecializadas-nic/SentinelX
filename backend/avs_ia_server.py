@@ -6929,6 +6929,24 @@ async def avs_ia_terminal_assignment(
                         terminal_id, assigned_driver_name, local_day, welcome_queued)
         except Exception:
             logger.exception("[avs-ia][welcome] No se pudo encolar saludo terminal=%s", terminal_id)
+    linked_sim_rows = await db.avs_ia_terminals.find(
+        {"internal_device_id": next_internal_device_id, "iccid": {"$type": "string"}},
+        {"_id": 0, "terminal_id": 1, "iccid": 1, "first_assigned_at": 1, "last_seen_at": 1},
+    ).to_list(length=1000)
+    iccid_history_entries = [
+        {
+            "iccid": str(item.get("iccid") or "").strip(),
+            "terminal_id": str(item.get("terminal_id") or ""),
+            "assigned_at": item.get("first_assigned_at") or item.get("last_seen_at") or now,
+        }
+        for item in linked_sim_rows
+        if re.fullmatch(r"\d{18,22}", str(item.get("iccid") or "").strip())
+    ]
+    if not any(item.get("iccid") == iccid and item.get("terminal_id") == terminal_id
+               for item in iccid_history_entries):
+        iccid_history_entries.append({
+            "iccid": iccid, "terminal_id": terminal_id, "assigned_at": now,
+        })
     await db.avs_ia_devices.update_one(
         {"_id": next_internal_device_id},
         {"$set": {"tenant_id": tenant_id, "empresa_id": tenant_id, "alias": alias,
@@ -6941,7 +6959,7 @@ async def avs_ia_terminal_assignment(
                   "status": "active", "updated_at": now},
          "$addToSet": {
              "terminal_ids": terminal_id,
-             "iccid_history": {"iccid": iccid, "terminal_id": terminal_id, "assigned_at": now},
+             "iccid_history": {"$each": iccid_history_entries},
          }},
     )
     return {"ok": True, "message": "DVR vinculado correctamente a la empresa", "terminal_id": terminal_id,
