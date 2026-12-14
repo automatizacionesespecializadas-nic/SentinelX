@@ -6179,6 +6179,7 @@ async def avs_ia_terminal_assignment(
                 {"terminal_id": terminal_id, "cmd": "welcome_tts", "welcome_date": local_day},
                 {"$setOnInsert": {
                     "terminal_id": terminal_id,
+                    "internal_device_id": next_internal_device_id,
                     "cmd": "welcome_tts",
                     "welcome_date": local_day,
                     "params": {"text": welcome_text, "flag": 0x08, "driver_name": assigned_driver_name},
