@@ -56,6 +56,7 @@ from jt808 import (
     inspect_frame,
     parse_packet,
     parse_terminal_property,
+    parse_parameter_query_response,
 )
 
 logger = logging.getLogger("sentinelx.avs_ia")
@@ -98,7 +99,7 @@ for _name in ("asyncio", "uvicorn.error"):
 # que afecta el flujo de resolución de identidad. Se publica en el
 # heartbeat y en /debug/identity-resolve-open para que pueda confirmarse
 # sin ambigüedades qué versión está corriendo en Railway.
-HANDLER_VERSION = "v4.11-dvr-online-retry-alert-gate"
+HANDLER_VERSION = "v4.12-jt808-8104-identity-diagnostic"
 
 # terminal_id (12 dígitos BCD en hex str) → StreamWriter
 active_connections: Dict[str, asyncio.StreamWriter] = {}
@@ -494,6 +495,36 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             logger.exception(f"Error enviando 0x8107 a {resolved_id}")
         return
 
+    # ── Respuesta a Query Parameters (0x0104) ─────────────────────────
+    if msg_id == 0x0104:
+        body = parsed.get("body", b"") or b""
+        diagnostic = parse_parameter_query_response(body)
+        try:
+            resp = build_general_ack(term_bcd, server_seq, client_seq, msg_id)
+            writer.write(resp)
+            await writer.drain()
+        except Exception:
+            logger.exception("No se pudo enviar ACK de 0x0104")
+        iccid = getattr(writer, "_avs_ia_iccid", None)
+        doc = {
+            "kind": "jt808_0x0104_parameter_query",
+            "iccid": iccid,
+            "peer": f"{peer[0]}:{peer[1]}" if peer else None,
+            "received_at": datetime.now(timezone.utc),
+            "raw_body_hex": body.hex(),
+            "diagnostic": diagnostic,
+            "query_seq": getattr(writer, "_avs_ia_8104_seq", None),
+            "handler_version": HANDLER_VERSION,
+        }
+        try:
+            await db["avs_ia_identity_diagnostics"].insert_one(doc)
+        except Exception:
+            logger.exception("No se pudo guardar diagnóstico JT808 0x0104")
+        logger.info("[avs-ia][identity-diag] 0x0104 iccid=%s response_seq=%s params=%s errors=%s raw=%s",
+                    iccid or "unknown", diagnostic.get("response_seq"),
+                    diagnostic.get("parsed_count"), diagnostic.get("parse_errors"), body.hex())
+        return
+
     # ── Respuesta a Query Terminal Property (0x0107) ────────────────────
     if msg_id == 0x0107:
         # ACK estándar primero para que el DVR no reintente
@@ -507,6 +538,20 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         body = parsed.get("body", b"") or b""
         prop = parse_terminal_property(body)
         logger.info(f"[avs-ia] ← 0x0107 props={prop}")
+        writer._avs_ia_iccid = prop.get("iccid") or None  # type: ignore[attr-defined]
+        # Preserve exact property payload for later identity/serial analysis.
+        try:
+            await db["avs_ia_identity_diagnostics"].insert_one({
+                "kind": "jt808_0x0107_terminal_property",
+                "iccid": prop.get("iccid"),
+                "peer": f"{peer[0]}:{peer[1]}" if peer else None,
+                "received_at": datetime.now(timezone.utc),
+                "raw_body_hex": body.hex(),
+                "parsed": prop,
+                "handler_version": HANDLER_VERSION,
+            })
+        except Exception:
+            logger.exception("No se pudo guardar diagnóstico JT808 0x0107")
 
         iccid = prop.get("iccid", "").strip()
         new_id = None
@@ -619,6 +664,19 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             f"fw={prop.get('firmware_version', '-')} hw={prop.get('hardware_version', '-')} "
             f"model={prop.get('terminal_model', '-')} manuf={prop.get('manufacturer_id', '-')}"
         )
+        # Query all JT808 parameters (0x8104) once per TCP connection.
+        # This is read-only; no terminal configuration is changed.
+        if not getattr(writer, "_avs_ia_queried_8104", False):
+            try:
+                q_seq = _next_server_seq(canonical_id)
+                writer.write(build_packet(0x8104, term_bcd, q_seq, b""))
+                await writer.drain()
+                writer._avs_ia_queried_8104 = True  # type: ignore[attr-defined]
+                writer._avs_ia_8104_seq = q_seq  # type: ignore[attr-defined]
+                logger.info("[avs-ia][identity-diag] -> 0x8104 query-all sent terminal=%s iccid=%s seq=%s",
+                            canonical_id, iccid or "unknown", q_seq)
+            except Exception:
+                logger.exception("No se pudo enviar consulta JT808 0x8104")
         return
 
     # ── Para mensajes NO-Register: si no teníamos resolved_id, usamos el header
