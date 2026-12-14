@@ -5660,11 +5660,12 @@ async def avs_ia_terminal_resolve_by_sim(
     if not re.fullmatch(r"\d{6}", needle):
         raise HTTPException(status_code=422, detail="Ingresá exactamente los 6 dígitos identificadores del SIM")
     db = request.app.state.db
-    # Los seis dígitos impresos identifican el sufijo del Terminal ID.
-    # El anclaje al final evita coincidencias parciales en otros segmentos.
+    # La SIM muestra los seis dígitos de los últimos siete del Terminal ID,
+    # omitiendo el último dígito: terminal_id[-7:-1]. El dígito final
+    # se exige aparte para anclar la coincidencia al segmento correcto.
     cursor = db.avs_ia_terminals.find(
         {
-            "terminal_id": {"$regex": f"{re.escape(needle)}$"},
+            "terminal_id": {"$regex": f"{re.escape(needle)}\\d$"},
             "superseded_by": {"$in": [None, ""]},
         },
         {
