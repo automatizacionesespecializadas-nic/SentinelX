@@ -1227,10 +1227,59 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                     )
                                     logger.info("[avs-ia] queued 10s FTP clip terminal=%s alert=%s", terminal_id, alert_id)
                             else:
-                                await db.avs_ia_alertas.update_one(
-                                    {"_id": ObjectId(str(alert_id))},
-                                    {"$set": {"video_status": "no_recording_for_event_window"}},
+                                # Some Streamax firmware returns an empty 0x1205 inventory
+                                # even when it can fulfill a time-based 0x9206 request.
+                                # Do not stop evidence recovery here: ask the DVR directly
+                                # for the event interval and let its 0x9206/FTP result decide.
+                                fallback_params = query.get("params") or {}
+                                fallback_channel = int(fallback_params.get("channel", 2))
+                                clip_start = desired_start
+                                clip_end = desired_end
+                                safe_part = lambda v: re.sub(r"[^A-Za-z0-9_.-]+", "-", str(v or "x")).strip("-") or "x"
+                                date_part = event_time.strftime("%Y-%m-%d")
+                                ftp_path = (
+                                    f"/{safe_part(terminal_doc['tenant_id'])}/"
+                                    f"{safe_part(terminal_doc['empresa_id'])}/AVS_IA/"
+                                    f"{safe_part(terminal_id)}/{date_part}/{safe_part(alert_id)}/video_completo/"
                                 )
+                                existing_download = await db["avs_ia_commands_pending"].find_one({
+                                    "terminal_id": terminal_id, "cmd": "download_video",
+                                    "params.alert_id": str(alert_id),
+                                    "status": {"$in": ["pending", "sent", "completed"]},
+                                })
+                                if not existing_download and clip_end > clip_start:
+                                    await db["avs_ia_commands_pending"].insert_one({
+                                        "terminal_id": terminal_id,
+                                        "cmd": "download_video",
+                                        "params": {
+                                            "alert_id": str(alert_id), "channel": fallback_channel,
+                                            "file_path": ftp_path, "start_time": clip_start.isoformat(),
+                                            "end_time": clip_end.isoformat(),
+                                            # Match the attributes used by the 0x9205 query.
+                                            "resource_type": 2, "stream_type": 0,
+                                            "storage_location": 0,
+                                        },
+                                        "status": "pending", "created_at": now,
+                                        "created_by": "avs_ia_auto_video_recovery_direct_fallback",
+                                    })
+                                    await db.avs_ia_alertas.update_one(
+                                        {"_id": ObjectId(str(alert_id))},
+                                        {"$set": {"video_status": "download_queued",
+                                                  "video_request_mode": "direct_without_inventory",
+                                                  "video_requested_start": clip_start,
+                                                  "video_requested_end": clip_end,
+                                                  "video_ftp_path": ftp_path}},
+                                    )
+                                    logger.warning(
+                                        "[avs-ia] 0x1205 inventory empty; queued direct 0x9206 FTP clip "
+                                        "terminal=%s alert=%s channel=%s start=%s end=%s",
+                                        terminal_id, alert_id, fallback_channel, clip_start, clip_end,
+                                    )
+                                else:
+                                    await db.avs_ia_alertas.update_one(
+                                        {"_id": ObjectId(str(alert_id))},
+                                        {"$set": {"video_status": "download_already_queued"}},
+                                    )
                     except Exception:
                         logger.exception("[avs-ia] Could not queue 0x9206 FTP download alert=%s", alert_id)
                 elif alert_id and not ftp_host:
