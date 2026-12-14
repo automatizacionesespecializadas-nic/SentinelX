@@ -5711,6 +5711,29 @@ async def avs_ia_debug_identity_resolve_open(
     }
 
 
+async def _require_active_dvr_identity(db, terminal_id: str) -> dict:
+    """Devuelve la identidad vigente; falla cerrado si el DVR no está asignado."""
+    terminal = await db["avs_ia_terminals"].find_one(
+        {
+            "terminal_id": terminal_id,
+            "deleted_at": None,
+            "assignment_status": "assigned",
+            "tenant_id": {"$nin": [None, ""]},
+            "empresa_id": {"$nin": [None, ""]},
+            "superseded_by": {"$in": [None, ""]},
+        },
+        {"_id": 0, "terminal_id": 1, "internal_device_id": 1,
+         "tenant_id": 1, "empresa_id": 1, "header_terminal_bcd": 1},
+    )
+    identity = str((terminal or {}).get("internal_device_id") or "").strip()
+    if not terminal or not identity:
+        raise HTTPException(
+            status_code=409,
+            detail="El DVR no tiene una identidad UUID activa y asignación vigente; no se enviará el comando.",
+        )
+    return terminal
+
+
 async def _resolve_active_terminal_id(db, requested_id: str) -> tuple[str, str]:
     """Resuelve el ID de transporte sin inferir identidad por IP/conexión.
 
