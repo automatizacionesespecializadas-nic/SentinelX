@@ -1,4 +1,4 @@
-import os, logging, threading, time, mimetypes, socket
+import os, logging, threading, time, mimetypes, socket, subprocess
 from pathlib import Path
 import requests
 from pyftpdlib.authorizers import DummyAuthorizer, AuthenticationFailed
@@ -56,7 +56,30 @@ def ingest_file(local_path):
         if len(parts)!=7 or parts[2]!="AVS_IA":
             log.error("Ruta FTP no valida, archivo conservado: %s",rel); return
         tenant=parts[0]
-        mime=mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+        is_video = p.name.lower().startswith("video_")
+        if is_video:
+            # The DVR may upload AVI/WMV even though SentinelX stores a
+            # canonical MP4 object. Never just rename a non-MP4 container.
+            with p.open("rb") as probe:
+                is_mp4 = p.suffix.lower() == ".mp4" and b"ftyp" in probe.read(64)
+            if not is_mp4:
+                normalized = p.with_name(p.name + ".transcoding.part")
+                try:
+                    subprocess.run(
+                        ["ffmpeg", "-nostdin", "-y", "-i", str(p),
+                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                         "-c:a", "aac", "-movflags", "+faststart", "-f", "mp4",
+                         str(normalized)],
+                        check=True, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE, timeout=180,
+                    )
+                    if not normalized.exists() or normalized.stat().st_size <= 0:
+                        raise RuntimeError("FFmpeg produced an empty MP4")
+                    os.replace(normalized, p)
+                    log.info("Video normalized to MP4: %s bytes=%s", p, p.stat().st_size)
+                finally:
+                    normalized.unlink(missing_ok=True)
+        mime = "video/mp4" if is_video else (mimetypes.guess_type(p.name)[0] or "application/octet-stream")
         headers={"X-AVS-IA-FTP-TOKEN":TOKEN,"X-AVS-IA-FTP-USER":tenant}
         with p.open("rb") as f:
             r=requests.post(INGEST_URL,params={"remote_path":"/"+rel},files={"file":(p.name,f,mime)},headers=headers,timeout=(20,900))
