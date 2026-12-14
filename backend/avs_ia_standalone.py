@@ -464,8 +464,14 @@ async def _process_pending_doc(coll, doc) -> None:
                 log.info("[avs-ia] requeued FTP downloads after credential provisioning terminal=%s count=%s",
                          tid, retry_result.modified_count)
             remote_path = str(params["file_path"])
+            # Prepare the folder over Railway's private network to avoid
+            # depending on the public TCP proxy for the server-side preflight.
+            # The DVR still receives the public FTP endpoint below.
+            ftp_internal_host = str(os.environ.get("AVS_IA_FTP_INTERNAL_HOST", "")).strip() or ftp_host
+            ftp_internal_port = int(os.environ.get("AVS_IA_FTP_INTERNAL_PORT", str(ftp_port)))
             await asyncio.to_thread(
-                _prepare_ftp_directory, ftp_host, ftp_port, tenant_id, ftp_password, remote_path
+                _prepare_ftp_directory, ftp_internal_host, ftp_internal_port,
+                tenant_id, ftp_password, remote_path
             )
             res = await send_media_file_upload_cmd(
                 terminal_id=tid,
