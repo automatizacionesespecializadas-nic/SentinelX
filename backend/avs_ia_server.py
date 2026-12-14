@@ -1330,29 +1330,16 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             assigned_terminal = await db.avs_ia_terminals.find_one(
                 {
                     "terminal_id": terminal_id,
-                    "tenant_id": {"$nin": [None, ""]},
-                    "empresa_id": {"$nin": [None, ""]},
+                    "$or": [
+                        {"tenant_id": {"$exists": True, "$nin": [None, ""]}},
+                        {"empresa_id": {"$exists": True, "$nin": [None, ""]}},
+                    ],
                     "deleted_at": None,
                     "superseded_by": {"$in": [None, ""]},
                     "enabled": {"$ne": False},
                 },
                 {"_id": 0, "terminal_id": 1},
             )
-            # Algunas instalaciones guardan solo tenant_id o solo empresa_id.
-            if not assigned_terminal:
-                assigned_terminal = await db.avs_ia_terminals.find_one(
-                    {
-                        "terminal_id": terminal_id,
-                        "$or": [
-                            {"tenant_id": {"$nin": [None, ""]}},
-                            {"empresa_id": {"$nin": [None, ""]}},
-                        ],
-                        "deleted_at": None,
-                        "superseded_by": {"$in": [None, ""]},
-                        "enabled": {"$ne": False},
-                    },
-                    {"_id": 0, "terminal_id": 1},
-                )
             if not assigned_terminal:
                 logger.warning(
                     "[avs-ia] ALERT_IGNORED_UNREGISTERED terminal=%s source=0x0200",
@@ -1360,7 +1347,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                 )
                 return
 
-        # Auto-registro: muchas cámaras se "recuerdan" autenticadas y NO
+        # Auto-registro:        # Auto-registro: muchas cámaras se "recuerdan" autenticadas y NO
         # vuelven a mandar 0x0100 al reconectar. Para que aparezcan en
         # el panel igualmente, hacemos upsert en `avs_ia_terminals` en
         # cada mensaje válido. Si ya existía (porque hizo 0x0100 antes),
