@@ -98,7 +98,7 @@ for _name in ("asyncio", "uvicorn.error"):
 # que afecta el flujo de resolución de identidad. Se publica en el
 # heartbeat y en /debug/identity-resolve-open para que pueda confirmarse
 # sin ambigüedades qué versión está corriendo en Railway.
-HANDLER_VERSION = "v4.10-sim-assignment-release"
+HANDLER_VERSION = "v4.11-dvr-online-retry-alert-gate"
 
 # terminal_id (12 dígitos BCD en hex str) → StreamWriter
 active_connections: Dict[str, asyncio.StreamWriter] = {}
@@ -487,6 +487,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             q_seq = _next_server_seq(resolved_id or "0")
             writer.write(build_query_property(term_bcd, q_seq))
             await writer.drain()
+            writer._avs_ia_queried_prop = True  # type: ignore[attr-defined]
+            writer._avs_ia_prop_query_at = datetime.now(timezone.utc).timestamp()  # type: ignore[attr-defined]
             logger.info(f"[avs-ia] → 0x8107 Query Terminal Property enviado a {resolved_id}")
         except Exception:
             logger.exception(f"Error enviando 0x8107 a {resolved_id}")
@@ -550,7 +552,15 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     try:
                         res_al = await db.avs_ia_alertas.update_many(
                             {"terminal_id": old_id},
-                            {"$set": {"terminal_id": new_id, "migrated_from": old_id}},
+                            {
+                                "$set": {
+                                    "ignored_pre_assignment": True,
+                                    "ignored_reason": "event_received_before_dvr_identity_and_assignment",
+                                    "ignored_at": datetime.now(timezone.utc),
+                                    "migrated_from": old_id,
+                                },
+                                "$unset": {"tenant_id": "", "empresa_id": "", "cliente_id": ""},
+                            },
                         )
                         res_tm = await db.telemetry.update_many(
                             {"terminal_id": old_id},
@@ -570,6 +580,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         set_fields: Dict[str, Any] = {
             "terminal_id": canonical_id,
             "last_seen_at": datetime.now(timezone.utc),
+            "last_peer": f"{peer[0]}:{peer[1]}" if peer else None,
+            "peer_ip": peer[0] if peer else None,
             "connection_status": "online",
         }
         for src, dst in [
@@ -729,18 +741,21 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         # Si todavía es "unknown-*", lanzamos 0x8107 UNA vez para intentar
         # resolver la identidad real (ICCID/firmware) sin esperar a que
         # el DVR vuelva a pasar por 0x0100 o 0x0102.
-        if (
-            resolved_id.startswith("unknown-")
-            and not getattr(writer, "_avs_ia_queried_prop", False)
-        ):
+        # El firmware Streamax puede no contestar al primer 0x8107.
+        # Reintentamos mientras la conexión siga sin identidad, sin inundar:
+        # máximo una consulta cada 30 segundos por socket.
+        _prop_now = datetime.now(timezone.utc).timestamp()
+        _prop_last = float(getattr(writer, "_avs_ia_prop_query_at", 0) or 0)
+        if resolved_id.startswith("unknown-") and (_prop_now - _prop_last >= 30):
             try:
-                writer._avs_ia_queried_prop = True  # type: ignore[attr-defined]
                 q_seq = _next_server_seq(resolved_id)
                 writer.write(build_query_property(term_bcd, q_seq))
                 await writer.drain()
-                logger.info(f"[avs-ia] → 0x8107 (oportunista) a {resolved_id}")
+                writer._avs_ia_queried_prop = True  # type: ignore[attr-defined]
+                writer._avs_ia_prop_query_at = _prop_now  # type: ignore[attr-defined]
+                logger.info(f"[avs-ia] → 0x8107 retry (30s) a {resolved_id}")
             except Exception:
-                logger.exception("Error enviando 0x8107 oportunista")
+                logger.exception("Error reintentando 0x8107")
 
     terminal_id = resolved_id  # alias interno para el resto del handler
 
@@ -2380,7 +2395,15 @@ async def _identity_auto_healer_loop(db) -> None:
                 try:
                     res_al = await db.avs_ia_alertas.update_many(
                         {"terminal_id": u_id},
-                        {"$set": {"terminal_id": target, "auto_healed": True}},
+                        {
+                            "$set": {
+                                "ignored_pre_assignment": True,
+                                "ignored_reason": "event_received_while_terminal_identity_was_unresolved",
+                                "ignored_at": datetime.now(timezone.utc),
+                                "auto_healed": True,
+                            },
+                            "$unset": {"tenant_id": "", "empresa_id": "", "cliente_id": ""},
+                        },
                     )
                     res_tm = await db.telemetry.update_many(
                         {"terminal_id": u_id},
@@ -5785,6 +5808,24 @@ async def avs_ia_terminal_assignment(
         })
     else:
         assignment_fields.update({"driver_id": None, "driver_name": None, "driver_code": None})
+    # En el primer registro, cualquier alerta que ya existía llegó antes
+    # de que el DVR perteneciera a una empresa: se conserva para auditoría,
+    # pero se excluye permanentemente del conteo y de las notificaciones.
+    # En una reasignación posterior no tocamos el histórico de la empresa previa.
+    if not terminal.get("first_assigned_at"):
+        await db.avs_ia_alertas.update_many(
+            {"terminal_id": terminal_id, "received_at": {"$lt": now}},
+            {
+                "$set": {
+                    "ignored_pre_assignment": True,
+                    "ignored_reason": "event_received_before_first_company_assignment",
+                    "ignored_at": now,
+                },
+                "$unset": {"tenant_id": "", "empresa_id": "", "cliente_id": ""},
+            },
+        )
+        assignment_fields["first_assigned_at"] = now
+
     await db.avs_ia_terminals.update_one(
         {"terminal_id": terminal_id, "superseded_by": {"$in": [None, ""]}},
         {"$set": assignment_fields, "$unset": {"deleted_by": ""}},
@@ -5821,16 +5862,6 @@ async def avs_ia_terminal_assignment(
                         terminal_id, assigned_driver_name, local_day, welcome_queued)
         except Exception:
             logger.exception("[avs-ia][welcome] No se pudo encolar saludo terminal=%s", terminal_id)
-    # Las alertas históricas siguen la asignación vigente del DVR.
-    await db.avs_ia_alertas.update_many(
-        {"terminal_id": terminal_id},
-        {"$set": {
-            "tenant_id": tenant_id,
-            "empresa_id": tenant_id,
-            "cliente_id": None,
-            "cliente_nombre": None,
-        }},
-    )
     return {"ok": True, "message": "DVR vinculado correctamente a la empresa", "terminal_id": terminal_id,
             "tenant_id": tenant_id, "empresa_id": tenant_id, "cliente_id": None,
             "cliente_nombre": None, "alias": alias,
@@ -6323,7 +6354,7 @@ async def avs_ia_alerts(
 ):
     """Alertas de IA / ADAS / DMS / FR generadas por las cámaras."""
     db = request.app.state.db
-    q: Dict[str, Any] = {}
+    q: Dict[str, Any] = {"ignored_pre_assignment": {"$ne": True}}
     scope_terminal_ids: list = []
     if estado:
         q["estado"] = estado
