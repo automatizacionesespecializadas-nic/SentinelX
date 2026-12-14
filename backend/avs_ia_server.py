@@ -9009,6 +9009,7 @@ async def send_media_file_upload_cmd(
     resource_type: int = 2,
     stream_type: int = 1,
     storage_location: int = 1,
+    task_execution_condition: int = 4,
 ) -> dict:
     """Send JT/T 1078 0x9206: ask terminal to FTP-upload a requested recording."""
     writer = active_connections.get(terminal_id)
@@ -9039,20 +9040,24 @@ async def send_media_file_upload_cmd(
     end_bcd = _media_time_to_bcd6(end_time)
     if end_bcd < start_bcd:
         raise ValueError("end_time must be after start_time")
+    if not 0 <= int(task_execution_condition) <= 7:
+        raise ValueError("task_execution_condition must be a 3-bit mask (0..7)")
     body = (
         bytes([len(host_b)]) + host_b + struct.pack(">H", int(server_port))
         + bytes([len(user_b)]) + user_b
         + bytes([len(pass_b)]) + pass_b
         + bytes([len(path_b)]) + path_b
         + bytes([int(channel)]) + start_bcd + end_bcd
-        + struct.pack(">QBBB", int(alarm_flag), int(resource_type),
-                      int(stream_type), int(storage_location))
+        + struct.pack(">QBBBB", int(alarm_flag), int(resource_type),
+                      int(stream_type), int(storage_location),
+                      int(task_execution_condition))
     )
     server_seq = _next_server_seq(terminal_id)
     writer.write(build_packet(0x9206, term_bcd, server_seq, body))
     await writer.drain()
-    logger.info("[avs-ia] -> JT1078 0x9206 terminal=%s seq=%s channel=%s ftp_host_ip=%s start=%s end=%s ftp_path=%s",
-                terminal_id, server_seq, channel, ftp_server_ip, start_time, end_time, file_path)
+    logger.info("[avs-ia] -> JT1078 0x9206 terminal=%s seq=%s channel=%s ftp_host_ip=%s start=%s end=%s ftp_path=%s task_condition=%s",
+                terminal_id, server_seq, channel, ftp_server_ip, start_time, end_time,
+                file_path, task_execution_condition)
     return {"ok": True, "seq": server_seq, "jt_msg_id": "0x9206",
             "channel": int(channel), "file_path": file_path}
 
