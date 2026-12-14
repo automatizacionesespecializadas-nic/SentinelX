@@ -1263,7 +1263,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         tenant_id = str((alert or {}).get("tenant_id") or terminal_doc.get("tenant_id") or "")
         if not tenant_id or not company_id:
             await db["avs_ia_media_pending"].update_one(
-                {"terminal_id": terminal_id, "media_id": media_id},
+                {"terminal_id": terminal_id, "media_id": media_id, "internal_device_id": media_uuid},
                 {"$set": {"status": "awaiting_assignment",
                           "last_error": "terminal_tenant_or_company_not_assigned",
                           "last_received_at": datetime.now(timezone.utc)}},
@@ -1273,7 +1273,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             return
         if not alert_id or not alert:
             await db["avs_ia_media_pending"].update_one(
-                {"terminal_id": terminal_id, "media_id": media_id},
+                {"terminal_id": terminal_id, "media_id": media_id, "internal_device_id": media_uuid},
                 {"$set": {"status": "awaiting_alert_link",
                           "last_error": "media_not_correlated_to_an_alert",
                           "last_received_at": datetime.now(timezone.utc)}},
@@ -1324,7 +1324,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     {"$set": update, "$push": {"evidence_files": evidence_entry}},
                 )
             await db["avs_ia_media_pending"].update_one(
-                {"terminal_id": terminal_id, "media_id": media_id},
+                {"terminal_id": terminal_id, "media_id": media_id, "internal_device_id": media_uuid},
                 {"$set": {"status": "uploaded", "storage_key": stored["key"],
                           "size": stored["size"], "content_type": content_type, "uploaded_at": now}},
                 upsert=True,
