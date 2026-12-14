@@ -446,7 +446,10 @@ async def _process_pending_doc(coll, doc) -> None:
             log.info("JT808 0x8801 photo capture sent terminal=%s alert_id=%s seq=%s",
                      tid, params.get("alert_id"), res.get("seq"))
         except TerminalNotConnectedError:
-            await coll.update_one({"_id": doc["_id"]}, {"$set": {"last_try_no_conn_at": _utcnow()}})
+            retry_at = _utcnow() + timedelta(seconds=30)
+            await coll.update_one({"_id": doc["_id"]}, {"$set": {
+                "last_try_no_conn_at": _utcnow(), "not_before": retry_at,
+            }})
         except Exception as e:
             await coll.update_one({"_id": doc["_id"]}, {"$set": {"status": "error", "error": str(e), "errored_at": _utcnow()}})
             log.exception("Error sending 0x8801 photo capture to %s", tid)
@@ -510,6 +513,16 @@ async def _process_pending_doc(coll, doc) -> None:
 
     if cmd == "download_video":
         try:
+            # Do not open FTP sessions for stale terminal aliases. Check the
+            # live JT808 socket first and back off so old offline commands
+            # cannot occupy the dispatcher's 32-command batch.
+            if tid not in active_connections:
+                retry_at = _utcnow() + timedelta(seconds=30)
+                await coll.update_one({"_id": doc["_id"]}, {"$set": {
+                    "last_try_no_conn_at": _utcnow(),
+                    "not_before": retry_at,
+                }})
+                return
             ftp_host = str(os.environ.get("AVS_IA_FTP_HOST", "")).strip()
             ftp_port = int(os.environ.get("AVS_IA_FTP_PORT", "21"))
             if not ftp_host:
