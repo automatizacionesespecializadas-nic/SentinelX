@@ -1276,9 +1276,10 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                         terminal_id, alert_id, fallback_channel, clip_start, clip_end,
                                     )
                                 else:
-                                    await db.avs_ia_alertas.update_one(
-                                        {"_id": ObjectId(str(alert_id))},
-                                        {"$set": {"video_status": "download_already_queued"}},
+                                    logger.info(
+                                        "[avs-ia] direct FTP clip already queued or interval invalid "
+                                        "terminal=%s alert=%s",
+                                        terminal_id, alert_id,
                                     )
                     except Exception:
                         logger.exception("[avs-ia] Could not queue 0x9206 FTP download alert=%s", alert_id)
