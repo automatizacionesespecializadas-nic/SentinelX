@@ -9300,7 +9300,18 @@ async def send_media_file_upload_cmd(
     # JT/T 1078 0x9206 strings are length-prefixed. Do not append C NUL
     # terminators: Streamax AD Plus interprets the following length byte as
     # part of the FTP credential when an extra terminator is included.
-    user_b = str(username).encode("ascii")
+    # Streamax AD Plus mantiene internamente un campo de usuario FTP de 32
+    # caracteres aunque 0x9206 permita cadenas más largas. Enviar el UUID
+    # canónico (36 chars con guiones) provoca que el DVR lo trunque y rechace
+    # la orden antes de abrir la sesión FTP. Enviar UUID compacto (32 hex)
+    # conserva la identidad y coincide con el parser del FTP Gateway.
+    username_text = str(username).strip()
+    try:
+        import uuid as _uuid
+        username_text = _uuid.UUID(username_text).hex
+    except (ValueError, AttributeError):
+        pass
+    user_b = username_text.encode("ascii")
     pass_b = str(password).encode("ascii")
     path_b = str(file_path).encode("ascii")
     if len(pass_b) > 22:
