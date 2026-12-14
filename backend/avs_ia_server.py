@@ -570,7 +570,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     "deleted_at": None,
                     "superseded_by": {"$in": [None, ""]},
                 },
-                {"_id": 0, "driver_name": 1},
+                {"_id": 0, "driver_name": 1, "internal_device_id": 1},
             )
             driver_name = str((assigned or {}).get("driver_name") or "").strip()
             if not assigned:
@@ -593,9 +593,11 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     "¡Alguien especial nos espera en casa!"
                 )
                 welcome_result = await db["avs_ia_commands_pending"].update_one(
-                    {"terminal_id": resolved_id, "cmd": "welcome_tts", "welcome_date": local_day},
+                    {"terminal_id": resolved_id, "internal_device_id": assigned.get("internal_device_id"),
+                     "cmd": "welcome_tts", "welcome_date": local_day},
                     {"$setOnInsert": {
                         "terminal_id": resolved_id,
+                        "internal_device_id": assigned.get("internal_device_id"),
                         "cmd": "welcome_tts",
                         "welcome_date": local_day,
                         "params": {"text": welcome_text, "flag": 0x08, "driver_name": driver_name},
@@ -1027,7 +1029,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     "deleted_at": None,
                     "superseded_by": {"$in": [None, ""]},
                 },
-                {"_id": 0, "driver_name": 1, "tenant_id": 1, "empresa_id": 1},
+                {"_id": 0, "driver_name": 1, "tenant_id": 1, "empresa_id": 1, "internal_device_id": 1},
             )
             driver_name = str((assigned or {}).get("driver_name") or "").strip()
             if driver_name:
@@ -1040,9 +1042,11 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     "¡Alguien especial nos espera en casa!"
                 )
                 queued = await db["avs_ia_commands_pending"].update_one(
-                    {"terminal_id": terminal_id, "cmd": "welcome_tts", "welcome_date": local_day},
+                    {"terminal_id": terminal_id, "internal_device_id": assigned.get("internal_device_id"),
+                     "cmd": "welcome_tts", "welcome_date": local_day},
                     {"$setOnInsert": {
                         "terminal_id": terminal_id,
+                        "internal_device_id": assigned.get("internal_device_id"),
                         "cmd": "welcome_tts",
                         "welcome_date": local_day,
                         "params": {"text": welcome_text, "flag": 0x08, "driver_name": driver_name},
