@@ -206,10 +206,18 @@ def test_migration_consolidates_same_tenant_plate_under_most_recent_dvr_and_keep
             await db.command("ping")
             now = datetime.now(timezone.utc)
             active_uuid, historical_uuid = str(uuid.uuid4()), str(uuid.uuid4())
-            await db.avs_ia_devices.insert_one({
-                "_id": historical_uuid, "dvr_id": "DVR-000001",
-                "status": "active", "created_at": now,
-            })
+            await db.avs_ia_devices.insert_many([
+                {
+                    "_id": historical_uuid, "dvr_id": "DVR-000001",
+                    "status": "active", "created_at": now,
+                    "tenant_id": "tenant-A", "empresa_id": "tenant-A",
+                },
+                {
+                    "_id": active_uuid, "dvr_id": "DVR-000002",
+                    "status": "active", "created_at": now,
+                    "tenant_id": "tenant-A", "empresa_id": "tenant-A",
+                },
+            ])
             await db.avs_ia_terminals.insert_many([
                 {
                     "terminal_id": "89505303105485168716",
@@ -244,15 +252,17 @@ def test_migration_consolidates_same_tenant_plate_under_most_recent_dvr_and_keep
             result = await HELPERS["ensure_internal_device_ids"](db)
             terminals = await db.avs_ia_terminals.find({}).to_list(length=10)
             by_terminal = {item["terminal_id"]: item for item in terminals}
-            assert by_terminal["89505303105485168716"]["dvr_id"] == "DVR-000002"
-            assert by_terminal["89505039106061652316"]["dvr_id"] == "DVR-000002"
-            assert by_terminal["89505039106061652316"]["internal_device_id"] == active_uuid
-            assert by_terminal["89505303105485168716"]["internal_device_id"] == active_uuid
+            assert by_terminal["89505303105485168716"]["dvr_id"] == "DVR-000001"
+            assert by_terminal["89505039106061652316"]["dvr_id"] == "DVR-000001"
+            assert by_terminal["89505039106061652316"]["internal_device_id"] == historical_uuid
+            assert by_terminal["89505303105485168716"]["internal_device_id"] == historical_uuid
 
             historical = await db.avs_ia_devices.find_one({"_id": historical_uuid})
             assert historical["dvr_id"] == "DVR-000001"
-            assert historical["status"] == "merged"
-            assert historical["merged_into_internal_device_id"] == active_uuid
+            assert historical["status"] == "active"
+            superseded = await db.avs_ia_devices.find_one({"_id": active_uuid})
+            assert superseded["status"] == "merged"
+            assert superseded["merged_into_internal_device_id"] == historical_uuid
 
             alert = await db.avs_ia_alertas.find_one({})
             telemetry = await db.telemetry.find_one({})
