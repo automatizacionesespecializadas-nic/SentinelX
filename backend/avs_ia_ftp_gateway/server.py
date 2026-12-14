@@ -50,8 +50,12 @@ def _normalize_streamax_ftp_username(username):
         raw,
         flags=re.DOTALL,
     ))
+    # Streamax AD Plus limits USER to 32 bytes. The 0x9206 credentials
+    # may arrive as compact UUID followed by a packed password-length byte
+    # and password bytes; trust only an exact 32-hex prefix, never hex chars
+    # harvested from the appended password.
     compact = [] if canonical else list(re.finditer(
-        r"([0-9a-fA-F]{32})",
+        r"^([0-9a-fA-F]{32})(?=$|[^0-9a-fA-F])",
         raw,
         flags=re.DOTALL,
     ))
