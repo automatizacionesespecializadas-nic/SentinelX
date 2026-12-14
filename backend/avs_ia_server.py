@@ -6157,10 +6157,21 @@ async def avs_ia_terminal_assignment(
         )
         assignment_fields["first_assigned_at"] = now
 
-    await db.avs_ia_terminals.update_one(
-        {"terminal_id": terminal_id, "superseded_by": {"$in": [None, ""]}},
+    assignment_update_query = {
+        "terminal_id": terminal_id,
+        "superseded_by": {"$in": [None, ""]},
+        "internal_device_id": terminal.get("internal_device_id"),
+        "tenant_id": terminal.get("tenant_id"),
+        "empresa_id": terminal.get("empresa_id"),
+        "deleted_at": terminal.get("deleted_at"),
+        "assignment_status": terminal.get("assignment_status"),
+    }
+    assignment_result = await db.avs_ia_terminals.update_one(
+        assignment_update_query,
         {"$set": assignment_fields, "$unset": {"deleted_by": ""}},
     )
+    if not assignment_result.matched_count:
+        raise HTTPException(status_code=409, detail="El DVR cambió mientras se procesaba la asignación. Actualizá la lista e intentá nuevamente.")
     # Bienvenida automática al vincular el DVR: idempotente por terminal y
     # fecha local. El dispatcher TCP la enviará cuando el equipo esté conectado.
     welcome_queued = False
