@@ -720,13 +720,23 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
 
         # Upsert del doc canónico con todos los metadatos de fábrica
         canonical_id = new_id or old_id or "unknown"
+        existing_canonical = await db.avs_ia_terminals.find_one(
+            {"terminal_id": canonical_id}, {"_id": 1, "deleted_at": 1, "superseded_by": 1}
+        )
+        # Un DVR dado de baja no recupera su claim automáticamente al reconectar.
+        # El claim solo se reactiva mediante el flujo explícito de nueva asignación.
+        claim_active_now = bool(
+            iccid and re.fullmatch(r"\d{18,22}", iccid)
+            and not (existing_canonical or {}).get("deleted_at")
+            and not (existing_canonical or {}).get("superseded_by")
+        )
         set_fields: Dict[str, Any] = {
             "terminal_id": canonical_id,
             "last_seen_at": datetime.now(timezone.utc),
             "last_peer": f"{peer[0]}:{peer[1]}" if peer else None,
             "peer_ip": peer[0] if peer else None,
             "connection_status": "online",
-            "iccid_claim_active": True if iccid and re.fullmatch(r"\d{18,22}", iccid) else False,
+            "iccid_claim_active": claim_active_now,
         }
         for src, dst in [
             ("iccid", "iccid"),
@@ -6043,7 +6053,51 @@ async def avs_ia_terminal_assignment(
     if iccid_conflict:
         raise HTTPException(status_code=409, detail="Este ICCID ya está registrado en otro DVR activo. No se asignó para evitar mezclar historiales.")
     now = datetime.now(timezone.utc)
+    # Reutilizar un ICCID liberado crea una identidad nueva. Archivamos el UUID
+    # anterior y lo fijamos en los eventos históricos que aún no lo tenían.
+    next_internal_device_id = str(terminal.get("internal_device_id") or "").strip()
+    if released:
+        old_internal_id = next_internal_device_id
+        if not old_internal_id:
+            old_internal_id = str(uuid.uuid4())
+        await db.avs_ia_terminal_identity_history.create_index(
+            [("internal_device_id", 1)], unique=True,
+            name="uniq_terminal_identity_history_uuid",
+        )
+        history_snapshot = {
+            "internal_device_id": old_internal_id,
+            "terminal_id": terminal_id,
+            "iccid": iccid,
+            "tenant_id": terminal.get("tenant_id"),
+            "empresa_id": terminal.get("empresa_id"),
+            "vehicle_plate": terminal.get("vehicle_plate"),
+            "alias": terminal.get("alias"),
+            "first_seen_at": terminal.get("first_seen_at"),
+            "first_assigned_at": terminal.get("first_assigned_at"),
+            "deleted_at": terminal.get("deleted_at"),
+            "deleted_by": terminal.get("deleted_by"),
+            "archived_at": now,
+            "archive_reason": "iccid_reused_after_explicit_release",
+        }
+        await db.avs_ia_terminal_identity_history.update_one(
+            {"internal_device_id": old_internal_id},
+            {"$setOnInsert": history_snapshot}, upsert=True,
+        )
+        await db.avs_ia_alertas.update_many(
+            {"terminal_id": terminal_id, "internal_device_id": {"$exists": False}},
+            {"$set": {"internal_device_id": old_internal_id}},
+        )
+        await db.telemetry.update_many(
+            {"terminal_id": terminal_id, "internal_device_id": {"$exists": False}},
+            {"$set": {"internal_device_id": old_internal_id}},
+        )
+        next_internal_device_id = str(uuid.uuid4())
+    elif not next_internal_device_id:
+        next_internal_device_id = str(uuid.uuid4())
+
     assignment_fields = {
+        "internal_device_id": next_internal_device_id,
+        "iccid_claim_active": True,
         "tenant_id": tenant_id, "empresa_id": tenant_id, "cliente_id": None,
         "cliente_nombre": None, "assignment_status": "assigned",
         "assignment_updated_at": now, "assignment_updated_by": user.user_id,
@@ -6132,6 +6186,7 @@ async def avs_ia_terminal_assignment(
         except Exception:
             logger.exception("[avs-ia][welcome] No se pudo encolar saludo terminal=%s", terminal_id)
     return {"ok": True, "message": "DVR vinculado correctamente a la empresa", "terminal_id": terminal_id,
+            "internal_device_id": next_internal_device_id,
             "tenant_id": tenant_id, "empresa_id": tenant_id, "cliente_id": None,
             "cliente_nombre": None, "alias": alias,
             "vehicle_plate": vehicle_plate, "vin": vehicle_vin,
@@ -6298,6 +6353,11 @@ async def avs_ia_terminal_delete(
     )
     if not res.matched_count:
         raise HTTPException(status_code=404, detail="DVR no encontrado en este tenant")
+    await request.app.state.db["avs_ia_commands_pending"].update_many(
+        {"terminal_id": terminal_id, "status": {"$in": ["pending", "sent"]}},
+        {"$set": {"status": "cancelled", "cancelled_at": now,
+                  "cancel_reason": "dvr_deleted_and_iccid_released"}},
+    )
     return {"ok": True, "terminal_id": terminal_id, "deleted": True, "soft_delete": True}
 
 
