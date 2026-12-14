@@ -25,7 +25,8 @@ MONGO_URL = os.environ.get("MONGO_TEST_URL", "mongodb://127.0.0.1:27017")
 def _load_identity_helpers():
     source = SERVER_FILE.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(SERVER_FILE))
-    wanted = {"_claim_active_iccid", "_release_iccid_claim",
+    wanted = {"_get_or_create_dvr_identity", "_get_or_create_hardware_identity",
+              "_claim_active_iccid", "_release_iccid_claim",
               "_ensure_internal_device_ids_locked", "ensure_internal_device_ids"}
     nodes = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name in wanted]
     assert {node.name for node in nodes} == wanted
