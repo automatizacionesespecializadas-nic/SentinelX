@@ -406,10 +406,10 @@ export function AvsIaPanel() {
   }, [load]);
 
   const validateDvrSimDigits = async () => {
-    const digits = dvrIdInput.replace(/\\D/g, "");
+    const digits = dvrIdInput.replace(/\D/g, "");
     setDvrResolvedTerminal(null);
     setDvrLinkMessage(null);
-    if (!/^\\d{6}$/.test(digits)) {
+    if (!/^\d{6}$/.test(digits)) {
       setDvrLinkMessage({ ok: false, text: "Ingresá exactamente los 6 dígitos identificadores del SIM." });
       return;
     }
@@ -430,7 +430,7 @@ export function AvsIaPanel() {
         text: `DVR encontrado y validado: ${result.terminal_id}${result.model ? " · " + result.model : ""}${result.vehicle_plate ? " · Placa " + result.vehicle_plate : ""}`,
       });
     } catch (e: any) {
-      setDvrLinkMessage({ ok: false, text: (e?.message || String(e)).replace(/^HTTP \\d+: /, "") });
+      setDvrLinkMessage({ ok: false, text: (e?.message || String(e)).replace(/^HTTP \d+: /, "") });
     } finally {
       setDvrValidating(false);
     }
@@ -1325,7 +1325,7 @@ export function AvsIaPanel() {
               Ingresá los 6 dígitos identificadores del SIM (sin el último dígito que no aparece impreso). Validaremos que coincidan con un Terminal ID recibido por AVS-IA antes de permitir el registro. Solo aparecerán empleados cuyo rol o cargo sea Conductor.
             </Text>
             {[
-              { label: "Identificador del SIM (6 dígitos)", value: dvrIdInput, setter: (value: string) => { setDvrIdInput(value.replace(/\\D/g, "").slice(0, 6)); setDvrResolvedTerminal(null); setDvrLinkMessage(null); }, placeholder: "Ej. 123456", required: true, autoCap: "none" as const },
+              { label: "Identificador del SIM (6 dígitos)", value: dvrIdInput, setter: (value: string) => { setDvrIdInput(value.replace(/\D/g, "").slice(0, 6)); setDvrResolvedTerminal(null); setDvrLinkMessage(null); }, placeholder: "Ej. 123456", required: true, autoCap: "none" as const },
               { label: "Nombre del DVR / vehículo", value: dvrNameInput, setter: setDvrNameInput, placeholder: "Ej. Unidad 01 · Camión Toyota", required: true, autoCap: "words" as const },
               { label: "Placa del vehículo", value: dvrPlateInput, setter: setDvrPlateInput, placeholder: "Ej. M 123456", required: false, autoCap: "characters" as const },
               { label: "VIN del vehículo", value: dvrVinInput, setter: setDvrVinInput, placeholder: "Número de chasis / VIN", required: false, autoCap: "characters" as const },
@@ -1370,8 +1370,8 @@ export function AvsIaPanel() {
             <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginBottom: spacing.sm }}>
               <TouchableOpacity
                 onPress={validateDvrSimDigits}
-                disabled={dvrValidating || dvrLinking || dvrIdInput.replace(/\\D/g, "").length !== 6}
-                style={[styles.btnGhost, { opacity: dvrValidating || dvrLinking || dvrIdInput.replace(/\\D/g, "").length !== 6 ? 0.55 : 1 }]}
+                disabled={dvrValidating || dvrLinking || dvrIdInput.replace(/\D/g, "").length !== 6}
+                style={[styles.btnGhost, { opacity: dvrValidating || dvrLinking || dvrIdInput.replace(/\D/g, "").length !== 6 ? 0.55 : 1 }]}
                 testID="avs-ia-validate-sim"
               >
                 {dvrValidating ? <ActivityIndicator size="small" color={colors.text.primary} /> : <Text style={styles.btnGhostText}>Validar</Text>}
