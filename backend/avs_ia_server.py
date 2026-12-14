@@ -6416,6 +6416,47 @@ async def avs_ia_alerts(
         else:
             q["$or"] = tenant_alert_scope
 
+    # Migración de seguridad para DVR asignados antes de esta corrección:
+    # el endpoint antiguo copió el tenant actual a TODAS las alertas, incluso
+    # las recibidas antes del primer registro. Marcamos esas filas como
+    # ignoradas una sola vez, conservándolas para auditoría.
+    if user.role != "super_admin" and scope_terminal_ids:
+        legacy_assignments = [
+            d async for d in db.avs_ia_terminals.find(
+                {
+                    "terminal_id": {"$in": scope_terminal_ids},
+                    "first_assigned_at": {"$exists": False},
+                    "assignment_updated_at": {"$exists": True},
+                },
+                {"terminal_id": 1, "assignment_updated_at": 1, "_id": 0},
+            )
+        ]
+        for assignment in legacy_assignments:
+            assigned_at = assignment.get("assignment_updated_at")
+            if not isinstance(assigned_at, datetime):
+                continue
+            if assigned_at.tzinfo is None:
+                assigned_at = assigned_at.replace(tzinfo=timezone.utc)
+            await db.avs_ia_alertas.update_many(
+                {
+                    "terminal_id": assignment["terminal_id"],
+                    "received_at": {"$lt": assigned_at},
+                    "ignored_pre_assignment": {"$ne": True},
+                },
+                {
+                    "$set": {
+                        "ignored_pre_assignment": True,
+                        "ignored_reason": "event_received_before_first_company_assignment",
+                        "ignored_at": datetime.now(timezone.utc),
+                    },
+                    "$unset": {"tenant_id": "", "empresa_id": "", "cliente_id": ""},
+                },
+            )
+            await db.avs_ia_terminals.update_one(
+                {"terminal_id": assignment["terminal_id"]},
+                {"$set": {"first_assigned_at": assigned_at}},
+            )
+
     # Rango de fechas inclusivo en la zona horaria operativa del DVR/empresa.
     if fecha_desde or fecha_hasta:
         try:
