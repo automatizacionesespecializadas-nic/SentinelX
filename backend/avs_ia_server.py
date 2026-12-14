@@ -7697,7 +7697,7 @@ async def avs_ia_request_alert_video(
     # A sent 0x9206 that never completed is not an active duplicate forever.
     # The terminal's 0x1206 failure notification may predate this handler
     # deployment; expire stale sends so an operator can retry the same alert.
-    stale_cutoff = now - timedelta(minutes=2)
+    stale_cutoff = now - timedelta(minutes=5)
     await commands.update_many({
         "terminal_id": terminal_id,
         "internal_device_id": terminal_identity,
