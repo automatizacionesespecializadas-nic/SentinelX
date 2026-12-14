@@ -7573,10 +7573,6 @@ async def avs_ia_request_alert_video(
     if alert.get("video_completo_key"):
         return {"ok": True, "already_available": True, "video_status": "uploaded"}
 
-    ftp_host = os.environ.get("AVS_IA_FTP_HOST", "").strip()
-    if not ftp_host:
-        raise HTTPException(status_code=503, detail="El FTP Gateway no está configurado para AVS-IA")
-
     def _as_utc(value: Any) -> Optional[datetime]:
         if not value:
             return None
