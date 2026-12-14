@@ -2698,9 +2698,10 @@ async def start_identity_auto_healer(db) -> None:
         )
     except Exception:
         logger.exception("No pude crear TTL index en avs_ia_resolution_trace")
-    if _auto_healer_task and not _auto_healer_task.done():
-        return
-    _auto_healer_task = asyncio.create_task(_identity_auto_healer_loop(db))
+    # Desactivado por política de identidad: nunca reasignar alertas/telemetría
+    # desde unknown-* a otro DVR usando heurísticas de IP o cantidad de cámaras.
+    logger.info("[avs-ia][identity] auto-healer desactivado; historial no se fusiona")
+    return
 
 
 async def stop_identity_auto_healer() -> None:
@@ -5115,6 +5116,7 @@ async def avs_ia_debug_healer_run_once(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    raise HTTPException(status_code=410, detail="Auto-healing desactivado: no se permite fusionar historiales entre DVR.")
     """Ejecuta UNA iteración del auto-healer AHORA MISMO y devuelve el
     detalle exacto de qué encontró y qué intentó hacer. Pensado para
     diagnosticar por qué el loop en background no está limpiando.
@@ -5376,6 +5378,7 @@ async def avs_ia_debug_force_identity(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    raise HTTPException(status_code=410, detail="La reasignación manual de identidad está desactivada para proteger el historial.")
     """Fuerza manualmente: toma TODAS las alertas, telemetría y terminales
     'unknown-*' y las re-etiqueta hacia la única cámara canónica si existe
     exactamente una. Equivalente a /debug/backfill-unknown pero además
@@ -5596,6 +5599,7 @@ async def avs_ia_terminal_merge(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    raise HTTPException(status_code=410, detail="La fusión de DVR está desactivada: cada equipo conserva su UUID e historial.")
     """Fusiona dos terminales duplicados en uno. Mueve TODAS las alertas
     y telemetría del `obsolete_id` al `keep_id`, y marca el obsolete_id
     como superseded_by=keep_id. Útil cuando una cámara aparece como
@@ -6329,6 +6333,7 @@ async def avs_ia_debug_backfill_unknown(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
 ):
+    raise HTTPException(status_code=410, detail="Backfill por heurística desactivado: no se mueven alertas ni telemetría entre DVR.")
     """Re-etiqueta todas las alertas y telemetría que quedaron con
     ``terminal_id`` provisional ``unknown-*`` apuntando a la única cámara
     real registrada con ICCID — SOLO se ejecuta si hay exactamente UNA
