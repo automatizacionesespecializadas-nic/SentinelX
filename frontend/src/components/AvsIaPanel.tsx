@@ -1905,14 +1905,14 @@ function AlertInlineDetail({
           const videoFailed = ["ftp_failed", "ftp_not_configured", "no_recording"].includes(String(alert.video_status || ""));
           const stage = String(alert.video_status || "");
           const progress = videoReady ? 100 : stage === "ftp_received" ? 78 : stage === "download_queued" ? 42 : stage === "resource_found" ? 28 : stage === "query_pending" ? 16 : requestVideoBusy ? 10 : 0;
-          const label = requestVideoBusy ? "Enviando solicitud…" : videoReady ? "Ver video" : videoFailed ? "Reintentar video" : progress > 0 ? (stage === "ftp_received" ? "Guardando video…" : stage === "download_queued" ? "DVR preparando video…" : "Buscando video…") : "Solicitar video";
+          const label = requestVideoBusy ? "Enviando solicitud…" : videoReady ? "Ver video" : progress > 0 && !videoFailed ? (stage === "ftp_received" ? "Guardando video…" : stage === "download_queued" ? "DVR preparando video…" : "Buscando video…") : "Solicitar video";
           const action = videoReady ? onViewVideo : onRequestVideo;
           const disabled = requestVideoBusy || (!videoReady && progress > 0 && !videoFailed);
           return (
             <TouchableOpacity
               onPress={action}
               disabled={disabled}
-              style={{ backgroundColor: videoReady ? "#15803D" : videoFailed ? "#B45309" : "#64748B", borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8, minWidth: 132, overflow: "hidden", opacity: disabled && !videoReady ? 0.88 : 1 }}
+              style={{ backgroundColor: videoReady ? "#15803D" : "#64748B", borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8, minWidth: 132, overflow: "hidden", opacity: disabled && !videoReady ? 0.88 : 1 }}
               testID={`avs-ia-alert-video-${alert.id || "unknown"}`}
             >
               {progress > 0 && !videoReady && (
