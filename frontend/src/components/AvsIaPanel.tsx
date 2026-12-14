@@ -311,7 +311,7 @@ export function AvsIaPanel() {
   const [expandedAlertId, setExpandedAlertId] = useState<string | null>(null);
   const [cfgGenOpen, setCfgGenOpen] = useState(false);
   const [renameFor, setRenameFor] = useState<string | null>(null);
-  const [editDvrValues, setEditDvrValues] = useState({ alias: "", vehicle_plate: "", vin: "", driver_id: "", sim_display_id: "" });
+  const [editDvrValues, setEditDvrValues] = useState({ alias: "", vehicle_plate: "", vin: "", driver_id: "" });
   const [drivers, setDrivers] = useState<any[]>([]);
   const [clients, setClients] = useState<any[]>([]);
   const [dvrActionBusy, setDvrActionBusy] = useState<string | null>(null);
@@ -1582,7 +1582,6 @@ export function AvsIaPanel() {
                         vehicle_plate: t.vehicle_plate || "",
                         vin: t.vin || "",
                         driver_id: t.driver_id || "",
-                        sim_display_id: t.active_sim_display_id || t.sim_terminals?.find((sim) => sim.is_current)?.sim_display_id || shortId(t.active_iccid || t.sim_terminals?.find((sim) => sim.is_current)?.iccid || t.iccid || ""),
                       });
                     }}
                     style={styles.btnDvrAction}
@@ -1659,18 +1658,17 @@ export function AvsIaPanel() {
                     { key: "alias", label: "Marca y modelo del vehículo", placeholder: "Ej. Suzuki Dzire", max: 80 },
                     { key: "vehicle_plate", label: "Placa", placeholder: "Ej. M 123456", max: 20 },
                     { key: "vin", label: "VIN", placeholder: "Número de chasis / VIN", max: 32 },
-                    { key: "sim_display_id", label: "Identificador visible del SIM (6 dígitos)", placeholder: "Ej. 516871", max: 6 },
                   ].map((field) => (
                     <View key={field.key}>
                       <Text style={[styles.metaTxt, { marginBottom: 4, fontWeight: "700" }]}>{field.label}</Text>
                       <TextInput
                         value={(editDvrValues as any)[field.key]}
-                        onChangeText={(value) => setEditDvrValues((prev) => ({ ...prev, [field.key]: field.key === "sim_display_id" ? value.replace(/\D/g, "").slice(0, 6) : value }))}
+                        onChangeText={(value) => setEditDvrValues((prev) => ({ ...prev, [field.key]: value }))}
                         placeholder={field.placeholder}
                         placeholderTextColor={colors.text.muted}
-                        autoCapitalize={field.key === "sim_display_id" ? "none" : "characters"}
+                        autoCapitalize="characters"
                         autoCorrect={false}
-                        keyboardType={field.key === "sim_display_id" ? "number-pad" : "default"}
+                        keyboardType="default"
                         maxLength={field.max}
                         style={{ backgroundColor: colors.surface.elevated, borderWidth: 1, borderColor: colors.surface.border, borderRadius: 6, paddingHorizontal: 10, paddingVertical: 8, color: colors.text.primary, fontSize: 13 }}
                       />
