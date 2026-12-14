@@ -346,7 +346,8 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
         {},
         {"_id": 1, "internal_device_id": 1, "dvr_id": 1, "iccid": 1, "deleted_at": 1,
          "superseded_by": 1, "manufacturer": 1, "vendor_terminal_id": 1,
-         "serial_number": 1, "terminal_id": 1, "tenant_id": 1, "empresa_id": 1,\n          "vehicle_plate": 1, "placa": 1},
+         "serial_number": 1, "terminal_id": 1, "tenant_id": 1, "empresa_id": 1,
+          "vehicle_plate": 1, "placa": 1},
     )
     async for doc in cursor:
         scanned += 1
