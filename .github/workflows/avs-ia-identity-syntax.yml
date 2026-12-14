@@ -8,6 +8,7 @@ on:
       - "backend/avs_ia_server.py"
       - "backend/avs_ia_standalone.py"
       - "backend/tests/test_immutable_dvr_identity.py"
+      - "backend/tests/test_immutable_dvr_dispatch_guard.py"
       - ".github/workflows/avs-ia-identity-syntax.yml"
 
 jobs:
@@ -35,4 +36,4 @@ jobs:
       - name: Compile modified AVS-IA modules
         run: python -m py_compile backend/avs_ia_server.py backend/avs_ia_standalone.py
       - name: Test UUID migration and atomic ICCID lifecycle
-        run: pytest -q backend/tests/test_immutable_dvr_identity.py
+        run: pytest -q backend/tests/test_immutable_dvr_identity.py backend/tests/test_immutable_dvr_dispatch_guard.py
