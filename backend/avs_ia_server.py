@@ -271,8 +271,7 @@ async def _consolidate_known_test_dvr_pair(db, now: datetime) -> dict:
     """Consolida los dos terminales de prueba bajo DVR-000001, identidad canónica."""
     migration_id = "test_pair_89505039106061652316_to_89505303105485168716_v2_dvr000001"
     migrations = db["avs_ia_identity_migrations"]
-    if await migrations.find_one({"_id": migration_id}):
-        return {"merged": False, "already_applied": True, "canonical_dvr_id": "DVR-000001"}
+    migration_marker = await migrations.find_one({"_id": migration_id})
 
     terminal_ids = ["89505039106061652316", "89505303105485168716"]
     terminals = await db.avs_ia_terminals.find(
@@ -313,6 +312,51 @@ async def _consolidate_known_test_dvr_pair(db, now: datetime) -> dict:
         device_tenant = str(device.get("tenant_id") or device.get("empresa_id") or "").strip()
         if device_tenant and device_tenant != tenant_values[0]:
             return {"merged": False, "reason": "device_tenant_mismatch"}
+
+    if migration_marker:
+        if str(migration_marker.get("canonical_internal_device_id") or "") != canonical_uuid:
+            return {"merged": False, "reason": "migration_marker_uuid_mismatch"}
+        terminal_state_ok = all(
+            str(by_id[terminal_id].get("internal_device_id") or "") == canonical_uuid
+            and str(by_id[terminal_id].get("dvr_id") or "") == "DVR-000001"
+            for terminal_id in terminal_ids
+        )
+        canonical_state_ok = (
+            dvr1.get("status") == "active"
+            and set(dvr1.get("terminal_ids") or []) == set(terminal_ids)
+        )
+        superseded_state_ok = (
+            dvr2.get("status") == "merged"
+            and str(dvr2.get("merged_into_internal_device_id") or "") == canonical_uuid
+            and str(dvr2.get("merged_into_dvr_id") or "") == "DVR-000001"
+        )
+        stale_alerts = await db.avs_ia_alertas.count_documents({
+            "terminal_id": {"$in": terminal_ids},
+            "$or": [
+                {"internal_device_id": {"$ne": canonical_uuid}},
+                {"dvr_id": {"$ne": "DVR-000001"}},
+            ],
+        })
+        stale_telemetry = await db.telemetry.count_documents({
+            "terminal_id": {"$in": terminal_ids},
+            "$or": [
+                {"internal_device_id": {"$ne": canonical_uuid}},
+                {"dvr_id": {"$ne": "DVR-000001"}},
+            ],
+        })
+        stale_claims = await db.avs_ia_iccid_claims.count_documents({
+            "terminal_id": {"$in": terminal_ids},
+            "internal_device_id": {"$ne": canonical_uuid},
+        })
+        stale_commands = await db.avs_ia_commands_pending.count_documents({
+            "terminal_id": {"$in": terminal_ids},
+            "status": {"$in": ["pending", "sent"]},
+            "internal_device_id": {"$ne": canonical_uuid},
+        })
+        if (terminal_state_ok and canonical_state_ok and superseded_state_ok
+                and not stale_alerts and not stale_telemetry
+                and not stale_claims and not stale_commands):
+            return {"merged": False, "already_applied": True, "canonical_dvr_id": "DVR-000001"}
 
     # Mantener trazabilidad por terminal_id, pero una sola identidad física/DVR_ID.
     for terminal_id in terminal_ids:
