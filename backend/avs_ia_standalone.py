@@ -417,21 +417,23 @@ async def _process_pending_doc(coll, doc) -> None:
             {"terminal_id": tid},
             {"_id": 0, "internal_device_id": 1, "first_assigned_at": 1,
              "deleted_at": 1, "assignment_status": 1, "tenant_id": 1,
-             "empresa_id": 1},
+             "empresa_id": 1, "assignment_updated_at": 1},
         )
         current_uuid = str((terminal or {}).get("internal_device_id") or "").strip()
         reject_reason = None
         if not terminal or not current_uuid:
             reject_reason = "terminal_identity_missing"
-        elif terminal.get("deleted_at") is not None or terminal.get("assignment_status") == "released":
-            reject_reason = "terminal_lifecycle_released"
+        elif (terminal.get("deleted_at") is not None
+              or terminal.get("assignment_status") != "assigned"
+              or not terminal.get("tenant_id") or not terminal.get("empresa_id")):
+            reject_reason = "terminal_not_actively_assigned"
         else:
             command_uuid = str(doc.get("internal_device_id") or "").strip()
             if command_uuid and command_uuid != current_uuid:
                 reject_reason = "stale_internal_device_id"
             elif not command_uuid:
                 created_at = doc.get("created_at")
-                assigned_at = terminal.get("first_assigned_at")
+                assigned_at = terminal.get("first_assigned_at") or terminal.get("assignment_updated_at")
                 if isinstance(created_at, datetime) and isinstance(assigned_at, datetime):
                     if created_at.tzinfo is None:
                         created_at = created_at.replace(tzinfo=timezone.utc)
