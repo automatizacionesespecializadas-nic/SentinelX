@@ -2547,12 +2547,29 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         logger.exception("[avs-ia] Could not queue recording lookup for alarm_id=%s", alarm_id)
 
             # ── Alerta IA / ADAS / DMS / FR ─────────────────────────────
-            # Las cámaras reportan eventos de IA en additional_items
-            # dentro del body de 0x0200 (bytes 28+). Para una primera
-            # integración simplificamos: cualquier alarm_flag != 0
-            # genera una entrada en `avs_ia_alertas` que el frontend
-            # puede escuchar y escalar al Centro de Monitoreo.
-            if gps["alarm_flag"] != 0:
+            # Evitar duplicar la fatiga DMS: si el mismo 0x0200 trae
+            # TLV 0x65 / tipo 0x01 (fatiga) activo o puntual, el bit 14
+            # (0x00004000, "Fatiga warning") no se persiste como otra alerta.
+            # Se conservan intactos el alarm_flag original en telemetría y
+            # todos los demás bits JT/T 808.
+            alarm_flag_for_alert = int(gps["alarm_flag"])
+            has_dms_fatigue_event = any(
+                item.get("id") == 0x65
+                and item.get("alarm_type") == 0x01
+                and item.get("flag_status") in (0x00, 0x01)
+                and not item.get("parse_error")
+                for item in gps.get("additional_items", [])
+            )
+            if has_dms_fatigue_event:
+                alarm_flag_for_alert &= ~(1 << 14)
+                if alarm_flag_for_alert != int(gps["alarm_flag"]):
+                    logger.info(
+                        "[avs-ia] Suprimido duplicado ALARM_FLAG Fatiga warning terminal=%s; se conserva TLV DMS 0x65:01",
+                        terminal_id,
+                    )
+
+            # Las alarmas estándar restantes se procesan independientemente.
+            if alarm_flag_for_alert != 0:
                 try:
                     # ── Decodificar alarm_flag JT/T 808-2013 (4 bytes, bitmask)
                     # Cada bit representa una alarma estándar. Lista basada
@@ -2589,7 +2606,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         30: "Vuelco warning",
                         31: "Abrir puerta ilegal",
                     }
-                    af = int(gps["alarm_flag"])
+                    af = alarm_flag_for_alert
                     labels: list = []
                     for bit, name in jt808_alarm_bits.items():
                         if af & (1 << bit):
@@ -2629,7 +2646,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     alarm_result = await db.avs_ia_alertas.update_one(
                         {
                             "terminal_id": terminal_id,
-                            "alarm_flag": gps["alarm_flag"],
+                            "alarm_flag": alarm_flag_for_alert,
                             "estado": "activa",
                         },
                         {
@@ -2648,7 +2665,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                             },
                             "$setOnInsert": {
                                 "terminal_id": terminal_id,
-                                "alarm_flag": gps["alarm_flag"],
+                                "alarm_flag": alarm_flag_for_alert,
                                 "device_time": gps["timestamp"],
                                 "started_at": gps["timestamp"],
                                 "received_at": alarm_now,
@@ -2672,7 +2689,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         terminal_id, scope_fields.get("empresa_id"), scope_fields.get("tenant_id"),
                         alarm_result.matched_count, alarm_result.modified_count,
                         str(alarm_result.upserted_id) if alarm_result.upserted_id else None,
-                        gps["alarm_flag"],
+                        alarm_flag_for_alert,
                     )
                     print(f"[avs-ia] 🚨 alerta activa terminal={terminal_id} flag=0x{gps['alarm_flag']:08X} → {label_str}")
                 except Exception:
