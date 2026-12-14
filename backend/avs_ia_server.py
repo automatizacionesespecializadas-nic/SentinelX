@@ -211,6 +211,7 @@ def _collapse_dvr_terminal_rows(rows: list) -> list:
         sim = {
             "terminal_id": terminal_id,
             "iccid": row.get("iccid"),
+            "sim_display_id": row.get("sim_display_id"),
             "last_seen_at": row.get("last_seen_at"),
             "connection_status": row.get("connection_status"),
             "online": bool(row.get("online")),
@@ -3632,7 +3633,7 @@ async def avs_ia_terminals(request: Request, user: CurrentUser = Depends(get_cur
                 {"_id": {"$in": identity_ids}},
                 {"_id": 1, "dvr_id": 1, "alias": 1, "vehicle_plate": 1, "vin": 1,
                  "driver_id": 1, "driver_name": 1, "driver_code": 1,
-                 "active_iccid": 1, "active_terminal_id": 1, "iccid_history": 1},
+                 "active_iccid": 1, "active_terminal_id": 1, "active_sim_display_id": 1, "iccid_history": 1},
             )
         }
         for row in rows:
@@ -3640,7 +3641,7 @@ async def avs_ia_terminals(request: Request, user: CurrentUser = Depends(get_cur
             if device:
                 for field in ("dvr_id", "alias", "vehicle_plate", "vin",
                               "driver_id", "driver_name", "driver_code",
-                              "active_iccid", "active_terminal_id", "iccid_history"):
+                              "active_iccid", "active_terminal_id", "active_sim_display_id", "iccid_history"):
                     if field in device:
                         row[field] = device[field]
     # PROXY ONLINE: si una cámara canónica (ICCID) no está directamente en
@@ -7056,6 +7057,9 @@ async def avs_ia_terminal_details(
     plate = str((body or {}).get("vehicle_plate") or "").strip().upper()[:20]
     vin = str((body or {}).get("vin") or "").strip().upper()[:32]
     driver_id = str((body or {}).get("driver_id") or "").strip()
+    sim_display_id = str((body or {}).get("sim_display_id") or "").strip()
+    if sim_display_id and not re.fullmatch(r"\d{6}", sim_display_id):
+        raise HTTPException(status_code=400, detail="El identificador visible del SIM debe contener exactamente 6 dígitos")
     if not alias:
         raise HTTPException(status_code=400, detail="El nombre del DVR es obligatorio")
     fields = {"alias": alias, "vehicle_plate": plate or None, "vin": vin or None,
@@ -7077,15 +7081,23 @@ async def avs_ia_terminal_details(
                        "driver_code": driver.get("codigo_empleado")})
     else:
         fields.update({"driver_id": None, "driver_name": None, "driver_code": None})
+    fields["sim_display_id"] = sim_display_id or None
     await db.avs_ia_terminals.update_one(q, {"$set": fields})
     internal_device_id = str(terminal.get("internal_device_id") or "").strip()
     if internal_device_id:
+        device_update = {
+            **fields,
+            "updated_at": fields["details_updated_at"],
+        }
+        active_terminal = await db.avs_ia_devices.find_one(
+            {"_id": internal_device_id, "active_terminal_id": terminal_id},
+            {"_id": 1},
+        )
+        if active_terminal:
+            device_update["active_sim_display_id"] = sim_display_id or None
         await db.avs_ia_devices.update_one(
             {"_id": internal_device_id},
-            {"$set": {
-                **fields,
-                "updated_at": fields["details_updated_at"],
-            }},
+            {"$set": device_update},
         )
     return {"ok": True, "terminal_id": terminal_id, **fields}
 
