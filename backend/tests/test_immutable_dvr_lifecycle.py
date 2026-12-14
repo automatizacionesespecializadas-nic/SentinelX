@@ -161,6 +161,75 @@ def test_assignment_delete_and_iccid_reuse_create_new_immutable_lifecycle():
     _run(scenario())
 
 
+def test_new_sim_can_be_explicitly_linked_to_existing_physical_dvr():
+    async def scenario():
+        client, db = _new_db()
+        try:
+            await db.command("ping")
+            now = datetime.now(timezone.utc)
+            physical_uuid = str(uuid.uuid4())
+            provisional_uuid = str(uuid.uuid4())
+            old_iccid = "89505303105485168716"
+            new_iccid = "89505303105485168717"
+            await db.empresas.insert_one({"id": "tenant-A", "deleted_at": None})
+            await db.avs_ia_devices.insert_one({
+                "_id": physical_uuid, "dvr_id": "DVR-000007", "status": "active",
+                "tenant_id": "tenant-A", "empresa_id": "tenant-A",
+                "terminal_ids": ["OLD-SIM"],
+            })
+            await db.avs_ia_terminals.insert_many([
+                {
+                    "terminal_id": "OLD-SIM", "iccid": old_iccid,
+                    "internal_device_id": physical_uuid, "dvr_id": "DVR-000007",
+                    "tenant_id": "tenant-A", "empresa_id": "tenant-A",
+                    "assignment_status": "assigned", "deleted_at": None,
+                    "iccid_claim_active": True,
+                },
+                {
+                    "terminal_id": new_iccid, "iccid": new_iccid,
+                    "internal_device_id": provisional_uuid,
+                    "assignment_status": "unassigned", "deleted_at": None,
+                },
+            ])
+            await db.avs_ia_iccid_claims.insert_one({
+                "_id": old_iccid, "iccid": old_iccid, "terminal_id": "OLD-SIM",
+                "internal_device_id": physical_uuid, "tenant_id": "tenant-A",
+                "status": "active",
+            })
+
+            result = await ENDPOINTS["avs_ia_terminal_assignment"](
+                new_iccid,
+                FakeRequest(db, {
+                    "alias": "DVR principal", "vehicle_plate": "ABC-123",
+                    "existing_dvr_id": "DVR-000007",
+                }),
+                _user(),
+            )
+            assert result["linked_to_existing_dvr"] is True
+            assert result["dvr_id"] == "DVR-000007"
+            assert result["internal_device_id"] == physical_uuid
+
+            new_terminal = await db.avs_ia_terminals.find_one({"terminal_id": new_iccid})
+            assert new_terminal["internal_device_id"] == physical_uuid
+            assert new_terminal["dvr_id"] == "DVR-000007"
+            old_terminal = await db.avs_ia_terminals.find_one({"terminal_id": "OLD-SIM"})
+            assert old_terminal["internal_device_id"] == physical_uuid
+
+            device = await db.avs_ia_devices.find_one({"_id": physical_uuid})
+            assert device["active_iccid"] == new_iccid
+            assert device["active_terminal_id"] == new_iccid
+            assert set(device["terminal_ids"]) == {"OLD-SIM", new_iccid}
+            assert {item["iccid"] for item in device["iccid_history"]} == {new_iccid}
+            claim = await db.avs_ia_iccid_claims.find_one({"_id": new_iccid})
+            assert claim["status"] == "active"
+            assert claim["internal_device_id"] == physical_uuid
+            assert await db.avs_ia_devices.count_documents({}) == 1
+        finally:
+            await client.drop_database(db.name)
+            client.close()
+    _run(scenario())
+
+
 def test_assigned_dvr_cannot_be_claimed_by_another_tenant():
     async def scenario():
         client, db = _new_db()
