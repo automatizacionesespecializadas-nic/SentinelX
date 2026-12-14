@@ -160,7 +160,55 @@ async def _release_iccid_claim(db, iccid: Optional[str], internal_device_id: Opt
 
 
 async def ensure_internal_device_ids(db) -> dict:
-    """Garantiza UUID v4 permanente y prepara claims de ICCID sin mover historial."""
+    """Ejecuta la migración bajo un lock Mongo compartido entre workers."""
+    from pymongo import ReturnDocument
+    from pymongo.errors import DuplicateKeyError
+
+    lock_collection = db["avs_ia_identity_migration_locks"]
+    lock_id = "internal_device_id_v1"
+    owner = str(uuid.uuid4())
+    acquired = False
+    for _attempt in range(360):
+        now = datetime.now(timezone.utc)
+        try:
+            lock = await lock_collection.find_one_and_update(
+                {
+                    "_id": lock_id,
+                    "$or": [
+                        {"lease_expires_at": {"$lte": now}},
+                        {"lease_expires_at": {"$exists": False}},
+                    ],
+                },
+                {
+                    "$set": {
+                        "owner": owner,
+                        "lease_expires_at": now + timedelta(minutes=30),
+                        "updated_at": now,
+                    },
+                    "$setOnInsert": {"created_at": now},
+                },
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
+            )
+            if lock and lock.get("owner") == owner:
+                acquired = True
+                break
+        except DuplicateKeyError:
+            # Otro worker mantiene el lock; esperamos a que termine.
+            pass
+        await asyncio.sleep(0.5)
+
+    if not acquired:
+        raise RuntimeError("Timeout esperando el lock de migración de identidad AVS-IA")
+
+    try:
+        return await _ensure_internal_device_ids_locked(db)
+    finally:
+        await lock_collection.delete_one({"_id": lock_id, "owner": owner})
+
+
+async def _ensure_internal_device_ids_locked(db) -> dict:
+    """Ejecuta la migración una vez que el lock distribuido fue adquirido."""
     scanned = 0
     assigned = 0
     seen_internal_ids = set()
