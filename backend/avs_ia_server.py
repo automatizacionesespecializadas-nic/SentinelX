@@ -1172,7 +1172,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                 # 0x9205 inventories a wider window; 0x9206 asks the device for
                 # the actual event window and sends it to the dedicated FTP gateway.
                 ftp_host = os.environ.get("AVS_IA_FTP_HOST", "").strip()
-                if ftp_host and resources and alert_id:
+                if ftp_host and alert_id:
                     try:
                         alert_doc = await db.avs_ia_alertas.find_one({"_id": ObjectId(str(alert_id))})
                         terminal_doc = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id}) or {}
