@@ -833,6 +833,24 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         except Exception:
             logger.exception("Mongo upsert 0x0107 falló")
 
+        if claim_active_now and iccid:
+            canonical_doc = await db.avs_ia_terminals.find_one(
+                {"terminal_id": canonical_id},
+                {"_id": 0, "internal_device_id": 1, "tenant_id": 1},
+            )
+            claim_ok = bool(canonical_doc) and await _claim_active_iccid(
+                db, iccid, str((canonical_doc or {}).get("internal_device_id") or ""),
+                canonical_id, str((canonical_doc or {}).get("tenant_id") or "") or None,
+                datetime.now(timezone.utc),
+            )
+            if not claim_ok:
+                await db.avs_ia_terminals.update_one(
+                    {"terminal_id": canonical_id},
+                    {"$set": {"iccid_claim_active": False}},
+                )
+                logger.error("[avs-ia][identity] ICCID registry denied claim iccid=%s terminal=%s", iccid, canonical_id)
+                return
+
         print(
             f"[avs-ia] 🔖 identidad real → iccid={iccid or '-'} "
             f"fw={prop.get('firmware_version', '-')} hw={prop.get('hardware_version', '-')} "
