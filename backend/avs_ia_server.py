@@ -6850,6 +6850,18 @@ async def avs_ia_terminal_delete(
     )
     if not res.matched_count:
         raise HTTPException(status_code=404, detail="DVR no encontrado en este tenant")
+    remaining_terminal = await db.avs_ia_terminals.find_one(
+        {"internal_device_id": old_internal_id, "terminal_id": {"$ne": terminal_id},
+         "deleted_at": None, "superseded_by": {"$in": [None, ""]}},
+        {"_id": 1},
+    )
+    if not remaining_terminal:
+        await db.avs_ia_devices.update_one(
+            {"_id": old_internal_id},
+            {"$set": {"status": "retired", "retired_at": now,
+                      "retired_by": user.user_id, "updated_at": now},
+             "$unset": {"hardware_key": ""}},
+        )
     await _release_iccid_claim(
         db, str(terminal_to_release.get("iccid") or terminal_id), old_internal_id,
         now, "explicit_dvr_deletion",
