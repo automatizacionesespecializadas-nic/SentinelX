@@ -1101,14 +1101,19 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         # Sequence numbers are reused by the DVR after reconnects. Match only
         # the still-unacknowledged capture and prefer the newest command so an
         # old capture with the same JT808 sequence cannot steal this media ID.
+        capture_terminal = await db.avs_ia_terminals.find_one(
+            {"terminal_id": terminal_id}, {"_id": 0, "internal_device_id": 1}
+        ) or {}
+        capture_uuid = str(capture_terminal.get("internal_device_id") or "").strip()
         capture = await db["avs_ia_commands_pending"].find_one(
             {
-                "terminal_id": terminal_id, "cmd": "capture_photo",
-                "jt_msg_id": "0x8801", "jt_seq": command_seq,
-                "ack_status": "pending",
+                "terminal_id": terminal_id, "internal_device_id": capture_uuid,
+                "cmd": "capture_photo", "jt_msg_id": "0x8801",
+                "jt_seq": command_seq, "ack_status": "pending",
+                "status": {"$in": ["sent", "acknowledged"]},
             },
             sort=[("created_at", -1)],
-        )
+        ) if capture_uuid else None
         now = datetime.now(timezone.utc)
         if capture:
             await db["avs_ia_commands_pending"].update_one({"_id": capture["_id"]}, {"$set": {
@@ -1128,8 +1133,9 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     logger.exception("[avs-ia] Could not mark failed photo capture for alert=%s", capture_alert_id)
             for media_id in media_ids:
                 await db["avs_ia_media_pending"].update_one(
-                    {"terminal_id": terminal_id, "media_id": media_id},
-                    {"$set": {"terminal_id": terminal_id, "media_id": media_id,
+                    {"terminal_id": terminal_id, "media_id": media_id, "internal_device_id": capture_uuid},
+                    {"$set": {"terminal_id": terminal_id, "internal_device_id": capture_uuid,
+                              "media_id": media_id,
                               "alert_id": (capture.get("params") or {}).get("alert_id"),
                               "capture_command_id": str(capture.get("_id")),
                               "status": "awaiting_upload", "created_at": now}},
@@ -1142,7 +1148,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         terminal_id=terminal_id, media_id=media_id, delete_flag=0
                     )
                     await db["avs_ia_media_pending"].update_one(
-                        {"terminal_id": terminal_id, "media_id": media_id},
+                        {"terminal_id": terminal_id, "media_id": media_id, "internal_device_id": capture_uuid},
                         {"$set": {"upload_request_seq": upload_cmd["seq"],
                                   "upload_request_status": "sent",
                                   "upload_requested_at": now}},
@@ -1151,7 +1157,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                 terminal_id, media_id, upload_cmd["seq"])
                 except Exception as exc:
                     await db["avs_ia_media_pending"].update_one(
-                        {"terminal_id": terminal_id, "media_id": media_id},
+                        {"terminal_id": terminal_id, "media_id": media_id, "internal_device_id": capture_uuid},
                         {"$set": {"status": "upload_request_failed",
                                   "last_error": str(exc), "last_error_at": now}},
                     )
