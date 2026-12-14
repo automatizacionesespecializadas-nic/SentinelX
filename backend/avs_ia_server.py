@@ -6234,6 +6234,11 @@ async def avs_ia_terminal_assignment(
         )
         assignment_fields["first_assigned_at"] = now
 
+    claim_ok = await _claim_active_iccid(
+        db, iccid, next_internal_device_id, terminal_id, tenant_id, now,
+    )
+    if not claim_ok:
+        raise HTTPException(status_code=409, detail="El ICCID ya está reclamado por otro DVR. No se modificó la asignación.")
     assignment_update_query = {
         "terminal_id": terminal_id,
         "superseded_by": {"$in": [None, ""]},
@@ -6248,6 +6253,10 @@ async def avs_ia_terminal_assignment(
         {"$set": assignment_fields, "$unset": {"deleted_by": ""}},
     )
     if not assignment_result.matched_count:
+        if released:
+            await _release_iccid_claim(
+                db, iccid, next_internal_device_id, now, "assignment_compare_and_set_failed",
+            )
         raise HTTPException(status_code=409, detail="El DVR cambió mientras se procesaba la asignación. Actualizá la lista e intentá nuevamente.")
     # Bienvenida automática al vincular el DVR: idempotente por terminal y
     # fecha local. El dispatcher TCP la enviará cuando el equipo esté conectado.
@@ -6487,6 +6496,10 @@ async def avs_ia_terminal_delete(
     )
     if not res.matched_count:
         raise HTTPException(status_code=404, detail="DVR no encontrado en este tenant")
+    await _release_iccid_claim(
+        db, str(terminal_to_release.get("iccid") or terminal_id), old_internal_id,
+        now, "explicit_dvr_deletion",
+    )
     await db["avs_ia_commands_pending"].update_many(
         {"terminal_id": terminal_id, "status": {"$in": ["pending", "sent"]}},
         {"$set": {"status": "cancelled", "cancelled_at": now,
