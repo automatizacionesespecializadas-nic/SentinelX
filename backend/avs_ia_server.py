@@ -118,46 +118,51 @@ _tcp_server: Optional[asyncio.base_events.Server] = None
 
 
 async def ensure_internal_device_ids(db) -> dict:
-    """Garantiza un UUID v4 independiente e inmutable por registro DVR.
-
-    Reemplaza los valores históricos que eran alias de terminal_id/ICCID.
-    No modifica terminal_id, ICCID, placa, tenant ni documentos históricos.
-    """
+    """Garantiza UUID v4 permanente y prepara claims de ICCID sin mover historial."""
     scanned = 0
     assigned = 0
-    cursor = db.avs_ia_terminals.find({}, {"_id": 1, "internal_device_id": 1, "iccid": 1, "deleted_at": 1, "superseded_by": 1})
+    cursor = db.avs_ia_terminals.find(
+        {},
+        {"_id": 1, "internal_device_id": 1, "iccid": 1, "deleted_at": 1, "superseded_by": 1},
+    )
     async for doc in cursor:
         scanned += 1
         current = str(doc.get("internal_device_id") or "").strip()
+        valid_uuid = False
         try:
             parsed = uuid.UUID(current)
-            if parsed.version == 4 and str(parsed) == current.lower():
-                continue
+            valid_uuid = parsed.version == 4 and str(parsed) == current.lower()
         except (ValueError, AttributeError, TypeError):
-            pass
+            valid_uuid = False
 
-        new_id = str(uuid.uuid4())
-        query = {"_id": doc["_id"]}
-        if "internal_device_id" in doc:
-            query["internal_device_id"] = doc.get("internal_device_id")
-        else:
-            query["internal_device_id"] = {"$exists": False}
-        result = await db.avs_ia_terminals.update_one(query, {"$set": {"internal_device_id": new_id}})
-        assigned += int(result.modified_count or 0)
+        if not valid_uuid:
+            new_id = str(uuid.uuid4())
+            query = {"_id": doc["_id"]}
+            if "internal_device_id" in doc:
+                query["internal_device_id"] = doc.get("internal_device_id")
+            else:
+                query["internal_device_id"] = {"$exists": False}
+            result = await db.avs_ia_terminals.update_one(
+                query, {"$set": {"internal_device_id": new_id}}
+            )
+            assigned += int(result.modified_count or 0)
 
-    # Claim ICCID activo: solo registros no eliminados ni superseded.
-    claim_active = bool(
-        re.fullmatch(r"\d{18,22}", str(doc.get("iccid") or "").strip())
-        and not doc.get("deleted_at")
-        and not doc.get("superseded_by")
+        iccid = str(doc.get("iccid") or "").strip()
+        claim_active = bool(
+            re.fullmatch(r"\d{18,22}", iccid)
+            and not doc.get("deleted_at")
+            and not doc.get("superseded_by")
+        )
+        await db.avs_ia_terminals.update_one(
+            {"_id": doc["_id"], "iccid_claim_active": {"$ne": claim_active}},
+            {"$set": {"iccid_claim_active": claim_active}},
+        )
+
+    # La identidad interna debe ser única incluso entre registros eliminados.
+    await db.avs_ia_terminals.create_index(
+        [("internal_device_id", 1)], unique=True,
+        name="uniq_avs_ia_internal_device_id",
     )
-    await db.avs_ia_terminals.update_one(
-        {"_id": doc["_id"], "iccid_claim_active": {"$ne": claim_active}},
-        {"$set": {"iccid_claim_active": claim_active}},
-    )
-
-    # La restricción también cubre DVR eliminados: su historial conserva identidad.
-    await db.avs_ia_terminals.create_index([("internal_device_id", 1)], unique=True, name="uniq_avs_ia_internal_device_id")
     duplicate_claims = await db.avs_ia_terminals.aggregate([
         {"$match": {"iccid_claim_active": True}},
         {"$group": {"_id": "$iccid", "count": {"$sum": 1}}},
@@ -165,14 +170,20 @@ async def ensure_internal_device_ids(db) -> dict:
         {"$limit": 10},
     ]).to_list(length=10)
     if duplicate_claims:
-        logger.error("[avs-ia][identity] ICCID duplicates prevent unique claim index: %s", duplicate_claims)
+        logger.error(
+            "[avs-ia][identity] ICCID duplicates prevent unique claim index: %s",
+            duplicate_claims,
+        )
     else:
         await db.avs_ia_terminals.create_index(
             [("iccid", 1)], unique=True,
             partialFilterExpression={"iccid_claim_active": True},
             name="uniq_active_dvr_iccid",
         )
-    logger.info("[avs-ia][identity] UUID migration complete scanned=%s assigned=%s duplicate_iccids=%s", scanned, assigned, len(duplicate_claims))
+    logger.info(
+        "[avs-ia][identity] UUID migration scanned=%s assigned=%s duplicate_iccids=%s",
+        scanned, assigned, len(duplicate_claims),
+    )
     return {"scanned": scanned, "assigned": assigned, "duplicate_iccids": duplicate_claims}
 
 
