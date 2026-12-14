@@ -244,6 +244,52 @@ async def _release_iccid_claim(db, iccid: Optional[str], internal_device_id: Opt
     )
 
 
+def _collapse_dvr_terminal_rows(rows: list) -> list:
+    """Return one panel row per physical UUID, retaining every active SIM terminal."""
+    grouped = {}
+    for source in rows:
+        row = dict(source)
+        terminal_id = str(row.get("terminal_id") or "")
+        internal_id = str(row.get("internal_device_id") or "").strip()
+        key = internal_id or f"terminal:{terminal_id}"
+        sim = {
+            "terminal_id": terminal_id,
+            "iccid": row.get("iccid"),
+            "last_seen_at": row.get("last_seen_at"),
+            "connection_status": row.get("connection_status"),
+            "online": bool(row.get("online")),
+            "recently_active": bool(row.get("recently_active")),
+            "iccid_claim_active": bool(row.get("iccid_claim_active")),
+        }
+        current = grouped.get(key)
+        if current is None:
+            row["sim_terminals"] = [sim]
+            row["sim_count"] = 1
+            row["terminal_ids"] = [terminal_id] if terminal_id else []
+            grouped[key] = row
+            continue
+
+        current["sim_terminals"].append(sim)
+        if terminal_id and terminal_id not in current["terminal_ids"]:
+            current["terminal_ids"].append(terminal_id)
+        current["sim_count"] = len(current["sim_terminals"])
+        current_rank = (bool(current.get("online")), str(current.get("last_seen_at") or ""))
+        candidate_rank = (bool(row.get("online")), str(row.get("last_seen_at") or ""))
+        if candidate_rank > current_rank:
+            row["sim_terminals"] = current["sim_terminals"]
+            row["sim_count"] = current["sim_count"]
+            row["terminal_ids"] = current["terminal_ids"]
+            grouped[key] = row
+
+    result = list(grouped.values())
+    for row in result:
+        selected_terminal_id = str(row.get("terminal_id") or "")
+        for sim in row.get("sim_terminals") or []:
+            sim["is_current"] = sim.get("terminal_id") == selected_terminal_id
+        row["active_iccid"] = row.get("iccid")
+    return result
+
+
 def _assert_current_dvr_alert_identity(terminal: dict, alert: dict) -> str:
     """Fail closed if evidence belongs to another DVR lifecycle or tenant."""
     terminal_uuid = str((terminal or {}).get("internal_device_id") or "").strip()
@@ -3663,6 +3709,7 @@ async def avs_ia_terminals(request: Request, user: CurrentUser = Depends(get_cur
                 if v.tzinfo is None:
                     v = v.replace(tzinfo=timezone.utc)
                 r[dt_field] = v.isoformat()
+    rows = _collapse_dvr_terminal_rows(rows)
     return {"terminals": rows}
 
 
