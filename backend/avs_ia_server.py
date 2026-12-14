@@ -1226,6 +1226,11 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             logger.error("[avs-ia] media withheld: terminal has no immutable identity terminal=%s media_id=%s",
                          terminal_id, media_id)
             return
+        assembled_uuid = str(parsed.get("internal_device_id") or "").strip()
+        if assembled_uuid and assembled_uuid != media_uuid:
+            logger.error("[avs-ia] media withheld: fragment assembly belongs to previous identity terminal=%s media_id=%s",
+                         terminal_id, media_id)
+            return
         pending = await db["avs_ia_media_pending"].find_one(
             {"terminal_id": terminal_id, "media_id": media_id, "internal_device_id": media_uuid}
         )
@@ -2706,6 +2711,8 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
                         merged = dict(entry["base"])
                         merged["body"] = b"".join(entry["parts"][part_no] for part_no in range(1, total + 1))
                         merged["is_fragmented"] = False
+                        if is_media_upload:
+                            merged["internal_device_id"] = fragment_identity
                         merged["fragment_ack_sent"] = parsed["msg_id"] == 0x1205
                         fragments.pop(key, None)
                         if is_media_upload:
