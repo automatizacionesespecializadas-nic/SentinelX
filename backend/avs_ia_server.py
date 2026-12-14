@@ -74,10 +74,11 @@ def _short_uuid_segment(value: Any) -> str:
 
 
 def _streamax_ftp_path(tenant_id: Any, empresa_id: Any, terminal_id: Any, date_part: str, alert_id: Any) -> str:
-    # Short directory aliases keep the complete hierarchy within Streamax's 128-byte limit.
-    path = f"/{_short_uuid_segment(tenant_id)}/{_short_uuid_segment(empresa_id)}/A/{terminal_id}/{date_part}/{alert_id}/v/"
-    if len(path.encode("ascii")) > 128:
-        raise ValueError(f"Streamax 0x9206 FTP path exceeds 128 bytes: {len(path.encode('ascii'))}")
+    # Keep a generous margin below Streamax firmware's 128-byte FTP path buffer:
+    # tenant/A/terminal/date/event/v. The gateway reconstructs the canonical hierarchy.
+    path = f"/{_short_uuid_segment(tenant_id)}/A/{terminal_id}/{date_part}/{alert_id}/v/"
+    if len(path.encode("ascii")) > 100:
+        raise ValueError(f"Streamax 0x9206 FTP path exceeds safe 100-byte limit: {len(path.encode('ascii'))}")
     return path
 
 # Iter 78 (follow-up) — Filtro defensivo sobre el logger de asyncio
