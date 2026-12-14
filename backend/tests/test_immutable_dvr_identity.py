@@ -10,7 +10,7 @@ import logging
 import os
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -25,12 +25,15 @@ MONGO_URL = os.environ.get("MONGO_TEST_URL", "mongodb://127.0.0.1:27017")
 def _load_identity_helpers():
     source = SERVER_FILE.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(SERVER_FILE))
-    wanted = {"_claim_active_iccid", "_release_iccid_claim", "ensure_internal_device_ids"}
+    wanted = {"_claim_active_iccid", "_release_iccid_claim",
+              "_ensure_internal_device_ids_locked", "ensure_internal_device_ids"}
     nodes = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name in wanted]
     assert {node.name for node in nodes} == wanted
     module = ast.Module(body=nodes, type_ignores=[])
     namespace = {
+        "asyncio": asyncio,
         "datetime": datetime,
+        "timedelta": timedelta,
         "timezone": timezone,
         "Optional": Optional,
         "uuid": uuid,
@@ -118,6 +121,45 @@ def test_migration_replaces_alias_with_uuid_v4_and_claims_active_iccid():
             assert claim["internal_device_id"] == terminal["internal_device_id"]
             assert claim["status"] == "active"
             assert result["scanned"] == 1
+        finally:
+            await client.drop_database(db.name)
+            client.close()
+
+    _run(scenario())
+
+
+def test_concurrent_workers_serialize_identity_migration():
+    async def scenario():
+        client, db = _new_db()
+        try:
+            await db.command("ping")
+            await db.avs_ia_terminals.insert_many([
+                {
+                    "terminal_id": "89505303105485168716",
+                    "internal_device_id": "legacy-one",
+                    "iccid": "89505303105485168716",
+                    "tenant_id": "tenant-A",
+                    "empresa_id": "tenant-A",
+                },
+                {
+                    "terminal_id": "89505303105485168717",
+                    "internal_device_id": "legacy-two",
+                    "iccid": "89505303105485168717",
+                    "tenant_id": "tenant-A",
+                    "empresa_id": "tenant-A",
+                },
+            ])
+            first, second = await asyncio.gather(
+                HELPERS["ensure_internal_device_ids"](db),
+                HELPERS["ensure_internal_device_ids"](db),
+            )
+            assert first["scanned"] == 2
+            assert second["scanned"] == 2
+            docs = await db.avs_ia_terminals.find({}).to_list(length=10)
+            ids = [d["internal_device_id"] for d in docs]
+            assert len(set(ids)) == 2
+            assert all(uuid.UUID(value).version == 4 for value in ids)
+            assert await db["avs_ia_identity_migration_locks"].count_documents({}) == 0
         finally:
             await client.drop_database(db.name)
             client.close()
