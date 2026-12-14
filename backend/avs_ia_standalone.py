@@ -429,30 +429,10 @@ async def _process_pending_doc(coll, doc) -> None:
             reject_reason = "terminal_not_actively_assigned"
         else:
             command_uuid = str(doc.get("internal_device_id") or "").strip()
-            if command_uuid and command_uuid != current_uuid:
+            if not command_uuid:
+                reject_reason = "command_missing_internal_device_id"
+            elif command_uuid != current_uuid:
                 reject_reason = "stale_internal_device_id"
-            elif not command_uuid:
-                created_at = doc.get("created_at")
-                assigned_at = terminal.get("first_assigned_at") or terminal.get("assignment_updated_at")
-                if isinstance(created_at, datetime) and isinstance(assigned_at, datetime):
-                    if created_at.tzinfo is None:
-                        created_at = created_at.replace(tzinfo=timezone.utc)
-                    if assigned_at.tzinfo is None:
-                        assigned_at = assigned_at.replace(tzinfo=timezone.utc)
-                    if created_at < assigned_at:
-                        reject_reason = "legacy_command_predates_current_assignment"
-                    else:
-                        # Sellar el UUID en el comando antes del envío.
-                        await coll.update_one(
-                            {"_id": doc["_id"], "status": "pending",
-                             "$or": [{"internal_device_id": {"$exists": False}},
-                                     {"internal_device_id": None}, {"internal_device_id": ""}]},
-                            {"$set": {"internal_device_id": current_uuid,
-                                      "identity_guard_stamped_at": _utcnow()}},
-                        )
-                        doc["internal_device_id"] = current_uuid
-                else:
-                    reject_reason = "legacy_command_without_assignment_timestamp"
 
         # Si el comando pertenece a una alerta, ambas identidades deben
         # coincidir. Nunca reasociamos evidencia histórica a la vida actual.
