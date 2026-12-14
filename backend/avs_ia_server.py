@@ -342,6 +342,10 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
     """Ejecuta la migración una vez que el lock distribuido fue adquirido."""
     scanned = 0
     assigned = 0
+    identity_eligible = 0
+    identity_merges = 0
+    missing_plate = 0
+    tenant_conflicts = 0
     cursor = db.avs_ia_terminals.find(
         {},
         {"_id": 1, "internal_device_id": 1, "dvr_id": 1, "iccid": 1, "deleted_at": 1,
@@ -380,8 +384,11 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
         company_key = str(doc.get("empresa_id") or doc.get("tenant_id") or "").strip()
         tenant_consistent = not (doc.get("tenant_id") and doc.get("empresa_id")
                                  and str(doc.get("tenant_id")).strip() != str(doc.get("empresa_id")).strip())
+        if doc.get("tenant_id") and doc.get("empresa_id") and not tenant_consistent:
+            tenant_conflicts += 1
         if (not doc.get("deleted_at") and not doc.get("superseded_by")
                 and tenant_key and tenant_consistent and iccid_verified):
+            identity_eligible += 1
             now = datetime.now(timezone.utc)
             manufacturer = str(doc.get("manufacturer") or "")
             vendor_serial = str(doc.get("vendor_terminal_id") or doc.get("serial_number") or "")
@@ -391,7 +398,10 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
                 # En pruebas, una placa dentro del mismo tenant identifica la unidad.
                 # El cursor prioriza la terminal con actividad más reciente, para que
                 # el DVR_ID vigente sea el canónico cuando se consoliden SIM históricas.
-                physical = await _get_or_create_plate_identity(db, str(doc.get("vehicle_plate") or doc.get("placa") or ""), tenant_key, current, str(doc.get("dvr_id") or "") or None, now)
+                plate_value = str(doc.get("vehicle_plate") or doc.get("placa") or "").strip()
+                if not re.sub(r"[^A-Z0-9]", "", plate_value.upper()):
+                    missing_plate += 1
+                physical = await _get_or_create_plate_identity(db, plate_value, tenant_key, current, str(doc.get("dvr_id") or "") or None, now)
             physical_id = str(physical.get("_id") or current)
             public_id = str(physical.get("dvr_id") or "")
             if public_id:
@@ -400,6 +410,11 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
                     {"$set": {"internal_device_id": physical_id, "dvr_id": public_id}},
                 )
             if physical_id != current:
+                identity_merges += 1
+                logger.info(
+                    "[avs-ia][identity] SIM history consolidated terminal=%s old_dvr=%s new_dvr=%s tenant=%s",
+                    doc.get("terminal_id"), doc.get("dvr_id"), public_id, tenant_key,
+                )
                 # Reasignar la SIM histórica al UUID canónico sin alterar terminal_id,
                 # tenant, timestamps ni rutas de evidencia.
                 other_terminal = await db.avs_ia_terminals.find_one(
@@ -496,10 +511,15 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
                     claim.get("iccid"), claim.get("terminal_id"), claim.get("internal_device_id"),
                 )
     logger.info(
-        "[avs-ia][identity] UUID migration scanned=%s assigned=%s duplicate_iccids=%s",
-        scanned, assigned, len(duplicate_claims),
+        "[avs-ia][identity] UUID migration scanned=%s assigned=%s duplicate_iccids=%s eligible=%s consolidated=%s missing_plate=%s tenant_conflicts=%s",
+        scanned, assigned, len(duplicate_claims), identity_eligible, identity_merges,
+        missing_plate, tenant_conflicts,
     )
-    return {"scanned": scanned, "assigned": assigned, "duplicate_iccids": duplicate_claims}
+    return {
+        "scanned": scanned, "assigned": assigned, "duplicate_iccids": duplicate_claims,
+        "eligible": identity_eligible, "consolidated": identity_merges,
+        "missing_plate": missing_plate, "tenant_conflicts": tenant_conflicts,
+    }
 
 
 def _next_server_seq(terminal_id: str) -> int:
