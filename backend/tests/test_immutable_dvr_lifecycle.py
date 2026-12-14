@@ -1,4 +1,4 @@
-"""Integration tests for DVR assignment lifecycle and evidence identity isolation.
+"""Integration tests for DVR assignment lifecycle, tenant isolation, and evidence identity isolation.
 
 Runs against the ephemeral MongoDB service in GitHub Actions only. The actual
 production endpoint functions are AST-loaded with dependency defaults removed;
