@@ -195,3 +195,73 @@ def test_concurrent_workers_serialize_identity_migration():
             client.close()
 
     _run(scenario())
+
+
+
+def test_migration_consolidates_same_tenant_plate_under_most_recent_dvr_and_keeps_history():
+    async def scenario():
+        client, db = _new_db()
+        try:
+            await db.command("ping")
+            now = datetime.now(timezone.utc)
+            active_uuid, historical_uuid = str(uuid.uuid4()), str(uuid.uuid4())
+            await db.avs_ia_devices.insert_one({
+                "_id": historical_uuid, "dvr_id": "DVR-000001",
+                "status": "active", "created_at": now,
+            })
+            await db.avs_ia_terminals.insert_many([
+                {
+                    "terminal_id": "89505303105485168716",
+                    "internal_device_id": active_uuid,
+                    "dvr_id": "DVR-000002",
+                    "iccid": "89505303105485168716",
+                    "empresa_id": "tenant-A",
+                    "vehicle_plate": "ABC-123",
+                    "last_seen_at": now,
+                },
+                {
+                    "terminal_id": "89505039106061652316",
+                    "internal_device_id": historical_uuid,
+                    "dvr_id": "DVR-000001",
+                    "iccid": "89505039106061652316",
+                    "tenant_id": "tenant-A",
+                    "placa": "abc 123",
+                    "last_seen_at": now - timedelta(days=30),
+                },
+            ])
+            await db.avs_ia_alertas.insert_one({
+                "terminal_id": "89505039106061652316",
+                "internal_device_id": historical_uuid,
+                "tenant_id": "tenant-A",
+                "empresa_id": "tenant-A",
+            })
+            await db.telemetry.insert_one({
+                "terminal_id": "89505039106061652316",
+                "internal_device_id": historical_uuid,
+            })
+
+            result = await HELPERS["ensure_internal_device_ids"](db)
+            terminals = await db.avs_ia_terminals.find({}).to_list(length=10)
+            by_terminal = {item["terminal_id"]: item for item in terminals}
+            assert by_terminal["89505303105485168716"]["dvr_id"] == "DVR-000002"
+            assert by_terminal["89505039106061652316"]["dvr_id"] == "DVR-000002"
+            assert by_terminal["89505039106061652316"]["internal_device_id"] == active_uuid
+            assert by_terminal["89505303105485168716"]["internal_device_id"] == active_uuid
+
+            historical = await db.avs_ia_devices.find_one({"_id": historical_uuid})
+            assert historical["dvr_id"] == "DVR-000001"
+            assert historical["status"] == "merged"
+            assert historical["merged_into_internal_device_id"] == active_uuid
+
+            alert = await db.avs_ia_alertas.find_one({})
+            telemetry = await db.telemetry.find_one({})
+            assert alert["terminal_id"] == "89505039106061652316"
+            assert alert["internal_device_id"] == active_uuid
+            assert telemetry["terminal_id"] == "89505039106061652316"
+            assert telemetry["internal_device_id"] == active_uuid
+            assert result["scanned"] == 2
+        finally:
+            await client.drop_database(db.name)
+            client.close()
+
+    _run(scenario())
