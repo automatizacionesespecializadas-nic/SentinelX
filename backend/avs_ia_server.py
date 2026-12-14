@@ -63,6 +63,23 @@ from jt808 import (
 logger = logging.getLogger("sentinelx.avs_ia")
 logger.setLevel(logging.INFO)
 
+
+def _short_uuid_segment(value: Any) -> str:
+    """Compact UUID path components for Streamax AD Plus 0x9206 (128-byte path cap)."""
+    raw = str(value or "x").strip()
+    try:
+        return uuid.UUID(raw).hex
+    except (ValueError, AttributeError):
+        return re.sub(r"[^A-Za-z0-9_.-]+", "-", raw).strip("-") or "x"
+
+
+def _streamax_ftp_path(tenant_id: Any, empresa_id: Any, terminal_id: Any, date_part: str, alert_id: Any) -> str:
+    # Short directory aliases keep the complete hierarchy within Streamax's 128-byte limit.
+    path = f"/{_short_uuid_segment(tenant_id)}/{_short_uuid_segment(empresa_id)}/A/{terminal_id}/{date_part}/{alert_id}/v/"
+    if len(path.encode("ascii")) > 128:
+        raise ValueError(f"Streamax 0x9206 FTP path exceeds 128 bytes: {len(path.encode('ascii'))}")
+    return path
+
 # Iter 78 (follow-up) — Filtro defensivo sobre el logger de asyncio
 # para que el mensaje "error while attempting to bind on address
 # ('0.0.0.0', 6015): [errno 98] address already in use" NO aparezca
@@ -2003,10 +2020,9 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                 # FTP account is jailed to the tenant root. The
                                 # remote path starts at empresa_id and includes the
                                 # terminal ID so hundreds of cameras share one login.
-                                ftp_path = (
-                                    f"/{safe_part(terminal_doc['tenant_id'])}/"
-                                    f"{safe_part(terminal_doc['empresa_id'])}/AVS_IA/"
-                                    f"{safe_part(terminal_id)}/{date_part}/{safe_part(alert_id)}/video_completo/"
+                                ftp_path = _streamax_ftp_path(
+                                    terminal_doc["tenant_id"], terminal_doc["empresa_id"],
+                                    safe_part(terminal_id), date_part, safe_part(alert_id),
                                 )
                                 existing_download = await db["avs_ia_commands_pending"].find_one({
                                     "terminal_id": terminal_id, "internal_device_id": media_uuid,
@@ -2053,10 +2069,9 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                 clip_end = desired_end
                                 safe_part = lambda v: re.sub(r"[^A-Za-z0-9_.-]+", "-", str(v or "x")).strip("-") or "x"
                                 date_part = event_time.strftime("%Y-%m-%d")
-                                ftp_path = (
-                                    f"/{safe_part(terminal_doc['tenant_id'])}/"
-                                    f"{safe_part(terminal_doc['empresa_id'])}/AVS_IA/"
-                                    f"{safe_part(terminal_id)}/{date_part}/{safe_part(alert_id)}/video_completo/"
+                                ftp_path = _streamax_ftp_path(
+                                    terminal_doc["tenant_id"], terminal_doc["empresa_id"],
+                                    safe_part(terminal_id), date_part, safe_part(alert_id),
                                 )
                                 existing_download = await db["avs_ia_commands_pending"].find_one({
                                     "terminal_id": terminal_id, "internal_device_id": media_uuid,
@@ -7709,9 +7724,9 @@ async def avs_ia_request_alert_video(
     tenant_id = safe_part(terminal["tenant_id"])
     empresa_id = safe_part(terminal["empresa_id"])
     date_part = event_time.strftime("%Y-%m-%d")
-    ftp_path = (
-        f"/{tenant_id}/{empresa_id}/AVS_IA/{safe_part(terminal_id)}/"
-        f"{date_part}/{safe_part(alert_id)}/video_completo/"
+    ftp_path = _streamax_ftp_path(
+        terminal["tenant_id"], terminal["empresa_id"],
+        safe_part(terminal_id), date_part, safe_part(alert_id),
     )
     commands = db["avs_ia_commands_pending"]
     now = datetime.now(timezone.utc)
