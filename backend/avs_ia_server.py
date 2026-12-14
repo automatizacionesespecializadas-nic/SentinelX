@@ -5623,6 +5623,53 @@ async def avs_ia_subiao_ingest(
             "filename": stored_filename, "kind": media_kind}
 
 
+@avs_ia_router.get("/terminals/resolve-by-sim")
+async def avs_ia_terminal_resolve_by_sim(
+    request: Request,
+    digits: str,
+    user: CurrentUser = Depends(require_roles("admin_empresa", "super_admin")),
+):
+    """Resuelve un DVR conocido por los seis dígitos visibles del SIM."""
+    needle = re.sub(r"\\D", "", str(digits or ""))
+    if not re.fullmatch(r"\\d{6}", needle):
+        raise HTTPException(status_code=422, detail="Ingresá exactamente los 6 dígitos identificadores del SIM")
+    db = request.app.state.db
+    cursor = db.avs_ia_terminals.find(
+        {
+            "terminal_id": {"$regex": re.escape(needle)},
+            "superseded_by": {"$in": [None, ""]},
+            "deleted_at": None,
+        },
+        {
+            "_id": 0, "terminal_id": 1, "alias": 1, "model": 1,
+            "manufacturer": 1, "vehicle_plate": 1, "tenant_id": 1,
+            "empresa_id": 1, "assignment_status": 1, "last_seen_at": 1,
+            "last_register_at": 1,
+        },
+    ).limit(3)
+    matches = await cursor.to_list(length=3)
+    if not matches:
+        return {"ok": False, "status": "not_found", "message": "Todavía no aparece ningún DVR con esos dígitos. Verificá que esté encendido y conectado a AVS-IA."}
+    if len(matches) > 1:
+        return {
+            "ok": False, "status": "ambiguous", "count": len(matches),
+            "message": "Hay más de un DVR con esos dígitos. No se puede elegir automáticamente; necesitás identificar el equipo correcto.",
+        }
+    terminal = matches[0]
+    company_id = str(user.empresa_id or "").strip()
+    assigned_tenant = str(terminal.get("tenant_id") or terminal.get("empresa_id") or "").strip()
+    if assigned_tenant and assigned_tenant != company_id and user.role != "super_admin":
+        return {"ok": False, "status": "assigned_elsewhere", "message": "El DVR encontrado ya está vinculado a otra empresa. Contactá a un super administrador para reasignarlo."}
+    return {
+        "ok": True, "status": "matched", "terminal_id": terminal["terminal_id"],
+        "alias": terminal.get("alias"), "model": terminal.get("model"),
+        "manufacturer": terminal.get("manufacturer"),
+        "vehicle_plate": terminal.get("vehicle_plate"),
+        "last_seen_at": terminal.get("last_seen_at") or terminal.get("last_register_at"),
+        "already_assigned_to_company": bool(assigned_tenant and assigned_tenant == company_id),
+    }
+
+
 @avs_ia_router.put("/terminals/{terminal_id}/assignment")
 async def avs_ia_terminal_assignment(
     terminal_id: str,
@@ -5659,7 +5706,7 @@ async def avs_ia_terminal_assignment(
     if not await db.empresas.find_one({"id": tenant_id, "deleted_at": None}, {"_id": 1}):
         raise HTTPException(status_code=404, detail="Tenant no encontrado")
     client_doc = None
-    terminal = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id, "superseded_by": {"$exists": False}})
+    terminal = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id, "superseded_by": {"$in": [None, ""]}, "deleted_at": None})
     if not terminal:
         raise HTTPException(status_code=404, detail="Este ID de DVR todavía no está registrado en AVS-IA. Encienda el equipo y verifique su conexión JT808.")
     assigned_tenant = str(terminal.get("tenant_id") or "").strip()
