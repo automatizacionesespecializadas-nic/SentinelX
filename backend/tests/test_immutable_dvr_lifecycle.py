@@ -32,6 +32,7 @@ class EndpointError(Exception):
 def _load_endpoint_functions():
     tree = ast.parse(SERVER_FILE.read_text(encoding="utf-8"), filename=str(SERVER_FILE))
     wanted = {
+        "_get_or_create_dvr_identity",
         "_claim_active_iccid", "_release_iccid_claim",
         "_assert_current_dvr_alert_identity",
         "avs_ia_terminal_assignment", "avs_ia_terminal_delete",
@@ -109,6 +110,7 @@ def test_assignment_delete_and_iccid_reuse_create_new_immutable_lifecycle():
                 _user(),
             )
             assert first["internal_device_id"] == original_uuid
+            assert first["dvr_id"].startswith("DVR-")
             assigned = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id})
             assert assigned["tenant_id"] == "tenant-A"
             assert assigned["assignment_status"] == "assigned"
@@ -135,6 +137,7 @@ def test_assignment_delete_and_iccid_reuse_create_new_immutable_lifecycle():
             )
             new_uuid = second["internal_device_id"]
             assert new_uuid != original_uuid
+            assert second["dvr_id"] != first["dvr_id"]
             assert uuid.UUID(new_uuid).version == 4
             current = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id})
             assert current["internal_device_id"] == new_uuid
