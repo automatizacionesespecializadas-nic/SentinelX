@@ -469,7 +469,9 @@ async def _process_pending_doc(coll, doc) -> None:
             alert_uuid = str((alert or {}).get("internal_device_id") or "").strip()
             if not alert:
                 reject_reason = "linked_alert_missing"
-            elif alert_uuid and alert_uuid != current_uuid:
+            elif not alert_uuid:
+                reject_reason = "linked_alert_identity_unverified"
+            elif alert_uuid != current_uuid:
                 reject_reason = "linked_alert_belongs_to_previous_identity"
             elif alert and (
                 str(alert.get("tenant_id") or "") != str(terminal.get("tenant_id") or "")
