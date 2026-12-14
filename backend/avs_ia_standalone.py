@@ -248,6 +248,108 @@ async def _queue_stale_media_fallbacks(db) -> int:
     return queued
 
 
+async def _queue_rejected_clip_retries(db) -> int:
+    """Retry inventory once when a known 0x9205 resource was rejected by a bad clip request."""
+    now = _utcnow()
+    cutoff = now - timedelta(minutes=20)
+    commands = db["avs_ia_commands_pending"]
+    cursor = commands.find({
+        "cmd": "download_video",
+        "status": "sent",
+        "ack_status": "rejected",
+        "created_at": {"$gte": cutoff},
+        "params.retry_attempt": {"$ne": 1},
+        "params.retry_inventory_queued": {"$ne": True},
+    }).sort("created_at", 1).limit(20)
+    queued = 0
+    async for failed in cursor:
+        params = failed.get("params") or {}
+        alert_id = str(params.get("alert_id") or "").strip()
+        terminal_id = str(failed.get("terminal_id") or "").strip()
+        if not alert_id or not terminal_id or terminal_id not in active_connections:
+            continue
+
+        # Retry only when the original inventory actually advertised a file.
+        known_resource = await commands.find_one({
+            "terminal_id": terminal_id,
+            "cmd": "query_media",
+            "params.alert_id": alert_id,
+            "resources_total": {"$gt": 0},
+            "resources_received": {"$gt": 0},
+        })
+        if not known_resource:
+            await commands.update_one({"_id": failed["_id"]}, {
+                "$set": {"params.retry_inventory_queued": True,
+                         "retry_skip_reason": "original_inventory_had_no_resource"}
+            })
+            continue
+
+        active_query = await commands.find_one({
+            "terminal_id": terminal_id, "cmd": "query_media",
+            "params.alert_id": alert_id, "status": {"$in": ["pending", "sent"]},
+        })
+        active_download = await commands.find_one({
+            "terminal_id": terminal_id, "cmd": "download_video",
+            "params.alert_id": alert_id, "status": {"$in": ["pending", "sent"]},
+            "ack_status": {"$ne": "rejected"},
+        })
+        if active_query or active_download:
+            continue
+
+        from bson import ObjectId
+        try:
+            alert = await db["avs_ia_alertas"].find_one({"_id": ObjectId(alert_id)})
+        except Exception:
+            alert = None
+        if not alert:
+            await commands.update_one({"_id": failed["_id"]}, {
+                "$set": {"params.retry_inventory_queued": True,
+                         "retry_skip_reason": "alert_not_found"}
+            })
+            continue
+
+        raw_event_time = alert.get("received_at") or alert.get("device_time") or now
+        if isinstance(raw_event_time, datetime):
+            event_time = raw_event_time
+        else:
+            try:
+                event_time = datetime.fromisoformat(str(raw_event_time).replace("Z", "+00:00"))
+            except Exception:
+                event_time = now
+        if event_time.tzinfo is None:
+            event_time = event_time.replace(tzinfo=timezone.utc)
+        else:
+            event_time = event_time.astimezone(timezone.utc)
+
+        channel = int(params.get("channel", alert.get("evidence_channel", 2)))
+        await commands.insert_one({
+            "terminal_id": terminal_id,
+            "cmd": "query_media",
+            "params": {
+                "alert_id": alert_id,
+                "channel": channel,
+                "start_time": (event_time - timedelta(minutes=2)).isoformat(),
+                "end_time": (event_time + timedelta(minutes=2)).isoformat(),
+                "retry_attempt": 1,
+            },
+            "status": "pending",
+            "created_at": now,
+            "not_before": now + timedelta(seconds=3),
+            "created_by": "avs_ia_recover_rejected_clip_once",
+        })
+        await commands.update_one({"_id": failed["_id"]}, {
+            "$set": {"params.retry_inventory_queued": True, "retry_queued_at": now}
+        })
+        await db["avs_ia_alertas"].update_one({"_id": ObjectId(alert_id)}, {
+            "$set": {"video_status": "query_pending", "video_retry_count": 1,
+                     "video_retry_reason": "retry_inventory_after_9206_rejection"}
+        })
+        queued += 1
+        log.warning("Re-querying known media inventory after rejected 0x9206 terminal=%s alert=%s",
+                    terminal_id, alert_id)
+    return queued
+
+
 async def _dispatch_pending_commands(db) -> None:
     """Polling loop: lee `avs_ia_commands_pending` y despacha a cámaras
     conectadas localmente. El backend principal inserta documentos tipo:
@@ -270,6 +372,7 @@ async def _dispatch_pending_commands(db) -> None:
 
     while True:
         try:
+            await _queue_rejected_clip_retries(db)
             await _queue_stale_media_fallbacks(db)
             cursor = coll.find({"status": "pending", "$or": [{"not_before": {"$exists": False}}, {"not_before": {"$lte": _utcnow()}}]}).sort("created_at", 1).limit(32)
             async for doc in cursor:
