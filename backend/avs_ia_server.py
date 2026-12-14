@@ -117,7 +117,9 @@ _server_seq_by_terminal: Dict[str, int] = {}
 _tcp_server: Optional[asyncio.base_events.Server] = None
 
 
-async def _get_or_create_dvr_identity(db, internal_device_id: str, now: datetime) -> dict:
+async def _get_or_create_dvr_identity(
+    db, internal_device_id: str, now: datetime, preferred_dvr_id: Optional[str] = None
+) -> dict:
     """Crea una identidad pública DVR-xxxxxx estable para el ciclo de vida del equipo."""
     from pymongo import ReturnDocument
     from pymongo.errors import DuplicateKeyError
@@ -129,15 +131,19 @@ async def _get_or_create_dvr_identity(db, internal_device_id: str, now: datetime
     if device:
         return device
 
-    counter = await db.avs_ia_counters.find_one_and_update(
-        {"_id": "dvr_id"},
-        {"$inc": {"seq": 1}, "$setOnInsert": {"created_at": now}},
-        upsert=True,
-        return_document=ReturnDocument.AFTER,
-    )
+    dvr_id = str(preferred_dvr_id or "").strip()
+    if not dvr_id:
+        counter = await db.avs_ia_counters.find_one_and_update(
+            {"_id": "dvr_id"},
+            {"$inc": {"seq": 1}, "$setOnInsert": {"created_at": now}},
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+        dvr_id = f"DVR-{int((counter or {}).get('seq') or 1):06d}"
+
     candidate = {
         "_id": internal_device_id,
-        "dvr_id": f"DVR-{int((counter or {}).get('seq') or 1):06d}",
+        "dvr_id": dvr_id,
         "status": "active",
         "created_at": now,
         "updated_at": now,
@@ -146,10 +152,53 @@ async def _get_or_create_dvr_identity(db, internal_device_id: str, now: datetime
         await db.avs_ia_devices.insert_one(candidate)
         return candidate
     except DuplicateKeyError:
-        # Otra petición concurrente pudo crear la misma identidad.
         device = await db.avs_ia_devices.find_one({"_id": internal_device_id})
         if device:
             return device
+        raise
+
+
+async def _get_or_create_hardware_identity(
+    db, manufacturer: str, vendor_serial: str, fallback_internal_id: str,
+    preferred_dvr_id: Optional[str], now: datetime
+) -> dict:
+    """Resuelve el DVR físico por fabricante + serial JT808 de fábrica, nunca por ICCID/placa/IP."""
+    from pymongo.errors import DuplicateKeyError
+
+    manufacturer = re.sub(r"[^A-Za-z0-9_-]", "", str(manufacturer or "").strip()).upper()
+    vendor_serial = re.sub(r"[^A-Za-z0-9_-]", "", str(vendor_serial or "").strip()).upper()
+    hardware_key = (
+        f"{manufacturer}:{vendor_serial}"
+        if manufacturer and re.fullmatch(r"[A-Z0-9_-]{4,7}", vendor_serial)
+        else None
+    )
+    await db.avs_ia_devices.create_index(
+        [("hardware_key", 1)], unique=True,
+        partialFilterExpression={"hardware_key": {"$type": "string"}},
+        name="uniq_avs_ia_device_hardware_key",
+    )
+    if hardware_key:
+        existing = await db.avs_ia_devices.find_one({"hardware_key": hardware_key})
+        if existing:
+            return existing
+
+    identity = await _get_or_create_dvr_identity(
+        db, fallback_internal_id or str(uuid.uuid4()), now, preferred_dvr_id
+    )
+    if not hardware_key:
+        return identity
+    try:
+        await db.avs_ia_devices.update_one(
+            {"_id": identity["_id"], "hardware_key": {"$exists": False}},
+            {"$set": {"hardware_key": hardware_key, "manufacturer_id": manufacturer,
+                      "vendor_serial": vendor_serial, "updated_at": now}},
+        )
+        return await db.avs_ia_devices.find_one({"_id": identity["_id"]}) or identity
+    except DuplicateKeyError:
+        # Dos conexiones pudieron registrar simultáneamente el mismo serial.
+        winner = await db.avs_ia_devices.find_one({"hardware_key": hardware_key})
+        if winner:
+            return winner
         raise
 
 
@@ -270,7 +319,6 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
     """Ejecuta la migración una vez que el lock distribuido fue adquirido."""
     scanned = 0
     assigned = 0
-    seen_internal_ids = set()
     cursor = db.avs_ia_terminals.find(
         {},
         {"_id": 1, "internal_device_id": 1, "iccid": 1, "deleted_at": 1, "superseded_by": 1},
@@ -285,8 +333,6 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
         except (ValueError, AttributeError, TypeError):
             valid_uuid = False
 
-        if valid_uuid and current in seen_internal_ids:
-            valid_uuid = False
         if not valid_uuid:
             new_id = str(uuid.uuid4())
             query = {"_id": doc["_id"]}
@@ -298,9 +344,6 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
                 query, {"$set": {"internal_device_id": new_id}}
             )
             assigned += int(result.modified_count or 0)
-            seen_internal_ids.add(new_id)
-        else:
-            seen_internal_ids.add(current)
 
         iccid = str(doc.get("iccid") or "").strip()
         claim_active = bool(
@@ -313,10 +356,14 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
             {"$set": {"iccid_claim_active": claim_active}},
         )
 
-    # La identidad interna debe ser única incluso entre registros eliminados.
+    # Un DVR físico puede tener varios registros terminales por cambios de SIM.
+    # Se elimina el índice histórico UNIQUE y se conserva un índice de consulta normal.
+    try:
+        await db.avs_ia_terminals.drop_index("uniq_avs_ia_internal_device_id")
+    except Exception:
+        pass
     await db.avs_ia_terminals.create_index(
-        [("internal_device_id", 1)], unique=True,
-        name="uniq_avs_ia_internal_device_id",
+        [("internal_device_id", 1)], name="ix_avs_ia_internal_device_id"
     )
     duplicate_claims = await db.avs_ia_terminals.aggregate([
         {"$match": {"iccid_claim_active": True}},
@@ -809,6 +856,20 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         # Recuperamos el id actual (puede ser "unknown-..." si la cámara
         # llegó con header BCD en ceros y body vacío en el 0x0100).
         old_id = getattr(writer, "_avs_ia_resolved_id", None)
+        existing_terminal_identity = await db.avs_ia_terminals.find_one(
+            {"terminal_id": old_id}, {"_id": 0, "internal_device_id": 1, "dvr_id": 1}
+        ) if old_id else None
+        fallback_internal_id = str((existing_terminal_identity or {}).get("internal_device_id") or uuid.uuid4())
+        physical_identity = await _get_or_create_hardware_identity(
+            db,
+            str(prop.get("manufacturer_id") or ""),
+            str(prop.get("terminal_id") or ""),
+            fallback_internal_id,
+            str((existing_terminal_identity or {}).get("dvr_id") or "") or None,
+            datetime.now(timezone.utc),
+        )
+        physical_internal_device_id = str(physical_identity.get("_id") or fallback_internal_id)
+        physical_dvr_id = str(physical_identity.get("dvr_id") or "")
 
         if new_id:
             # Rechazar ICCID ya reclamado por otro DVR activo. Nunca fusionar
@@ -911,6 +972,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             "peer_ip": peer[0] if peer else None,
             "connection_status": "online",
             "iccid_claim_active": claim_active_now,
+            "internal_device_id": physical_internal_device_id,
+            "dvr_id": physical_dvr_id,
         }
         for src, dst in [
             ("iccid", "iccid"),
@@ -933,7 +996,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     "$set": set_fields,
                     "$setOnInsert": {
                         "first_seen_at": datetime.now(timezone.utc),
-                        "internal_device_id": str(uuid.uuid4()),
+                        "internal_device_id": physical_internal_device_id,
+                        "dvr_id": physical_dvr_id,
                         "protocol": "JT808-2013",
                     },
                 },
