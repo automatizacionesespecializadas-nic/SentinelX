@@ -25,10 +25,10 @@ MONGO_URL = os.environ.get("MONGO_TEST_URL", "mongodb://127.0.0.1:27017")
 def _load_identity_helpers():
     source = SERVER_FILE.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(SERVER_FILE))
-    wanted = {"_get_or_create_dvr_identity", "_get_or_create_hardware_identity",
-              "_claim_active_iccid", "_release_iccid_claim",
-              "_consolidate_known_test_dvr_pair", "_ensure_internal_device_ids_locked",
-              "ensure_internal_device_ids", "_collapse_dvr_terminal_rows"}
+    wanted = {"_get_or_create_dvr_identity", "_claim_active_iccid",
+              "_release_iccid_claim", "_consolidate_known_test_dvr_pair",
+              "_ensure_internal_device_ids_locked", "ensure_internal_device_ids",
+              "_collapse_dvr_terminal_rows"}
     nodes = [node for node in tree.body
              if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)) and node.name in wanted]
     assert {node.name for node in nodes} == wanted
@@ -61,7 +61,7 @@ def _new_db():
 
 
 
-def test_same_plate_does_not_merge_distinct_physical_dvrs():
+def test_same_plate_and_jt808_id_do_not_merge_distinct_physical_dvrs():
     async def scenario():
         client, db = _new_db()
         try:
@@ -76,7 +76,7 @@ def test_same_plate_does_not_merge_distinct_physical_dvrs():
                     "tenant_id": "tenant-A",
                     "empresa_id": "tenant-A",
                     "manufacturer": "STREAMAX",
-                    "vendor_terminal_id": "SER001",
+                    "vendor_terminal_id": "SAME01",
                     "vehicle_plate": "ABC-123",
                 },
                 {
@@ -86,7 +86,7 @@ def test_same_plate_does_not_merge_distinct_physical_dvrs():
                     "tenant_id": "tenant-A",
                     "empresa_id": "tenant-A",
                     "manufacturer": "STREAMAX",
-                    "vendor_terminal_id": "SER002",
+                    "vendor_terminal_id": "SAME01",
                     "vehicle_plate": "ABC-123",
                 },
             ])
