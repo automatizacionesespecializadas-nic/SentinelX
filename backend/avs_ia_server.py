@@ -5712,19 +5712,12 @@ async def avs_ia_debug_identity_resolve_open(
 
 
 async def _resolve_active_terminal_id(db, requested_id: str) -> tuple[str, str]:
-    """Resuelve qué terminal_id usar realmente para encolar comandos.
+    """Resuelve el ID de transporte sin inferir identidad por IP/conexión.
 
-    Problema: el panel conoce la cámara por su ICCID canónico (p.ej.
-    89505039106061652316), pero el servicio TCP standalone registra la
-    conexión live con el id que haya resuelto (p.ej. "unknown-100.64.0.1-49014").
-    Si encolamos con el ICCID, el dispatcher del standalone no encuentra
-    el writer en active_connections y el comando se queda pending
-    indefinidamente.
-
-    Estrategia: miramos active_terminals del heartbeat. Si el requested_id
-    está ahí, lo usamos. Si no, y hay EXACTAMENTE un unknown-* activo,
-    usamos ese (asumiendo que es la misma cámara — el healer lo migrará
-    después). Devolvemos (effective_id, reason).
+    El terminal_id solicitado es la única clave autorizada. Nunca se sustituye
+    por unknown-* aunque exista una sola conexión: eso podría enviar comandos
+    a otro DVR y mezclar ciclos de vida. Si el standalone no reconoce el ID
+    canónico, la operación no se redirige a otro socket.
     """
     try:
         hb = await db["avs_ia_server_health"].find_one(
@@ -5739,20 +5732,10 @@ async def _resolve_active_terminal_id(db, requested_id: str) -> tuple[str, str]:
         if ls and (datetime.now(timezone.utc) - ls).total_seconds() > 60:
             return (requested_id, "heartbeat_stale")
         active = hb.get("active_terminals") or []
-        if requested_id in active:
-            return (requested_id, "direct_match")
-        # Buscar un unknown-* como fallback (standalone viejo no resuelve
-        # ICCID). Si hay uno solo, lo usamos.
-        unknowns = [a for a in active if isinstance(a, str) and a.startswith("unknown-")]
-        if len(unknowns) == 1:
-            return (unknowns[0], "unknown_proxy")
-        if len(unknowns) > 1:
-            return (requested_id, f"multiple_unknowns_{len(unknowns)}")
-        return (requested_id, "no_active_match")
+        return (requested_id, "direct_match" if requested_id in active else "no_active_match")
     except Exception:
         logger.exception("_resolve_active_terminal_id falló")
         return (requested_id, "error")
-
 
 @avs_ia_router.post("/terminals/{keep_id}/merge-from/{obsolete_id}")
 async def avs_ia_terminal_merge(
