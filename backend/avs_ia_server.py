@@ -6486,7 +6486,8 @@ async def avs_ia_tenant_ftp_credentials(
     tenant = await db.empresas.find_one({"id": tenant_id, "deleted_at": None}, {"_id": 1})
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant no encontrado")
-    password = secrets.token_urlsafe(32)
+    # Streamax AD Plus compatibility: keep FTP PASS within the 22-byte field limit.
+    password = secrets.token_urlsafe(15)
     now = datetime.now(timezone.utc)
     await db["avs_ia_tenant_ftp"].update_one(
         {"tenant_id": tenant_id},
@@ -9296,14 +9297,14 @@ async def send_media_file_upload_cmd(
     except OSError as exc:
         raise ValueError(f"Could not resolve FTP server host: {server_host}") from exc
     host_b = ftp_server_ip.encode("ascii")
-    # Streamax AD Plus FTP client treats the credential/path strings as
-    # C-style strings on some firmware builds. Keep the JT/T 1078 length
-    # prefixes authoritative, but include a trailing NUL inside each
-    # declared string length so USER, PASS and the remote path cannot bleed
-    # into the following field on those devices.
-    user_b = str(username).encode("utf-8") + b"\x00"
-    pass_b = str(password).encode("utf-8") + b"\x00"
-    path_b = str(file_path).encode("utf-8") + b"\x00"
+    # JT/T 1078 0x9206 strings are length-prefixed. Do not append C NUL
+    # terminators: Streamax AD Plus interprets the following length byte as
+    # part of the FTP credential when an extra terminator is included.
+    user_b = str(username).encode("ascii")
+    pass_b = str(password).encode("ascii")
+    path_b = str(file_path).encode("ascii")
+    if len(pass_b) > 22:
+        raise ValueError("Streamax AD Plus FTP password must be <=22 ASCII bytes")
     if any(len(v) > 255 for v in (host_b, user_b, pass_b, path_b)):
         raise ValueError("FTP host, username, password and path must each be <=255 bytes")
     start_bcd = _media_time_to_bcd6(start_time)
