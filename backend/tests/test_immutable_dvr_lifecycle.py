@@ -219,7 +219,7 @@ def test_new_sim_can_be_explicitly_linked_to_existing_physical_dvr():
             assert device["active_iccid"] == new_iccid
             assert device["active_terminal_id"] == new_iccid
             assert set(device["terminal_ids"]) == {"OLD-SIM", new_iccid}
-            assert {item["iccid"] for item in device["iccid_history"]} == {new_iccid}
+            assert {item["iccid"] for item in device["iccid_history"]} == {old_iccid, new_iccid}
             claim = await db.avs_ia_iccid_claims.find_one({"_id": new_iccid})
             assert claim["status"] == "active"
             assert claim["internal_device_id"] == physical_uuid
