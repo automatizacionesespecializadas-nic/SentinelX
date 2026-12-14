@@ -111,9 +111,11 @@ class TenantAuthorizer(DummyAuthorizer):
             )
             if r.status_code != 200 or not r.json().get("ok"):
                 log.warning(
-                    "FTP auth rejected raw_user_chars=%s normalized=%s normalized_user=%s pass_chars=%s status=%s",
+                    "FTP auth rejected raw_user_chars=%s normalized=%s normalized_user=%s user_ascii=%s user_hex=%s pass_chars=%s status=%s",
                     len(str(username or "")), normalized_username != str(username or ""),
-                    normalized_username, len(str(password or "")), r.status_code,
+                    normalized_username, repr(str(username or "")[:80]),
+                    bytes(str(username or ""), "utf-8", errors="replace").hex(),
+                    len(str(password or "")), r.status_code,
                 )
                 raise AuthenticationFailed("Credenciales FTP inválidas")
             if normalized_username != str(username or ""):
