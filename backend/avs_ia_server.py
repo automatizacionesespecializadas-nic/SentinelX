@@ -1708,11 +1708,12 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             logger.error("[avs-ia] media withheld: terminal has no immutable identity terminal=%s media_id=%s",
                          terminal_id, media_id)
             return
+        # A fragmented 0x0801 can begin before a legitimate SIM-history
+        # consolidation changes the terminal's canonical internal_device_id.
+        # Keep the assembled UUID as a signal, but decide only after verifying
+        # that BOTH the media-pending record and linked alert belong to the
+        # terminal's currently assigned immutable identity.
         assembled_uuid = str(parsed.get("internal_device_id") or "").strip()
-        if assembled_uuid and assembled_uuid != media_uuid:
-            logger.error("[avs-ia] media withheld: fragment assembly belongs to previous identity terminal=%s media_id=%s",
-                         terminal_id, media_id)
-            return
         pending = await db["avs_ia_media_pending"].find_one(
             {"terminal_id": terminal_id, "media_id": media_id, "internal_device_id": media_uuid}
         )
@@ -1745,6 +1746,24 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             except Exception:
                 alert = None
         alert_uuid = str((alert or {}).get("internal_device_id") or "").strip()
+        if assembled_uuid and assembled_uuid != media_uuid:
+            # Permit only the stale assembly marker case where the current
+            # media_id is explicitly pending for this identity and its linked
+            # alert independently confirms the same identity. Otherwise keep
+            # the original cross-device evidence protection.
+            pending_uuid = str((pending or {}).get("internal_device_id") or "").strip()
+            if pending_uuid != media_uuid or not alert or alert_uuid != media_uuid:
+                logger.error(
+                    "[avs-ia] media withheld: stale fragment identity not corroborated by current pending+alert "
+                    "terminal=%s media_id=%s",
+                    terminal_id, media_id,
+                )
+                return
+            logger.warning(
+                "[avs-ia] accepted reassembled media after verified identity consolidation "
+                "terminal=%s media_id=%s",
+                terminal_id, media_id,
+            )
         if alert and not alert_uuid:
             await db["avs_ia_media_pending"].update_one(
                 {"terminal_id": terminal_id, "media_id": media_id, "internal_device_id": media_uuid},
