@@ -1,4 +1,4 @@
-import os, logging, threading, time, mimetypes, socket, subprocess
+import os, logging, threading, time, mimetypes, socket, subprocess, re
 from pathlib import Path
 import requests
 from pyftpdlib.authorizers import DummyAuthorizer, AuthenticationFailed
@@ -32,13 +32,51 @@ PASV_PORT=int(os.getenv("FTP_PASV_EXTERNAL_PORT","30000"))
 UPLOADS=set()
 LOCK=threading.Lock()
 
+def _normalize_streamax_ftp_username(username):
+    """Recover the tenant UUID when AD Plus appends the 0x9206 password-length byte to USER."""
+    raw = str(username or "").strip()
+    match = re.match(
+        r"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(.*)$",
+        raw,
+        flags=re.DOTALL,
+    )
+    if not match:
+        return raw
+    tenant_id, suffix = match.groups()
+    if not suffix:
+        return tenant_id
+    first = suffix[0]
+    # 0x9206 uses a one-byte password length. 0x2B (43) appeared as '+'
+    # with the legacy 43-byte password; 20 bytes appears as a control byte.
+    if first == "+" or ord(first) < 0x20:
+        log.warning(
+            "Streamax FTP USER normalized tenant UUID prefix; raw_user_chars=%s suffix_chars=%s marker=0x%02x",
+            len(raw), len(suffix), ord(first),
+        )
+        return tenant_id
+    return raw
+
+
 class TenantAuthorizer(DummyAuthorizer):
     def has_user(self, username): return bool(username)
     def validate_authentication(self, username, password, handler):
+        normalized_username = _normalize_streamax_ftp_username(username)
         try:
-            r=requests.post(AUTH_URL,json={"username":username,"password":password},headers={"X-AVS-IA-FTP-TOKEN":TOKEN},timeout=12)
+            r=requests.post(
+                AUTH_URL,
+                json={"username":normalized_username,"password":password},
+                headers={"X-AVS-IA-FTP-TOKEN":TOKEN},
+                timeout=12,
+            )
             if r.status_code != 200 or not r.json().get("ok"):
+                log.warning(
+                    "FTP auth rejected raw_user_chars=%s normalized=%s pass_chars=%s status=%s",
+                    len(str(username or "")), normalized_username != str(username or ""),
+                    len(str(password or "")), r.status_code,
+                )
                 raise AuthenticationFailed("Credenciales FTP inválidas")
+            if normalized_username != str(username or ""):
+                log.info("FTP Streamax tenant authentication accepted after USER normalization")
         except AuthenticationFailed: raise
         except Exception:
             log.exception("FTP auth backend unavailable")
