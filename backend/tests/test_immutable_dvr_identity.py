@@ -26,7 +26,7 @@ def _load_identity_helpers():
     source = SERVER_FILE.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(SERVER_FILE))
     wanted = {"_get_or_create_dvr_identity", "_get_or_create_hardware_identity",
-              "_claim_active_iccid", "_release_iccid_claim",
+              "_get_or_create_plate_identity", "_claim_active_iccid", "_release_iccid_claim",
               "_ensure_internal_device_ids_locked", "ensure_internal_device_ids"}
     nodes = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name in wanted]
     assert {node.name for node in nodes} == wanted
@@ -56,6 +56,35 @@ def _new_db():
     client = AsyncIOMotorClient(MONGO_URL, serverSelectionTimeoutMS=5000)
     name = "sentinelx_identity_test_" + uuid.uuid4().hex
     return client, client[name]
+
+
+
+def test_same_tenant_and_plate_reuses_physical_dvr_identity():
+    async def scenario():
+        client, db = _new_db()
+        try:
+            await db.command("ping")
+            now = datetime.now(timezone.utc)
+            first = await HELPERS["_get_or_create_plate_identity"](
+                db, "ABC-123", "tenant-A", str(uuid.uuid4()), None, now
+            )
+            second = await HELPERS["_get_or_create_plate_identity"](
+                db, "abc 123", "tenant-A", str(uuid.uuid4()), None, now
+            )
+            other_tenant = await HELPERS["_get_or_create_plate_identity"](
+                db, "ABC123", "tenant-B", str(uuid.uuid4()), None, now
+            )
+
+            assert first["_id"] == second["_id"]
+            assert first["dvr_id"] == second["dvr_id"]
+            assert first["_id"] != other_tenant["_id"]
+            assert first["plate_key"] == "tenant-A:ABC123"
+            assert other_tenant["plate_key"] == "tenant-B:ABC123"
+        finally:
+            await client.drop_database(db.name)
+            client.close()
+
+    _run(scenario())
 
 
 def test_iccid_claim_is_atomic_and_reuse_requires_release():
