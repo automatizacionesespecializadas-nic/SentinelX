@@ -125,7 +125,7 @@ async def ensure_internal_device_ids(db) -> dict:
     """
     scanned = 0
     assigned = 0
-    cursor = db.avs_ia_terminals.find({}, {"_id": 1, "internal_device_id": 1})
+    cursor = db.avs_ia_terminals.find({}, {"_id": 1, "internal_device_id": 1, "iccid": 1, "deleted_at": 1, "superseded_by": 1})
     async for doc in cursor:
         scanned += 1
         current = str(doc.get("internal_device_id") or "").strip()
@@ -145,10 +145,35 @@ async def ensure_internal_device_ids(db) -> dict:
         result = await db.avs_ia_terminals.update_one(query, {"$set": {"internal_device_id": new_id}})
         assigned += int(result.modified_count or 0)
 
+    # Claim ICCID activo: solo registros no eliminados ni superseded.
+    claim_active = bool(
+        re.fullmatch(r"\\d{18,22}", str(doc.get("iccid") or "").strip())
+        and not doc.get("deleted_at")
+        and not doc.get("superseded_by")
+    )
+    await db.avs_ia_terminals.update_one(
+        {"_id": doc["_id"], "iccid_claim_active": {"$ne": claim_active}},
+        {"$set": {"iccid_claim_active": claim_active}},
+    )
+
     # La restricción también cubre DVR eliminados: su historial conserva identidad.
     await db.avs_ia_terminals.create_index([("internal_device_id", 1)], unique=True, name="uniq_avs_ia_internal_device_id")
-    logger.info("[avs-ia][identity] UUID migration complete scanned=%s assigned=%s", scanned, assigned)
-    return {"scanned": scanned, "assigned": assigned}
+    duplicate_claims = await db.avs_ia_terminals.aggregate([
+        {"$match": {"iccid_claim_active": True}},
+        {"$group": {"_id": "$iccid", "count": {"$sum": 1}}},
+        {"$match": {"count": {"$gt": 1}}},
+        {"$limit": 10},
+    ]).to_list(length=10)
+    if duplicate_claims:
+        logger.error("[avs-ia][identity] ICCID duplicates prevent unique claim index: %s", duplicate_claims)
+    else:
+        await db.avs_ia_terminals.create_index(
+            [("iccid", 1)], unique=True,
+            partialFilterExpression={"iccid_claim_active": True},
+            name="uniq_active_dvr_iccid",
+        )
+    logger.info("[avs-ia][identity] UUID migration complete scanned=%s assigned=%s duplicate_iccids=%s", scanned, assigned, len(duplicate_claims))
+    return {"scanned": scanned, "assigned": assigned, "duplicate_iccids": duplicate_claims}
 
 
 def _next_server_seq(terminal_id: str) -> int:
@@ -597,6 +622,25 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         # llegó con header BCD en ceros y body vacío en el 0x0100).
         old_id = getattr(writer, "_avs_ia_resolved_id", None)
 
+        if new_id:
+            # Rechazar ICCID ya reclamado por otro DVR activo. Nunca fusionar
+            # dos registros ni mover su historial por coincidencia de SIM.
+            conflict = await db.avs_ia_terminals.find_one(
+                {
+                    "$or": [{"iccid": iccid}, {"terminal_id": iccid}],
+                    "deleted_at": None,
+                    "superseded_by": {"$exists": False},
+                    "terminal_id": {"$ne": new_id},
+                },
+                {"_id": 0, "terminal_id": 1, "internal_device_id": 1, "tenant_id": 1},
+            )
+            if conflict:
+                logger.error(
+                    "[avs-ia][identity] ICCID REJECTED duplicate_active_iccid=%s existing_terminal=%s new_terminal=%s",
+                    iccid, conflict.get("terminal_id"), new_id,
+                )
+                return
+
         if new_id and old_id and new_id != old_id:
             # Re-bindear la conexión con la identidad real
             try:
@@ -644,7 +688,12 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         )
                         res_tm = await db.telemetry.update_many(
                             {"terminal_id": old_id},
-                            {"$set": {"terminal_id": new_id, "migrated_from": old_id}},
+                            {"$set": {
+                                "ignored_pre_assignment": True,
+                                "ignored_reason": "event_received_before_dvr_identity_and_assignment",
+                                "ignored_at": datetime.now(timezone.utc),
+                                "migrated_from": old_id,
+                            }},
                         )
                         logger.info(
                             f"[avs-ia] backfill unknown→{new_id}: "
@@ -663,6 +712,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             "last_peer": f"{peer[0]}:{peer[1]}" if peer else None,
             "peer_ip": peer[0] if peer else None,
             "connection_status": "online",
+            "iccid_claim_active": True if iccid and re.fullmatch(r"\\d{18,22}", iccid) else False,
         }
         for src, dst in [
             ("iccid", "iccid"),
@@ -5955,6 +6005,20 @@ async def avs_ia_terminal_assignment(
         if assigned_tenant != tenant_id:
             raise HTTPException(status_code=409, detail="Este DVR ya está vinculado a otro tenant. Solicite la reasignación a un super administrador.")
         raise HTTPException(status_code=409, detail="Este DVR ya está registrado en tu empresa. Eliminá primero el registro existente para liberar su ID de SIM.")
+    iccid = str(terminal.get("iccid") or "").strip()
+    if not re.fullmatch(r"\\d{18,22}", iccid):
+        raise HTTPException(status_code=409, detail="El DVR todavía no tiene un ICCID verificado por JT808. No se puede asignar.")
+    iccid_conflict = await db.avs_ia_terminals.find_one(
+        {
+            "$or": [{"iccid": iccid}, {"terminal_id": iccid}],
+            "deleted_at": None,
+            "superseded_by": {"$exists": False},
+            "terminal_id": {"$ne": terminal_id},
+        },
+        {"_id": 0, "terminal_id": 1, "tenant_id": 1},
+    )
+    if iccid_conflict:
+        raise HTTPException(status_code=409, detail="Este ICCID ya está registrado en otro DVR activo. No se asignó para evitar mezclar historiales.")
     now = datetime.now(timezone.utc)
     assignment_fields = {
         "tenant_id": tenant_id, "empresa_id": tenant_id, "cliente_id": None,
@@ -6202,6 +6266,7 @@ async def avs_ia_terminal_delete(
             "$set": {
                 "deleted_at": now, "deleted_by": user.user_id,
                 "enabled": False, "assignment_status": "released",
+                "iccid_claim_active": False,
             },
             "$unset": {"tenant_id": "", "empresa_id": "", "cliente_id": "",
                        "cliente_nombre": "", "driver_id": "", "driver_name": "",
