@@ -909,6 +909,11 @@ export function AvsIaPanel() {
     // la alerta. Abrimos la pestaña inmediatamente para evitar el bloqueador
     // de popups y reintentamos únicamente mientras la evidencia siga pendiente.
     const popup = Platform.OS === "web" ? window.open("about:blank", "_blank") : null;
+    if (popup) {
+      popup.document.title = "Preparando video";
+      popup.document.body.style.cssText = "margin:0;background:#0f172a;color:#fff;font:16px system-ui;display:grid;place-items:center;min-height:100vh;text-align:center";
+      popup.document.body.textContent = "Preparando video del evento… El reproductor se abrirá automáticamente cuando termine la carga.";
+    }
     try {
       const token = await getToken();
       const endpoint = `/api/avs-ia/alerts/${encodeURIComponent(alertId)}/evidence-url?kind=${kind}`;
@@ -940,6 +945,9 @@ export function AvsIaPanel() {
 
   const requestAlertVideo = async (alertId: string) => {
     setVideoRequestBusyId(alertId);
+    // Abrir la pestaña durante el gesto del usuario, antes de esperar la API,
+    // para que el navegador no bloquee el popup.
+    void openAlertEvidence(alertId, "video");
     try {
       const token = await getToken();
       const result: any = await apiPost(
@@ -949,12 +957,9 @@ export function AvsIaPanel() {
       );
       if (result?.already_available) {
         pushDbg(`✓ El video del evento ${alertId} ya está en Bucket`);
-        await openAlertEvidence(alertId, "video");
       } else {
         pushDbg(`↻ Solicitud de video encolada para evento ${alertId} · DVR ${result?.terminal_id || "asociado"} · CH${result?.channel || "?"}`);
-        // Abrimos la página desde el primer clic. El reproductor queda esperando
-        // mientras el backend y el DVR completan la transferencia FTP.
-        void openAlertEvidence(alertId, "video");
+        // La pestaña de preparación ya está abierta desde el primer clic.
       }
     } catch (e: any) {
       const message = e?.message || String(e);
