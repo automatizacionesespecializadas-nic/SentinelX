@@ -321,7 +321,9 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
     assigned = 0
     cursor = db.avs_ia_terminals.find(
         {},
-        {"_id": 1, "internal_device_id": 1, "iccid": 1, "deleted_at": 1, "superseded_by": 1},
+        {"_id": 1, "internal_device_id": 1, "dvr_id": 1, "iccid": 1, "deleted_at": 1,
+         "superseded_by": 1, "manufacturer": 1, "vendor_terminal_id": 1,
+         "serial_number": 1, "terminal_id": 1, "tenant_id": 1, "empresa_id": 1},
     )
     async for doc in cursor:
         scanned += 1
@@ -344,6 +346,52 @@ async def _ensure_internal_device_ids_locked(db) -> dict:
                 query, {"$set": {"internal_device_id": new_id}}
             )
             assigned += int(result.modified_count or 0)
+            current = new_id
+
+        # Backfill público e identidad física. Solo equipos activos; las bajas
+        # conservan su identidad histórica y nunca se reactivan por un serial.
+        if not doc.get("deleted_at") and not doc.get("superseded_by"):
+            now = datetime.now(timezone.utc)
+            physical = await _get_or_create_hardware_identity(
+                db,
+                str(doc.get("manufacturer") or ""),
+                str(doc.get("vendor_terminal_id") or doc.get("serial_number") or ""),
+                current,
+                str(doc.get("dvr_id") or "") or None,
+                now,
+            )
+            physical_id = str(physical.get("_id") or current)
+            public_id = str(physical.get("dvr_id") or "")
+            if public_id:
+                await db.avs_ia_terminals.update_one(
+                    {"_id": doc["_id"]},
+                    {"$set": {"internal_device_id": physical_id, "dvr_id": public_id}},
+                )
+            if physical_id != current:
+                # Correlación demostrada por fabricante + serial físico:
+                # trasladamos solo la clave de identidad, nunca tenant ni evidencia.
+                await db.avs_ia_alertas.update_many(
+                    {"terminal_id": doc.get("terminal_id"), "internal_device_id": current},
+                    {"$set": {"internal_device_id": physical_id}},
+                )
+                await db.telemetry.update_many(
+                    {"terminal_id": doc.get("terminal_id"), "internal_device_id": current},
+                    {"$set": {"internal_device_id": physical_id}},
+                )
+                await db.avs_ia_iccid_claims.update_many(
+                    {"terminal_id": doc.get("terminal_id"), "internal_device_id": current, "status": "active"},
+                    {"$set": {"internal_device_id": physical_id}},
+                )
+                await db.avs_ia_commands_pending.update_many(
+                    {"terminal_id": doc.get("terminal_id"), "internal_device_id": current,
+                     "status": {"$in": ["pending", "sent"]}},
+                    {"$set": {"internal_device_id": physical_id}},
+                )
+            await db.avs_ia_devices.update_one(
+                {"_id": physical_id},
+                {"$set": {"tenant_id": doc.get("tenant_id"), "empresa_id": doc.get("empresa_id"),
+                          "updated_at": now}},
+            )
 
         iccid = str(doc.get("iccid") or "").strip()
         claim_active = bool(
