@@ -3538,6 +3538,28 @@ async def avs_ia_terminals(request: Request, user: CurrentUser = Depends(get_cur
             {"_id": 0},
         ).sort("last_seen_at", -1)
     ]
+    # Los datos variables pertenecen a la identidad física, no a una SIM.
+    identity_ids = list({
+        str(row.get("internal_device_id") or "").strip()
+        for row in rows if str(row.get("internal_device_id") or "").strip()
+    })
+    devices_by_id = {}
+    if identity_ids:
+        devices_by_id = {
+            str(device.get("_id")): device
+            async for device in db.avs_ia_devices.find(
+                {"_id": {"$in": identity_ids}},
+                {"_id": 1, "dvr_id": 1, "alias": 1, "vehicle_plate": 1, "vin": 1,
+                 "driver_id": 1, "driver_name": 1, "driver_code": 1},
+            )
+        }
+        for row in rows:
+            device = devices_by_id.get(str(row.get("internal_device_id") or "").strip())
+            if device:
+                for field in ("dvr_id", "alias", "vehicle_plate", "vin",
+                              "driver_id", "driver_name", "driver_code"):
+                    if field in device:
+                        row[field] = device[field]
     # PROXY ONLINE: si una cámara canónica (ICCID) no está directamente en
     # active_terminals pero SÍ hay un unknown-<peer_ip>-* activo cuyo IP
     # coincide con el peer_ip canónico, consideramos a la cámara ONLINE.
@@ -6843,6 +6865,9 @@ async def avs_ia_terminal_assignment(
         {"_id": next_internal_device_id},
         {"$set": {"tenant_id": tenant_id, "empresa_id": tenant_id, "alias": alias,
                   "vehicle_plate": vehicle_plate or None, "vin": vehicle_vin or None,
+                  "driver_id": assignment_fields.get("driver_id"),
+                  "driver_name": assignment_fields.get("driver_name"),
+                  "driver_code": assignment_fields.get("driver_code"),
                   "status": "active", "updated_at": now},
          "$addToSet": {"terminal_ids": terminal_id}},
     )
@@ -6929,7 +6954,9 @@ async def avs_ia_terminal_details(
     q = {"terminal_id": terminal_id, "superseded_by": {"$exists": False}, "deleted_at": None}
     if user.role != "super_admin":
         q["tenant_id"] = str(user.empresa_id)
-    terminal = await db.avs_ia_terminals.find_one(q, {"_id": 0, "tenant_id": 1, "empresa_id": 1})
+    terminal = await db.avs_ia_terminals.find_one(
+        q, {"_id": 0, "tenant_id": 1, "empresa_id": 1, "internal_device_id": 1}
+    )
     if not terminal:
         raise HTTPException(status_code=404, detail="DVR no encontrado en este tenant")
     tenant = str(terminal.get("tenant_id") or "")
@@ -6959,6 +6986,15 @@ async def avs_ia_terminal_details(
     else:
         fields.update({"driver_id": None, "driver_name": None, "driver_code": None})
     await db.avs_ia_terminals.update_one(q, {"$set": fields})
+    internal_device_id = str(terminal.get("internal_device_id") or "").strip()
+    if internal_device_id:
+        await db.avs_ia_devices.update_one(
+            {"_id": internal_device_id},
+            {"$set": {
+                **fields,
+                "updated_at": fields["details_updated_at"],
+            }},
+        )
     return {"ok": True, "terminal_id": terminal_id, **fields}
 
 
