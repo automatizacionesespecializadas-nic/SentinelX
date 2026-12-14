@@ -1593,7 +1593,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     "superseded_by": {"$in": [None, ""]},
                     "enabled": {"$ne": False},
                 },
-                {"_id": 0, "terminal_id": 1},
+                {"_id": 0, "terminal_id": 1, "internal_device_id": 1},
             )
             if not assigned_terminal:
                 logger.warning(
@@ -1620,6 +1620,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     },
                     "$setOnInsert": {
                         "first_seen_at": datetime.now(timezone.utc),
+                        "internal_device_id": str(uuid.uuid4()),
                         "auto_registered": True,
                     },
                 },
@@ -1632,6 +1633,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             gps = parsed["gps"]
             doc = {
                 "terminal_id": terminal_id,
+                "internal_device_id": assigned_terminal.get("internal_device_id"),
                 "lat": gps["lat"],
                 "lon": gps["lon"],
                 "speed_kmh": gps["speed_kmh"],
@@ -1704,10 +1706,11 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                 now = datetime.now(timezone.utc)
                 terminal_scope = await db.avs_ia_terminals.find_one(
                     {"terminal_id": terminal_id},
-                    {"_id": 0, "tenant_id": 1, "empresa_id": 1},
+                    {"_id": 0, "tenant_id": 1, "empresa_id": 1, "internal_device_id": 1},
                 ) or {}
                 event_fields = {
                     "terminal_id": terminal_id,
+                    "internal_device_id": terminal_scope.get("internal_device_id"),
                     "tenant_id": terminal_scope.get("tenant_id"),
                     "empresa_id": terminal_scope.get("empresa_id"),
                     "source": f"jt808_0x0200_tlv_0x{tlv_id:02X}",
@@ -1975,7 +1978,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             {"_id": 0, "tenant_id": 1, "empresa_id": 1, "cliente_id": 1,
              "terminal_id": 1, "alias": 1, "placa": 1, "vehicle_plate": 1,
              "vehicle_name": 1, "nombre_vehiculo": 1, "vin": 1,
-             "driver_id": 1, "driver_name": 1, "driver_code": 1},
+             "driver_id": 1, "driver_name": 1, "driver_code": 1,
+             "internal_device_id": 1},
         )
         if not registered_terminal or not (
             registered_terminal.get("empresa_id") or registered_terminal.get("tenant_id")
@@ -2284,6 +2288,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             event_record = {
                 **{k: v for k, v in alarm_doc.items() if v is not None},
                 "terminal_id": terminal_id,
+                "internal_device_id": registered_terminal.get("internal_device_id"),
                 "terminal_snapshot": terminal_snapshot,
                 "received_at": event_now,
                 "last_seen_at": event_now,
