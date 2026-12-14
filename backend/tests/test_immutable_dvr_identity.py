@@ -303,6 +303,42 @@ def test_confirmed_test_dvr_pair_merges_to_dvr_000001_and_preserves_history():
                 "89505039106061652316", "89505303105485168716"
             }
 
+            # A marker must not hide later drift: the next startup repairs it.
+            await db.avs_ia_terminals.update_one(
+                {"terminal_id": "89505303105485168716"},
+                {"$set": {"internal_device_id": superseded_uuid, "dvr_id": "DVR-000002"}},
+            )
+            await db.avs_ia_alertas.update_one(
+                {"terminal_id": "89505303105485168716"},
+                {"$set": {"internal_device_id": superseded_uuid, "dvr_id": "DVR-000002"}},
+            )
+            await db.telemetry.update_one(
+                {"terminal_id": "89505303105485168716"},
+                {"$set": {"internal_device_id": superseded_uuid, "dvr_id": "DVR-000002"}},
+            )
+            await db.avs_ia_iccid_claims.update_one(
+                {"terminal_id": "89505303105485168716"},
+                {"$set": {"internal_device_id": superseded_uuid}},
+            )
+            repair = await HELPERS["_consolidate_known_test_dvr_pair"](db, now)
+            assert repair["merged"] is True
+            repaired_terminal = await db.avs_ia_terminals.find_one(
+                {"terminal_id": "89505303105485168716"}
+            )
+            repaired_alert = await db.avs_ia_alertas.find_one(
+                {"terminal_id": "89505303105485168716"}
+            )
+            repaired_telemetry = await db.telemetry.find_one(
+                {"terminal_id": "89505303105485168716"}
+            )
+            repaired_claim = await db.avs_ia_iccid_claims.find_one(
+                {"terminal_id": "89505303105485168716"}
+            )
+            assert repaired_terminal["internal_device_id"] == canonical_uuid
+            assert repaired_terminal["dvr_id"] == "DVR-000001"
+            assert all(x["internal_device_id"] == canonical_uuid for x in [
+                repaired_alert, repaired_telemetry, repaired_claim
+            ])
             again = await HELPERS["_consolidate_known_test_dvr_pair"](db, now)
             assert again["already_applied"] is True
         finally:
