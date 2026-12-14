@@ -1,0 +1,21 @@
+name: AVS-IA identity guard syntax
+
+on:
+  push:
+    branches:
+      - "fix/iccid-identity-guard-20261214"
+    paths:
+      - "backend/avs_ia_server.py"
+      - "backend/avs_ia_standalone.py"
+      - ".github/workflows/avs-ia-identity-syntax.yml"
+
+jobs:
+  python-compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile modified AVS-IA modules
+        run: python -m py_compile backend/avs_ia_server.py backend/avs_ia_standalone.py
