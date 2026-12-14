@@ -1254,7 +1254,18 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             except Exception:
                 alert = None
         alert_uuid = str((alert or {}).get("internal_device_id") or "").strip()
-        if alert and alert_uuid and alert_uuid != media_uuid:
+        if alert and not alert_uuid:
+            await db["avs_ia_media_pending"].update_one(
+                {"terminal_id": terminal_id, "media_id": media_id, "internal_device_id": media_uuid},
+                {"$set": {"status": "identity_unverified",
+                          "last_error": "linked_alert_missing_internal_device_id",
+                          "last_received_at": datetime.now(timezone.utc)}},
+                upsert=True,
+            )
+            logger.error("[avs-ia] media withheld: linked alert has no immutable identity terminal=%s media_id=%s alert=%s",
+                         terminal_id, media_id, alert_id)
+            return
+        if alert and alert_uuid != media_uuid:
             await db["avs_ia_media_pending"].update_one(
                 {"terminal_id": terminal_id, "media_id": media_id, "internal_device_id": media_uuid},
                 {"$set": {"status": "identity_mismatch",
@@ -2583,6 +2594,20 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
                     # Reassemble JT808 subpackets before passing large media payloads
                     # or multi-page 0x1205 recording inventories to the handler.
                     if parsed.get("is_fragmented"):
+                        # A TCP connection can outlive an ICCID release/reuse.
+                        # Include the immutable DVR lifecycle in the assembly key
+                        # so fragments from different registrations never combine.
+                        fragment_identity = ""
+                        if parsed.get("msg_id") == 0x0801:
+                            fragment_terminal = await db.avs_ia_terminals.find_one(
+                                {"terminal_id": parsed["terminal_id"]},
+                                {"_id": 0, "internal_device_id": 1},
+                            ) or {}
+                            fragment_identity = str(fragment_terminal.get("internal_device_id") or "").strip()
+                            if not fragment_identity:
+                                logger.warning("[avs-ia] fragmented media rejected: no internal identity terminal=%s",
+                                               parsed["terminal_id"])
+                                continue
                         total = int(parsed.get("package_total") or 0)
                         index = int(parsed.get("package_index") or 0)
                         if total > 4096 or index < 1 or index > total:
@@ -2598,7 +2623,8 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
                         # stable transfer identity; grouping by seq_num strands every
                         # fragment in a separate incomplete assembly.
                         is_media_upload = parsed["msg_id"] == 0x0801
-                        key = (parsed["msg_id"], total) if is_media_upload else (parsed["msg_id"], parsed["seq_num"])
+                        key = ((parsed["msg_id"], total, fragment_identity)
+                               if is_media_upload else (parsed["msg_id"], parsed["seq_num"]))
                         now = datetime.now(timezone.utc)
                         # Bound memory if a terminal disconnects mid-transfer.
                         for stale_key, stale_entry in list(fragments.items()):
@@ -2623,10 +2649,12 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
                         if entry is None:
                             entry = {
                                 "total": total, "parts": {}, "base": parsed,
-                                "media_id": first_media_id, "last_seen_at": now,
+                                "media_id": first_media_id, "internal_device_id": fragment_identity or None,
+                                "last_seen_at": now,
                             }
                             fragments[key] = entry
-                        if entry["total"] != total:
+                        if (entry["total"] != total
+                                or (is_media_upload and entry.get("internal_device_id") != fragment_identity)):
                             fragments.pop(key, None)
                             logger.warning("[avs-ia] fragmented message total mismatch key=%s", key)
                             continue
