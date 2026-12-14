@@ -159,6 +159,29 @@ async def _release_iccid_claim(db, iccid: Optional[str], internal_device_id: Opt
     )
 
 
+def _assert_current_dvr_alert_identity(terminal: dict, alert: dict) -> str:
+    """Fail closed if evidence belongs to another DVR lifecycle or tenant."""
+    terminal_uuid = str((terminal or {}).get("internal_device_id") or "").strip()
+    alert_uuid = str((alert or {}).get("internal_device_id") or "").strip()
+    if not terminal_uuid or not alert_uuid or terminal_uuid != alert_uuid:
+        raise HTTPException(
+            status_code=409,
+            detail="La evidencia pertenece a otra identidad del DVR o no tiene UUID verificable",
+        )
+    terminal_tenant = str((terminal or {}).get("tenant_id") or "")
+    alert_tenant = str((alert or {}).get("tenant_id") or "")
+    terminal_company = str((terminal or {}).get("empresa_id") or "")
+    alert_company = str((alert or {}).get("empresa_id") or "")
+    if (not terminal_tenant or not terminal_company
+            or terminal_tenant != alert_tenant
+            or terminal_company != alert_company):
+        raise HTTPException(
+            status_code=409,
+            detail="La evidencia no pertenece a la asignación vigente del DVR",
+        )
+    return terminal_uuid
+
+
 async def ensure_internal_device_ids(db) -> dict:
     """Ejecuta la migración bajo un lock Mongo compartido entre workers."""
     from pymongo import ReturnDocument
@@ -6027,10 +6050,7 @@ async def avs_ia_ftp_ingest(
     })
     if not alert:
         raise HTTPException(status_code=404, detail="Alerta no encontrada para ese terminal y empresa")
-    terminal_uuid = str(terminal.get("internal_device_id") or "").strip()
-    alert_uuid = str(alert.get("internal_device_id") or "").strip()
-    if not terminal_uuid or not alert_uuid or terminal_uuid != alert_uuid:
-        raise HTTPException(status_code=409, detail="La evidencia pertenece a otra identidad del DVR o no tiene UUID verificable")
+    terminal_uuid = _assert_current_dvr_alert_identity(terminal, alert)
     event_stamp = alert.get("device_time") or alert.get("received_at")
     if event_stamp:
         try:
@@ -6137,6 +6157,7 @@ async def avs_ia_subiao_ingest(
     })
     if not alert:
         raise HTTPException(status_code=404, detail="Alerta no encontrada para el terminal")
+    _assert_current_dvr_alert_identity(terminal, alert)
     tenant_id = str(alert.get("tenant_id") or terminal.get("tenant_id") or "")
     company_id = str(alert.get("empresa_id") or terminal.get("empresa_id") or "")
     if not tenant_id or not company_id:
