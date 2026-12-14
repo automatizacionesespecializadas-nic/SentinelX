@@ -5630,8 +5630,8 @@ async def avs_ia_terminal_resolve_by_sim(
     user: CurrentUser = Depends(require_roles("admin_empresa", "super_admin")),
 ):
     """Resuelve un DVR conocido por los seis dígitos visibles del SIM."""
-    needle = re.sub(r"\\D", "", str(digits or ""))
-    if not re.fullmatch(r"\\d{6}", needle):
+    needle = re.sub(r"\D", "", str(digits or ""))
+    if not re.fullmatch(r"\d{6}", needle):
         raise HTTPException(status_code=422, detail="Ingresá exactamente los 6 dígitos identificadores del SIM")
     db = request.app.state.db
     cursor = db.avs_ia_terminals.find(
