@@ -602,7 +602,7 @@ async def _process_pending_doc(coll, doc) -> None:
             # misma colección mediante /ftp-auth. No dependemos de que un operador
             # haya generado manualmente las credenciales del tenant.
             if not tenant_ftp or not tenant_ftp.get("password_encrypted"):
-                ftp_password = secrets.token_urlsafe(32)
+                ftp_password = secrets.token_urlsafe(15)
                 now = _utcnow()
                 await ftp_coll.update_one(
                     {"tenant_id": tenant_id},
@@ -624,6 +624,24 @@ async def _process_pending_doc(coll, doc) -> None:
                     {"$set": {"enabled": True, "updated_at": _utcnow()}},
                 )
             ftp_password = decrypt_ftp_password(tenant_ftp["password_encrypted"])
+            # Streamax AD Plus firmware accepts at most 22 ASCII bytes in
+            # the FTP password field. Rotate legacy 43-char credentials in
+            # the shared tenant collection so Gateway and DVR use one secret.
+            if len(ftp_password.encode("ascii", errors="ignore")) != len(ftp_password) or len(ftp_password.encode("ascii")) > 22:
+                ftp_password = secrets.token_urlsafe(15)
+                now = _utcnow()
+                await ftp_coll.update_one(
+                    {"tenant_id": tenant_id},
+                    {"$set": {
+                        "password_hash": hash_secret(ftp_password),
+                        "password_encrypted": encrypt_ftp_password(ftp_password),
+                        "enabled": True,
+                        "updated_at": now,
+                        "updated_by": "avs_ia_tcp_ftp_compat_rotation",
+                    }},
+                )
+                log.warning("[avs-ia] rotated legacy FTP credential to Streamax-compatible length tenant=%s password_bytes=%s",
+                            tenant_id, len(ftp_password.encode("ascii")))
             # Reencolar descargas anteriores que fallaron únicamente por la
             # ausencia de credenciales; así no se pierde la prueba ya enviada.
             retry_result = await coll.database["avs_ia_commands_pending"].update_many(
