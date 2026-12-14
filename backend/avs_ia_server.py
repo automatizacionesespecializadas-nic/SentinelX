@@ -1168,12 +1168,24 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             logger.warning("[avs-ia] 0x0800 too short terminal=%s", terminal_id)
             return
         media_id = int.from_bytes(body[0:4], "big")
+        media_terminal = await db.avs_ia_terminals.find_one(
+            {"terminal_id": terminal_id},
+            {"_id": 0, "internal_device_id": 1},
+        ) or {}
+        media_uuid = str(media_terminal.get("internal_device_id") or "").strip()
+        if not media_uuid:
+            logger.warning("[avs-ia] 0x0800 withheld: terminal has no immutable identity terminal=%s media_id=%s",
+                           terminal_id, media_id)
+            writer.write(build_general_ack(term_bcd, server_seq, client_seq, msg_id))
+            await writer.drain()
+            return
         meta = {"media_type": body[4], "media_format": body[5],
                 "event_code": body[6], "channel": body[7],
                 "metadata_received_at": datetime.now(timezone.utc)}
         await db["avs_ia_media_pending"].update_one(
-            {"terminal_id": terminal_id, "media_id": media_id},
-            {"$set": {"terminal_id": terminal_id, "media_id": media_id, **meta},
+            {"terminal_id": terminal_id, "media_id": media_id, "internal_device_id": media_uuid},
+            {"$set": {"terminal_id": terminal_id, "media_id": media_id,
+                      "internal_device_id": media_uuid, **meta},
              "$setOnInsert": {"status": "metadata_received"}},
             upsert=True,
         )
@@ -1198,23 +1210,32 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         }
         content_type = mime_map.get(media_format, "application/octet-stream")
         media_kind = "photo" if media_type == 0 else ("video" if media_type in (2, 3) else "other")
-        pending = await db["avs_ia_media_pending"].find_one({"terminal_id": terminal_id, "media_id": media_id})
+        terminal_doc = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id}) or {}
+        media_uuid = str(terminal_doc.get("internal_device_id") or "").strip()
+        if not media_uuid:
+            logger.error("[avs-ia] media withheld: terminal has no immutable identity terminal=%s media_id=%s",
+                         terminal_id, media_id)
+            return
+        pending = await db["avs_ia_media_pending"].find_one(
+            {"terminal_id": terminal_id, "media_id": media_id, "internal_device_id": media_uuid}
+        )
         if not pending:
             recent_capture = await db["avs_ia_commands_pending"].find_one(
-                {"terminal_id": terminal_id, "cmd": "capture_photo",
-                 "status": {"$in": ["sent", "acknowledged"]},
+                {"terminal_id": terminal_id, "internal_device_id": media_uuid,
+                 "cmd": "capture_photo", "status": {"$in": ["sent", "acknowledged"]},
                  "created_at": {"$gte": datetime.now(timezone.utc) - timedelta(minutes=5)}},
                 sort=[("created_at", -1)],
             )
             if recent_capture:
                 pending = {
                     "terminal_id": terminal_id,
+                    "internal_device_id": media_uuid,
                     "media_id": media_id,
                     "alert_id": (recent_capture.get("params") or {}).get("alert_id"),
                     "capture_command_id": str(recent_capture.get("_id")),
                 }
                 await db["avs_ia_media_pending"].update_one(
-                    {"terminal_id": terminal_id, "media_id": media_id},
+                    {"terminal_id": terminal_id, "media_id": media_id, "internal_device_id": media_uuid},
                     {"$set": {**pending, "status": "upload_received"}},
                     upsert=True,
                 )
@@ -1226,7 +1247,18 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                 alert = await db.avs_ia_alertas.find_one({"_id": ObjectId(str(alert_id))})
             except Exception:
                 alert = None
-        terminal_doc = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id}) or {}
+        alert_uuid = str((alert or {}).get("internal_device_id") or "").strip()
+        if alert and alert_uuid and alert_uuid != media_uuid:
+            await db["avs_ia_media_pending"].update_one(
+                {"terminal_id": terminal_id, "media_id": media_id, "internal_device_id": media_uuid},
+                {"$set": {"status": "identity_mismatch",
+                          "last_error": "alert_belongs_to_previous_dvr_identity",
+                          "last_received_at": datetime.now(timezone.utc)}},
+                upsert=True,
+            )
+            logger.error("[avs-ia] media withheld: alert identity mismatch terminal=%s media_id=%s alert=%s",
+                         terminal_id, media_id, alert_id)
+            return
         company_id = str((alert or {}).get("empresa_id") or terminal_doc.get("empresa_id") or "")
         tenant_id = str((alert or {}).get("tenant_id") or terminal_doc.get("tenant_id") or "")
         if not tenant_id or not company_id:
