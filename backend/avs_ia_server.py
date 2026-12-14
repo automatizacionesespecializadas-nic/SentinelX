@@ -6597,10 +6597,16 @@ async def avs_ia_ftp_ingest(
     stored_filename = _event_video_filename(alert) if slot == "video_completo" else filename
     key = f"SentinelX/{tenant_id}/{company_id}/AVS_IA/{terminal_id}/{date_part}/{alert_id}/{stored_filename}"
     now = datetime.now(timezone.utc)
+    # S3-compatible user metadata headers must be ASCII. Event labels may
+    # contain accents, so normalize the metadata value while preserving
+    # the original event label in MongoDB.
+    event_name_metadata = unicodedata.normalize(
+        "NFKD", str(alert.get("alarm_type_label") or "Evento IA")
+    ).encode("ascii", "ignore").decode("ascii")
     try:
         stored = await avs_storage.put_bytes(key, payload, content_type=content_type, metadata={
             "tenant_id": tenant_id, "empresa_id": company_id, "terminal_id": terminal_id,
-            "alert_id": alert_id, "media_kind": slot, "event_name": alert.get("alarm_type_label") or "Evento IA",
+            "alert_id": alert_id, "media_kind": slot, "event_name": event_name_metadata,
             "source": "avs_ia_ftp_gateway",
         })
         entry = {"kind": slot, "key": stored["key"], "content_type": content_type,
