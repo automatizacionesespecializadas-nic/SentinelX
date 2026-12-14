@@ -5966,6 +5966,10 @@ async def avs_ia_ftp_ingest(
     })
     if not alert:
         raise HTTPException(status_code=404, detail="Alerta no encontrada para ese terminal y empresa")
+    terminal_uuid = str(terminal.get("internal_device_id") or "").strip()
+    alert_uuid = str(alert.get("internal_device_id") or "").strip()
+    if not terminal_uuid or not alert_uuid or terminal_uuid != alert_uuid:
+        raise HTTPException(status_code=409, detail="La evidencia pertenece a otra identidad del DVR o no tiene UUID verificable")
     event_stamp = alert.get("device_time") or alert.get("received_at")
     if event_stamp:
         try:
@@ -6008,8 +6012,9 @@ async def avs_ia_ftp_ingest(
             {"_id": alert_oid}, {"$set": update, "$push": {"evidence_files": entry}},
         )
         await db["avs_ia_commands_pending"].update_one(
-            {"terminal_id": terminal_id, "cmd": "download_video",
-             "params.alert_id": alert_id, "status": {"$in": ["sent", "pending"]}},
+            {"terminal_id": terminal_id, "internal_device_id": terminal_uuid,
+             "cmd": "download_video", "params.alert_id": alert_id,
+             "status": {"$in": ["sent", "pending"]}},
             {"$set": {"status": "completed", "completed_at": now,
                       "uploaded_filename": filename, "uploaded_key": key}},
         )
