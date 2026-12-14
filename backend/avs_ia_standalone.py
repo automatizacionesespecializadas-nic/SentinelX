@@ -663,6 +663,7 @@ async def _process_pending_doc(coll, doc) -> None:
                 resource_type=int(params.get("resource_type", 2)),
                 stream_type=int(params.get("stream_type", 1)),
                 storage_location=int(params.get("storage_location", 1)),
+                task_execution_condition=int(params.get("task_execution_condition", 4)),
             )
             await coll.update_one({"_id": doc["_id"]}, {"$set": {
                 "status": "sent", "sent_at": _utcnow(), "result": res,
