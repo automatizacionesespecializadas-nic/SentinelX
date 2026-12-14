@@ -2111,6 +2111,81 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         logger.info("[avs-ia] <- JT1078 0x1205 terminal=%s query_seq=%s total=%s parsed=%s",
                     terminal_id, query_seq, total, len(resources))
         return
+    # JT/T 1078 0x1206: resultado de la subida FTP del comando 0x9206.
+    # Body: upload_command_seq (WORD) + result (BYTE: 0=success, 1=failure).
+    if msg_id == 0x1206:
+        body = parsed.get("body", b"") or b""
+        if len(body) < 3:
+            logger.warning("[avs-ia] 0x1206 too short terminal=%s len=%s", terminal_id, len(body))
+            return
+        upload_seq = int.from_bytes(body[0:2], "big")
+        result = int(body[2])
+        now = datetime.now(timezone.utc)
+        result_text = "success" if result == 0 else "failure" if result == 1 else f"unknown({result})"
+        terminal_doc = await db.avs_ia_terminals.find_one(
+            {"terminal_id": terminal_id}, {"_id": 0, "internal_device_id": 1}
+        ) or {}
+        media_uuid = str(terminal_doc.get("internal_device_id") or "").strip()
+        upload_cmd = await db["avs_ia_commands_pending"].find_one({
+            "terminal_id": terminal_id,
+            "internal_device_id": media_uuid,
+            "cmd": "download_video",
+            "jt_msg_id": "0x9206",
+            "$or": [
+                {"jt_seq": upload_seq},
+                {"jt_seq": str(upload_seq)},
+                {"result.seq": upload_seq},
+                {"result.seq": str(upload_seq)},
+            ],
+        }, sort=[("created_at", -1)])
+        if upload_cmd:
+            await db["avs_ia_commands_pending"].update_one(
+                {"_id": upload_cmd["_id"]},
+                {"$set": {
+                    "ftp_status": "completed" if result == 0 else "failed",
+                    "ftp_result_code": result,
+                    "ftp_result_text": result_text,
+                    "ftp_result_received_at": now,
+                    "status": "completed" if result == 0 else "error",
+                    **({"completed_at": now} if result == 0 else {"errored_at": now, "error": "DVR reported FTP upload failure"}),
+                }},
+            )
+            alert_id = str((upload_cmd.get("params") or {}).get("alert_id") or "")
+            if alert_id:
+                try:
+                    from bson import ObjectId
+                    alert_update = {
+                        "video_ftp_result": result,
+                        "video_ftp_result_text": result_text,
+                        "video_ftp_result_at": now,
+                    }
+                    if result != 0:
+                        alert_update["video_status"] = "ftp_failed"
+                    else:
+                        # The FTP completion notice precedes Gateway->Bucket ingest.
+                        # Do not mark the evidence uploaded until ftp-ingest confirms S3.
+                        alert_update["video_status"] = "ftp_received"
+                    await db.avs_ia_alertas.update_one(
+                        {"_id": ObjectId(alert_id)}, {"$set": alert_update}
+                    )
+                except Exception:
+                    logger.exception("[avs-ia] Could not update alert after 0x1206 alert=%s", alert_id)
+        else:
+            logger.warning(
+                "[avs-ia] 0x1206 without matching 0x9206 terminal=%s seq=%s result=%s",
+                terminal_id, upload_seq, result_text,
+            )
+        if not parsed.get("fragment_ack_sent"):
+            try:
+                writer.write(build_general_ack(term_bcd, server_seq, client_seq, msg_id))
+                await writer.drain()
+            except Exception:
+                logger.exception("[avs-ia] Could not ACK 0x1206 terminal=%s", terminal_id)
+        logger.info(
+            "[avs-ia] <- JT1078 0x1206 terminal=%s upload_seq=%s result=%s matched=%s",
+            terminal_id, upload_seq, result_text, bool(upload_cmd),
+        )
+        return
     # ── 0x0001 — Respuesta General del Terminal (ACK del DVR a NUESTROS
     # comandos 0x9101/0x9102/0x8107/etc.). Clave para saber si el DVR
     # recibió el comando y si lo aceptó o lo rechazó.
@@ -9182,9 +9257,14 @@ async def send_media_file_upload_cmd(
     except OSError as exc:
         raise ValueError(f"Could not resolve FTP server host: {server_host}") from exc
     host_b = ftp_server_ip.encode("ascii")
-    user_b = str(username).encode("utf-8")
-    pass_b = str(password).encode("utf-8")
-    path_b = str(file_path).encode("utf-8")
+    # Streamax AD Plus FTP client treats the credential/path strings as
+    # C-style strings on some firmware builds. Keep the JT/T 1078 length
+    # prefixes authoritative, but include a trailing NUL inside each
+    # declared string length so USER, PASS and the remote path cannot bleed
+    # into the following field on those devices.
+    user_b = str(username).encode("utf-8") + b"\\x00"
+    pass_b = str(password).encode("utf-8") + b"\\x00"
+    path_b = str(file_path).encode("utf-8") + b"\\x00"
     if any(len(v) > 255 for v in (host_b, user_b, pass_b, path_b)):
         raise ValueError("FTP host, username, password and path must each be <=255 bytes")
     start_bcd = _media_time_to_bcd6(start_time)
