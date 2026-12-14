@@ -1901,13 +1901,21 @@ function AlertInlineDetail({
           <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver foto</Text>
         </TouchableOpacity>
         {(() => {
-          const videoReady = alert.video_status === "uploaded" || !!alert.video_completo_key || !!alert.video_antes_key || !!alert.video_despues_key;
-          const videoFailed = ["ftp_failed", "ftp_not_configured", "no_recording"].includes(String(alert.video_status || ""));
+          const videoReady = alert.video_status === "uploaded" || !!alert.video_completo_key || !!alert.video_antes_key || !!alert.video_despues_key ||
+            (alert.evidence_status === "uploaded" && String(alert.evidence_content_type || "").startsWith("video/"));
           const stage = String(alert.video_status || "");
-          const progress = videoReady ? 100 : stage === "ftp_received" ? 78 : stage === "download_queued" ? 42 : stage === "resource_found" ? 28 : stage === "query_pending" ? 16 : requestVideoBusy ? 10 : 0;
-          const label = requestVideoBusy ? "Enviando solicitud…" : videoReady ? "Ver video" : progress > 0 && !videoFailed ? (stage === "ftp_received" ? "Guardando video…" : stage === "download_queued" ? "DVR preparando video…" : "Buscando video…") : "Solicitar video";
+          const statusAt = alert.video_requested_at || alert.video_query_requested_at || alert.video_resource_query_at;
+          const statusAgeMs = statusAt ? Date.now() - new Date(statusAt).getTime() : 0;
+          const staleProcess = !videoReady && statusAgeMs > 5 * 60 * 1000;
+          const activeProcess = !videoReady && !staleProcess && ["query_pending", "resource_found", "download_queued", "ftp_received"].includes(stage);
+          // No hay porcentaje de bytes expuesto por el DVR/Gateway. Solo se
+          // completa en verde cuando el backend confirma el archivo guardado.
+          const progress = videoReady ? 100 : 0;
+          const label = requestVideoBusy ? "Enviando solicitud…" : videoReady ? "Ver video" :
+            activeProcess ? (stage === "ftp_received" ? "Confirmando video…" : stage === "download_queued" ? "DVR preparando video…" : stage === "resource_found" ? "Video localizado…" : "Buscando video…") :
+            "Solicitar video";
           const action = videoReady ? onViewVideo : onRequestVideo;
-          const disabled = requestVideoBusy || (!videoReady && progress > 0 && !videoFailed);
+          const disabled = requestVideoBusy || activeProcess;
           return (
             <TouchableOpacity
               onPress={action}
