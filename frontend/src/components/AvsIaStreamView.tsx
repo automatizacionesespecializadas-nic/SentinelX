@@ -158,6 +158,9 @@ export function AvsIaStreamView({
     flvRef.current = null;
     setStreamData(null);
     setStatus(`Cambiando a CH ${ch}…`);
+    // Cada canal nuevo comienza siempre en sub-stream/Baja, aunque el
+    // canal anterior estuviera reproduciendo en Alta.
+    setHiQuality(false);
     setChannel(ch);
   }, [channel, starting, talkback]);
 
