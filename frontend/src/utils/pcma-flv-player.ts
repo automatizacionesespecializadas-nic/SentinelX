@@ -210,7 +210,24 @@ export function startPcmaFlvPlayer(
         const soundFormat = (flags >> 4) & 0x0f;
         // 7 = G.711 A-law PCM (nuestra única ruta soportada acá)
         if (soundFormat === 7) {
-          const payload = tail.subarray(12, 11 + dataSize);
+          const flvPayload = tail.subarray(12, 11 + dataSize);
+          // Streamax AD Plus can wrap each G.711 frame in the same 4-byte
+          // length header used by its audio transport: 00 01 <words> 00.
+          // A 324-byte JT1078 PCMA payload is commonly 4 header bytes +
+          // 320 A-law samples. Those header bytes are NOT audio; decoding
+          // them as A-law inserts a periodic click/noise every frame.
+          // Strip only when the header self-validates against the exact
+          // remaining payload length; otherwise preserve every byte.
+          let payload = flvPayload;
+          if (
+            flvPayload.length > 4 &&
+            flvPayload[0] === 0x00 &&
+            flvPayload[1] === 0x01 &&
+            flvPayload[3] === 0x00 &&
+            flvPayload[2] * 2 === flvPayload.length - 4
+          ) {
+            payload = flvPayload.subarray(4);
+          }
           const out = new Int16Array(payload.length);
           for (let i = 0; i < payload.length; i++) {
             out[i] = ALAW_TABLE[payload[i]];
