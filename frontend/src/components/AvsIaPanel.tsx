@@ -1979,22 +1979,15 @@ function AlertInlineDetail({
           <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver foto</Text>
         </TouchableOpacity>
         {(() => {
-          const videoReady = alert.video_status === "uploaded" || !!alert.video_completo_key || !!alert.video_antes_key || !!alert.video_despues_key ||
-            (alert.evidence_status === "uploaded" && String(alert.evidence_content_type || "").startsWith("video/"));
+          // Solo el MP4 completo almacenado habilita la reproducción.
+          const videoReady = alert.video_status === "uploaded" && !!alert.video_completo_key;
           const stage = String(alert.video_status || "");
-          const statusAt = alert.video_requested_at || alert.video_query_requested_at || alert.video_resource_query_at;
-          const statusAgeMs = statusAt ? Date.now() - new Date(statusAt).getTime() : 0;
-          const staleProcess = !videoReady && statusAgeMs > 5 * 60 * 1000;
-          const activeProcess = !videoReady && !staleProcess && ["query_pending", "resource_found", "download_queued", "ftp_received"].includes(stage);
-          // No hay porcentaje de bytes expuesto por el DVR/Gateway. Solo se
-          // completa en verde cuando el backend confirma el archivo guardado.
           const progress = videoReady ? 100 : 0;
-          const label = requestVideoBusy ? "Enviando solicitud…" : videoConfirmBusy ? "Verificando carga…" : videoReady ? "Ver video" :
-            activeProcess ? (stage === "ftp_received" ? "Confirmando video…" : stage === "download_queued" ? "DVR preparando video…" : stage === "resource_found" ? "Video localizado…" : "Buscando video…") :
-            "Solicitar video";
-          const confirmingUpload = !videoReady && stage === "ftp_received";
-          const action = videoReady ? onViewVideo : confirmingUpload ? onConfirmVideo : onRequestVideo;
-          const disabled = requestVideoBusy || (confirmingUpload ? videoConfirmBusy : activeProcess);
+          const label = videoReady ? "Ver video" : "Generando video…";
+          // La generación es automática al crear el evento; no se solicita ni
+          // se confirma manualmente desde la tarjeta. El panel se refresca cada 8 s.
+          const action = videoReady ? onViewVideo : (stage === "ftp_received" ? onConfirmVideo : onRequestVideo);
+          const disabled = !videoReady || requestVideoBusy || videoConfirmBusy;
           return (
             <TouchableOpacity
               onPress={action}
