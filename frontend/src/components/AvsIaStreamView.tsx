@@ -572,6 +572,15 @@ export function AvsIaStreamView({
             try { player.destroy(); } catch { /* noop */ }
             if (flvRef.current === player) flvRef.current = null;
             flvPlaying = false;
+
+            // MediaMSEError deja HTMLMediaElement.error activo. No basta con
+            // crear otro flv.js Player: appendBuffer seguirá fallando sobre
+            // el mismo <video>. Desasociar MSE y ejecutar load() reinicia el
+            // estado de error del elemento antes de adjuntar el nuevo player.
+            if (type === "MediaError" || video.error) {
+              clearMediaSource();
+            }
+
             retryTimer = setTimeout(() => {
               if (!cancelled && !hlsFallbackStarted) startFlv();
             }, 1200);
