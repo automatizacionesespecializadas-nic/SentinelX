@@ -207,7 +207,8 @@ export function AvsIaStreamView({
             break;
           }
         } catch {
-          previousSourceGone = true;
+          // Sin respuesta del resolver no podemos asegurar que la fuente vieja se liberó.
+          previousSourceGone = false;
           break;
         }
         setStatus(`Esperando liberar CH${prevChannel}… (${i + 1}/12s)`);
