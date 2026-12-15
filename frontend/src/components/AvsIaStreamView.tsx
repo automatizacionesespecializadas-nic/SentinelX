@@ -309,7 +309,6 @@ export function AvsIaStreamView({
     let mediaRetries = 0;
     let hlsFallbackStarted = false;
     let flvPlaying = false;
-    let caughtUpToLive = false;
     const flvUrl = streamData?.flv_url;
     const hlsUrl = streamData?.hls_url;
     const video = videoRef.current;
@@ -318,18 +317,15 @@ export function AvsIaStreamView({
     video.muted = true;
 
     const catchUpToLive = () => {
-      // Solo corregir el atraso inicial una vez. Ejecutarlo en progress y
-      // timeupdate provocaba seeks repetidos mientras MSE aún construía el
-      // buffer, lo que podía interrumpir la reproducción HTTP-FLV.
-      if (caughtUpToLive) return;
       try {
         const ranges = video.buffered;
         if (!ranges || ranges.length < 1) return;
-        caughtUpToLive = true;
         const last = ranges.length - 1;
         const edge = ranges.end(last);
         const start = ranges.start(last);
-        if (edge - video.currentTime > 6) {
+        // Recuperar continuamente el borde vivo: esta fue la configuración
+        // validada durante la prueba estable de 120 segundos.
+        if (edge - video.currentTime > 4) {
           video.currentTime = Math.max(start + 0.05, edge - 2);
         }
       } catch { /* el rango puede cambiar mientras MSE actualiza */ }
@@ -344,7 +340,10 @@ export function AvsIaStreamView({
     video.onwaiting = () => setStatus("⏳ Buffering…");
     video.onstalled = () => setStatus("⚠️ Stream pausado (no llega buffer)");
     video.onerror = () => setStatus("⚠️ Error del reproductor");
+    video.addEventListener("progress", catchUpToLive);
+    video.addEventListener("loadeddata", catchUpToLive);
     video.addEventListener("canplay", catchUpToLive);
+    video.addEventListener("timeupdate", catchUpToLive);
 
     const clearMediaSource = () => {
       try { video.pause(); } catch { /* noop */ }
