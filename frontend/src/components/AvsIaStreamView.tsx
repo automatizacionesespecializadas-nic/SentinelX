@@ -135,6 +135,8 @@ export function AvsIaStreamView({
   // con mandar otro 0x9101; hay que cerrar primero con 0x9102 (ver
   // POST /stream/stop + 0x9102). Sin esto Alta y Baja mostraban igual.
   const lastSentQualityRef = React.useRef<boolean | null>(null);
+  // Canal de la última orden 0x9101 aceptada por el backend.
+  const lastSentChannelRef = React.useRef<number | null>(null);
 
   // ───── Canal físico del DVR (1-4 cámaras de la unidad) ─────
   // Los DVRs Streamax AD Plus típicamente exponen 1-4 canales según
@@ -171,6 +173,8 @@ export function AvsIaStreamView({
     // cerrarlo primero (0x9102). Sin esto, el DVR sigue pusheando con
     // el stream_type anterior y el usuario ve lo mismo.
     const prevQuality = lastSentQualityRef.current;
+    const prevChannel = lastSentChannelRef.current;
+    const channelChanged = prevChannel !== null && prevChannel !== channel;
     const forceQualityRestart = forceQualityRestartRef.current;
     forceQualityRestartRef.current = false;
 
@@ -194,7 +198,7 @@ export function AvsIaStreamView({
       await new Promise((res) => setTimeout(res, 1000));
     }
 
-    if (prevQuality !== null && (prevQuality !== hiQuality || forceQualityRestart)) {
+    if (prevQuality !== null && (channelChanged || prevQuality !== hiQuality || forceQualityRestart)) {
       // Limpiar el player YA: si no, sigue mostrando el stream viejo (HD)
       // y parece que Baja/Alta no hacen nada.
       try { hlsRef.current?.destroy?.(); } catch { /* noop */ }
@@ -203,16 +207,19 @@ export function AvsIaStreamView({
       flvRef.current = null;
       setStreamData(null);
       setStatus("Cerrando stream anterior (0x9102)…");
+      // Si cambió el canal, cerrar la sesión del CANAL ANTERIOR.
+      // Enviar el stop al canal nuevo deja viva la publicación anterior
+      // y puede impedir que el DVR abra/publice la nueva sesión JT1078.
+      const channelToStop = channelChanged ? prevChannel! : channel;
       try {
         await apiPost("/api/avs-ia/stream/stop", {
           terminal_id: terminalId,
-          channel,
+          channel: channelToStop,
           data_type: 0,
           stream_type: prevQuality ? 0 : 1,
         });
       } catch {
-        /* noop: si falla el stop, seguimos; el DVR a veces acepta
-           el nuevo 0x9101 sin close previo. */
+        /* noop: si falla el stop, seguimos; el DVR puede aceptar el nuevo 0x9101. */
       }
       // Darle al DVR ~1.5s para procesar el close + que LKM libere el stream
       await new Promise((res) => setTimeout(res, 1500));
@@ -221,13 +228,13 @@ export function AvsIaStreamView({
       for (let i = 0; i < 12; i++) {
         try {
           const gone: any = await apiGet(
-            `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${channel}`,
+            `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${channelToStop}`,
           );
           if (!gone?.found) break;
         } catch {
           break;
         }
-        setStatus(`Esperando que el stream anterior se cierre… (${i + 1}/12s)`);
+        setStatus(`Esperando que cierre CH ${channelToStop}… (${i + 1}/12s)`);
         await new Promise((res) => setTimeout(res, 1000));
       }
     }
@@ -245,6 +252,7 @@ export function AvsIaStreamView({
         stream_type: hiQuality ? 0 : 1,
       });
       lastSentQualityRef.current = hiQuality;
+      lastSentChannelRef.current = channel;
       // Primera respuesta del backend: trae una URL "optimista" construida
       // con template ANTES de que el DVR efectivamente publique. Si la
       // seteamos en streamData, el <video> intenta cargar una URL que no
