@@ -14,6 +14,13 @@ import { colors, spacing } from "@/src/theme";
 import { getBaseUrl, TOKEN_KEY } from "@/src/api/client";
 import { storage } from "@/src/utils/storage";
 
+// El resolver LKM también puede devolver una fuente JT1078 de solo audio
+// durante el arranque. Esa fuente sirve para escuchar, pero NO es un origen
+// válido para el reproductor de video (HLS devuelve 500 con PCMA).
+const hasVideoTrack = (tracks: unknown): boolean =>
+  Array.isArray(tracks) &&
+  tracks.some((track) => ["H264", "H265", "AVC", "HEVC"].includes(String(track).toUpperCase()));
+
 /**
  * AvsIaStreamView — pantalla completa de video + talkback para una cámara.
  * Se invoca como ruta /avs-ia/stream/[terminalId] en vez de modal, así el
@@ -282,7 +289,7 @@ export function AvsIaStreamView({
           );
           // HTTP-FLV inicia desde el GOP actual; no esperar a que HLS
           // cierre dos segmentos completos antes de mostrar video.
-          if (rr?.found && rr?.flv_url) {
+          if (rr?.found && hasVideoTrack(rr?.chosen_tracks) && rr?.flv_url) {
             setStreamData((prev) => ({
               ...(prev || { hls_url: null, flv_url: null, stream_id: null, queued: false, effective_terminal_id: null, id_resolution: null, command_id: null }),
               hls_url: rr?.hls_url ?? null,
@@ -294,7 +301,7 @@ export function AvsIaStreamView({
             found = true;
             break;
           }
-          if (rr?.found && rr?.hls_url && (await isPlaylistReady(rr.hls_url))) {
+          if (rr?.found && hasVideoTrack(rr?.chosen_tracks) && rr?.hls_url && (await isPlaylistReady(rr.hls_url))) {
             setStreamData((prev) => ({
               ...(prev || { hls_url: null, flv_url: null, stream_id: null, queued: false, effective_terminal_id: null, id_resolution: null, command_id: null }),
               hls_url: rr.hls_url,
@@ -452,7 +459,7 @@ export function AvsIaStreamView({
                 const rr: any = await apiGet(
                   `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${channel}`,
                 );
-                if (rr?.found && rr?.hls_url && rr.hls_url !== hlsUrl) {
+                if (rr?.found && hasVideoTrack(rr?.chosen_tracks) && rr?.hls_url && rr.hls_url !== hlsUrl) {
                   setStatus(`🔄 Stream republicado: ${String(rr?.chosen_stream_path || "").slice(-24)}`);
                   setStreamData((prev) => ({
                     ...(prev || { hls_url: null, flv_url: null, stream_id: null, queued: false, effective_terminal_id: null, id_resolution: null, command_id: null }),
