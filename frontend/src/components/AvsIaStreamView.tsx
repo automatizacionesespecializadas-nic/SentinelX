@@ -309,6 +309,9 @@ export function AvsIaStreamView({
     let mediaRetries = 0;
     let hlsFallbackStarted = false;
     let flvPlaying = false;
+    let flvRetries = 0;
+    let activeTransport: "flv" | "hls" = "flv";
+    let lastHardSeekAt = 0;
     const flvUrl = streamData?.flv_url;
     const hlsUrl = streamData?.hls_url;
     const video = videoRef.current;
@@ -317,15 +320,34 @@ export function AvsIaStreamView({
     video.muted = true;
 
     const catchUpToLive = () => {
+      // HLS.js administra su propio live-sync. No aplicar seeks manuales sobre
+      // su MediaSource: hacerlo compite con el controlador de latencia HLS.
+      if (activeTransport !== "flv") return;
       try {
         const ranges = video.buffered;
-        if (!ranges || ranges.length < 1) return;
+        if (!ranges || ranges.length < 1 || video.seeking) return;
         const last = ranges.length - 1;
         const edge = ranges.end(last);
         const start = ranges.start(last);
-        // Recuperar continuamente el borde vivo: esta fue la configuración
-        // validada durante la prueba estable de 120 segundos.
-        if (edge - video.currentTime > 4) {
+        const lag = edge - video.currentTime;
+        const now = Date.now();
+
+        // Corrección suave primero: evita reposicionar el playhead en cada
+        // timeupdate, que puede interrumpir el SourceBuffer de HTTP-FLV.
+        if (lag > 1.5 && lag <= 8) {
+          video.playbackRate = 1.08;
+          return;
+        }
+        if (lag <= 1.5) {
+          if (video.playbackRate !== 1) video.playbackRate = 1;
+          return;
+        }
+
+        // Solo un salto de recuperación ante atraso severo; nunca más de uno
+        // cada 6 s. El margen evita buscar fuera del GOP ya recibido.
+        if (lag > 8 && now - lastHardSeekAt >= 6000) {
+          lastHardSeekAt = now;
+          video.playbackRate = 1;
           video.currentTime = Math.max(start + 0.05, edge - 2);
         }
       } catch { /* el rango puede cambiar mientras MSE actualiza */ }
@@ -356,6 +378,7 @@ export function AvsIaStreamView({
         return;
       }
       if (watchdog) clearTimeout(watchdog);
+      activeTransport = "hls";
       setStatus(`Conectando HLS de respaldo… (intento ${attempt})`);
       const canNative = !!(video.canPlayType && video.canPlayType("application/vnd.apple.mpegurl"));
       const playNative = () => {
@@ -470,7 +493,22 @@ export function AvsIaStreamView({
         );
         flvRef.current = player;
         player.on(w.flvjs.Events.ERROR, (_type: any, detail: any) => {
-          fallbackToHls(String(detail || "error FLV"));
+          const reason = String(detail || "error FLV");
+          // Un corte transitorio del lector FLV no debe degradar de inmediato
+          // a HLS (cuyos GOP/segmentos pueden acumular decenas de segundos).
+          if (cancelled || hlsFallbackStarted) return;
+          try { player.pause(); } catch { /* noop */ }
+          try { player.unload(); } catch { /* noop */ }
+          try { player.detachMediaElement(); } catch { /* noop */ }
+          try { player.destroy(); } catch { /* noop */ }
+          if (flvRef.current === player) flvRef.current = null;
+          if (flvRetries < 2) {
+            flvRetries += 1;
+            setStatus(`HTTP-FLV interrumpido (${reason}); reconectando (${flvRetries}/2)…`);
+            retryTimer = setTimeout(() => { if (!cancelled) startFlv(); }, 1000 * flvRetries);
+            return;
+          }
+          fallbackToHls(`FLV agotó 2 reconexiones: ${reason}`);
         });
         player.attachMediaElement(video);
         player.load();
@@ -499,7 +537,11 @@ export function AvsIaStreamView({
       hlsRef.current = null;
       try { flvRef.current?.destroy?.(); } catch { /* noop */ }
       flvRef.current = null;
+      video.removeEventListener("progress", catchUpToLive);
+      video.removeEventListener("loadeddata", catchUpToLive);
       video.removeEventListener("canplay", catchUpToLive);
+      video.removeEventListener("timeupdate", catchUpToLive);
+      try { video.playbackRate = 1; } catch { /* noop */ }
       video.onplaying = null;
       video.onwaiting = null;
       video.onstalled = null;
