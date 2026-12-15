@@ -8930,7 +8930,13 @@ async def _build_talkback_ingest_url(
                         baseline_session_id and current_session_id
                         and current_session_id != baseline_session_id
                     )
-                    if is_new_id or session_changed or (allow_recent_existing and packet_recent):
+                    # El DVR puede conservar el mismo source ID y el mismo
+                    # session_id LKM si el socket JT1078 no se recrea. En ese
+                    # caso, un last_packet_time posterior al snapshot tomado
+                    # antes del 0x9101 demuestra actividad nueva en la sesión
+                    # ya existente. No aceptar solo packet_recent: debe haber
+                    # avance respecto al baseline para evitar reutilizar audio viejo.
+                    if is_new_id or session_changed or packet_advanced or (allow_recent_existing and packet_recent):
                         item["_talkback_session_changed"] = session_changed
                         item["_talkback_packet_advanced"] = packet_advanced
                         candidates.append(item)
