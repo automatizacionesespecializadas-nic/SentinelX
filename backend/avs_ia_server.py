@@ -6615,24 +6615,43 @@ async def avs_ia_ftp_ingest(
     if not alert:
         raise HTTPException(status_code=404, detail="Alerta no encontrada para ese terminal y empresa")
     terminal_uuid = _assert_current_dvr_alert_identity(terminal, alert)
-    event_stamp = alert.get("device_time") or alert.get("received_at")
-    if event_stamp:
+    # Resolve the event timestamp with the same fallback order as the 0x9206
+    # request path. MongoDB may return UTC datetimes without tzinfo.
+    event_dt = None
+    for event_stamp in (alert.get("device_time"), alert.get("received_at"), alert.get("created_at")):
+        if not event_stamp:
+            continue
         try:
-            event_dt = event_stamp if isinstance(event_stamp, datetime) else datetime.fromisoformat(str(event_stamp).replace("Z", "+00:00"))
-            # The request handler builds the FTP folder from _as_utc().
-            # Normalize the ingest-side timestamp the same way before comparing
-            # dates; otherwise an offset timestamp near midnight is rejected
-            # even though the DVR uploaded to the correct UTC date folder.
-            if event_dt.tzinfo is None:
-                event_dt = event_dt.replace(tzinfo=timezone.utc)
-            else:
-                event_dt = event_dt.astimezone(timezone.utc)
-            if event_dt.strftime("%Y-%m-%d") != date_part:
-                raise HTTPException(status_code=409, detail="La fecha de la ruta no coincide con la fecha de la alerta")
-        except HTTPException:
-            raise
+            parsed = event_stamp if isinstance(event_stamp, datetime) else datetime.fromisoformat(str(event_stamp).replace("Z", "+00:00"))
+            event_dt = parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+            break
         except Exception:
-            raise HTTPException(status_code=409, detail="No se pudo validar la fecha de la alerta")
+            continue
+    if event_dt:
+        event_date = event_dt.strftime("%Y-%m-%d")
+        if event_date != date_part:
+            # Streamax AD Plus writes the DVR-local calendar date into the
+            # MP4 filename while the FTP folder is generated in UTC. Around
+            # midnight those dates can differ by exactly one day. The alert,
+            # tenant, terminal and alert_id have already been matched above;
+            # accept only this timezone-boundary case and keep the FTP folder
+            # date as the canonical evidence location.
+            try:
+                route_day = datetime.strptime(date_part, "%Y-%m-%d").date()
+                event_day = event_dt.date()
+                day_delta = abs((route_day - event_day).days)
+            except Exception:
+                day_delta = 99
+            if day_delta != 1:
+                logger.error(
+                    "[avs-ia] FTP date mismatch rejected alert=%s route_date=%s event_date=%s",
+                    alert_id, date_part, event_date,
+                )
+                raise HTTPException(status_code=409, detail="La fecha de la ruta no coincide con la fecha de la alerta")
+            logger.warning(
+                "[avs-ia] FTP date boundary accepted alert=%s route_date=%s event_date=%s",
+                alert_id, date_part, event_date,
+            )
 
     stored_filename = _event_video_filename(alert) if slot == "video_completo" else filename
     key = f"SentinelX/{tenant_id}/{company_id}/AVS_IA/{terminal_id}/{date_part}/{alert_id}/{stored_filename}"
