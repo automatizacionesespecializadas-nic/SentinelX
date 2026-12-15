@@ -361,7 +361,11 @@ export function AvsIaStreamView({
     };
     video.onwaiting = () => setStatus("⏳ Buffering…");
     video.onstalled = () => setStatus("⚠️ Stream pausado (no llega buffer)");
-    video.onerror = () => setStatus("⚠️ Error del reproductor");
+    video.onerror = () => {
+      const mediaError = video.error;
+      const detail = mediaError?.code ? `MediaElementError ${mediaError.code}` : "MediaElementError";
+      fallbackToHls(detail);
+    };
     video.addEventListener("progress", catchUpToLive);
     video.addEventListener("loadeddata", catchUpToLive);
     video.addEventListener("canplay", catchUpToLive);
