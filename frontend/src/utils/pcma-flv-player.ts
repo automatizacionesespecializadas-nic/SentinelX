@@ -44,20 +44,9 @@ const ALAW_TABLE: Int16Array = (() => {
   return t;
 })();
 
-// ── Reducción de ruido (todo en el navegador, no toca la cámara) ──
-// G.711 es audio de telefonía (voz 300–3400 Hz). Lo que queda fuera de esa
-// banda es casi siempre ruido: motor/vibración abajo, siseo del micrófono
-// arriba. Además, una compuerta suave baja el volumen cuando solo hay ruido
-// de fondo y lo sube cuando alguien habla.
-const HIGHPASS_HZ = 150;      // corta rumble / motor
-const LOWPASS_HZ = 3400;      // corta siseo (fuera de la banda de voz)
-const NOISE_GATE_RMS = 0.01;  // ~ -40 dBFS: por debajo = solo ruido de fondo
-const GATE_ATTENUATION = 0.3; // volumen mientras solo hay ruido (1 = sin compuerta)
-
-// Supresión de impulsos de una sola muestra.
-// Corrige picos aislados sin aplastar transitorios ni consonantes de la voz.
-const SPIKE_DELTA_THRESHOLD = 6000;
-const NEIGHBOR_DELTA_MAX = 2500;
+// La ruta PCMA conserva la forma de onda original. No aplicar filtros,
+ // compuerta de ruido ni supresión de muestras: entregar la señal G.711
+ // decodificada sin alteraciones.
 
 export interface PcmaPlayerHandle {
   stop: () => void;
@@ -83,34 +72,10 @@ export function startPcmaFlvPlayer(
   let stopped = false;
   let liveNotified = false;
 
-  // AudioContext — usa el sampleRate del hardware; dejamos que el navegador
-  // re-samplee al pasar el buffer, para evitar glitches.
+  // AudioContext directo: evita alterar la señal PCMA con filtros o AGC.
   const Ctx = (window as any).AudioContext || (window as any).webkitAudioContext;
   const audioCtx = new Ctx();
-
-  // Cadena: fuente → pasa-altos → pasa-bajos → ganancia (compuerta) → salida.
-  // Si algo falla al crearla, se conecta directo (comportamiento anterior).
-  let outNode: any = audioCtx.destination;
-  let gateGain: any = null;
-  try {
-    const hp = audioCtx.createBiquadFilter();
-    hp.type = "highpass";
-    hp.frequency.value = HIGHPASS_HZ;
-    hp.Q.value = 0.707;
-    const lp = audioCtx.createBiquadFilter();
-    lp.type = "lowpass";
-    lp.frequency.value = LOWPASS_HZ;
-    lp.Q.value = 0.707;
-    gateGain = audioCtx.createGain();
-    gateGain.gain.value = 1;
-    hp.connect(lp);
-    lp.connect(gateGain);
-    gateGain.connect(audioCtx.destination);
-    outNode = hp;
-  } catch {
-    outNode = audioCtx.destination;
-    gateGain = null;
-  }
+  const outNode: any = audioCtx.destination;
 
   // Jitter buffer: acumulamos samples en chunks cortos y los disparamos
   // en bloques de ~200 ms. Esto evita los crackles que aparecían cuando
@@ -137,13 +102,9 @@ export function startPcmaFlvPlayer(
     const takeN = pendingBuf.length; // tomamos todo lo acumulado
     const buf = audioCtx.createBuffer(1, takeN, sampleRate);
     const ch0 = buf.getChannelData(0);
-    let sumSq = 0;
     for (let i = 0; i < takeN; i++) {
-      const v = pendingBuf[i] / 32768;
-      ch0[i] = v;
-      sumSq += v * v;
+      ch0[i] = pendingBuf[i] / 32768;
     }
-    const rms = Math.sqrt(sumSq / takeN);
     pendingBuf = [];
     const src = audioCtx.createBufferSource();
     src.buffer = buf;
@@ -157,16 +118,6 @@ export function startPcmaFlvPlayer(
       nextStartAt = now + 0.02;
     } else if (nextStartAt < now) {
       nextStartAt = now;
-    }
-    if (gateGain) {
-      try {
-        // Transición suave (60 ms) para que la compuerta no "chasquee".
-        gateGain.gain.setTargetAtTime(
-          rms < NOISE_GATE_RMS ? GATE_ATTENUATION : 1,
-          nextStartAt,
-          0.06,
-        );
-      } catch { /* noop */ }
     }
     src.start(nextStartAt);
     nextStartAt += takeN / sampleRate;
@@ -188,21 +139,9 @@ export function startPcmaFlvPlayer(
       diagRawPeak = Math.max(diagRawPeak, Math.abs(current));
       diagMaxDelta = Math.max(diagMaxDelta, Math.abs(delta));
       diagSamples++;
-      let cleaned = current;
-      if (i > 0 && i + 1 < samples.length) {
-        const previous = samples[i - 1];
-        const next = samples[i + 1];
-        if (
-          Math.abs(current - previous) > SPIKE_DELTA_THRESHOLD &&
-          Math.abs(current - next) > SPIKE_DELTA_THRESHOLD &&
-          Math.abs(next - previous) < NEIGHBOR_DELTA_MAX
-        ) {
-          cleaned = Math.round((previous + next) / 2);
-        }
-      }
-      if (cleaned !== current) diagImpulsesRemoved++;
-      diagCleanSumSq += cleaned * cleaned;
-      pendingBuf.push(cleaned);
+      // Copia exacta de cada muestra decodificada; solo diagnóstico.
+      diagCleanSumSq += current * current;
+      pendingBuf.push(current);
     }
     const diagNow = Date.now();
     if (diagSamples > 0 && diagNow - diagStartedAt >= 1000) {
