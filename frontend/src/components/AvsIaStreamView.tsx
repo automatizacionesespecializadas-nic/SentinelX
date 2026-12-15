@@ -380,6 +380,10 @@ export function AvsIaStreamView({
           droppedFrames: quality?.droppedVideoFrames ?? null,
           totalFrames: quality?.totalVideoFrames ?? null,
           flvStats: flvRef.current?.statisticsInfo ?? null,
+          nativeMediaError: video.error ? {
+            code: video.error.code,
+            message: video.error.message || null,
+          } : null,
         });
       } catch { /* diagnóstico pasivo: nunca interrumpir la reproducción */ }
     };
@@ -563,6 +567,16 @@ export function AvsIaStreamView({
           }
 
           if (watchdog) clearTimeout(watchdog);
+
+          // Un MediaError es fatal para esta sesión MSE: reconstruir otro
+          // flv.js sobre la misma URL no repara el bitstream/decoder que falló.
+          // Conmutar una sola vez a HLS evita repetir appendBuffer sobre un
+          // elemento que ya notificó error nativo.
+          if (type === "MediaError" || video.error) {
+            fallbackToHls(`error nativo de medios: ${reason}`);
+            return;
+          }
+
           if (flvRetries < 1) {
             flvRetries += 1;
             setStatus(`HTTP-FLV ${reason}; única recuperación controlada (1/1)…`);
@@ -572,14 +586,6 @@ export function AvsIaStreamView({
             try { player.destroy(); } catch { /* noop */ }
             if (flvRef.current === player) flvRef.current = null;
             flvPlaying = false;
-
-            // MediaMSEError deja HTMLMediaElement.error activo. No basta con
-            // crear otro flv.js Player: appendBuffer seguirá fallando sobre
-            // el mismo <video>. Desasociar MSE y ejecutar load() reinicia el
-            // estado de error del elemento antes de adjuntar el nuevo player.
-            if (type === "MediaError" || video.error) {
-              clearMediaSource();
-            }
 
             retryTimer = setTimeout(() => {
               if (!cancelled && !hlsFallbackStarted) startFlv();
