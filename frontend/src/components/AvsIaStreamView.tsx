@@ -217,10 +217,14 @@ export function AvsIaStreamView({
         setStatus(`Esperando liberar CH${prevChannel}… (${i + 1}/12s)`);
         await new Promise((res) => setTimeout(res, 1000));
       }
+      // LKM puede conservar temporalmente el registro JT1078 aunque el
+      // DVR ya haya recibido 0x9102. No convertir esa retención en un bloqueo:
+      // el siguiente resolve sigue exigiendo el canal solicitado y nunca
+      // debe aceptar el canal anterior como sustituto.
       if (!previousSourceGone) {
-        setStatus(`No se inició CH${channel}: LKM todavía informa el stream anterior CH${prevChannel}. Se evita reproducir el canal equivocado.`);
-        setStarting(false);
-        return;
+        setStatus(
+          `LKM aún conserva el registro anterior CH${prevChannel}; se continúa con la nueva solicitud CH${channel} y se validará estrictamente ese canal.`,
+        );
       }
       lastSentChannelRef.current = null;
       lastSentQualityRef.current = null;
