@@ -340,11 +340,13 @@ export function AvsIaStreamView({
 
         // Corrección suave primero: evita reposicionar el playhead en cada
         // timeupdate, que puede interrumpir el SourceBuffer de HTTP-FLV.
-        if (lag > 1.5 && lag <= 8) {
+        const softCatchupThreshold = channel === 2 ? 2.0 : 1.5;
+        const hardSeekTargetLatency = channel === 2 ? 2.0 : 1.0;
+        if (lag > softCatchupThreshold && lag <= 8) {
           video.playbackRate = 1.08;
           return;
         }
-        if (lag <= 1.5) {
+        if (lag <= softCatchupThreshold) {
           if (video.playbackRate !== 1) video.playbackRate = 1;
           return;
         }
@@ -354,7 +356,7 @@ export function AvsIaStreamView({
         if (lag > 8 && now - lastHardSeekAt >= 6000) {
           lastHardSeekAt = now;
           video.playbackRate = 1;
-          video.currentTime = Math.max(start + 0.05, edge - 2);
+          video.currentTime = Math.max(start + 0.05, edge - hardSeekTargetLatency);
         }
       } catch { /* el rango puede cambiar mientras MSE actualiza */ }
     };
@@ -473,9 +475,11 @@ export function AvsIaStreamView({
       try {
         try { hlsRef.current?.destroy?.(); } catch { /* noop */ }
         const hls = new w.Hls({
-          liveSyncDuration: 3,
-          liveMaxLatencyDuration: 9,
-          maxBufferLength: 6,
+          // Mantener márgenes diferenciados validados: CH2 necesita más
+          // tolerancia para evitar seeks/rebuffering; CH1 prioriza latencia.
+          liveSyncDuration: channel === 2 ? 3 : 2,
+          liveMaxLatencyDuration: channel === 2 ? 9 : 6,
+          maxBufferLength: channel === 2 ? 6 : 4,
           maxLiveSyncPlaybackRate: 1.25,
           lowLatencyMode: true,
           backBufferLength: 0,
@@ -537,6 +541,10 @@ export function AvsIaStreamView({
 
     const startFlv = async () => {
       if (!flvUrl) { fallbackToHls("sin URL FLV"); return; }
+      // Cada intento comienza sin asumir que el reproductor anterior sigue vivo.
+      flvPlaying = false;
+      lastMediaProgressAt = Date.now();
+      lastMediaTime = video.currentTime;
       setStatus("Conectando HTTP-FLV de baja latencia…");
       try {
         if (!w.flvjs) {
@@ -548,8 +556,10 @@ export function AvsIaStreamView({
         const player = w.flvjs.createPlayer(
           { type: "flv", url: flvUrl, isLive: true, hasAudio: false, hasVideo: true },
           {
-            enableStashBuffer: true,
-            stashInitialSize: 128 * 1024,
+            // FLV en vivo: sin stash para evitar latencia acumulada.
+            // La continuidad se gestiona con catch-up y watchdog de stalls.
+            enableStashBuffer: false,
+            stashInitialSize: 64 * 1024,
             lazyLoad: false,
             autoCleanupSourceBuffer: true,
             autoCleanupMaxBackwardDuration: 12,
