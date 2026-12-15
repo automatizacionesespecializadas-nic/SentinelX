@@ -77,10 +77,10 @@ export function startPcmaFlvPlayer(
   const audioCtx = new Ctx();
   const outNode: any = audioCtx.destination;
 
-  // Jitter buffer RX de baja latencia: agrupar 80 ms evita programar
-  // cientos de fuentes diminutas, pero reduce el retardo fijo del bloque.
+  // Bloques de 40 ms (320 muestras a 8 kHz), alineados con el frame
+  // PCMA típico de Streamax. Mantiene continuidad con menos latencia fija.
   // No se descartan muestras ni se altera la forma de onda.
-  const BATCH_SAMPLES = Math.round(sampleRate * 0.08); // 80 ms
+  const BATCH_SAMPLES = Math.round(sampleRate * 0.04); // 40 ms
   let pendingBuf: number[] = [];
   // Última muestra cruda entre tags FLV, únicamente para diagnóstico.
   let lastRawSample = 0;
@@ -94,7 +94,7 @@ export function startPcmaFlvPlayer(
   let diagRawPeak = 0;
   let diagMaxDelta = 0;
   let diagImpulsesRemoved = 0;
-  let nextStartAt = audioCtx.currentTime + 0.10; // 100 ms de prebuffer
+  let nextStartAt = audioCtx.currentTime + 0.08; // 80 ms de prebuffer
 
   const flushBatch = () => {
     if (stopped || pendingBuf.length < BATCH_SAMPLES) return;
