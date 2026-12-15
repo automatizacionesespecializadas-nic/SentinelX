@@ -208,11 +208,12 @@ export function AvsIaStreamView({
         return;
       }
 
-      // Consultar inmediatamente si 0x9102 ya liberó la fuente anterior.
-      // Los intervalos progresivos detectan antes la liberación sin esperar 1.5 s fijos.
+      // Comprobar brevemente si 0x9102 liberó el video anterior.
+      // No bloquear el cambio hasta que LKM elimine el registro JT1078:
+      // el nuevo resolve valida estrictamente el canal solicitado.
       let previousSourceGone = false;
-      const releasePollDelays = [250, 350, 500, 750];
-      for (let i = 0; i < 16; i++) {
+      const releasePollDelays = [150, 250, 350];
+      for (let i = 0; i < 3; i++) {
         try {
           const previous: any = await apiGet(
             `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${prevChannel}`,
@@ -229,7 +230,7 @@ export function AvsIaStreamView({
           previousSourceGone = false;
           break;
         }
-        setStatus(`Esperando liberar CH${prevChannel}… (${i + 1}/16)`);
+        setStatus(`Liberando CH${prevChannel}… (${i + 1}/3)`);
         await new Promise((res) => setTimeout(res, releasePollDelays[i] ?? 1000));
       }
       // LKM puede conservar temporalmente el registro JT1078 aunque el
@@ -870,11 +871,14 @@ export function AvsIaStreamView({
       src.connect(processor);
       processor.connect(audioCtx.destination);
 
-      // Confirmar que ambos sentidos ya están activos antes de marcar LIVE.
-      const receiveReady = await receiveReadyPromise;
-      if (!receiveReady) {
-        throw new Error("No se pudo establecer el retorno DVR → PC. La transmisión PC → DVR se canceló para no dejar una sesión incompleta.");
-      }
+      // El indicador rojo representa que el micrófono y el WebSocket
+      // PC → DVR ya están listos. El retorno DVR → PC se inicializa en
+      // paralelo y conserva su propio estado; no debe bloquear el PTT.
+      void receiveReadyPromise.then((ready) => {
+        if (!ready) console.warn("[talkback] retorno DVR → PC aún no está listo; micrófono permanece disponible");
+      }).catch((err: any) => {
+        console.warn("[talkback] error preparando retorno DVR → PC:", err);
+      });
       setTalkback("live");
     } catch (e: any) {
       setTalkback("error");
