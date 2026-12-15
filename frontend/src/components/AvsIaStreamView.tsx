@@ -123,6 +123,10 @@ export function AvsIaStreamView({
   // Default: BAJA (sub stream, menos bitrate, arranca más rápido por LTE).
   // "Alta" (main stream, HD) disponible con un tap.
   const [hiQuality, setHiQuality] = useState(false);
+  // Permite re-aplicar Baja/Alta aunque el botón pulsado ya esté seleccionado.
+  // Algunos DVR conservan el perfil previo hasta recibir 0x9102 + un nuevo 0x9101.
+  const [qualityRequest, setQualityRequest] = useState(0);
+  const forceQualityRestartRef = React.useRef(false);
   // Ref para leer la calidad actual dentro de callbacks memoizados (Escuchar).
   const hiQualityRef = React.useRef(false);
   hiQualityRef.current = hiQuality;
@@ -164,7 +168,9 @@ export function AvsIaStreamView({
     // cerrarlo primero (0x9102). Sin esto, el DVR sigue pusheando con
     // el stream_type anterior y el usuario ve lo mismo.
     const prevQuality = lastSentQualityRef.current;
-    if (prevQuality !== null && prevQuality !== hiQuality) {
+    const forceQualityRestart = forceQualityRestartRef.current;
+    forceQualityRestartRef.current = false;
+    if (prevQuality !== null && (prevQuality !== hiQuality || forceQualityRestart)) {
       // Limpiar el player YA: si no, sigue mostrando el stream viejo (HD)
       // y parece que Baja/Alta no hacen nada.
       try { hlsRef.current?.destroy?.(); } catch { /* noop */ }
@@ -293,7 +299,7 @@ export function AvsIaStreamView({
     } finally {
       setStarting(false);
     }
-  }, [terminalId, hiQuality, channel]);
+  }, [terminalId, hiQuality, channel, qualityRequest]);
 
   // Arranca el stream automáticamente al entrar a la página
   React.useEffect(() => {
@@ -1280,7 +1286,7 @@ export function AvsIaStreamView({
         <View style={styles.qualityRow}>
           <Text style={styles.qualityLabel}>Calidad</Text>
           <TouchableOpacity
-            onPress={() => setHiQuality(false)}
+            onPress={() => { forceQualityRestartRef.current = true; setHiQuality(false); setQualityRequest((v) => v + 1); }}
             disabled={starting || talkback === "connecting" || talkback === "live"}
             style={[styles.qualityPill, !hiQuality && styles.qualityPillActive]}
           >
@@ -1289,7 +1295,7 @@ export function AvsIaStreamView({
             </Text>
           </TouchableOpacity>
           <TouchableOpacity
-            onPress={() => setHiQuality(true)}
+            onPress={() => { forceQualityRestartRef.current = true; setHiQuality(true); setQualityRequest((v) => v + 1); }}
             disabled={starting || talkback === "connecting" || talkback === "live"}
             style={[styles.qualityPill, hiQuality && styles.qualityPillActive]}
           >
