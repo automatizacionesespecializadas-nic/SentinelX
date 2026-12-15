@@ -129,8 +129,7 @@ export function startPcmaFlvPlayer(
 
   const feedSamples = (samples: Int16Array) => {
     if (stopped) return;
-    // Conserva la forma de onda PCMA original. Solo elimina impulsos
-    // aislados de una muestra, sin limitar pendientes ni transiciones de voz.
+    // Conserva y programa la forma de onda PCMA original sin modificar muestras.
     for (let i = 0; i < samples.length; i++) {
       const current = samples[i];
       const delta = current - lastRawSample;
