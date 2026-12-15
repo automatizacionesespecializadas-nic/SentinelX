@@ -548,8 +548,8 @@ export function AvsIaStreamView({
         const player = w.flvjs.createPlayer(
           { type: "flv", url: flvUrl, isLive: true, hasAudio: false, hasVideo: true },
           {
-            enableStashBuffer: true,
-            stashInitialSize: 128 * 1024,
+            enableStashBuffer: false,
+            stashInitialSize: 64 * 1024,
             lazyLoad: false,
             autoCleanupSourceBuffer: true,
             autoCleanupMaxBackwardDuration: 12,
