@@ -8617,17 +8617,17 @@ async def avs_ia_talkback_start(
             bool(active_tracks.intersection({"PCMA", "PCMU", "G711A", "G711U", "AAC", "OPUS", "MP3"}))
             and not bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
         )
-        if active_source.get("talkback_supported") and not active_audio_only:
+        # Mantener preferencia por audio-only (CH2), pero permitir la sesión
+        # multiplexada activa cuando es la única fuente de audio del canal (CH1).
+        # _build_talkback_ingest_url solo marca como activa una fuente previa
+        # si LKM acredita paquetes recientes; nunca se reutiliza una fuente inactiva.
+        if active_source.get("talkback_supported") and (
+            active_audio_only or active_source.get("talkback_source_is_active")
+        ):
             logger.info(
-                "[talkback] no se reutiliza source multiplexado para downlink; "
-                "se solicitará source de intercom dedicado terminal=%s channel=%s source=%s tracks=%s",
-                req.terminal_id, req.channel, active_source.get("talkback_stream_id"),
+                "[talkback] reutilizando source JT1078 activo terminal=%s channel=%s source=%s tracks=%s",
+                effective_id, req.channel, active_source.get("talkback_stream_id"),
                 active_source.get("talkback_source_tracks"),
-            )
-        if active_source.get("talkback_supported") and active_audio_only:
-            logger.info(
-                "[talkback] reutilizando source JT1078 activo terminal=%s channel=%s source=%s",
-                effective_id, req.channel, active_source.get("talkback_stream_id")
             )
             return {"ok": True, "reused_active_source": True, **active_source}
         doc = {
@@ -8683,17 +8683,17 @@ async def avs_ia_talkback_start(
         bool(active_tracks.intersection({"PCMA", "PCMU", "G711A", "G711U", "AAC", "OPUS", "MP3"}))
         and not bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
     )
-    if active_source.get("talkback_supported") and not active_audio_only:
+    # Mantener preferencia por audio-only (CH2), pero permitir la sesión
+    # multiplexada activa cuando es la única fuente de audio del canal (CH1).
+    # _build_talkback_ingest_url solo marca como activa una fuente previa
+    # si LKM acredita paquetes recientes; nunca se reutiliza una fuente inactiva.
+    if active_source.get("talkback_supported") and (
+        active_audio_only or active_source.get("talkback_source_is_active")
+    ):
         logger.info(
-            "[talkback] no se reutiliza source multiplexado para downlink; "
-            "se solicitará source de intercom dedicado terminal=%s channel=%s source=%s tracks=%s",
+            "[talkback] reutilizando source JT1078 activo terminal=%s channel=%s source=%s tracks=%s",
             req.terminal_id, req.channel, active_source.get("talkback_stream_id"),
             active_source.get("talkback_source_tracks"),
-        )
-    if active_source.get("talkback_supported") and active_audio_only:
-        logger.info(
-            "[talkback] reutilizando source JT1078 activo terminal=%s channel=%s source=%s",
-            req.terminal_id, req.channel, active_source.get("talkback_stream_id")
         )
         return {"ok": True, "reused_active_source": True, **active_source}
 
@@ -8744,7 +8744,8 @@ async def avs_ia_talkback_start(
         raise HTTPException(status_code=400, detail=str(e))
 
     ws = await _build_talkback_ingest_url(
-        req.terminal_id, req.channel, exclude_stream_ids=baseline_ids, wait_seconds=25.0
+        req.terminal_id, req.channel, exclude_stream_ids=baseline_ids,
+        baseline_last_packet_times=baseline_state, wait_seconds=25.0
     )
     return {**result, **ws}
 
