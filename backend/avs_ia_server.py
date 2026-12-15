@@ -8744,8 +8744,7 @@ async def avs_ia_talkback_start(
         raise HTTPException(status_code=400, detail=str(e))
 
     ws = await _build_talkback_ingest_url(
-        req.terminal_id, req.channel, exclude_stream_ids=baseline_ids,
-        baseline_last_packet_times=baseline_state, wait_seconds=25.0
+        req.terminal_id, req.channel, exclude_stream_ids=baseline_ids, wait_seconds=25.0
     )
     return {**result, **ws}
 
@@ -8931,7 +8930,7 @@ async def _build_talkback_ingest_url(
                         baseline_session_id and current_session_id
                         and current_session_id != baseline_session_id
                     )
-                    if is_new_id or session_changed or packet_advanced or (allow_recent_existing and packet_recent):
+                    if is_new_id or session_changed or (allow_recent_existing and packet_recent):
                         item["_talkback_session_changed"] = session_changed
                         item["_talkback_packet_advanced"] = packet_advanced
                         candidates.append(item)
