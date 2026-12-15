@@ -6621,8 +6621,14 @@ async def avs_ia_ftp_ingest(
     if event_stamp:
         try:
             event_dt = event_stamp if isinstance(event_stamp, datetime) else datetime.fromisoformat(str(event_stamp).replace("Z", "+00:00"))
+            # The request handler builds the FTP folder from _as_utc().
+            # Normalize the ingest-side timestamp the same way before comparing
+            # dates; otherwise an offset timestamp near midnight is rejected
+            # even though the DVR uploaded to the correct UTC date folder.
             if event_dt.tzinfo is None:
                 event_dt = event_dt.replace(tzinfo=timezone.utc)
+            else:
+                event_dt = event_dt.astimezone(timezone.utc)
             if event_dt.strftime("%Y-%m-%d") != date_part:
                 raise HTTPException(status_code=409, detail="La fecha de la ruta no coincide con la fecha de la alerta")
         except HTTPException:
