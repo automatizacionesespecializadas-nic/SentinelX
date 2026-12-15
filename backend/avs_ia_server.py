@@ -8617,12 +8617,18 @@ async def avs_ia_talkback_start(
             bool(active_tracks.intersection({"PCMA", "PCMU", "G711A", "G711U", "AAC", "OPUS", "MP3"}))
             and not bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
         )
-        # Mantener preferencia por audio-only (CH2), pero permitir la sesión
-        # multiplexada activa cuando es la única fuente de audio del canal (CH1).
-        # _build_talkback_ingest_url solo marca como activa una fuente previa
-        # si LKM acredita paquetes recientes; nunca se reutiliza una fuente inactiva.
+        # CH2 conserva estrictamente su source audio-only validado.
+        # CH1 puede usar el source muxed H264+PCMA que ya está transportando
+        # el video del canal, pero solo si LKM lo acredita como sesión nueva
+        # o con paquetes recientes. Evita esperar 25s por otro ID JT1078
+        # que el DVR no publica cuando mantiene el socket del canal abierto.
+        active_ch1_muxed = (
+            str(req.channel) == "1"
+            and bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
+            and bool(active_source.get("talkback_source_is_new") or active_source.get("talkback_source_is_active"))
+        )
         if active_source.get("talkback_supported") and (
-            active_audio_only
+            active_audio_only or active_ch1_muxed
         ):
             logger.info(
                 "[talkback] reutilizando source JT1078 activo terminal=%s channel=%s source=%s tracks=%s",
@@ -8683,12 +8689,18 @@ async def avs_ia_talkback_start(
         bool(active_tracks.intersection({"PCMA", "PCMU", "G711A", "G711U", "AAC", "OPUS", "MP3"}))
         and not bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
     )
-    # Mantener preferencia por audio-only (CH2), pero permitir la sesión
-    # multiplexada activa cuando es la única fuente de audio del canal (CH1).
-    # _build_talkback_ingest_url solo marca como activa una fuente previa
-    # si LKM acredita paquetes recientes; nunca se reutiliza una fuente inactiva.
+    # CH2 conserva estrictamente su source audio-only validado.
+    # CH1 puede usar el source muxed H264+PCMA que ya está transportando
+    # el video del canal, pero solo si LKM lo acredita como sesión nueva
+    # o con paquetes recientes. Evita esperar 25s por otro ID JT1078
+    # que el DVR no publica cuando mantiene el socket del canal abierto.
+    active_ch1_muxed = (
+        str(req.channel) == "1"
+        and bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
+        and bool(active_source.get("talkback_source_is_new") or active_source.get("talkback_source_is_active"))
+    )
     if active_source.get("talkback_supported") and (
-        active_audio_only
+        active_audio_only or active_ch1_muxed
     ):
         logger.info(
             "[talkback] reutilizando source JT1078 activo terminal=%s channel=%s source=%s tracks=%s",
