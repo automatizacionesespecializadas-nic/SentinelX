@@ -163,7 +163,8 @@ export function AvsIaStreamView({
     flvRef.current = null;
     setStreamData(null);
     setStatus(`Cambiando a CH ${ch}…`);
-    // Conservar la calidad seleccionada al cambiar de canal.
+    // Al cambiar de canal, el stream se solicita en baja; sincronizar también el selector.
+    setHiQuality(false);
     setChannel(ch);
   }, [channel, starting, talkback]);
 
