@@ -217,7 +217,10 @@ export function AvsIaStreamView({
           const previous: any = await apiGet(
             `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${prevChannel}`,
           );
-          if (!previous?.found) {
+          // La fuente de audio puede seguir activa para talkback aunque el
+          // video anterior ya esté liberado. Solo esperamos mientras exista
+          // una pista de video del canal previo; no bloqueamos el cambio por PCMA.
+          if (!previous?.found || !hasVideoTrack(previous?.chosen_tracks)) {
             previousSourceGone = true;
             break;
           }
