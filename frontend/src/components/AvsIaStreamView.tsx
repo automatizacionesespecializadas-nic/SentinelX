@@ -202,10 +202,11 @@ export function AvsIaStreamView({
         return;
       }
 
-      // Dar tiempo al DVR para procesar 0x9102 y a LKM para liberar la fuente anterior.
-      await new Promise((res) => setTimeout(res, 1500));
+      // Consultar inmediatamente si 0x9102 ya liberó la fuente anterior.
+      // Los intervalos progresivos detectan antes la liberación sin esperar 1.5 s fijos.
       let previousSourceGone = false;
-      for (let i = 0; i < 12; i++) {
+      const releasePollDelays = [250, 350, 500, 750];
+      for (let i = 0; i < 16; i++) {
         try {
           const previous: any = await apiGet(
             `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${prevChannel}`,
@@ -219,8 +220,8 @@ export function AvsIaStreamView({
           previousSourceGone = false;
           break;
         }
-        setStatus(`Esperando liberar CH${prevChannel}… (${i + 1}/12s)`);
-        await new Promise((res) => setTimeout(res, 1000));
+        setStatus(`Esperando liberar CH${prevChannel}… (${i + 1}/16)`);
+        await new Promise((res) => setTimeout(res, releasePollDelays[i] ?? 1000));
       }
       // LKM puede conservar temporalmente el registro JT1078 aunque el
       // DVR ya haya recibido 0x9102. No convertir esa retención en un bloqueo:
@@ -280,7 +281,8 @@ export function AvsIaStreamView({
       // veríamos el mismo video que antes.
       let found = false;
       for (let i = 0; i < 45; i++) {
-        await new Promise((res) => setTimeout(res, 1000));
+        // Consultar la nueva fuente inmediatamente; los siguientes intentos cada segundo.
+        if (i > 0) await new Promise((res) => setTimeout(res, 1000));
         try {
           const rr: any = await apiGet(
             `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${channel}`,
