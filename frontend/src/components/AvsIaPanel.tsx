@@ -317,6 +317,7 @@ export function AvsIaPanel() {
   const [dbgLines, setDbgLines] = useState<string[]>([]);
   const [expandedAlertId, setExpandedAlertId] = useState<string | null>(null);
   const [videoRequestBusyId, setVideoRequestBusyId] = useState<string | null>(null);
+  const [videoConfirmBusyId, setVideoConfirmBusyId] = useState<string | null>(null);
   const [cfgGenOpen, setCfgGenOpen] = useState(false);
   const [renameFor, setRenameFor] = useState<string | null>(null);
   const [editDvrValues, setEditDvrValues] = useState({ alias: "", vehicle_plate: "", vin: "", driver_id: "" });
@@ -913,9 +914,12 @@ export function AvsIaPanel() {
     // de popups y reintentamos únicamente mientras la evidencia siga pendiente.
     const popup = Platform.OS === "web" ? window.open("about:blank", "_blank") : null;
     if (popup) {
-      popup.document.title = "Preparando video";
+      const isPhoto = kind === "photo";
+      popup.document.title = isPhoto ? "Foto del evento" : "Preparando video";
       popup.document.body.style.cssText = "margin:0;background:#0f172a;color:#fff;font:16px system-ui;display:grid;place-items:center;min-height:100vh;text-align:center";
-      popup.document.body.textContent = "Preparando video del evento… El reproductor se abrirá automáticamente cuando termine la carga.";
+      popup.document.body.textContent = isPhoto
+        ? "Preparando fotografía del evento…"
+        : "Preparando video del evento… El reproductor se abrirá automáticamente cuando termine la carga.";
     }
     try {
       const token = await getToken();
@@ -939,44 +943,51 @@ export function AvsIaPanel() {
       }
       if (!result?.url) throw lastError || new Error("La evidencia todavía no está disponible");
       if (popup) {
-        // Reproducir dentro de un reproductor HTML propio. Navegar directamente
-        // a la URL firmada depende del visor nativo del navegador y puede dejar
-        // una pestaña en blanco cuando el objeto se entrega como descarga.
         const mediaUrl = JSON.stringify(String(result.url));
+        const isPhoto = kind === "photo";
+        const pageTitle = isPhoto ? "Fotografía del evento" : "Video del evento";
+        const mediaMarkup = isPhoto
+          ? `<img id="event-photo" alt="Fotografía del evento" src=${mediaUrl}>`
+          : `<video id="event-video" controls autoplay playsinline preload="metadata"></video>`;
+        const mediaScript = isPhoto
+          ? `const photo=document.getElementById('event-photo');
+photo.addEventListener('load',()=>{status.textContent='';});
+photo.addEventListener('error',()=>{status.textContent='No se pudo cargar la fotografía. El archivo puede estar dañado o no estar disponible.';fallback.style.display='block';});`
+          : `const video=document.getElementById('event-video');
+video.src=src;
+video.addEventListener('loadedmetadata',()=>{status.textContent='Video listo';});
+video.addEventListener('canplay',()=>{status.textContent='';});
+video.addEventListener('error',()=>{status.textContent='No se pudo reproducir el video. Puede ser un problema de lectura o un códec no compatible con este navegador.';fallback.style.display='block';});`;
         popup.document.open();
         popup.document.write(`<!doctype html>
 <html lang="es">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Video del evento</title>
+<title>${pageTitle}</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#0b1220;color:#f8fafc;font:15px system-ui, sans-serif;min-height:100vh;display:flex;flex-direction:column}
+*{box-sizing:border-box}body{margin:0;background:#0b1220;color:#f8fafc;font:15px system-ui,sans-serif;min-height:100vh;display:flex;flex-direction:column}
 header{padding:14px 18px;background:#111c2e;border-bottom:1px solid #263449;font-weight:700}
 main{flex:1;display:grid;place-items:center;padding:18px}
-.player{width:min(1100px,100%)}video{display:block;width:100%;max-height:calc(100vh - 130px);background:#000;aspect-ratio:16/9;object-fit:contain;border-radius:8px}
+.viewer{width:min(1100px,100%);text-align:center}
+img,video{display:block;width:100%;max-height:calc(100vh - 130px);background:#000;object-fit:contain;border-radius:8px}
+img{height:auto;max-height:calc(100vh - 130px)}
+video{aspect-ratio:16/9}
 #status{color:#cbd5e1;margin:12px 0;text-align:center}#fallback{display:none;margin:12px auto 0;padding:9px 14px;border:0;border-radius:6px;background:#334155;color:white;cursor:pointer}
 </style>
 </head>
 <body>
-<header>Video del evento AVS-IA</header>
-<main><section class="player">
-<video id="event-video" controls autoplay playsinline preload="metadata"></video>
-<div id="status">Cargando video…</div>
+<header>${pageTitle} · AVS-IA</header>
+<main><section class="viewer">
+${mediaMarkup}
+<div id="status">${isPhoto ? "Cargando fotografía…" : "Cargando video…"}</div>
 <button id="fallback" type="button">Abrir archivo directamente</button>
 </section></main>
 <script>
 const src=${mediaUrl};
-const video=document.getElementById('event-video');
 const status=document.getElementById('status');
 const fallback=document.getElementById('fallback');
-video.src=src;
-video.addEventListener('loadedmetadata',()=>{status.textContent='Video listo';});
-video.addEventListener('canplay',()=>{status.textContent='';});
-video.addEventListener('error',()=>{
- status.textContent='No se pudo reproducir el archivo. Puede ser un problema de lectura o un códec no compatible con este navegador.';
- fallback.style.display='block';
-});
+${mediaScript}
 fallback.addEventListener('click',()=>window.location.href=src);
 </script>
 </body>
@@ -1015,6 +1026,19 @@ fallback.addEventListener('click',()=>window.location.href=src);
       Alert.alert("No se pudo solicitar el video", message);
     } finally {
       setVideoRequestBusyId((current) => current === alertId ? null : current);
+    }
+  };
+
+  const confirmAlertVideo = async (alertId: string) => {
+    // ftp_received significa que el DVR terminó el envío, no que el objeto
+    // ya esté disponible en Bucket. Este botón consulta la disponibilidad real
+    // y mantiene la ventana de video abierta mientras termina la ingestión.
+    setVideoConfirmBusyId(alertId);
+    try {
+      await openAlertEvidence(alertId, "video");
+      await load();
+    } finally {
+      setVideoConfirmBusyId((current) => current === alertId ? null : current);
     }
   };
 
@@ -1833,7 +1857,9 @@ fallback.addEventListener('click',()=>window.location.href=src);
                               onViewPhoto={() => a.id && openAlertEvidence(a.id, "photo")}
                               onViewVideo={() => a.id && openAlertEvidence(a.id, "video")}
                               onRequestVideo={() => a.id && requestAlertVideo(a.id)}
+                              onConfirmVideo={() => a.id && confirmAlertVideo(a.id)}
                               requestVideoBusy={videoRequestBusyId === a.id}
+                              videoConfirmBusy={videoConfirmBusyId === a.id}
                               onViewCamera={() => startStream(t.terminal_id, getAvsIaEventChannel(a))}
                               cameraChannel={getAvsIaEventChannel(a)}
                             />
@@ -1868,7 +1894,9 @@ function AlertInlineDetail({
   onViewPhoto,
   onViewVideo,
   onRequestVideo,
+  onConfirmVideo,
   requestVideoBusy,
+  videoConfirmBusy,
   onViewCamera,
   cameraChannel,
 }: {
@@ -1879,7 +1907,9 @@ function AlertInlineDetail({
   onViewPhoto: () => void;
   onViewVideo: () => void;
   onRequestVideo: () => void;
+  onConfirmVideo: () => void;
   requestVideoBusy: boolean;
+  videoConfirmBusy: boolean;
   onViewCamera: () => void;
   cameraChannel: number;
 }) {
@@ -1959,11 +1989,12 @@ function AlertInlineDetail({
           // No hay porcentaje de bytes expuesto por el DVR/Gateway. Solo se
           // completa en verde cuando el backend confirma el archivo guardado.
           const progress = videoReady ? 100 : 0;
-          const label = requestVideoBusy ? "Enviando solicitud…" : videoReady ? "Ver video" :
+          const label = requestVideoBusy ? "Enviando solicitud…" : videoConfirmBusy ? "Verificando carga…" : videoReady ? "Ver video" :
             activeProcess ? (stage === "ftp_received" ? "Confirmando video…" : stage === "download_queued" ? "DVR preparando video…" : stage === "resource_found" ? "Video localizado…" : "Buscando video…") :
             "Solicitar video";
-          const action = videoReady ? onViewVideo : onRequestVideo;
-          const disabled = requestVideoBusy || activeProcess;
+          const confirmingUpload = !videoReady && stage === "ftp_received";
+          const action = videoReady ? onViewVideo : confirmingUpload ? onConfirmVideo : onRequestVideo;
+          const disabled = requestVideoBusy || (confirmingUpload ? videoConfirmBusy : activeProcess);
           return (
             <TouchableOpacity
               onPress={action}
