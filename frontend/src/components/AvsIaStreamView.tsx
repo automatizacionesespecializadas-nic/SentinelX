@@ -331,8 +331,6 @@ export function AvsIaStreamView({
     let mediaRetries = 0;
     let hlsFallbackStarted = false;
     let flvPlaying = false;
-    let flvRetries = 0;
-    let activeTransport: "flv" | "hls" = "flv";
     const flvUrl = streamData?.flv_url;
     const hlsUrl = streamData?.hls_url;
     const video = videoRef.current;
@@ -341,8 +339,6 @@ export function AvsIaStreamView({
     video.muted = true;
 
     const catchUpToLive = () => {
-      // HLS.js administra su propia latencia; el seek manual solo aplica a HTTP-FLV.
-      if (activeTransport !== "flv") return;
       try {
         const ranges = video.buffered;
         if (!ranges || ranges.length < 1) return;
@@ -357,86 +353,24 @@ export function AvsIaStreamView({
       } catch { /* el rango puede cambiar mientras MSE actualiza */ }
     };
 
-    const reportVideoDiag = (event: string) => {
-      try {
-        let bufferedAhead = 0;
-        if (video.buffered?.length) {
-          const last = video.buffered.length - 1;
-          bufferedAhead = Math.max(0, video.buffered.end(last) - video.currentTime);
-        }
-        const quality = typeof video.getVideoPlaybackQuality === "function"
-          ? video.getVideoPlaybackQuality()
-          : null;
-        console.info("[avs-video-diag]", {
-          event,
-          channel,
-          quality: hiQualityRef.current ? "alta" : "baja",
-          transport: activeTransport,
-          currentTime: Number(video.currentTime.toFixed(2)),
-          bufferedAhead: Number(bufferedAhead.toFixed(2)),
-          readyState: video.readyState,
-          networkState: video.networkState,
-          paused: video.paused,
-          droppedFrames: quality?.droppedVideoFrames ?? null,
-          totalFrames: quality?.totalVideoFrames ?? null,
-          flvStats: flvRef.current?.statisticsInfo ?? null,
-          nativeMediaError: video.error ? {
-            code: video.error.code,
-            message: video.error.message || null,
-          } : null,
-        });
-      } catch { /* diagnóstico pasivo: nunca interrumpir la reproducción */ }
-    };
-
     video.onplaying = () => {
       flvPlaying = true;
       if (watchdog) clearTimeout(watchdog);
       setStatus("🔴 En vivo · reproduciendo");
-      reportVideoDiag("playing");
       catchUpToLive();
     };
-    video.onwaiting = () => {
-      setStatus("⏳ Buffering…");
-      reportVideoDiag("waiting");
-    };
-    video.onstalled = () => {
-      setStatus("⚠️ Stream pausado (no llega buffer)");
-      reportVideoDiag("stalled");
-    };
-    video.onerror = () => {
-      setStatus("⚠️ Error del reproductor");
-      reportVideoDiag("error");
-    };
+    video.onwaiting = () => setStatus("⏳ Buffering…");
+    video.onstalled = () => setStatus("⚠️ Stream pausado (no llega buffer)");
+    video.onerror = () => setStatus("⚠️ Error del reproductor");
     video.addEventListener("progress", catchUpToLive);
     video.addEventListener("loadeddata", catchUpToLive);
     video.addEventListener("canplay", catchUpToLive);
     video.addEventListener("timeupdate", catchUpToLive);
 
-    // Esperar a que el navegador termine de vaciar el MediaSource anterior.
-    // Adjuntar HLS antes del evento "emptied" puede dejar dos ciclos MSE
-    // compitiendo por el mismo HTMLMediaElement y prolongar la pantalla negra.
-    const clearMediaSource = (): Promise<void> => new Promise((resolve) => {
-      let settled = false;
-      let timeout: any = null;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        if (timeout) clearTimeout(timeout);
-        video.removeEventListener("emptied", finish);
-        resolve();
-      };
-      video.addEventListener("emptied", finish, { once: true });
-      // Límite defensivo: nunca bloquear el respaldo si el navegador no emite
-      // "emptied" por una implementación MSE concreta.
-      timeout = setTimeout(finish, 1000);
-      try {
-        video.pause();
-        video.removeAttribute("src");
-        video.load();
-      } catch {
-        finish();
-      }
-    });
+    const clearMediaSource = () => {
+      try { video.pause(); } catch { /* noop */ }
+      try { video.removeAttribute("src"); video.load(); } catch { /* noop */ }
+    };
 
     const tryPlayHls = (attempt: number) => {
       if (cancelled || !hlsUrl) {
@@ -444,7 +378,6 @@ export function AvsIaStreamView({
         return;
       }
       if (watchdog) clearTimeout(watchdog);
-      activeTransport = "hls";
       setStatus(`Conectando HLS de respaldo… (intento ${attempt})`);
       const canNative = !!(video.canPlayType && video.canPlayType("application/vnd.apple.mpegurl"));
       const playNative = () => {
@@ -453,14 +386,14 @@ export function AvsIaStreamView({
         setStatus("Cargando HLS nativo de respaldo…");
       };
       if (!w.Hls) {
-        void import("hls.js").then((module: any) => {
-          if (cancelled) return;
-          w.Hls = module.default ?? module;
-          tryPlayHls(attempt);
-        }).catch(() => {
+        const sc = w.document.createElement("script");
+        sc.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js";
+        sc.onload = () => tryPlayHls(attempt);
+        sc.onerror = () => {
           if (canNative) playNative();
           else setErr("No se pudo cargar hls.js como respaldo");
-        });
+        };
+        w.document.head.appendChild(sc);
         return;
       }
       if (!w.Hls.isSupported()) {
@@ -529,33 +462,33 @@ export function AvsIaStreamView({
       if (cancelled || hlsFallbackStarted) return;
       hlsFallbackStarted = true;
       if (watchdog) clearTimeout(watchdog);
-
-      // Desmontaje ordenado de FLV/MSE. Invalidar la referencia primero para
-      // ignorar eventos tardíos del player que estamos cerrando.
-      const oldPlayer = flvRef.current;
+      try { flvRef.current?.destroy?.(); } catch { /* noop */ }
       flvRef.current = null;
-      try { oldPlayer?.pause?.(); } catch { /* noop */ }
-      try { oldPlayer?.unload?.(); } catch { /* noop */ }
-      try { oldPlayer?.detachMediaElement?.(); } catch { /* noop */ }
-      try { oldPlayer?.destroy?.(); } catch { /* noop */ }
-
-      setStatus(`HTTP-FLV no disponible (${reason}); liberando reproductor para HLS…`);
-      void (async () => {
-        await clearMediaSource();
-        if (cancelled) return;
-        setStatus(`HTTP-FLV no disponible (${reason}); activando respaldo HLS…`);
-        tryPlayHls(1);
-      })();
+      clearMediaSource();
+      setStatus(`HTTP-FLV no disponible (${reason}); activando respaldo HLS…`);
+      tryPlayHls(1);
     };
 
     const startFlv = async () => {
       if (!flvUrl) { fallbackToHls("sin URL FLV"); return; }
-      flvPlaying = false;
       setStatus("Conectando HTTP-FLV de baja latencia…");
       try {
         if (!w.flvjs) {
-          const module: any = await import("flv.js");
-          w.flvjs = module.default ?? module;
+          await new Promise<void>((resolve, reject) => {
+            const existing = w.document.querySelector('script[data-sentinelx-flvjs="1"]');
+            if (existing?.dataset?.loaded === "1") { resolve(); return; }
+            if (existing) {
+              existing.addEventListener("load", () => resolve(), { once: true });
+              existing.addEventListener("error", () => reject(new Error("No se pudo cargar flv.js")), { once: true });
+              return;
+            }
+            const script = w.document.createElement("script");
+            script.src = "https://cdn.jsdelivr.net/npm/flv.js@1.6.2/dist/flv.min.js";
+            script.dataset.sentinelxFlvjs = "1";
+            script.onload = () => { script.dataset.loaded = "1"; resolve(); };
+            script.onerror = () => reject(new Error("No se pudo cargar flv.js"));
+            w.document.head.appendChild(script);
+          });
         }
         if (cancelled) return;
         if (!w.flvjs?.isSupported?.()) { fallbackToHls("MSE no soportado"); return; }
@@ -571,62 +504,8 @@ export function AvsIaStreamView({
           },
         );
         flvRef.current = player;
-        player.on(w.flvjs.Events.ERROR, (errorType: any, errorDetail: any, errorInfo: any) => {
-          const type = String(errorType || "UnknownError");
-          const detail = String(errorDetail || "error FLV");
-          const reason = `${type}: ${detail}`;
-          // Registrar el error real antes de decidir si se debe reconstruir MSE.
-          console.error("[avs-flv-error]", {
-            channel,
-            quality: hiQualityRef.current ? "alta" : "baja",
-            errorType: type,
-            errorDetail: detail,
-            errorInfo: errorInfo ?? null,
-            currentTime: Number(video.currentTime.toFixed(2)),
-            readyState: video.readyState,
-            networkState: video.networkState,
-            buffered: video.buffered?.length
-              ? video.buffered.end(video.buffered.length - 1) - video.currentTime
-              : 0,
-          });
-          if (cancelled || hlsFallbackStarted || flvRef.current !== player) return;
-
-          // flv.js clasifica NetworkError / MediaError / OtherError.
-          // OtherError no autoriza destruir el MediaSource: conservar el player
-          // evita que un aviso no recuperable por red reinicie el timeline.
-          if (type !== "NetworkError" && type !== "MediaError") {
-            setStatus(`HTTP-FLV reportó ${reason}; se conserva la sesión para diagnóstico.`);
-            return;
-          }
-
-          if (watchdog) clearTimeout(watchdog);
-
-          // Un MediaError es fatal para esta sesión MSE: reconstruir otro
-          // flv.js sobre la misma URL no repara el bitstream/decoder que falló.
-          // Conmutar una sola vez a HLS evita repetir appendBuffer sobre un
-          // elemento que ya notificó error nativo.
-          if (type === "MediaError" || video.error) {
-            fallbackToHls(`error nativo de medios: ${reason}`);
-            return;
-          }
-
-          if (flvRetries < 1) {
-            flvRetries += 1;
-            setStatus(`HTTP-FLV ${reason}; única recuperación controlada (1/1)…`);
-            try { player.pause(); } catch { /* noop */ }
-            try { player.unload(); } catch { /* noop */ }
-            try { player.detachMediaElement(); } catch { /* noop */ }
-            try { player.destroy(); } catch { /* noop */ }
-            if (flvRef.current === player) flvRef.current = null;
-            flvPlaying = false;
-
-            retryTimer = setTimeout(() => {
-              if (!cancelled && !hlsFallbackStarted) startFlv();
-            }, 1200);
-            return;
-          }
-
-          fallbackToHls(`FLV agotó la única recuperación: ${reason}`);
+        player.on(w.flvjs.Events.ERROR, (_type: any, detail: any) => {
+          fallbackToHls(String(detail || "error FLV"));
         });
         player.attachMediaElement(video);
         player.load();
@@ -659,7 +538,6 @@ export function AvsIaStreamView({
       video.removeEventListener("loadeddata", catchUpToLive);
       video.removeEventListener("canplay", catchUpToLive);
       video.removeEventListener("timeupdate", catchUpToLive);
-      try { video.playbackRate = 1; } catch { /* noop */ }
       video.onplaying = null;
       video.onwaiting = null;
       video.onstalled = null;
