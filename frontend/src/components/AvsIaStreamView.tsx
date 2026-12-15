@@ -380,7 +380,7 @@ export function AvsIaStreamView({
         video.paused ||
         video.ended ||
         recoveryInProgress ||
-        Date.now() - lastMediaProgressAt < 13000
+        Date.now() - lastMediaProgressAt < 7000
       ) return;
 
       if (stallRecoveries >= 4) {
@@ -391,7 +391,7 @@ export function AvsIaStreamView({
 
       recoveryInProgress = true;
       stallRecoveries += 1;
-      setStatus(`🔄 CH${channel}: video sin avance durante 13s; recuperando HTTP-FLV (${stallRecoveries}/4)…`);
+      setStatus(`🔄 CH${channel}: video detenido; recuperando HTTP-FLV (${stallRecoveries}/4)…`);
 
       try {
         const player = flvRef.current;
