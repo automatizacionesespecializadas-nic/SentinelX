@@ -338,22 +338,24 @@ export function AvsIaStreamView({
         const lag = edge - video.currentTime;
         const now = Date.now();
 
-        // Mantener HTTP-FLV cerca del borde en vivo. Acelerar solo 5%
-        // no drena una cola de varios segundos: recuperarla gradualmente
-        // dejaba al operador viendo video atrasado durante demasiado tiempo.
-        // Si supera 3s, saltar al último segundo y cuarto ya recibido.
-        // La limitación evita competir con MSE en cada evento timeupdate.
-        if (lag > 3 && now - lastHardSeekAt >= 2500) {
+        // Corrección suave primero: evita reposicionar el playhead en cada
+        // timeupdate, que puede interrumpir el SourceBuffer de HTTP-FLV.
+        if (lag > 1.5 && lag <= 8) {
+          video.playbackRate = 1.08;
+          return;
+        }
+        if (lag <= 1.5) {
+          if (video.playbackRate !== 1) video.playbackRate = 1;
+          return;
+        }
+
+        // Solo un salto de recuperación ante atraso severo; nunca más de uno
+        // cada 6 s. El margen evita buscar fuera del GOP ya recibido.
+        if (lag > 8 && now - lastHardSeekAt >= 6000) {
           lastHardSeekAt = now;
           video.playbackRate = 1;
-          video.currentTime = Math.max(start + 0.05, edge - 1.25);
-          return;
+          video.currentTime = Math.max(start + 0.05, edge - 2);
         }
-        if (lag > 1.5) {
-          video.playbackRate = 1.05;
-          return;
-        }
-        if (video.playbackRate !== 1) video.playbackRate = 1;
       } catch { /* el rango puede cambiar mientras MSE actualiza */ }
     };
 
