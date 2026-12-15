@@ -77,10 +77,11 @@ export function startPcmaFlvPlayer(
   const audioCtx = new Ctx();
   const outNode: any = audioCtx.destination;
 
-  // Bloques de 40 ms (320 muestras a 8 kHz), alineados con el frame
-  // PCMA típico de Streamax. Mantiene continuidad con menos latencia fija.
-  // No se descartan muestras ni se altera la forma de onda.
-  const BATCH_SAMPLES = Math.round(sampleRate * 0.04); // 40 ms
+  // Jitter buffer: acumulamos samples en chunks cortos y los disparamos
+  // en bloques de ~200 ms. Esto evita los crackles que aparecían cuando
+  // un solo tag FLV pequeño (160 samples = 20 ms) se scheduleaba suelto
+  // y el siguiente tenía desalineación de pocos ms respecto a nextStartAt.
+  const BATCH_SAMPLES = Math.round(sampleRate * 0.2); // 200 ms
   let pendingBuf: number[] = [];
   // Última muestra cruda entre tags FLV, únicamente para diagnóstico.
   let lastRawSample = 0;
@@ -94,28 +95,19 @@ export function startPcmaFlvPlayer(
   let diagRawPeak = 0;
   let diagMaxDelta = 0;
   let diagImpulsesRemoved = 0;
-  let nextStartAt = audioCtx.currentTime + 0.08; // 80 ms de prebuffer
+  let nextStartAt = audioCtx.currentTime + 0.25; // 250 ms de prebuffer
 
   const flushBatch = () => {
     if (stopped || pendingBuf.length < BATCH_SAMPLES) return;
-    // Programar un bloque fijo y corto. Si el transporte entrega varios
-    // tags juntos, no convertirlos en un único buffer gigante: mantener
-    // granularidad constante facilita controlar el retardo de reproducción.
-    const takeN = BATCH_SAMPLES;
+    const takeN = pendingBuf.length; // tomamos todo lo acumulado
     const buf = audioCtx.createBuffer(1, takeN, sampleRate);
     const ch0 = buf.getChannelData(0);
     for (let i = 0; i < takeN; i++) {
       ch0[i] = pendingBuf[i] / 32768;
     }
-    pendingBuf.splice(0, takeN);
+    pendingBuf = [];
     const src = audioCtx.createBufferSource();
     src.buffer = buf;
-    // Catch-up muy leve solo cuando ya existe cola programada. No se toca
-    // el PCM ni se eliminan palabras; el ajuste máximo del 3% es imperceptible
-    // y ayuda a recuperar pequeños atrasos de llegada sin vaciar el buffer.
-    const scheduledAhead = nextStartAt - audioCtx.currentTime;
-    const rate = scheduledAhead > 0.45 ? 1.03 : scheduledAhead > 0.22 ? 1.015 : 1;
-    src.playbackRate.value = rate;
     src.connect(outNode);
     // Si el tiempo ideal ya pasó por jitter de red, re-sincronizamos
     // SOLO cuando el gap es grande (>80 ms). Para gaps chicos dejamos
@@ -128,7 +120,7 @@ export function startPcmaFlvPlayer(
       nextStartAt = now;
     }
     src.start(nextStartAt);
-    nextStartAt += takeN / sampleRate / rate;
+    nextStartAt += takeN / sampleRate;
     if (!liveNotified) {
       liveNotified = true;
       cb.onLive?.();
