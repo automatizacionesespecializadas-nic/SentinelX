@@ -8622,7 +8622,7 @@ async def avs_ia_talkback_start(
         # _build_talkback_ingest_url solo marca como activa una fuente previa
         # si LKM acredita paquetes recientes; nunca se reutiliza una fuente inactiva.
         if active_source.get("talkback_supported") and (
-            active_audio_only or active_source.get("talkback_source_is_active")
+            active_audio_only or (str(req.channel) == "1" and active_source.get("talkback_source_is_active"))
         ):
             logger.info(
                 "[talkback] reutilizando source JT1078 activo terminal=%s channel=%s source=%s tracks=%s",
@@ -8688,7 +8688,7 @@ async def avs_ia_talkback_start(
     # _build_talkback_ingest_url solo marca como activa una fuente previa
     # si LKM acredita paquetes recientes; nunca se reutiliza una fuente inactiva.
     if active_source.get("talkback_supported") and (
-        active_audio_only or active_source.get("talkback_source_is_active")
+        active_audio_only or (str(req.channel) == "1" and active_source.get("talkback_source_is_active"))
     ):
         logger.info(
             "[talkback] reutilizando source JT1078 activo terminal=%s channel=%s source=%s tracks=%s",
