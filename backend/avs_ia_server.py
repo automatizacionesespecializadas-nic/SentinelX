@@ -2005,9 +2005,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                 event_time = event_time.replace(tzinfo=timezone.utc)
                             else:
                                 event_time = event_time.astimezone(timezone.utc)
-                            # Clip completo: 3 s antes del inicio, toda la duración
-                            # del evento y 3 s después de su cierre. Si aún no llegó END,
-                            # usamos el instante de detección como límite provisional.
+                            # Clip estándar: 3 s antes + 5 s del evento + 3 s después =
+                            # 11 s totales, anclado al inicio del evento.
                             def _event_dt(value):
                                 if not value:
                                     return None
@@ -2023,9 +2022,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                 return parsed_value.astimezone(timezone.utc)
 
                             event_start = _event_dt(alert_doc.get("started_at")) or event_time
-                            event_end = _event_dt(alert_doc.get("ended_at")) or event_time
                             desired_start = event_start - timedelta(seconds=3)
-                            desired_end = event_end + timedelta(seconds=3)
+                            desired_end = event_start + timedelta(seconds=8)
                             candidates = [
                                 r for r in resources
                                 if r.get("start_time") and r.get("end_time")
@@ -2077,7 +2075,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                                   "video_requested_end": clip_end,
                                                   "video_ftp_path": ftp_path}},
                                     )
-                                    logger.info("[avs-ia] queued 10s FTP clip terminal=%s alert=%s", terminal_id, alert_id)
+                                    logger.info("[avs-ia] queued 11s FTP clip (3s before + 5s event + 3s after) terminal=%s alert=%s", terminal_id, alert_id)
                             else:
                                 # Some Streamax firmware returns an empty 0x1205 inventory
                                 # even when it can fulfill a time-based 0x9206 request.
@@ -7759,12 +7757,9 @@ async def avs_ia_request_alert_video(
         raise HTTPException(status_code=409, detail="La alerta no tiene una fecha válida para recuperar el clip")
 
     event_start = _as_utc(alert.get("started_at")) or event_time
-    event_end = _as_utc(alert.get("ended_at")) or event_time
-    if event_end < event_start:
-        raise HTTPException(status_code=409, detail="El intervalo del evento es inválido")
-    # Cinco segundos antes y después; si el evento tuvo duración, se conserva completa.
-    clip_start = event_start - timedelta(seconds=5)
-    clip_end = event_end + timedelta(seconds=5)
+    # Contrato: 3 s antes + 5 s del evento + 3 s después = 11 s.
+    clip_start = event_start - timedelta(seconds=3)
+    clip_end = event_start + timedelta(seconds=8)
     channel = int(alert.get("evidence_channel") or _event_evidence_channel(
         event_category=alert.get("event_category"),
         alarm_type=alert.get("alarm_type"),
