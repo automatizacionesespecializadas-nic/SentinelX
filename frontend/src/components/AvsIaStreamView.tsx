@@ -163,8 +163,7 @@ export function AvsIaStreamView({
     flvRef.current = null;
     setStreamData(null);
     setStatus(`Cambiando a CH ${ch}…`);
-    // Cada cambio real de cámara comienza siempre en sub-stream (baja).
-    // Evita heredar "Alta" del canal anterior.
+    // Conservar la calidad seleccionada al cambiar de canal.
     setChannel(ch);
   }, [channel, starting, talkback]);
 
