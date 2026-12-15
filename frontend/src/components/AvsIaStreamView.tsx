@@ -746,7 +746,14 @@ export function AvsIaStreamView({
               const index1 = Math.min(index0 + 1, combined.length - 1);
               const fraction = position - index0;
               const sample = combined[index0] * (1 - fraction) + combined[index1] * fraction;
-              const clamped = Math.max(-1, Math.min(1, sample));
+              // Restaurar la ganancia 2x validada para el micrófono
+              // Streamax, con limitador suave para evitar clipping digital.
+              const amplified = sample * 2.0;
+              const magnitude = Math.abs(amplified);
+              const limitedMagnitude = magnitude <= 0.85
+                ? magnitude
+                : 0.85 + 0.15 * Math.tanh((magnitude - 0.85) / 0.15);
+              const clamped = Math.sign(amplified) * Math.min(1, limitedMagnitude);
               const pcm = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
               const value = Math.max(-32768, Math.min(32767, Math.round(pcm)));
               const absolute = Math.abs(value);
