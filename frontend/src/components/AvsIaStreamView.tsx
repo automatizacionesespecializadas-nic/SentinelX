@@ -170,6 +170,27 @@ export function AvsIaStreamView({
     const prevQuality = lastSentQualityRef.current;
     const forceQualityRestart = forceQualityRestartRef.current;
     forceQualityRestartRef.current = false;
+
+    // Al entrar a la pantalla no conocemos el perfil que el DVR dejó activo
+    // antes de una recarga. Cerrar ambos perfiles evita que el DVR conserve
+    // Main/Alta aunque la interfaz arranque en Baja.
+    if (prevQuality === null) {
+      setStatus("Restableciendo perfil de video en Baja…");
+      for (const staleStreamType of [0, 1]) {
+        try {
+          await apiPost("/api/avs-ia/stream/stop", {
+            terminal_id: terminalId,
+            channel,
+            data_type: 0,
+            stream_type: staleStreamType,
+          });
+        } catch {
+          /* Continuar: algunos DVR rechazan el cierre del perfil inactivo. */
+        }
+      }
+      await new Promise((res) => setTimeout(res, 1000));
+    }
+
     if (prevQuality !== null && (prevQuality !== hiQuality || forceQualityRestart)) {
       // Limpiar el player YA: si no, sigue mostrando el stream viejo (HD)
       // y parece que Baja/Alta no hacen nada.
