@@ -8776,7 +8776,7 @@ async def avs_ia_talkback_stop(
     }
 
 
-async def _snapshot_lkm_jt1078_source_ids(channel: int) -> Optional[Dict[str, Dict[str, Optional[str]]]]]:
+async def _snapshot_lkm_jt1078_source_ids(channel: int) -> Optional[Dict[str, Dict[str, Optional[str]]]]:
     """Captura IDs y última actividad de los sources JT1078 antes del intercom."""
     import httpx as _httpx
 
