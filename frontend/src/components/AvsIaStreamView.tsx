@@ -513,6 +513,7 @@ export function AvsIaStreamView({
 
     const startFlv = async () => {
       if (!flvUrl) { fallbackToHls("sin URL FLV"); return; }
+      flvPlaying = false;
       setStatus("Conectando HTTP-FLV de baja latencia…");
       try {
         if (!w.flvjs) {
@@ -533,23 +534,51 @@ export function AvsIaStreamView({
           },
         );
         flvRef.current = player;
-        player.on(w.flvjs.Events.ERROR, (_type: any, detail: any) => {
-          const reason = String(detail || "error FLV");
-          // Un corte transitorio del lector FLV no debe degradar de inmediato
-          // a HLS (cuyos GOP/segmentos pueden acumular decenas de segundos).
-          if (cancelled || hlsFallbackStarted) return;
-          try { player.pause(); } catch { /* noop */ }
-          try { player.unload(); } catch { /* noop */ }
-          try { player.detachMediaElement(); } catch { /* noop */ }
-          try { player.destroy(); } catch { /* noop */ }
-          if (flvRef.current === player) flvRef.current = null;
-          if (flvRetries < 2) {
-            flvRetries += 1;
-            setStatus(`HTTP-FLV interrumpido (${reason}); reconectando (${flvRetries}/2)…`);
-            retryTimer = setTimeout(() => { if (!cancelled) startFlv(); }, 1000 * flvRetries);
+        player.on(w.flvjs.Events.ERROR, (errorType: any, errorDetail: any, errorInfo: any) => {
+          const type = String(errorType || "UnknownError");
+          const detail = String(errorDetail || "error FLV");
+          const reason = `${type}: ${detail}`;
+          // Registrar el error real antes de decidir si se debe reconstruir MSE.
+          console.error("[avs-flv-error]", {
+            channel,
+            quality: hiQualityRef.current ? "alta" : "baja",
+            errorType: type,
+            errorDetail: detail,
+            errorInfo: errorInfo ?? null,
+            currentTime: Number(video.currentTime.toFixed(2)),
+            readyState: video.readyState,
+            networkState: video.networkState,
+            buffered: video.buffered?.length
+              ? video.buffered.end(video.buffered.length - 1) - video.currentTime
+              : 0,
+          });
+          if (cancelled || hlsFallbackStarted || flvRef.current !== player) return;
+
+          // flv.js clasifica NetworkError / MediaError / OtherError.
+          // OtherError no autoriza destruir el MediaSource: conservar el player
+          // evita que un aviso no recuperable por red reinicie el timeline.
+          if (type !== "NetworkError" && type !== "MediaError") {
+            setStatus(`HTTP-FLV reportó ${reason}; se conserva la sesión para diagnóstico.`);
             return;
           }
-          fallbackToHls(`FLV agotó 2 reconexiones: ${reason}`);
+
+          if (watchdog) clearTimeout(watchdog);
+          if (flvRetries < 1) {
+            flvRetries += 1;
+            setStatus(`HTTP-FLV ${reason}; única recuperación controlada (1/1)…`);
+            try { player.pause(); } catch { /* noop */ }
+            try { player.unload(); } catch { /* noop */ }
+            try { player.detachMediaElement(); } catch { /* noop */ }
+            try { player.destroy(); } catch { /* noop */ }
+            if (flvRef.current === player) flvRef.current = null;
+            flvPlaying = false;
+            retryTimer = setTimeout(() => {
+              if (!cancelled && !hlsFallbackStarted) startFlv();
+            }, 1200);
+            return;
+          }
+
+          fallbackToHls(`FLV agotó la única recuperación: ${reason}`);
         });
         player.attachMediaElement(video);
         player.load();
