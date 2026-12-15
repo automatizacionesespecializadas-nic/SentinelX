@@ -7741,9 +7741,12 @@ async def avs_ia_request_alert_video(
             return parsed.replace(tzinfo=timezone.utc)
         return parsed.astimezone(timezone.utc)
 
+    # Debe usar exactamente la misma prioridad de fecha que /ftp-ingest:
+    # device_time primero y received_at como fallback. Si no coinciden los días,
+    # el Gateway recibe el MP4 pero el backend lo rechaza con HTTP 409.
     event_time = (
-        _as_utc(alert.get("received_at"))
-        or _as_utc(alert.get("device_time"))
+        _as_utc(alert.get("device_time"))
+        or _as_utc(alert.get("received_at"))
         or _as_utc(alert.get("created_at"))
     )
     if not event_time:
