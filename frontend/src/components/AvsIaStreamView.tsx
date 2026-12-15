@@ -331,6 +331,8 @@ export function AvsIaStreamView({
     let mediaRetries = 0;
     let hlsFallbackStarted = false;
     let flvPlaying = false;
+    let activeTransport: "flv" | "hls" = "flv";
+    let lastCatchUpSeekAt = 0;
     const flvUrl = streamData?.flv_url;
     const hlsUrl = streamData?.hls_url;
     const video = videoRef.current;
@@ -339,6 +341,9 @@ export function AvsIaStreamView({
     video.muted = true;
 
     const catchUpToLive = () => {
+      // FLV usa este ajuste de borde vivo; HLS.js administra su propio live-sync.
+      // No buscar mientras el navegador ya está ejecutando otro seek.
+      if (activeTransport !== "flv" || video.seeking) return;
       try {
         const ranges = video.buffered;
         if (!ranges || ranges.length < 1) return;
@@ -347,7 +352,12 @@ export function AvsIaStreamView({
         const start = ranges.start(last);
         // LKM puede entregar el GOP ya almacenado. Saltar ese atraso y
         // mantener la reproducción cerca del borde vivo, sin tocar el DVR.
-        if (edge - video.currentTime > 4) {
+        const lag = edge - video.currentTime;
+        const now = Date.now();
+        // Mantener la recuperación continua, pero impedir seeks encadenados
+        // mientras MSE aún está aplicando el reposicionamiento anterior.
+        if (lag > 4 && now - lastCatchUpSeekAt >= 3000) {
+          lastCatchUpSeekAt = now;
           video.currentTime = Math.max(start + 0.05, edge - 2);
         }
       } catch { /* el rango puede cambiar mientras MSE actualiza */ }
@@ -381,6 +391,7 @@ export function AvsIaStreamView({
         return;
       }
       if (watchdog) clearTimeout(watchdog);
+      activeTransport = "hls";
       setStatus(`Conectando HLS de respaldo… (intento ${attempt})`);
       const canNative = !!(video.canPlayType && video.canPlayType("application/vnd.apple.mpegurl"));
       const playNative = () => {
@@ -474,6 +485,7 @@ export function AvsIaStreamView({
 
     const startFlv = async () => {
       if (!flvUrl) { fallbackToHls("sin URL FLV"); return; }
+      activeTransport = "flv";
       setStatus("Conectando HTTP-FLV de baja latencia…");
       try {
         if (!w.flvjs) {
