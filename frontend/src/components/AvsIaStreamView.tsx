@@ -412,10 +412,31 @@ export function AvsIaStreamView({
     video.addEventListener("canplay", catchUpToLive);
     video.addEventListener("timeupdate", catchUpToLive);
 
-    const clearMediaSource = () => {
-      try { video.pause(); } catch { /* noop */ }
-      try { video.removeAttribute("src"); video.load(); } catch { /* noop */ }
-    };
+    // Esperar a que el navegador termine de vaciar el MediaSource anterior.
+    // Adjuntar HLS antes del evento "emptied" puede dejar dos ciclos MSE
+    // compitiendo por el mismo HTMLMediaElement y prolongar la pantalla negra.
+    const clearMediaSource = (): Promise<void> => new Promise((resolve) => {
+      let settled = false;
+      let timeout: any = null;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (timeout) clearTimeout(timeout);
+        video.removeEventListener("emptied", finish);
+        resolve();
+      };
+      video.addEventListener("emptied", finish, { once: true });
+      // Límite defensivo: nunca bloquear el respaldo si el navegador no emite
+      // "emptied" por una implementación MSE concreta.
+      timeout = setTimeout(finish, 1000);
+      try {
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+      } catch {
+        finish();
+      }
+    });
 
     const tryPlayHls = (attempt: number) => {
       if (cancelled || !hlsUrl) {
@@ -508,11 +529,23 @@ export function AvsIaStreamView({
       if (cancelled || hlsFallbackStarted) return;
       hlsFallbackStarted = true;
       if (watchdog) clearTimeout(watchdog);
-      try { flvRef.current?.destroy?.(); } catch { /* noop */ }
+
+      // Desmontaje ordenado de FLV/MSE. Invalidar la referencia primero para
+      // ignorar eventos tardíos del player que estamos cerrando.
+      const oldPlayer = flvRef.current;
       flvRef.current = null;
-      clearMediaSource();
-      setStatus(`HTTP-FLV no disponible (${reason}); activando respaldo HLS…`);
-      tryPlayHls(1);
+      try { oldPlayer?.pause?.(); } catch { /* noop */ }
+      try { oldPlayer?.unload?.(); } catch { /* noop */ }
+      try { oldPlayer?.detachMediaElement?.(); } catch { /* noop */ }
+      try { oldPlayer?.destroy?.(); } catch { /* noop */ }
+
+      setStatus(`HTTP-FLV no disponible (${reason}); liberando reproductor para HLS…`);
+      void (async () => {
+        await clearMediaSource();
+        if (cancelled) return;
+        setStatus(`HTTP-FLV no disponible (${reason}); activando respaldo HLS…`);
+        tryPlayHls(1);
+      })();
     };
 
     const startFlv = async () => {
