@@ -8776,7 +8776,7 @@ async def avs_ia_talkback_stop(
     }
 
 
-async def _snapshot_lkm_jt1078_source_ids(channel: int) -> Optional[Dict[str, Optional[str]]]:
+async def _snapshot_lkm_jt1078_source_ids(channel: int) -> Optional[Dict[str, Dict[str, Optional[str]]]]]:
     """Captura IDs y última actividad de los sources JT1078 antes del intercom."""
     import httpx as _httpx
 
@@ -8804,7 +8804,11 @@ async def _snapshot_lkm_jt1078_source_ids(channel: int) -> Optional[Dict[str, Op
             return None
         channel_text = str(channel)
         return {
-            item["id"]: item.get("last_packet_time")
+            item["id"]: {
+                "last_packet_time": item.get("last_packet_time"),
+                "session_id": str(item.get("session_id") or "") or None,
+                "time": item.get("time"),
+            }
             for item in data
             if isinstance(item, dict)
             and str(item.get("protocol", "")).lower() in ("jt1078", "1078")
@@ -8821,7 +8825,7 @@ async def _build_talkback_ingest_url(
     channel: int,
     *,
     exclude_stream_ids: Optional[set[str]] = None,
-    baseline_last_packet_times: Optional[Dict[str, Optional[str]]] = None,
+    baseline_last_packet_times: Optional[Dict[str, Dict[str, Optional[str]]]] = None,
     allow_recent_existing: bool = False,
     wait_seconds: float = 0.0,
 ) -> Dict[str, Any]:
@@ -8907,13 +8911,28 @@ async def _build_talkback_ingest_url(
                     source_id = item["id"]
                     is_new_id = source_id not in exclude_stream_ids
                     packet_time = _as_utc(item.get("last_packet_time"))
-                    baseline_time = _as_utc((baseline_last_packet_times or {}).get(source_id))
+                    baseline_record = (baseline_last_packet_times or {}).get(source_id) or {}
+                    # Compatibilidad defensiva con snapshots antiguos que guardaban solo last_packet_time.
+                    if isinstance(baseline_record, dict):
+                        baseline_time_value = baseline_record.get("last_packet_time")
+                        baseline_session_id = str(baseline_record.get("session_id") or "")
+                    else:
+                        baseline_time_value = baseline_record
+                        baseline_session_id = ""
+                    baseline_time = _as_utc(baseline_time_value)
                     packet_advanced = bool(packet_time and baseline_time and packet_time > baseline_time)
                     packet_recent = bool(packet_time and (now_utc - packet_time).total_seconds() <= 5.0)
-                    # Después del 0x9101 solo se acepta un ID JT1078 que no existía en el inventario previo.
-                    # La actividad de paquetes en un source viejo (packet_advanced) NO prueba que sea
-                    # la nueva sesión de intercom; reutilizarlo enlaza el downlink al socket equivocado.
-                    if is_new_id or (allow_recent_existing and packet_recent):
+                    current_session_id = str(item.get("session_id") or "")
+                    # El SIM/canal puede conservar el mismo source ID entre reconexiones.
+                    # Aceptamos ese ID después del 0x9101 SOLO si LKM acredita un SessionID distinto,
+                    # generado por una conexión JT1078 nueva. Actividad reciente por sí sola no basta.
+                    session_changed = bool(
+                        baseline_session_id and current_session_id
+                        and current_session_id != baseline_session_id
+                    )
+                    if is_new_id or session_changed or (allow_recent_existing and packet_recent):
+                        item["_talkback_session_changed"] = session_changed
+                        item["_talkback_packet_advanced"] = packet_advanced
                         candidates.append(item)
                 if candidates:
                     # En el Streamax, la sesión intercom suele publicar un
@@ -8959,11 +8978,15 @@ async def _build_talkback_ingest_url(
         src_encoded = _urlquote(chosen["id"], safe="")
         ws_url = f"{ws_base}/ws/v1/jt1078/talk?source={src_encoded}&format=pcm&codec=pcma"
         source_is_new = chosen["id"] not in exclude_stream_ids
+        source_session_changed = bool(chosen.get("_talkback_session_changed"))
+        source_is_new_session = source_is_new or source_session_changed
         logger.info(
             f"[talkback] source seleccionado terminal={terminal_id} channel={channel} "
-            f"source={chosen['id']} is_new={source_is_new} tracks={chosen.get('tracks')} "
-            f"baseline={sorted(exclude_stream_ids)} candidates={len(candidates)} "
-            f"last_packet_time={chosen.get('last_packet_time')} session_id={chosen.get('session_id')}"
+            f"source={chosen['id']} is_new_id={source_is_new} "
+            f"session_changed={source_session_changed} "
+            f"tracks={chosen.get('tracks')} baseline={sorted(exclude_stream_ids)} "
+            f"candidates={len(candidates)} last_packet_time={chosen.get('last_packet_time')} "
+            f"session_id={chosen.get('session_id')}"
         )
         return {
             "talkback_ingest_url": ws_url,
@@ -8973,8 +8996,8 @@ async def _build_talkback_ingest_url(
             "talkback_codec": "pcma",
             "talkback_sample_rate": 8000,
             "talkback_source_tracks": chosen.get("tracks"),
-            "talkback_source_is_new": source_is_new,
-            "talkback_source_is_active": not source_is_new,
+            "talkback_source_is_new": source_is_new_session,
+            "talkback_source_is_active": not source_is_new_session,
             "talkback_supported": True,
         }
 
