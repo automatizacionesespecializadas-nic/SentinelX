@@ -140,6 +140,8 @@ export function AvsIaStreamView({
   const lastSentQualityRef = React.useRef<boolean | null>(null);
   // Último canal al que se envió 0x9101; permite cerrar el stream correcto al cambiar CH.
   const lastSentChannelRef = React.useRef<number | null>(null);
+  // Impide que cambios simultáneos de canal/calidad disparen dos 0x9101.
+  const startInFlightRef = React.useRef(false);
 
   // ───── Canal físico del DVR (1-4 cámaras de la unidad) ─────
   // Los DVRs Streamax AD Plus típicamente exponen 1-4 canales según
@@ -169,6 +171,8 @@ export function AvsIaStreamView({
   }, [channel, starting, talkback]);
 
   const startStream = useCallback(async () => {
+    if (startInFlightRef.current) return;
+    startInFlightRef.current = true;
     setStarting(true);
     setErr(null);
     // Si ya habíamos iniciado un stream con otra calidad, hay que
@@ -200,6 +204,7 @@ export function AvsIaStreamView({
       } catch (stopError: any) {
         setStatus(`No se pudo confirmar el cierre de CH${prevChannel}: ${stopError?.message || "error"}`);
         setStarting(false);
+        startInFlightRef.current = false;
         return;
       }
 
@@ -329,6 +334,7 @@ export function AvsIaStreamView({
       setStatus("");
     } finally {
       setStarting(false);
+      startInFlightRef.current = false;
     }
   }, [terminalId, hiQuality, channel]);
 
