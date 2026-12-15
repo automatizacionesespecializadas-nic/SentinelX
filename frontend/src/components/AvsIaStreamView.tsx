@@ -131,6 +131,8 @@ export function AvsIaStreamView({
   // con mandar otro 0x9101; hay que cerrar primero con 0x9102 (ver
   // POST /stream/stop + 0x9102). Sin esto Alta y Baja mostraban igual.
   const lastSentQualityRef = React.useRef<boolean | null>(null);
+  // Último canal al que se envió 0x9101; permite cerrar el stream correcto al cambiar CH.
+  const lastSentChannelRef = React.useRef<number | null>(null);
 
   // ───── Canal físico del DVR (1-4 cámaras de la unidad) ─────
   // Los DVRs Streamax AD Plus típicamente exponen 1-4 canales según
@@ -164,42 +166,60 @@ export function AvsIaStreamView({
     // cerrarlo primero (0x9102). Sin esto, el DVR sigue pusheando con
     // el stream_type anterior y el usuario ve lo mismo.
     const prevQuality = lastSentQualityRef.current;
-    if (prevQuality !== null && prevQuality !== hiQuality) {
-      // Limpiar el player YA: si no, sigue mostrando el stream viejo (HD)
-      // y parece que Baja/Alta no hacen nada.
+    const prevChannel = lastSentChannelRef.current;
+    const mustClosePrevious = prevChannel !== null &&
+      (prevChannel !== channel || prevQuality !== hiQuality);
+
+    if (mustClosePrevious) {
+      // Cerrar el canal/calidad realmente abiertos, no el nuevo canal solicitado.
       try { hlsRef.current?.destroy?.(); } catch { /* noop */ }
       hlsRef.current = null;
       try { flvRef.current?.destroy?.(); } catch { /* noop */ }
       flvRef.current = null;
       setStreamData(null);
-      setStatus("Cerrando stream anterior (0x9102)…");
+      setStatus(`Cerrando stream anterior CH${prevChannel} (0x9102)…`);
       try {
-        await apiPost("/api/avs-ia/stream/stop", {
+        const stopResult: any = await apiPost("/api/avs-ia/stream/stop", {
           terminal_id: terminalId,
-          channel,
+          channel: prevChannel,
           data_type: 0,
           stream_type: prevQuality ? 0 : 1,
         });
-      } catch {
-        /* noop: si falla el stop, seguimos; el DVR a veces acepta
-           el nuevo 0x9101 sin close previo. */
+        if (stopResult?.ok === false) {
+          throw new Error(stopResult?.error || "El backend no aceptó 0x9102.");
+        }
+      } catch (stopError: any) {
+        setStatus(`No se pudo confirmar el cierre de CH${prevChannel}: ${stopError?.message || "error"}`);
+        setStarting(false);
+        return;
       }
-      // Darle al DVR ~1.5s para procesar el close + que LKM libere el stream
+
+      // Dar tiempo al DVR para procesar 0x9102 y a LKM para liberar la fuente anterior.
       await new Promise((res) => setTimeout(res, 1500));
-      // Esperar (máx 12s) a que LKM suelte el stream viejo. Si el resolver
-      // lo sigue encontrando, el player se pegaría al stream anterior.
+      let previousSourceGone = false;
       for (let i = 0; i < 12; i++) {
         try {
-          const gone: any = await apiGet(
-            `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${channel}`,
+          const previous: any = await apiGet(
+            `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${prevChannel}`,
           );
-          if (!gone?.found) break;
+          if (!previous?.found) {
+            previousSourceGone = true;
+            break;
+          }
         } catch {
+          previousSourceGone = true;
           break;
         }
-        setStatus(`Esperando que el stream anterior se cierre… (${i + 1}/12s)`);
+        setStatus(`Esperando liberar CH${prevChannel}… (${i + 1}/12s)`);
         await new Promise((res) => setTimeout(res, 1000));
       }
+      if (!previousSourceGone) {
+        setStatus(`No se inició CH${channel}: LKM todavía informa el stream anterior CH${prevChannel}. Se evita reproducir el canal equivocado.`);
+        setStarting(false);
+        return;
+      }
+      lastSentChannelRef.current = null;
+      lastSentQualityRef.current = null;
     }
     setStatus("Enviando comando 0x9101 a la cámara…");
     try {
@@ -215,6 +235,7 @@ export function AvsIaStreamView({
         stream_type: hiQuality ? 0 : 1,
       });
       lastSentQualityRef.current = hiQuality;
+      lastSentChannelRef.current = channel;
       // Primera respuesta del backend: trae una URL "optimista" construida
       // con template ANTES de que el DVR efectivamente publique. Si la
       // seteamos en streamData, el <video> intenta cargar una URL que no
@@ -319,6 +340,8 @@ export function AvsIaStreamView({
     video.muted = true;
 
     const catchUpToLive = () => {
+      // HLS.js administra su propia latencia; el seek manual solo aplica a HTTP-FLV.
+      if (activeTransport !== "flv") return;
       try {
         const ranges = video.buffered;
         if (!ranges || ranges.length < 1) return;
@@ -333,15 +356,52 @@ export function AvsIaStreamView({
       } catch { /* el rango puede cambiar mientras MSE actualiza */ }
     };
 
+    const reportVideoDiag = (event: string) => {
+      try {
+        let bufferedAhead = 0;
+        if (video.buffered?.length) {
+          const last = video.buffered.length - 1;
+          bufferedAhead = Math.max(0, video.buffered.end(last) - video.currentTime);
+        }
+        const quality = typeof video.getVideoPlaybackQuality === "function"
+          ? video.getVideoPlaybackQuality()
+          : null;
+        console.info("[avs-video-diag]", {
+          event,
+          channel,
+          quality: hiQualityRef.current ? "alta" : "baja",
+          transport: activeTransport,
+          currentTime: Number(video.currentTime.toFixed(2)),
+          bufferedAhead: Number(bufferedAhead.toFixed(2)),
+          readyState: video.readyState,
+          networkState: video.networkState,
+          paused: video.paused,
+          droppedFrames: quality?.droppedVideoFrames ?? null,
+          totalFrames: quality?.totalVideoFrames ?? null,
+          flvStats: flvRef.current?.statisticsInfo ?? null,
+        });
+      } catch { /* diagnóstico pasivo: nunca interrumpir la reproducción */ }
+    };
+
     video.onplaying = () => {
       flvPlaying = true;
       if (watchdog) clearTimeout(watchdog);
       setStatus("🔴 En vivo · reproduciendo");
+      reportVideoDiag("playing");
       catchUpToLive();
     };
-    video.onwaiting = () => setStatus("⏳ Buffering…");
-    video.onstalled = () => setStatus("⚠️ Stream pausado (no llega buffer)");
-    video.onerror = () => setStatus("⚠️ Error del reproductor");
+    video.onwaiting = () => {
+      setStatus("⏳ Buffering…");
+      reportVideoDiag("waiting");
+    };
+    video.onstalled = () => {
+      setStatus("⚠️ Stream pausado (no llega buffer)");
+      reportVideoDiag("stalled");
+    };
+    video.onerror = () => {
+      setStatus("⚠️ Error del reproductor");
+      reportVideoDiag("error");
+    };
     video.addEventListener("progress", catchUpToLive);
     video.addEventListener("loadeddata", catchUpToLive);
     video.addEventListener("canplay", catchUpToLive);
