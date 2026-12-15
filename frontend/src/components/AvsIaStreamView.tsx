@@ -312,6 +312,12 @@ export function AvsIaStreamView({
     let flvRetries = 0;
     let activeTransport: "flv" | "hls" = "flv";
     let lastHardSeekAt = 0;
+    let lastMediaProgressAt = Date.now();
+    let lastMediaTime = videoRef.current?.currentTime ?? 0;
+    let stableProgressSince = Date.now();
+    let recoveryInProgress = false;
+    let stallRecoveries = 0;
+    let recoveryWatchdog: any = null;
     const flvUrl = streamData?.flv_url;
     const hlsUrl = streamData?.hls_url;
     const video = videoRef.current;
@@ -353,8 +359,66 @@ export function AvsIaStreamView({
       } catch { /* el rango puede cambiar mientras MSE actualiza */ }
     };
 
+    const noteMediaProgress = () => {
+      const currentTime = video.currentTime;
+      if (Number.isFinite(currentTime) && currentTime > lastMediaTime + 0.12) {
+        lastMediaTime = currentTime;
+        lastMediaProgressAt = Date.now();
+        if (Date.now() - stableProgressSince >= 30000) {
+          stallRecoveries = 0;
+          stableProgressSince = Date.now();
+        }
+      }
+    };
+
+    const recoverStalledFlv = () => {
+      if (
+        cancelled ||
+        activeTransport !== "flv" ||
+        !flvUrl ||
+        !flvPlaying ||
+        video.paused ||
+        video.ended ||
+        recoveryInProgress ||
+        Date.now() - lastMediaProgressAt < 7000
+      ) return;
+
+      if (stallRecoveries >= 4) {
+        setStatus(`⚠️ CH${channel}: FLV sigue sin avanzar después de 4 recuperaciones. No se alteró el intercom.`);
+        if (recoveryWatchdog) clearInterval(recoveryWatchdog);
+        return;
+      }
+
+      recoveryInProgress = true;
+      stallRecoveries += 1;
+      setStatus(`🔄 CH${channel}: video detenido; recuperando HTTP-FLV (${stallRecoveries}/4)…`);
+
+      try {
+        const player = flvRef.current;
+        if (player) {
+          try { player.pause(); } catch { /* noop */ }
+          try { player.unload(); } catch { /* noop */ }
+          try { player.detachMediaElement(); } catch { /* noop */ }
+          try { player.destroy(); } catch { /* noop */ }
+        }
+      } catch { /* noop */ }
+      flvRef.current = null;
+      clearMediaSource();
+      lastMediaProgressAt = Date.now();
+      lastMediaTime = video.currentTime;
+      stableProgressSince = Date.now();
+
+      retryTimer = setTimeout(() => {
+        if (cancelled) return;
+        recoveryInProgress = false;
+        startFlv();
+      }, 400);
+    };
+
     video.onplaying = () => {
       flvPlaying = true;
+      lastMediaProgressAt = Date.now();
+      lastMediaTime = video.currentTime;
       if (watchdog) clearTimeout(watchdog);
       setStatus("🔴 En vivo · reproduciendo");
       catchUpToLive();
@@ -366,6 +430,7 @@ export function AvsIaStreamView({
     video.addEventListener("loadeddata", catchUpToLive);
     video.addEventListener("canplay", catchUpToLive);
     video.addEventListener("timeupdate", catchUpToLive);
+    video.addEventListener("timeupdate", noteMediaProgress);
 
     const clearMediaSource = () => {
       try { video.pause(); } catch { /* noop */ }
@@ -528,11 +593,13 @@ export function AvsIaStreamView({
     flvRef.current = null;
     if (flvUrl) startFlv();
     else tryPlayHls(1);
+    recoveryWatchdog = setInterval(recoverStalledFlv, 2000);
 
     return () => {
       cancelled = true;
       if (retryTimer) clearTimeout(retryTimer);
       if (watchdog) clearTimeout(watchdog);
+      if (recoveryWatchdog) clearInterval(recoveryWatchdog);
       try { hlsRef.current?.destroy?.(); } catch { /* noop */ }
       hlsRef.current = null;
       try { flvRef.current?.destroy?.(); } catch { /* noop */ }
@@ -541,6 +608,7 @@ export function AvsIaStreamView({
       video.removeEventListener("loadeddata", catchUpToLive);
       video.removeEventListener("canplay", catchUpToLive);
       video.removeEventListener("timeupdate", catchUpToLive);
+      video.removeEventListener("timeupdate", noteMediaProgress);
       try { video.playbackRate = 1; } catch { /* noop */ }
       video.onplaying = null;
       video.onwaiting = null;
