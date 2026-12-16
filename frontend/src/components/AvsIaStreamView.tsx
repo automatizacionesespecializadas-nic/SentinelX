@@ -181,13 +181,15 @@ export function AvsIaStreamView({
   // el modelo. Cambiar de canal re-envía el 0x9101 con channel=N para
   // que el DVR cambie la cámara que está publicando en LKM.
   const [channel, setChannel] = useState(initialChannel === 2 ? 2 : 1);
+  // El intercomunicador es un canal físico independiente del video.
+  const TALKBACK_CHANNEL = 2;
 
   // Handler de cambio de canal: limpia el player INMEDIATAMENTE para
   // que no quede mostrando el canal viejo mientras el DVR cambia y
   // LKM republica. Sin esto, el usuario veía la misma imagen porque
   // el <video> seguía reproduciendo el m3u8 del canal anterior.
   const changeChannel = useCallback((ch: number) => {
-    if (ch === channel || starting || talkback === "connecting" || talkback === "stopping" || talkback === "live") return;
+    if (ch === channel || starting) return;
     try {
       hlsRef.current?.destroy?.();
     } catch {
@@ -653,7 +655,7 @@ export function AvsIaStreamView({
       //    wss://.../ws/v1/jt1078/talk?source={sim/ch}&format=pcm&codec=pcma.
       const r: any = await apiPost("/api/avs-ia/talkback/start", {
         terminal_id: terminalId,
-        channel,
+        channel: TALKBACK_CHANNEL,
         data_type: 2,
         codec: "pcma",
       });
@@ -671,7 +673,7 @@ export function AvsIaStreamView({
       // PCMA del mismo canal. Esta función SOLO resuelve/escucha; no manda
       // un segundo 0x9101 ni prueba data_type 3/0 durante la sesión.
       const receiveReadyPromise: Promise<boolean> =
-        listenState === "live" ? Promise.resolve(true) : startListen(false);
+        startListen(false, TALKBACK_CHANNEL);
 
       // 2) Capturar micrófono con AGC/NS/EC activos: evita feedback
       //    cuando el operador también está escuchando a la cámara.
@@ -1001,7 +1003,7 @@ export function AvsIaStreamView({
     try {
       await apiPost("/api/avs-ia/talkback/stop", {
         terminal_id: terminalId,
-        channel,
+        channel: TALKBACK_CHANNEL,
       });
       setTalkback("idle");
     } catch (e: any) {
@@ -1039,13 +1041,20 @@ export function AvsIaStreamView({
     setListenErr(null);
   }, []);
 
-  const startListen = useCallback(async (requestStream = true): Promise<boolean> => {
+  const startListen = useCallback(async (requestStream = true, channelOverride?: number): Promise<boolean> => {
     if (Platform.OS !== "web") {
       setListenErr("Escuchar solo soportado en el panel web por ahora");
       setListenState("error");
       return false;
     }
     listenAbortRef.current = false;
+    const audioChannel = channelOverride ?? channel;
+    // Si se cambia de fuente de escucha, cerrar primero el decoder anterior.
+    try { pcmaHandleRef.current?.stop?.(); } catch { /* noop */ }
+    pcmaHandleRef.current = null;
+    try { audioHlsRef.current?.destroy?.(); } catch { /* noop */ }
+    audioHlsRef.current = null;
+    try { if (audioRef.current) { audioRef.current.pause(); audioRef.current.removeAttribute("src"); audioRef.current.load(); } } catch { /* noop */ }
     setListenState("loading");
     setListenErr(null);
     try {
@@ -1058,7 +1067,7 @@ export function AvsIaStreamView({
         try {
           await apiPost("/api/avs-ia/stream/audio/start", {
             terminal_id: terminalId,
-            channel,
+            channel: audioChannel,
             data_type: 3,
             stream_type: hiQualityRef.current ? 0 : 1,
           });
@@ -1071,7 +1080,7 @@ export function AvsIaStreamView({
       for (let i = 0; i < 35; i++) {
         if (listenAbortRef.current) return false;
         rr = await apiGet(
-          `/api/avs-ia/stream/audio/${encodeURIComponent(terminalId)}?channel=${channel}`,
+          `/api/avs-ia/stream/audio/${encodeURIComponent(terminalId)}?channel=${audioChannel}`,
         );
         if (rr?.found) break;
         await new Promise((res) => setTimeout(res, 1000));
