@@ -8994,11 +8994,19 @@ async def _build_talkback_ingest_url(
                     # paquetes posteriores al inventario y la fuente sigue reciente,
                     # la sesión JT1078 existente está viva y sirve como transporte.
                     # No aceptamos solo packet_recent sin avance posterior al snapshot.
+                    # Un ID nuevo no basta por sí solo: LKM puede conservar
+                    # registros recién visibles sin paquetes útiles. Exigir siempre
+                    # timestamp reciente y, además, evidencia de source/sesión nueva
+                    # o avance posterior al inventario. Esto evita enlazar el retorno
+                    # DVR→PC a una fuente registrada pero inactiva.
                     if (
-                        is_new_id
-                        or session_changed
-                        or (allow_recent_existing and packet_recent)
-                        or (packet_advanced and packet_recent)
+                        packet_recent
+                        and (
+                            is_new_id
+                            or session_changed
+                            or allow_recent_existing
+                            or packet_advanced
+                        )
                     ):
                         item["_talkback_session_changed"] = session_changed
                         item["_talkback_packet_advanced"] = packet_advanced
