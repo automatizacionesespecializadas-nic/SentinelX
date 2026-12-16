@@ -50,8 +50,6 @@ export function AvsIaStreamView({
   const [err, setErr] = useState<string | null>(null);
   const [talkback, setTalkback] = useState<"idle" | "connecting" | "stopping" | "live" | "error">("idle");
   const [talkbackErr, setTalkbackErr] = useState<string | null>(null);
-  const [micDevices, setMicDevices] = useState<Array<{ deviceId: string; label: string }>>([]);
-  const [selectedMicId, setSelectedMicId] = useState("");
   const videoRef = React.useRef<any>(null);
   const hlsRef = React.useRef<any>(null);
   const flvRef = React.useRef<any>(null);
@@ -62,37 +60,6 @@ export function AvsIaStreamView({
   const tbAudioCtxRef = React.useRef<any>(null);
   const tbProcessorRef = React.useRef<any>(null);
   const tbSourceNodeRef = React.useRef<any>(null);
-
-  // Enumerar entradas de audio para evitar que el navegador capture un
-  // micrófono distinto al headset que usa el operador.
-  React.useEffect(() => {
-    if (Platform.OS !== "web") return;
-    const mediaDevices = (navigator as any)?.mediaDevices;
-    if (!mediaDevices?.enumerateDevices) return;
-    let active = true;
-    const refreshMicrophones = async () => {
-      try {
-        const devices = await mediaDevices.enumerateDevices();
-        if (!active) return;
-        const inputs = devices
-          .filter((device: any) => device.kind === "audioinput")
-          .map((device: any, index: number) => ({
-            deviceId: String(device.deviceId || ""),
-            label: String(device.label || `Micrófono ${index + 1}`),
-          }))
-          .filter((device: any) => device.deviceId);
-        setMicDevices(inputs);
-      } catch (error) {
-        console.warn("[talkback-diag] no se pudieron enumerar micrófonos", error);
-      }
-    };
-    void refreshMicrophones();
-    mediaDevices.addEventListener?.("devicechange", refreshMicrophones);
-    return () => {
-      active = false;
-      mediaDevices.removeEventListener?.("devicechange", refreshMicrophones);
-    };
-  }, []);
 
   // ───── Modo "Escuchar" (audio one-way: cámara → operador) ─────
   // El DVR publica audio como stream SEPARADO en LKM (ej. PCMA) con
@@ -181,15 +148,13 @@ export function AvsIaStreamView({
   // el modelo. Cambiar de canal re-envía el 0x9101 con channel=N para
   // que el DVR cambie la cámara que está publicando en LKM.
   const [channel, setChannel] = useState(initialChannel === 2 ? 2 : 1);
-  // El intercomunicador es un canal físico independiente del video.
-  const TALKBACK_CHANNEL = 2;
 
   // Handler de cambio de canal: limpia el player INMEDIATAMENTE para
   // que no quede mostrando el canal viejo mientras el DVR cambia y
   // LKM republica. Sin esto, el usuario veía la misma imagen porque
   // el <video> seguía reproduciendo el m3u8 del canal anterior.
   const changeChannel = useCallback((ch: number) => {
-    if (ch === channel || starting) return;
+    if (ch === channel || starting || talkback === "connecting" || talkback === "stopping" || talkback === "live") return;
     try {
       hlsRef.current?.destroy?.();
     } catch {
@@ -243,29 +208,35 @@ export function AvsIaStreamView({
         return;
       }
 
-      // Verificar brevemente que 0x9102 haya liberado la pista de VIDEO anterior.
-      // La pista PCMA puede seguir viva para audio y no debe bloquear el cambio.
-      // No basta con asumir que encolar 0x9102 significa que LKM ya liberó el source.
+      // Consultar inmediatamente si 0x9102 ya liberó la fuente anterior.
+      // Los intervalos progresivos detectan antes la liberación sin esperar 1.5 s fijos.
       let previousSourceGone = false;
-      const releasePollDelays = [150, 250, 350];
-      for (let i = 0; i < releasePollDelays.length; i++) {
+      const releasePollDelays = [250, 350, 500, 750];
+      for (let i = 0; i < 16; i++) {
         try {
           const previous: any = await apiGet(
             `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${prevChannel}`,
           );
-          if (!previous?.found || !hasVideoTrack(previous?.chosen_tracks)) {
+          if (!previous?.found) {
             previousSourceGone = true;
             break;
           }
         } catch {
-          // No convertir un fallo temporal del resolver en una espera larga.
+          // Sin respuesta del resolver no podemos asegurar que la fuente vieja se liberó.
+          previousSourceGone = false;
           break;
         }
-        setStatus(`Liberando video anterior CH${prevChannel}… (${i + 1}/3)`);
-        await new Promise((res) => setTimeout(res, releasePollDelays[i]));
+        setStatus(`Esperando liberar CH${prevChannel}… (${i + 1}/16)`);
+        await new Promise((res) => setTimeout(res, releasePollDelays[i] ?? 1000));
       }
+      // LKM puede conservar temporalmente el registro JT1078 aunque el
+      // DVR ya haya recibido 0x9102. No convertir esa retención en un bloqueo:
+      // el siguiente resolve sigue exigiendo el canal solicitado y nunca
+      // debe aceptar el canal anterior como sustituto.
       if (!previousSourceGone) {
-        setStatus(`LKM aún conserva el registro anterior CH${prevChannel}; se valida estrictamente el nuevo canal CH${channel}.`);
+        setStatus(
+          `LKM aún conserva el registro anterior CH${prevChannel}; se continúa con la nueva solicitud CH${channel} y se validará estrictamente ese canal.`,
+        );
       }
       lastSentChannelRef.current = null;
       lastSentQualityRef.current = null;
@@ -308,7 +279,7 @@ export function AvsIaStreamView({
         setStatus("Comando enviado. Esperando que el DVR publique en LKM…");
       }
 
-      // Pollear /stream/resolve hasta 30s con sondeo rápido al inicio. Si encontramos el stream real,
+      // Pollear /stream/resolve hasta 20s. Si encontramos el stream real,
       // actualizamos la URL para que apunte al stream que LKM le dio.
       // IMPORTANTE: pasamos ?channel=N para que el resolver prefiera el
       // stream del canal pedido. Sin esto, si LKM aún tiene vivo el
@@ -316,12 +287,8 @@ export function AvsIaStreamView({
       // veríamos el mismo video que antes.
       let found = false;
       for (let i = 0; i < 45; i++) {
-        // Sondeo rápido durante el arranque: la fuente suele aparecer en los
-        // primeros segundos. Después se reduce la frecuencia para no cargar LKM.
-        if (i > 0) {
-          const delayMs = i <= 12 ? 250 : 750;
-          await new Promise((res) => setTimeout(res, delayMs));
-        }
+        // Consultar la nueva fuente inmediatamente; los siguientes intentos cada segundo.
+        if (i > 0) await new Promise((res) => setTimeout(res, 1000));
         try {
           const rr: any = await apiGet(
             `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${channel}`,
@@ -352,14 +319,14 @@ export function AvsIaStreamView({
             found = true;
             break;
           }
-          setStatus(`Esperando que el DVR publique en LKM… (${i + 1}/30s)`);
+          setStatus(`Esperando que el DVR publique en LKM… (${i + 1}/45s)`);
         } catch {
           // Reintentar silenciosamente
         }
       }
       if (!found) {
         setStatus(
-          "⚠️ El DVR no publicó stream listo en LKM en aproximadamente 30s. Verificá el diagnóstico 🎥 Diag video del panel.",
+          "⚠️ El DVR no publicó stream listo en LKM en 45s. Verificá el diagnóstico 🎥 Diag video del panel.",
         );
       }
     } catch (e: any) {
@@ -638,7 +605,7 @@ export function AvsIaStreamView({
       //    wss://.../ws/v1/jt1078/talk?source={sim/ch}&format=pcm&codec=pcma.
       const r: any = await apiPost("/api/avs-ia/talkback/start", {
         terminal_id: terminalId,
-        channel: TALKBACK_CHANNEL,
+        channel,
         data_type: 2,
         codec: "pcma",
       });
@@ -656,22 +623,19 @@ export function AvsIaStreamView({
       // PCMA del mismo canal. Esta función SOLO resuelve/escucha; no manda
       // un segundo 0x9101 ni prueba data_type 3/0 durante la sesión.
       const receiveReadyPromise: Promise<boolean> =
-        startListen(false, TALKBACK_CHANNEL);
+        listenState === "live" ? Promise.resolve(true) : startListen(false);
 
       // 2) Capturar micrófono con AGC/NS/EC activos: evita feedback
       //    cuando el operador también está escuchando a la cámara.
       const w = window as any;
       const stream = await w.navigator.mediaDevices.getUserMedia({
         audio: {
-          ...(selectedMicId ? { deviceId: { exact: selectedMicId } } : {}),
           // En full-duplex el audio del DVR sale por los parlantes del PC.
           // EC/NS/AGC pueden cancelar o suprimir la voz del operador como
           // si fuera eco/ruido. El procesamiento de voz se deja al DVR.
           echoCancellation: false,
-          // AGC/NS ayudan cuando el nivel bruto del dispositivo es muy bajo;
-          // mantenemos EC apagado para no cancelar la voz en full-duplex.
-          noiseSuppression: true,
-          autoGainControl: true,
+          noiseSuppression: false,
+          autoGainControl: false,
           channelCount: 1,
         },
         video: false,
@@ -679,26 +643,12 @@ export function AvsIaStreamView({
       micStreamRef.current = stream;
       const micTrack = stream.getAudioTracks?.()[0];
       const micSettings = micTrack?.getSettings?.() || {};
-      try {
-        const devices = await w.navigator.mediaDevices.enumerateDevices();
-        const inputs = devices
-          .filter((device: any) => device.kind === "audioinput")
-          .map((device: any, index: number) => ({
-            deviceId: String(device.deviceId || ""),
-            label: String(device.label || `Micrófono ${index + 1}`),
-          }))
-          .filter((device: any) => device.deviceId);
-        setMicDevices(inputs);
-        if (micSettings.deviceId) setSelectedMicId(String(micSettings.deviceId));
-      } catch { /* el diagnóstico no debe interrumpir el audio */ }
       console.info("[talkback-diag] mic track", {
         readyState: micTrack?.readyState,
         enabled: micTrack?.enabled,
         muted: micTrack?.muted,
         sampleRate: micSettings.sampleRate,
         channelCount: micSettings.channelCount,
-        deviceId: micSettings.deviceId,
-        selectedDeviceId: selectedMicId,
         echoCancellation: micSettings.echoCancellation,
         noiseSuppression: micSettings.noiseSuppression,
         autoGainControl: micSettings.autoGainControl,
@@ -917,14 +867,11 @@ export function AvsIaStreamView({
       src.connect(processor);
       processor.connect(audioCtx.destination);
 
-      // El indicador rojo representa que el micrófono y el WebSocket
-      // PC → DVR ya están listos. El retorno DVR → PC se inicializa en
-      // paralelo y conserva su propio estado; no debe bloquear el PTT.
-      void receiveReadyPromise.then((ready) => {
-        if (!ready) console.warn("[talkback] retorno DVR → PC aún no está listo; micrófono permanece disponible");
-      }).catch((err: any) => {
-        console.warn("[talkback] error preparando retorno DVR → PC:", err);
-      });
+      // Confirmar que ambos sentidos ya están activos antes de marcar LIVE.
+      const receiveReady = await receiveReadyPromise;
+      if (!receiveReady) {
+        throw new Error("No se pudo establecer el retorno DVR → PC. La transmisión PC → DVR se canceló para no dejar una sesión incompleta.");
+      }
       setTalkback("live");
     } catch (e: any) {
       setTalkback("error");
@@ -986,7 +933,7 @@ export function AvsIaStreamView({
     try {
       await apiPost("/api/avs-ia/talkback/stop", {
         terminal_id: terminalId,
-        channel: TALKBACK_CHANNEL,
+        channel,
       });
       setTalkback("idle");
     } catch (e: any) {
@@ -1024,20 +971,13 @@ export function AvsIaStreamView({
     setListenErr(null);
   }, []);
 
-  const startListen = useCallback(async (requestStream = true, channelOverride?: number): Promise<boolean> => {
+  const startListen = useCallback(async (requestStream = true): Promise<boolean> => {
     if (Platform.OS !== "web") {
       setListenErr("Escuchar solo soportado en el panel web por ahora");
       setListenState("error");
       return false;
     }
     listenAbortRef.current = false;
-    const audioChannel = channelOverride ?? channel;
-    // Si se cambia de fuente de escucha, cerrar primero el decoder anterior.
-    try { pcmaHandleRef.current?.stop?.(); } catch { /* noop */ }
-    pcmaHandleRef.current = null;
-    try { audioHlsRef.current?.destroy?.(); } catch { /* noop */ }
-    audioHlsRef.current = null;
-    try { if (audioRef.current) { audioRef.current.pause(); audioRef.current.removeAttribute("src"); audioRef.current.load(); } } catch { /* noop */ }
     setListenState("loading");
     setListenErr(null);
     try {
@@ -1050,7 +990,7 @@ export function AvsIaStreamView({
         try {
           await apiPost("/api/avs-ia/stream/audio/start", {
             terminal_id: terminalId,
-            channel: audioChannel,
+            channel,
             data_type: 3,
             stream_type: hiQualityRef.current ? 0 : 1,
           });
@@ -1063,7 +1003,7 @@ export function AvsIaStreamView({
       for (let i = 0; i < 35; i++) {
         if (listenAbortRef.current) return false;
         rr = await apiGet(
-          `/api/avs-ia/stream/audio/${encodeURIComponent(terminalId)}?channel=${audioChannel}`,
+          `/api/avs-ia/stream/audio/${encodeURIComponent(terminalId)}?channel=${channel}`,
         );
         if (rr?.found) break;
         await new Promise((res) => setTimeout(res, 1000));
@@ -1364,34 +1304,6 @@ export function AvsIaStreamView({
             <Text style={styles.errTxt}>Recepción DVR → PC: {listenErr}</Text>
           )}
 
-          {Platform.OS === "web" && micDevices.length > 0 && React.createElement(
-            "select",
-            {
-              value: selectedMicId,
-              onChange: (event: any) => setSelectedMicId(String(event?.target?.value || "")),
-              disabled: talkback === "connecting" || talkback === "live" || talkback === "stopping",
-              "aria-label": "Micrófono para audio bidireccional",
-              style: {
-                width: "100%",
-                minHeight: 38,
-                marginBottom: 10,
-                padding: "8px 10px",
-                borderRadius: 8,
-                border: "1px solid #526273",
-                background: "#101d2b",
-                color: "#fff",
-                fontSize: 13,
-              },
-            },
-            ...micDevices.map((device, index) => React.createElement(
-              "option",
-              { key: device.deviceId, value: device.deviceId },
-              device.label || `Micrófono ${index + 1}`,
-            )),
-          )}
-          {Platform.OS === "web" && micDevices.length === 0 && (
-            <Text style={styles.hintTxt}>El navegador mostrará los micrófonos disponibles al conceder permiso de audio.</Text>
-          )}
           {/* ÚNICO control de audio: full-duplex */}
           <TouchableOpacity
             onPress={() => talkback === "live" ? stopTalkback() : startTalkback()}
