@@ -241,40 +241,10 @@ export function AvsIaStreamView({
         return;
       }
 
-      // Comprobar brevemente si 0x9102 liberó el video anterior.
-      // No bloquear el cambio hasta que LKM elimine el registro JT1078:
-      // el nuevo resolve valida estrictamente el canal solicitado.
-      let previousSourceGone = false;
-      const releasePollDelays = [150, 250, 350];
-      for (let i = 0; i < 3; i++) {
-        try {
-          const previous: any = await apiGet(
-            `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${prevChannel}`,
-          );
-          // La fuente de audio puede seguir activa para talkback aunque el
-          // video anterior ya esté liberado. Solo esperamos mientras exista
-          // una pista de video del canal previo; no bloqueamos el cambio por PCMA.
-          if (!previous?.found || !hasVideoTrack(previous?.chosen_tracks)) {
-            previousSourceGone = true;
-            break;
-          }
-        } catch {
-          // Sin respuesta del resolver no podemos asegurar que la fuente vieja se liberó.
-          previousSourceGone = false;
-          break;
-        }
-        setStatus(`Liberando CH${prevChannel}… (${i + 1}/3)`);
-        await new Promise((res) => setTimeout(res, releasePollDelays[i] ?? 1000));
-      }
-      // LKM puede conservar temporalmente el registro JT1078 aunque el
-      // DVR ya haya recibido 0x9102. No convertir esa retención en un bloqueo:
-      // el siguiente resolve sigue exigiendo el canal solicitado y nunca
-      // debe aceptar el canal anterior como sustituto.
-      if (!previousSourceGone) {
-        setStatus(
-          `LKM aún conserva el registro anterior CH${prevChannel}; se continúa con la nueva solicitud CH${channel} y se validará estrictamente ese canal.`,
-        );
-      }
+      // No consultar repetidamente la fuente anterior: 0x9102 queda en cola
+      // antes del nuevo 0x9101 y el dispatcher prioriza ambos comandos en orden.
+      // El resolve posterior valida estrictamente el canal nuevo, por lo que
+      // esperar a que LKM borre el registro anterior solo añade latencia.
       lastSentChannelRef.current = null;
       lastSentQualityRef.current = null;
     }
@@ -324,8 +294,12 @@ export function AvsIaStreamView({
       // veríamos el mismo video que antes.
       let found = false;
       for (let i = 0; i < 45; i++) {
-        // Consultar la nueva fuente inmediatamente; los siguientes intentos cada segundo.
-        if (i > 0) await new Promise((res) => setTimeout(res, 1000));
+        // Sondeo rápido durante el arranque: la fuente suele aparecer en los
+        // primeros segundos. Después se reduce la frecuencia para no cargar LKM.
+        if (i > 0) {
+          const delayMs = i <= 12 ? 250 : 750;
+          await new Promise((res) => setTimeout(res, delayMs));
+        }
         try {
           const rr: any = await apiGet(
             `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${channel}`,
@@ -356,14 +330,14 @@ export function AvsIaStreamView({
             found = true;
             break;
           }
-          setStatus(`Esperando que el DVR publique en LKM… (${i + 1}/45s)`);
+          setStatus(`Esperando que el DVR publique en LKM… (${i + 1}/30s)`);
         } catch {
           // Reintentar silenciosamente
         }
       }
       if (!found) {
         setStatus(
-          "⚠️ El DVR no publicó stream listo en LKM en 45s. Verificá el diagnóstico 🎥 Diag video del panel.",
+          "⚠️ El DVR no publicó stream listo en LKM en aproximadamente 30s. Verificá el diagnóstico 🎥 Diag video del panel.",
         );
       }
     } catch (e: any) {
