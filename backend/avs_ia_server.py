@@ -4939,6 +4939,24 @@ async def avs_ia_stream_audio_resolve(
     # Preferir audio-only; si no hay, caer al muxed.
     audio_streams = audio_only_streams or muxed_audio_streams
 
+    # No seleccionar una fuente solo porque conserva la pista PCMA en su
+    # metadata. Exigir que LKM haya recibido paquetes recientemente; evita
+    # conectar el decoder a un source publicado pero inactivo/obsoleto.
+    _now_audio = datetime.now(timezone.utc)
+    _fresh_audio_streams = []
+    for _candidate in audio_streams:
+        _last_packet = _candidate.get("last_packet_time") or _candidate.get("lastPacketTime")
+        if isinstance(_last_packet, str):
+            try:
+                _last_packet_dt = datetime.fromisoformat(_last_packet.replace("Z", "+00:00"))
+                if _last_packet_dt.tzinfo is None:
+                    _last_packet_dt = _last_packet_dt.replace(tzinfo=timezone.utc)
+                if (_now_audio - _last_packet_dt).total_seconds() <= 5.0:
+                    _fresh_audio_streams.append(_candidate)
+            except (TypeError, ValueError):
+                continue
+    audio_streams = _fresh_audio_streams
+
     logger.info(
         f"[audio-resolve] terminal={terminal_id} ch={channel} "
         f"audio_only={len(audio_only_streams)} muxed={len(muxed_audio_streams)} "
