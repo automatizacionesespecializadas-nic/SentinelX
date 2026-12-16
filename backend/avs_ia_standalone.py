@@ -400,32 +400,65 @@ async def _dispatch_pending_commands(db) -> None:
                 **eligible,
                 "cmd": {"$in": ["stop_stream", "start_stream"]},
             }).sort("created_at", 1).limit(32)
-            background_cursor = coll.find({
-                **eligible,
-                "cmd": {"$nin": ["stop_stream", "start_stream"]},
-            }).sort("created_at", 1).limit(32)
-
-            for cursor in (priority_cursor, background_cursor):
-                async for doc in cursor:
+            async for doc in priority_cursor:
+                try:
+                    await _process_pending_doc(coll, doc)
+                except Exception as e:
                     try:
-                        await _process_pending_doc(coll, doc)
-                    except Exception as e:
-                        # Marcamos el doc como error para no reintentarlo indefinidamente.
-                        try:
-                            await coll.update_one(
-                                {"_id": doc["_id"]},
-                                {"$set": {
-                                    "status": "error",
-                                    "error": f"{type(e).__name__}: {e}",
-                                    "errored_at": _utcnow(),
-                                }},
-                            )
-                        except Exception:
-                            pass
-                        log.exception(f"Excepción procesando cmd doc {doc.get('_id')} — marcado error")
+                        await coll.update_one(
+                            {"_id": doc["_id"]},
+                            {"$set": {
+                                "status": "error",
+                                "error": f"{type(e).__name__}: {e}",
+                                "errored_at": _utcnow(),
+                            }},
+                        )
+                    except Exception:
+                        pass
+                    log.exception(f"Excepción procesando cmd prioritario {doc.get('_id')} — marcado error")
         except Exception:
             log.exception("Error en dispatcher loop, sigo iterando")
 
+        await asyncio.sleep(poll_sec)
+
+
+async def _dispatch_background_commands(db) -> None:
+    """Procesa tareas no interactivas sin bloquear el envío de 0x9101/0x9102."""
+    try:
+        poll_sec = float(os.environ.get("AVS_IA_BACKGROUND_POLL_SEC", "1.0"))
+    except (TypeError, ValueError):
+        poll_sec = 1.0
+    poll_sec = max(0.5, min(poll_sec, 10.0))
+    coll = db["avs_ia_commands_pending"]
+    log.info("Dispatcher de tareas secundarias iniciado (poll=%.1fs)", poll_sec)
+    while True:
+        try:
+            cursor = coll.find({
+                "status": "pending",
+                "cmd": {"$nin": ["stop_stream", "start_stream"]},
+                "$or": [
+                    {"not_before": {"$exists": False}},
+                    {"not_before": {"$lte": _utcnow()}},
+                ],
+            }).sort("created_at", 1).limit(16)
+            async for doc in cursor:
+                try:
+                    await _process_pending_doc(coll, doc)
+                except Exception as exc:
+                    try:
+                        await coll.update_one(
+                            {"_id": doc["_id"]},
+                            {"$set": {
+                                "status": "error",
+                                "error": f"{type(exc).__name__}: {exc}",
+                                "errored_at": _utcnow(),
+                            }},
+                        )
+                    except Exception:
+                        pass
+                    log.exception("Excepción procesando tarea secundaria %s", doc.get("_id"))
+        except Exception:
+            log.exception("Error en dispatcher secundario; se reintentará")
         await asyncio.sleep(poll_sec)
 
 
@@ -988,6 +1021,7 @@ async def main() -> int:
     log.info("🚀 AVS IA Standalone arriba — cámaras JT808 pueden conectarse.")
 
     dispatcher_task = asyncio.create_task(_dispatch_pending_commands(db))
+    background_dispatcher_task = asyncio.create_task(_dispatch_background_commands(db))
     heartbeat_task = asyncio.create_task(_heartbeat_loop(db))
 
     stop_event = asyncio.Event()
@@ -1007,9 +1041,14 @@ async def main() -> int:
 
     log.info("Cerrando dispatcher y TCP server…")
     dispatcher_task.cancel()
+    background_dispatcher_task.cancel()
     heartbeat_task.cancel()
     try:
         await dispatcher_task
+    except asyncio.CancelledError:
+        pass
+    try:
+        await background_dispatcher_task
     except asyncio.CancelledError:
         pass
     try:
