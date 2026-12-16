@@ -46,10 +46,14 @@ export function AvsIaStreamView({
     command_id?: string | null;
   } | null>(null);
   const [starting, setStarting] = useState(false);
+  const [sessionExpired, setSessionExpired] = useState(false);
+  const [sessionWarning, setSessionWarning] = useState(false);
   const [status, setStatus] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const [talkback, setTalkback] = useState<"idle" | "connecting" | "stopping" | "live" | "error">("idle");
   const [talkbackErr, setTalkbackErr] = useState<string | null>(null);
+  const talkbackStateRef = React.useRef(talkback);
+  talkbackStateRef.current = talkback;
   const videoRef = React.useRef<any>(null);
   const hlsRef = React.useRef<any>(null);
   const flvRef = React.useRef<any>(null);
@@ -154,7 +158,7 @@ export function AvsIaStreamView({
   // LKM republica. Sin esto, el usuario veía la misma imagen porque
   // el <video> seguía reproduciendo el m3u8 del canal anterior.
   const changeChannel = useCallback((ch: number) => {
-    if (ch === channel || starting || talkback === "connecting" || talkback === "stopping" || talkback === "live") return;
+    if (sessionExpired || ch === channel || starting || talkback === "connecting" || talkback === "stopping" || talkback === "live") return;
     try {
       hlsRef.current?.destroy?.();
     } catch {
@@ -168,10 +172,10 @@ export function AvsIaStreamView({
     // Al cambiar de canal, el stream se solicita en baja; sincronizar también el selector.
     setHiQuality(false);
     setChannel(ch);
-  }, [channel, starting, talkback]);
+  }, [channel, starting, talkback, sessionExpired]);
 
   const startStream = useCallback(async () => {
-    if (startInFlightRef.current) return;
+    if (sessionExpired || startInFlightRef.current) return;
     startInFlightRef.current = true;
     setStarting(true);
     setErr(null);
@@ -340,12 +344,57 @@ export function AvsIaStreamView({
       setStarting(false);
       startInFlightRef.current = false;
     }
-  }, [terminalId, hiQuality, channel]);
+  }, [terminalId, hiQuality, channel, sessionExpired]);
 
   // Arranca el stream automáticamente al entrar a la página
   React.useEffect(() => {
     startStream();
   }, [startStream]);
+
+  // La revisión en vivo tiene una duración máxima de 5 minutos por sesión.
+  // A los 4:30 se avisa; a los 5:00 se cierran audio, talkback y video.
+  React.useEffect(() => {
+    const warningTimer = setTimeout(() => setSessionWarning(true), 4 * 60 * 1000 + 30 * 1000);
+    const expiryTimer = setTimeout(async () => {
+      setSessionExpired(true);
+      setSessionWarning(false);
+      setStatus("Sesión finalizada: la revisión en vivo alcanzó el límite máximo de 5 minutos.");
+      setStreamData(null);
+      try { hlsRef.current?.destroy?.(); } catch { /* noop */ }
+      hlsRef.current = null;
+      try { flvRef.current?.destroy?.(); } catch { /* noop */ }
+      flvRef.current = null;
+      stopListen();
+      const activeTalkback = talkbackStateRef.current;
+      if (activeTalkback === "live" || activeTalkback === "connecting" || activeTalkback === "error") {
+        setTalkback("stopping");
+        await _cleanupTalkback();
+        try {
+          await apiPost("/api/avs-ia/talkback/stop", { terminal_id: terminalId, channel });
+          setTalkback("idle");
+        } catch (e: any) {
+          setTalkback("error");
+          setTalkbackErr(e?.message || "No se pudo confirmar el cierre del talkback.");
+        }
+      }
+      const activeChannel = lastSentChannelRef.current;
+      if (activeChannel !== null) {
+        try {
+          await apiPost("/api/avs-ia/stream/stop", {
+            terminal_id: terminalId,
+            channel: activeChannel,
+            data_type: 0,
+            stream_type: lastSentQualityRef.current ? 0 : 1,
+          });
+        } catch (e: any) {
+          setErr(`La sesión terminó, pero no se pudo confirmar el cierre del video: ${e?.message || "error"}`);
+        }
+        lastSentChannelRef.current = null;
+        lastSentQualityRef.current = null;
+      }
+    }, 5 * 60 * 1000);
+    return () => { clearTimeout(warningTimer); clearTimeout(expiryTimer); };
+  }, []);
 
   // HTTP-FLV primero para video en vivo; HLS queda como respaldo.
   React.useEffect(() => {
@@ -592,6 +641,7 @@ export function AvsIaStreamView({
   // ScriptProcessorNode (API obsoleta), manteniendo paquetes de ~2048
   // frames de entrada para no multiplicar mensajes WebSocket.
   const startTalkback = async () => {
+    if (sessionExpired) return;
     setTalkbackErr(null);
     if (Platform.OS !== "web") {
       setTalkbackErr("Solo web por ahora");
@@ -976,6 +1026,7 @@ export function AvsIaStreamView({
   }, []);
 
   const startListen = useCallback(async (requestStream = true): Promise<boolean> => {
+    if (sessionExpired) return false;
     if (Platform.OS !== "web") {
       setListenErr("Escuchar solo soportado en el panel web por ahora");
       setListenState("error");
@@ -1129,7 +1180,7 @@ export function AvsIaStreamView({
       return false;
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [terminalId, channel]);
+  }, [terminalId, channel, sessionExpired]);
 
   // Si cambia el canal mientras escuchamos, cortamos y auto-reconectamos
   // al audio del canal nuevo. Si el canal nuevo no tiene audio, el estado
@@ -1216,6 +1267,17 @@ export function AvsIaStreamView({
       </View>
 
       <ScrollView contentContainerStyle={{ padding: spacing.md }}>
+        {sessionWarning && !sessionExpired && (
+          <View style={styles.statusCard}>
+            <Text style={styles.hintTxt}>La revisión en vivo finalizará en 30 segundos.</Text>
+          </View>
+        )}
+        {sessionExpired && (
+          <View style={styles.statusCard}>
+            <Text style={styles.talkTitle}>Sesión finalizada</Text>
+            <Text style={styles.statusTxt}>La revisión en vivo alcanzó el límite máximo de 5 minutos. Para continuar, inicia una nueva sesión.</Text>
+          </View>
+        )}
         {/* Player */}
         <View style={styles.playerBox}>
           {Platform.OS === "web" && (streamData?.flv_url || streamData?.hls_url) ? (
@@ -1311,7 +1373,7 @@ export function AvsIaStreamView({
           {/* ÚNICO control de audio: full-duplex */}
           <TouchableOpacity
             onPress={() => talkback === "live" ? stopTalkback() : startTalkback()}
-            disabled={Platform.OS !== "web" || talkback === "connecting" || talkback === "stopping"}
+            disabled={sessionExpired || Platform.OS !== "web" || talkback === "connecting" || talkback === "stopping"}
             style={[
               styles.listenBtn,
               {
@@ -1372,7 +1434,7 @@ export function AvsIaStreamView({
           )}
         </View>
 
-        <TouchableOpacity onPress={startStream} style={styles.retryBtn}>
+        <TouchableOpacity onPress={startStream} disabled={sessionExpired} style={styles.retryBtn}>
           <Text style={styles.retryTxt}>↻ Reintentar stream</Text>
         </TouchableOpacity>
       </ScrollView>
