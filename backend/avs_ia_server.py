@@ -5270,10 +5270,11 @@ async def _try_lkm_resolve(
         tracks = s.get("tracks") or []
         return any(str(t).upper() in _VIDEO_CODECS for t in tracks)
     video_streams = [s for s in jt_streams_all if _has_video(s)]
-    # Si no hay streams de video (DVR recién arrancando, por ejemplo),
-    # caemos a todos para no bloquear el resolve — el player igual va a
-    # fallar, pero al menos reportamos found con honestidad.
-    jt_streams = video_streams if video_streams else jt_streams_all
+    # No devolver streams de audio-only como si fueran video. Si el DVR
+    # todavía no publicó H264/H265 para el canal solicitado, el resolve
+    # debe esperar/reintentar y nunca entregar una URL que el reproductor
+    # de video no puede decodificar.
+    jt_streams = video_streams
 
     logger.info(
         f"[lkm-resolve] terminal={terminal_id} total_streams={len(data)} "
