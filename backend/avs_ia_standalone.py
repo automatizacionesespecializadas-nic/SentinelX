@@ -74,6 +74,15 @@ from avs_ia_server import (  # noqa: E402
     TerminalNotConnectedError,
 )
 
+# Railway puede iniciar Python con stdout/stderr en GBK. Los logs del protocolo
+# contienen texto UTF-8 (incluidos mensajes en espanol); una codificacion de
+# consola incompatible no debe abortar el dispatcher ni alterar comandos JT808.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    except (AttributeError, OSError, ValueError):
+        pass
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
