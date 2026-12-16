@@ -373,34 +373,56 @@ async def _dispatch_pending_commands(db) -> None:
 
     Marca "sent"/"error"/"no_connection" según resultado.
     """
-    poll_sec = int(os.environ.get("AVS_IA_CMD_POLL_SEC", "3"))
+    # Los cambios de canal dependen de que 0x9102/0x9101 salgan rápido.
+    # Un poll entero de 3 s añade latencia visible a cada transición.
+    try:
+        poll_sec = float(os.environ.get("AVS_IA_CMD_POLL_SEC", "0.25"))
+    except (TypeError, ValueError):
+        poll_sec = 0.25
+    poll_sec = max(0.1, min(poll_sec, 5.0))
     coll = db["avs_ia_commands_pending"]
-    log.info(f"🔄 Dispatcher de comandos iniciado (poll={poll_sec}s)")
+    log.info(f"🔄 Dispatcher de comandos iniciado (poll={poll_sec:.2f}s)")
 
     while True:
         try:
             await _queue_rejected_clip_retries(db)
             await _queue_stale_media_fallbacks(db)
-            cursor = coll.find({"status": "pending", "$or": [{"not_before": {"$exists": False}}, {"not_before": {"$lte": _utcnow()}}]}).sort("created_at", 1).limit(32)
-            async for doc in cursor:
-                try:
-                    await _process_pending_doc(coll, doc)
-                except Exception as e:
-                    # Marcamos el doc como error para que no reintentemos
-                    # eternamente (evita loop del dispatcher que vimos con
-                    # el bug de unpacking del StreamWriter).
+            eligible = {
+                "status": "pending",
+                "$or": [
+                    {"not_before": {"$exists": False}},
+                    {"not_before": {"$lte": _utcnow()}},
+                ],
+            }
+            # Prioridad estricta para el ciclo de video en vivo. Descargas FTP,
+            # fotos y tareas históricas no deben quedar delante de un cambio CH1/CH2.
+            priority_cursor = coll.find({
+                **eligible,
+                "cmd": {"$in": ["stop_stream", "start_stream"]},
+            }).sort("created_at", 1).limit(32)
+            background_cursor = coll.find({
+                **eligible,
+                "cmd": {"$nin": ["stop_stream", "start_stream"]},
+            }).sort("created_at", 1).limit(32)
+
+            for cursor in (priority_cursor, background_cursor):
+                async for doc in cursor:
                     try:
-                        await coll.update_one(
-                            {"_id": doc["_id"]},
-                            {"$set": {
-                                "status": "error",
-                                "error": f"{type(e).__name__}: {e}",
-                                "errored_at": _utcnow(),
-                            }},
-                        )
-                    except Exception:
-                        pass
-                    log.exception(f"Excepción procesando cmd doc {doc.get('_id')} — marcado error")
+                        await _process_pending_doc(coll, doc)
+                    except Exception as e:
+                        # Marcamos el doc como error para no reintentarlo indefinidamente.
+                        try:
+                            await coll.update_one(
+                                {"_id": doc["_id"]},
+                                {"$set": {
+                                    "status": "error",
+                                    "error": f"{type(e).__name__}: {e}",
+                                    "errored_at": _utcnow(),
+                                }},
+                            )
+                        except Exception:
+                            pass
+                        log.exception(f"Excepción procesando cmd doc {doc.get('_id')} — marcado error")
         except Exception:
             log.exception("Error en dispatcher loop, sigo iterando")
 
