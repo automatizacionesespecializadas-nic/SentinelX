@@ -4850,6 +4850,29 @@ async def avs_ia_stream_resolve_open(
 # HLS url para reproducir en un <audio> independiente.
 _AUDIO_CODECS = {"PCMA", "PCMU", "G711A", "G711U", "AAC", "OPUS", "MP3"}
 
+def _lkm_packet_is_recent(value: Any, now: Optional[datetime] = None, max_age_seconds: float = 5.0, max_future_seconds: float = 2.0) -> bool:
+    """True solo si last_packet_time acredita actividad LKM reciente y plausible."""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        packet_dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        if packet_dt.year <= 1:
+            return False
+        if packet_dt.tzinfo is None:
+            packet_dt = packet_dt.replace(tzinfo=timezone.utc)
+        else:
+            packet_dt = packet_dt.astimezone(timezone.utc)
+        now_dt = now or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        else:
+            now_dt = now_dt.astimezone(timezone.utc)
+        age_seconds = (now_dt - packet_dt).total_seconds()
+        return -max_future_seconds <= age_seconds <= max_age_seconds
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 
 @avs_ia_router.get("/stream/audio/{terminal_id}")
 async def avs_ia_stream_audio_resolve(
@@ -4936,32 +4959,32 @@ async def avs_ia_stream_audio_resolve(
             muxed_audio_streams.append(s)
         else:
             audio_only_streams.append(s)
-    # Preferir audio-only; si no hay, caer al muxed.
-    audio_streams = audio_only_streams or muxed_audio_streams
-
-    # No seleccionar una fuente solo porque conserva la pista PCMA en su
-    # metadata. Exigir que LKM haya recibido paquetes recientemente; evita
-    # conectar el decoder a un source publicado pero inactivo/obsoleto.
+    # Validar frescura por separado: un grupo audio-only obsoleto no debe
+    # bloquear el fallback a una fuente muxed que sí esté recibiendo paquetes.
     _now_audio = datetime.now(timezone.utc)
-    _fresh_audio_streams = []
-    for _candidate in audio_streams:
-        _last_packet = _candidate.get("last_packet_time") or _candidate.get("lastPacketTime")
-        if isinstance(_last_packet, str):
-            try:
-                _last_packet_dt = datetime.fromisoformat(_last_packet.replace("Z", "+00:00"))
-                if _last_packet_dt.tzinfo is None:
-                    _last_packet_dt = _last_packet_dt.replace(tzinfo=timezone.utc)
-                if (_now_audio - _last_packet_dt).total_seconds() <= 5.0:
-                    _fresh_audio_streams.append(_candidate)
-            except (TypeError, ValueError):
-                continue
-    audio_streams = _fresh_audio_streams
+    _fresh_audio_only = [
+        s for s in audio_only_streams
+        if _lkm_packet_is_recent(s.get("last_packet_time") or s.get("lastPacketTime"), _now_audio)
+    ]
+    _fresh_muxed = [
+        s for s in muxed_audio_streams
+        if _lkm_packet_is_recent(s.get("last_packet_time") or s.get("lastPacketTime"), _now_audio)
+    ]
+    audio_streams = _fresh_audio_only or _fresh_muxed
+    _chosen_pool = "audio-only" if _fresh_audio_only else ("muxed" if _fresh_muxed else "none")
+    _discarded_audio_only = [
+        s.get("id") for s in audio_only_streams if s not in _fresh_audio_only
+    ]
+    _discarded_muxed = [
+        s.get("id") for s in muxed_audio_streams if s not in _fresh_muxed
+    ]
 
     logger.info(
         f"[audio-resolve] terminal={terminal_id} ch={channel} "
-        f"audio_only={len(audio_only_streams)} muxed={len(muxed_audio_streams)} "
-        f"chosen_pool={'audio-only' if audio_only_streams else 'muxed'} "
-        f"ids={[s['id'] for s in audio_streams]}"
+        f"audio_only={len(audio_only_streams)} fresh_audio_only={len(_fresh_audio_only)} "
+        f"muxed={len(muxed_audio_streams)} fresh_muxed={len(_fresh_muxed)} "
+        f"chosen_pool={_chosen_pool} ids={[s['id'] for s in audio_streams]} "
+        f"discarded_audio_only={_discarded_audio_only} discarded_muxed={_discarded_muxed}"
     )
 
     if not audio_streams:
@@ -8667,7 +8690,7 @@ async def avs_ia_talkback_start(
                 "udp_port": 0,
                 "channel": req.channel,
                 "data_type": 2,
-                "stream_type": (1 if int(req.channel) == 1 else 0),
+                "stream_type": 0,
             },
             "status": "pending",
             "created_at": datetime.now(timezone.utc),
@@ -8740,7 +8763,7 @@ async def avs_ia_talkback_start(
             udp_port=0,
             channel=req.channel,
             data_type=2,
-            stream_type=(1 if int(req.channel) == 1 else 0),
+            stream_type=0,
         )
     except TerminalNotConnectedError:
         db_fb = request.app.state.db
@@ -8754,7 +8777,7 @@ async def avs_ia_talkback_start(
                 "udp_port": 0,
                 "channel": req.channel,
                 "data_type": 2,
-                "stream_type": (1 if int(req.channel) == 1 else 0),
+                "stream_type": 0,
             },
             "status": "pending",
             "created_at": datetime.now(timezone.utc),
@@ -8957,7 +8980,7 @@ async def _build_talkback_ingest_url(
                         baseline_session_id = ""
                     baseline_time = _as_utc(baseline_time_value)
                     packet_advanced = bool(packet_time and baseline_time and packet_time > baseline_time)
-                    packet_recent = bool(packet_time and (now_utc - packet_time).total_seconds() <= 5.0)
+                    packet_recent = _lkm_packet_is_recent(item.get("last_packet_time"), now_utc)
                     current_session_id = str(item.get("session_id") or "")
                     # El SIM/canal puede conservar el mismo source ID entre reconexiones.
                     # Aceptamos ese ID después del 0x9101 SOLO si LKM acredita un SessionID distinto,
