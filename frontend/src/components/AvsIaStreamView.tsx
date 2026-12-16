@@ -1294,11 +1294,20 @@ export function AvsIaStreamView({
           {Platform.OS === "web" && (streamData?.flv_url || streamData?.hls_url) ? (
             React.createElement("video", {
               ref: videoRef,
-              controls: true,
+              // En un stream FLV en vivo, los timestamps del DVR pueden
+              // comenzar en un valor distinto de cero. Los controles nativos
+              // presentan ese origen como tiempo transcurrido/buffer recorrido,
+              // aunque el operador acaba de abrir la sesión. No mostrar una
+              // línea de tiempo de VOD para una fuente live.
+              controls: false,
               autoPlay: true,
               muted: true,
               playsInline: true,
-              style: { width: "100%", maxHeight: 520, backgroundColor: "#000" },
+              onDoubleClick: () => {
+                const video = videoRef.current;
+                if (video?.requestFullscreen) video.requestFullscreen().catch(() => {});
+              },
+              style: { width: "100%", maxHeight: 520, backgroundColor: "#000", cursor: "pointer" },
             })
           ) : starting ? (
             <View style={styles.center}>
