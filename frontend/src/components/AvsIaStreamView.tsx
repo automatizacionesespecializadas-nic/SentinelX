@@ -591,6 +591,23 @@ export function AvsIaStreamView({
         );
         flvRef.current = player;
         player.on(w.flvjs.Events.ERROR, (_type: any, detail: any) => {
+          // Un error FLV aislado al cambiar de canal puede coincidir con la
+          // republicación del source. Reintentar una vez HTTP-FLV antes de
+          // activar HLS, cuyo primer playlist puede tardar varios segundos.
+          if (!cancelled && mediaRetries < 1) {
+            mediaRetries++;
+            try { player.pause?.(); } catch { /* noop */ }
+            try { player.unload?.(); } catch { /* noop */ }
+            try { player.detachMediaElement?.(); } catch { /* noop */ }
+            try { player.destroy?.(); } catch { /* noop */ }
+            if (flvRef.current === player) flvRef.current = null;
+            clearMediaSource();
+            setStatus("Recuperando HTTP-FLV…");
+            retryTimer = setTimeout(() => {
+              if (!cancelled) void startFlv();
+            }, 250);
+            return;
+          }
           fallbackToHls(String(detail || "error FLV"));
         });
         player.attachMediaElement(video);
