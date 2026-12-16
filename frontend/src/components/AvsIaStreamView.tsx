@@ -211,8 +211,8 @@ export function AvsIaStreamView({
       // Consultar inmediatamente si 0x9102 ya liberó la fuente anterior.
       // Los intervalos progresivos detectan antes la liberación sin esperar 1.5 s fijos.
       let previousSourceGone = false;
-      const releasePollDelays = [250, 350, 500, 750];
-      for (let i = 0; i < 16; i++) {
+      const releasePollDelays = [200, 300, 400, 500, 750, 750, 750, 750];
+      for (let i = 0; i < releasePollDelays.length; i++) {
         try {
           const previous: any = await apiGet(
             `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${prevChannel}`,
@@ -287,8 +287,12 @@ export function AvsIaStreamView({
       // veríamos el mismo video que antes.
       let found = false;
       for (let i = 0; i < 45; i++) {
-        // Consultar la nueva fuente inmediatamente; los siguientes intentos cada segundo.
-        if (i > 0) await new Promise((res) => setTimeout(res, 1000));
+        // Sondeo adaptativo: más frecuente al inicio para tomar el primer
+        // publish apenas LKM lo registra, sin aumentar la carga durante esperas largas.
+        if (i > 0) {
+          const pollDelay = i <= 8 ? 300 : i <= 18 ? 600 : 1000;
+          await new Promise((res) => setTimeout(res, pollDelay));
+        }
         try {
           const rr: any = await apiGet(
             `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${channel}`,
@@ -1054,14 +1058,14 @@ export function AvsIaStreamView({
         let readyTimer: any;
         const ready = await Promise.race([
           readyPromise,
-          new Promise<boolean>((resolve) => { readyTimer = setTimeout(() => resolve(false), 8000); }),
+          new Promise<boolean>((resolve) => { readyTimer = setTimeout(() => resolve(false), 12000); }),
         ]);
         clearTimeout(readyTimer);
         if (!ready) {
           pcmaHandleRef.current?.stop?.();
           pcmaHandleRef.current = null;
           setListenState("error");
-          setListenErr("El DVR no entregó audio PCMA reproducible en 8 segundos.");
+          setListenErr("LKM no entregó muestras PCMA reproducibles en 12 segundos.");
           return false;
         }
         return true;
