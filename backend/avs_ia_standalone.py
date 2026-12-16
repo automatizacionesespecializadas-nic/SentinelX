@@ -385,8 +385,6 @@ async def _dispatch_pending_commands(db) -> None:
 
     while True:
         try:
-            await _queue_rejected_clip_retries(db)
-            await _queue_stale_media_fallbacks(db)
             eligible = {
                 "status": "pending",
                 "$or": [
@@ -433,6 +431,10 @@ async def _dispatch_background_commands(db) -> None:
     log.info("Dispatcher de tareas secundarias iniciado (poll=%.1fs)", poll_sec)
     while True:
         try:
+            # Estas rutinas consultan/encolan evidencias históricas; mantenerlas
+            # fuera del bucle de baja latencia de 0x9101/0x9102.
+            await _queue_rejected_clip_retries(db)
+            await _queue_stale_media_fallbacks(db)
             cursor = coll.find({
                 "status": "pending",
                 "cmd": {"$nin": ["stop_stream", "start_stream"]},
