@@ -8607,8 +8607,8 @@ async def avs_ia_talkback_start(
         )
         await _wait_for_previous_talkback_stop(db, effective_id, req.channel)
         # CH2 conserva la reutilización de su source de audio validado.
-        # CH1 no reutiliza un source muxed solo por tener paquetes recientes:
-        # exige un ID JT1078 nuevo o un SessionID distinto tras el 0x9101.
+        # CH1 permite reutilizar el mismo source muxed solo si LKM demuestra
+        # paquetes posteriores al inventario inicial y actividad actual.
         active_source = await _build_talkback_ingest_url(
             req.terminal_id, req.channel, exclude_stream_ids=baseline_ids,
             baseline_last_packet_times=baseline_state,
@@ -8620,16 +8620,15 @@ async def avs_ia_talkback_start(
             and not bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
         )
         # CH2 conserva estrictamente su source audio-only validado.
-        # CH1 solo puede reutilizar un source muxed si es ID nuevo o tiene
-        # session_id distinto al inventario previo; actividad de paquetes por
-        # sí sola no acredita que el DVR haya abierto el intercom.
+        # CH1 puede reutilizar el source muxed de la sesión ya abierta cuando
+        # LKM demuestra avance de paquetes posterior al inventario inicial.
         active_ch1_muxed = (
             str(req.channel) == "1"
             and bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
             and bool(
-            active_source.get("talkback_source_is_new")
-            or active_source.get("talkback_source_packets_advanced")
-        )
+                active_source.get("talkback_source_is_new")
+                or active_source.get("talkback_source_packets_advanced")
+            )
         )
         if active_source.get("talkback_supported") and (
             active_audio_only or active_ch1_muxed
