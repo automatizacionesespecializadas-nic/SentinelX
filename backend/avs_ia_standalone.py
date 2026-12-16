@@ -379,7 +379,7 @@ async def _dispatch_pending_commands(db) -> None:
         poll_sec = float(os.environ.get("AVS_IA_CMD_POLL_SEC", "0.25"))
     except (TypeError, ValueError):
         poll_sec = 0.25
-    poll_sec = max(0.1, min(poll_sec, 5.0))
+    poll_sec = max(0.1, min(poll_sec, 0.5))
     coll = db["avs_ia_commands_pending"]
     log.info(f"🔄 Dispatcher de comandos iniciado (poll={poll_sec:.2f}s)")
 
