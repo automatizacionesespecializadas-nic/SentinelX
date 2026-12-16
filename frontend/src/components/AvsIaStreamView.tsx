@@ -383,7 +383,6 @@ export function AvsIaStreamView({
     let retryTimer: any = null;
     let watchdog: any = null;
     let mediaRetries = 0;
-    let flvRetries = 0;
     let hlsFallbackStarted = false;
     let flvPlaying = false;
     let activeTransport: "flv" | "hls" = "flv";
@@ -562,23 +561,6 @@ export function AvsIaStreamView({
         }
         if (cancelled) return;
         if (!w.flvjs?.isSupported?.()) { fallbackToHls("MSE no soportado"); return; }
-        // En los cambios de canal/calidad LKM puede tardar unos instantes en
-        // publicar el nuevo source. No entregar a flv.js respuestas JSON/404
-        // o un stream anterior: validar primero la firma FLV real.
-        const probe = await fetch(flvUrl, { cache: "no-store", credentials: "omit" });
-        if (!probe.ok || !probe.body) {
-          try { await probe.body?.cancel(); } catch { /* noop */ }
-          fallbackToHls(`source FLV aún no disponible (HTTP ${probe.status})`);
-          return;
-        }
-        const probeReader = probe.body.getReader();
-        const probeResult = await probeReader.read();
-        try { await probeReader.cancel(); } catch { /* noop */ }
-        const signature = probeResult.value;
-        if (!signature || signature.length < 3 || signature[0] !== 0x46 || signature[1] !== 0x4c || signature[2] !== 0x56) {
-          fallbackToHls("respuesta recibida todavía no es FLV");
-          return;
-        }
         const player = w.flvjs.createPlayer(
           { type: "flv", url: flvUrl, isLive: true, hasAudio: false, hasVideo: true },
           {
@@ -592,23 +574,6 @@ export function AvsIaStreamView({
         );
         flvRef.current = player;
         player.on(w.flvjs.Events.ERROR, (_type: any, detail: any) => {
-          // Un error FLV aislado al cambiar de canal puede coincidir con la
-          // republicación del source. Reintentar una vez HTTP-FLV antes de
-          // activar HLS, cuyo primer playlist puede tardar varios segundos.
-          if (!cancelled && flvRetries < 1) {
-            flvRetries++;
-            try { player.pause?.(); } catch { /* noop */ }
-            try { player.unload?.(); } catch { /* noop */ }
-            try { player.detachMediaElement?.(); } catch { /* noop */ }
-            try { player.destroy?.(); } catch { /* noop */ }
-            if (flvRef.current === player) flvRef.current = null;
-            clearMediaSource();
-            setStatus("Recuperando HTTP-FLV…");
-            retryTimer = setTimeout(() => {
-              if (!cancelled) void startFlv();
-            }, 250);
-            return;
-          }
           fallbackToHls(String(detail || "error FLV"));
         });
         player.attachMediaElement(video);
