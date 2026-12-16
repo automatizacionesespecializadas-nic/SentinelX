@@ -8934,7 +8934,7 @@ async def _build_talkback_ingest_url(
                         baseline_session_id = ""
                     baseline_time = _as_utc(baseline_time_value)
                     packet_advanced = bool(packet_time and baseline_time and packet_time > baseline_time)
-                    packet_recent = bool(packet_time and (now_utc - packet_time).total_seconds() <= 5.0)
+                    packet_recent = bool(packet_time and (now_utc - packet_time).total_seconds() <= 30.0)
                     current_session_id = str(item.get("session_id") or "")
                     # El SIM/canal puede conservar el mismo source ID entre reconexiones.
                     # Aceptamos ese ID después del 0x9101 SOLO si LKM acredita un SessionID distinto,
