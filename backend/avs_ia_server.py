@@ -8619,19 +8619,19 @@ async def avs_ia_talkback_start(
             bool(active_tracks.intersection({"PCMA", "PCMU", "G711A", "G711U", "AAC", "OPUS", "MP3"}))
             and not bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
         )
-        # CH2 conserva estrictamente su source audio-only validado.
-        # CH1 puede reutilizar el source muxed de la sesión ya abierta cuando
-        # LKM demuestra avance de paquetes posterior al inventario inicial.
-        active_ch1_muxed = (
-            str(req.channel) == "1"
-            and bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
+        # Ambos canales pueden transportar PCMA multiplexado con H264.
+        # Solo reutilizamos esa sesión si es nueva o LKM acredita paquetes
+        # posteriores al inventario; nunca aceptamos un muxed antiguo/inactivo.
+        active_muxed_with_audio = (
+            bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
+            and bool(active_tracks.intersection({"PCMA", "PCMU", "G711A", "G711U", "AAC", "OPUS", "MP3"}))
             and bool(
                 active_source.get("talkback_source_is_new")
                 or active_source.get("talkback_source_packets_advanced")
             )
         )
         if active_source.get("talkback_supported") and (
-            active_audio_only or active_ch1_muxed
+            active_audio_only or active_muxed_with_audio
         ):
             logger.info(
                 "[talkback] reutilizando source JT1078 activo terminal=%s channel=%s source=%s tracks=%s",
@@ -8693,19 +8693,19 @@ async def avs_ia_talkback_start(
         bool(active_tracks.intersection({"PCMA", "PCMU", "G711A", "G711U", "AAC", "OPUS", "MP3"}))
         and not bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
     )
-    # CH2 conserva estrictamente su source audio-only validado.
-    # CH1 puede usar el source muxed de la sesión actual si LKM
-    # acredita avance de paquetes posterior al inventario inicial.
-    active_ch1_muxed = (
-        str(req.channel) == "1"
-        and bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
+    # Ambos canales pueden transportar PCMA multiplexado con H264.
+    # Solo reutilizamos esa sesión si es nueva o LKM acredita paquetes
+    # posteriores al inventario; nunca aceptamos un muxed antiguo/inactivo.
+    active_muxed_with_audio = (
+        bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
+        and bool(active_tracks.intersection({"PCMA", "PCMU", "G711A", "G711U", "AAC", "OPUS", "MP3"}))
         and bool(
             active_source.get("talkback_source_is_new")
             or active_source.get("talkback_source_packets_advanced")
         )
     )
     if active_source.get("talkback_supported") and (
-        active_audio_only or active_ch1_muxed
+        active_audio_only or active_muxed_with_audio
     ):
         logger.info(
             "[talkback] reutilizando source JT1078 activo terminal=%s channel=%s source=%s tracks=%s",
@@ -8939,7 +8939,7 @@ async def _build_talkback_ingest_url(
                         baseline_session_id = ""
                     baseline_time = _as_utc(baseline_time_value)
                     packet_advanced = bool(packet_time and baseline_time and packet_time > baseline_time)
-                    packet_recent = bool(packet_time and (now_utc - packet_time).total_seconds() <= 30.0)
+                    packet_recent = bool(packet_time and (now_utc - packet_time).total_seconds() <= 5.0)
                     current_session_id = str(item.get("session_id") or "")
                     # El SIM/canal puede conservar el mismo source ID entre reconexiones.
                     # Aceptamos ese ID después del 0x9101 SOLO si LKM acredita un SessionID distinto,
