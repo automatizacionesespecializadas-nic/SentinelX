@@ -241,10 +241,30 @@ export function AvsIaStreamView({
         return;
       }
 
-      // No consultar repetidamente la fuente anterior: 0x9102 queda en cola
-      // antes del nuevo 0x9101 y el dispatcher prioriza ambos comandos en orden.
-      // El resolve posterior valida estrictamente el canal nuevo, por lo que
-      // esperar a que LKM borre el registro anterior solo añade latencia.
+      // Verificar brevemente que 0x9102 haya liberado la pista de VIDEO anterior.
+      // La pista PCMA puede seguir viva para audio y no debe bloquear el cambio.
+      // No basta con asumir que encolar 0x9102 significa que LKM ya liberó el source.
+      let previousSourceGone = false;
+      const releasePollDelays = [150, 250, 350];
+      for (let i = 0; i < releasePollDelays.length; i++) {
+        try {
+          const previous: any = await apiGet(
+            `/api/avs-ia/stream/resolve/${encodeURIComponent(terminalId)}?channel=${prevChannel}`,
+          );
+          if (!previous?.found || !hasVideoTrack(previous?.chosen_tracks)) {
+            previousSourceGone = true;
+            break;
+          }
+        } catch {
+          // No convertir un fallo temporal del resolver en una espera larga.
+          break;
+        }
+        setStatus(`Liberando video anterior CH${prevChannel}… (${i + 1}/3)`);
+        await new Promise((res) => setTimeout(res, releasePollDelays[i]));
+      }
+      if (!previousSourceGone) {
+        setStatus(`LKM aún conserva el registro anterior CH${prevChannel}; se valida estrictamente el nuevo canal CH${channel}.`);
+      }
       lastSentChannelRef.current = null;
       lastSentQualityRef.current = null;
     }
