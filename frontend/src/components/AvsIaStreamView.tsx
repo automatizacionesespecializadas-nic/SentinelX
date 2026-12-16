@@ -445,10 +445,21 @@ export function AvsIaStreamView({
     };
     video.onwaiting = () => setStatus("⏳ Buffering…");
     video.onstalled = () => setStatus("⚠️ Stream pausado (no llega buffer)");
-    // No cambiar de FLV a HLS por un error genérico del elemento:
-    // puede ser un evento tardío mientras MSE se está recuperando y reinicia
-    // el timeline. Los errores reales de flv.js siguen gestionándose abajo.
-    video.onerror = () => setStatus("⚠️ Error del reproductor");
+    // Si el elemento de video entra en error mientras FLV/MSE está activo,
+    // detener FLV inmediatamente. Dejarlo vivo provoca nuevos appendBuffer
+    // contra un MediaElement que ya tiene error y degrada la reproducción.
+    video.onerror = () => {
+      if (cancelled) return;
+      const mediaError = video.error;
+      const errorDetail = mediaError
+        ? `MediaError code=${mediaError.code}${mediaError.message ? `: ${mediaError.message}` : ""}`
+        : "error nativo del elemento de video";
+      if (activeTransport === "flv") {
+        fallbackToHls(errorDetail);
+        return;
+      }
+      setStatus(`⚠️ Error del reproductor HLS (${errorDetail})`);
+    };
     video.addEventListener("progress", catchUpToLive);
     video.addEventListener("loadeddata", catchUpToLive);
     video.addEventListener("canplay", catchUpToLive);
