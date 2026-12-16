@@ -8646,7 +8646,7 @@ async def avs_ia_talkback_start(
                 "udp_port": 0,
                 "channel": req.channel,
                 "data_type": 2,
-                "stream_type": 0,
+                "stream_type": (1 if int(req.channel) == 1 else 0),
             },
             "status": "pending",
             "created_at": datetime.now(timezone.utc),
@@ -8718,7 +8718,7 @@ async def avs_ia_talkback_start(
             udp_port=0,
             channel=req.channel,
             data_type=2,
-            stream_type=0,
+            stream_type=(1 if int(req.channel) == 1 else 0),
         )
     except TerminalNotConnectedError:
         db_fb = request.app.state.db
@@ -8732,7 +8732,7 @@ async def avs_ia_talkback_start(
                 "udp_port": 0,
                 "channel": req.channel,
                 "data_type": 2,
-                "stream_type": 0,
+                "stream_type": (1 if int(req.channel) == 1 else 0),
             },
             "status": "pending",
             "created_at": datetime.now(timezone.utc),
