@@ -286,7 +286,7 @@ export function AvsIaStreamView({
         setStatus("Comando enviado. Esperando que el DVR publique en LKM…");
       }
 
-      // Pollear /stream/resolve hasta 20s. Si encontramos el stream real,
+      // Pollear /stream/resolve hasta 30s con sondeo rápido al inicio. Si encontramos el stream real,
       // actualizamos la URL para que apunte al stream que LKM le dio.
       // IMPORTANTE: pasamos ?channel=N para que el resolver prefiera el
       // stream del canal pedido. Sin esto, si LKM aún tiene vivo el
