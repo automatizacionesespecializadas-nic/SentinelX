@@ -383,6 +383,7 @@ export function AvsIaStreamView({
     let retryTimer: any = null;
     let watchdog: any = null;
     let mediaRetries = 0;
+    let flvRetries = 0;
     let hlsFallbackStarted = false;
     let flvPlaying = false;
     let activeTransport: "flv" | "hls" = "flv";
@@ -594,8 +595,8 @@ export function AvsIaStreamView({
           // Un error FLV aislado al cambiar de canal puede coincidir con la
           // republicación del source. Reintentar una vez HTTP-FLV antes de
           // activar HLS, cuyo primer playlist puede tardar varios segundos.
-          if (!cancelled && mediaRetries < 1) {
-            mediaRetries++;
+          if (!cancelled && flvRetries < 1) {
+            flvRetries++;
             try { player.pause?.(); } catch { /* noop */ }
             try { player.unload?.(); } catch { /* noop */ }
             try { player.detachMediaElement?.(); } catch { /* noop */ }
