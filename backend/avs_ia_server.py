@@ -8626,7 +8626,10 @@ async def avs_ia_talkback_start(
         active_ch1_muxed = (
             str(req.channel) == "1"
             and bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
-            and bool(active_source.get("talkback_source_is_new"))
+            and bool(
+            active_source.get("talkback_source_is_new")
+            or active_source.get("talkback_source_packets_advanced")
+        )
         )
         if active_source.get("talkback_supported") and (
             active_audio_only or active_ch1_muxed
@@ -8698,7 +8701,10 @@ async def avs_ia_talkback_start(
     active_ch1_muxed = (
         str(req.channel) == "1"
         and bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
-        and bool(active_source.get("talkback_source_is_new"))
+        and bool(
+            active_source.get("talkback_source_is_new")
+            or active_source.get("talkback_source_packets_advanced")
+        )
     )
     if active_source.get("talkback_supported") and (
         active_audio_only or active_ch1_muxed
@@ -8944,7 +8950,17 @@ async def _build_talkback_ingest_url(
                         baseline_session_id and current_session_id
                         and current_session_id != baseline_session_id
                     )
-                    if is_new_id or session_changed or (allow_recent_existing and packet_recent):
+                    # Streamax puede mantener el mismo source ID y SessionID
+                    # durante el cambio entre video e intercom. Si LKM confirma
+                    # paquetes posteriores al inventario y la fuente sigue reciente,
+                    # la sesión JT1078 existente está viva y sirve como transporte.
+                    # No aceptamos solo packet_recent sin avance posterior al snapshot.
+                    if (
+                        is_new_id
+                        or session_changed
+                        or (allow_recent_existing and packet_recent)
+                        or (packet_advanced and packet_recent)
+                    ):
                         item["_talkback_session_changed"] = session_changed
                         item["_talkback_packet_advanced"] = packet_advanced
                         candidates.append(item)
@@ -8993,6 +9009,7 @@ async def _build_talkback_ingest_url(
         ws_url = f"{ws_base}/ws/v1/jt1078/talk?source={src_encoded}&format=pcm&codec=pcma"
         source_is_new = chosen["id"] not in exclude_stream_ids
         source_session_changed = bool(chosen.get("_talkback_session_changed"))
+        source_packets_advanced = bool(chosen.get("_talkback_packet_advanced"))
         source_is_new_session = source_is_new or source_session_changed
         logger.info(
             f"[talkback] source seleccionado terminal={terminal_id} channel={channel} "
@@ -9011,7 +9028,8 @@ async def _build_talkback_ingest_url(
             "talkback_sample_rate": 8000,
             "talkback_source_tracks": chosen.get("tracks"),
             "talkback_source_is_new": source_is_new_session,
-            "talkback_source_is_active": not source_is_new_session,
+            "talkback_source_packets_advanced": source_packets_advanced,
+            "talkback_source_is_active": not source_is_new_session and source_packets_advanced,
             "talkback_supported": True,
         }
 
