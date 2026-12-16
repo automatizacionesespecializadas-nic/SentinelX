@@ -559,6 +559,23 @@ export function AvsIaStreamView({
         }
         if (cancelled) return;
         if (!w.flvjs?.isSupported?.()) { fallbackToHls("MSE no soportado"); return; }
+        // En los cambios de canal/calidad LKM puede tardar unos instantes en
+        // publicar el nuevo source. No entregar a flv.js respuestas JSON/404
+        // o un stream anterior: validar primero la firma FLV real.
+        const probe = await fetch(flvUrl, { cache: "no-store", credentials: "omit" });
+        if (!probe.ok || !probe.body) {
+          try { await probe.body?.cancel(); } catch { /* noop */ }
+          fallbackToHls(`source FLV aún no disponible (HTTP ${probe.status})`);
+          return;
+        }
+        const probeReader = probe.body.getReader();
+        const probeResult = await probeReader.read();
+        try { await probeReader.cancel(); } catch { /* noop */ }
+        const signature = probeResult.value;
+        if (!signature || signature.length < 3 || signature[0] !== 0x46 || signature[1] !== 0x4c || signature[2] !== 0x56) {
+          fallbackToHls("respuesta recibida todavía no es FLV");
+          return;
+        }
         const player = w.flvjs.createPlayer(
           { type: "flv", url: flvUrl, isLive: true, hasAudio: false, hasVideo: true },
           {
