@@ -8694,9 +8694,8 @@ async def avs_ia_talkback_start(
         and not bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
     )
     # CH2 conserva estrictamente su source audio-only validado.
-    # CH1 puede usar un source muxed H264+PCMA únicamente cuando LKM
-    # acredita un ID nuevo o un SessionID distinto. Paquetes recientes
-    # en la sesión de video anterior no acreditan una sesión de intercom.
+    # CH1 puede usar el source muxed de la sesión actual si LKM
+    # acredita avance de paquetes posterior al inventario inicial.
     active_ch1_muxed = (
         str(req.channel) == "1"
         and bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
