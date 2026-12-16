@@ -25,7 +25,7 @@ Variables de entorno:
   - RAILWAY_DB_NAME        (opc.)    Override preview Emergent.
   - AVS_IA_TCP_PORT        (opc.)    Default 6015.
   - AVS_IA_TCP_HOST        (opc.)    Default "0.0.0.0".
-  - AVS_IA_CMD_POLL_SEC    (opc.)    Default 3.
+  - AVS_IA_CMD_POLL_SEC    (opc.)    Default 0.25.
 
 Uso en Railway:
   - Root Directory: ``backend``
