@@ -8610,7 +8610,8 @@ async def avs_ia_talkback_start(
         # reutilizamos esa conexión activa. No se envía otro 0x9101 innecesario.
         active_source = await _build_talkback_ingest_url(
             req.terminal_id, req.channel, exclude_stream_ids=baseline_ids,
-            allow_recent_existing=True, wait_seconds=0.0
+            baseline_last_packet_times=baseline_state,
+            allow_recent_existing=(int(req.channel) == 2), wait_seconds=0.0
         )
         active_tracks = {str(track).upper() for track in (active_source.get("talkback_source_tracks") or [])}
         active_audio_only = (
@@ -8618,10 +8619,9 @@ async def avs_ia_talkback_start(
             and not bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
         )
         # CH2 conserva estrictamente su source audio-only validado.
-        # CH1 puede usar el source muxed H264+PCMA que ya está transportando
-        # el video del canal, pero solo si LKM lo acredita como sesión nueva
-        # o con paquetes recientes. Evita esperar 25s por otro ID JT1078
-        # que el DVR no publica cuando mantiene el socket del canal abierto.
+        # CH1 solo puede reutilizar un source muxed si es ID nuevo o tiene
+        # session_id distinto al inventario previo al 0x9101; paquetes recientes
+        # por sí solos no identifican la sesión de intercom.
         active_ch1_muxed = (
             str(req.channel) == "1"
             and bool(active_tracks.intersection({"H264", "H265", "AVC", "HEVC"}))
@@ -8682,7 +8682,8 @@ async def avs_ia_talkback_start(
     )
     active_source = await _build_talkback_ingest_url(
         req.terminal_id, req.channel, exclude_stream_ids=baseline_ids,
-        allow_recent_existing=True, wait_seconds=0.0
+        baseline_last_packet_times=baseline_state,
+            allow_recent_existing=(int(req.channel) == 2), wait_seconds=0.0
     )
     active_tracks = {str(track).upper() for track in (active_source.get("talkback_source_tracks") or [])}
     active_audio_only = (
