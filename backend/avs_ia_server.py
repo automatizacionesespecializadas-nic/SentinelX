@@ -8611,7 +8611,7 @@ async def avs_ia_talkback_start(
         active_source = await _build_talkback_ingest_url(
             req.terminal_id, req.channel, exclude_stream_ids=baseline_ids,
             baseline_last_packet_times=baseline_state,
-            allow_recent_existing=(int(req.channel) == 2), wait_seconds=0.0
+            allow_recent_existing=True, wait_seconds=0.0
         )
         active_tracks = {str(track).upper() for track in (active_source.get("talkback_source_tracks") or [])}
         active_audio_only = (
@@ -8646,7 +8646,7 @@ async def avs_ia_talkback_start(
                 "udp_port": 0,
                 "channel": req.channel,
                 "data_type": 2,
-                "stream_type": (1 if int(req.channel) == 1 else 0),
+                "stream_type": 0,
             },
             "status": "pending",
             "created_at": datetime.now(timezone.utc),
@@ -8683,7 +8683,7 @@ async def avs_ia_talkback_start(
     active_source = await _build_talkback_ingest_url(
         req.terminal_id, req.channel, exclude_stream_ids=baseline_ids,
         baseline_last_packet_times=baseline_state,
-            allow_recent_existing=(int(req.channel) == 2), wait_seconds=0.0
+            allow_recent_existing=True, wait_seconds=0.0
     )
     active_tracks = {str(track).upper() for track in (active_source.get("talkback_source_tracks") or [])}
     active_audio_only = (
@@ -8718,7 +8718,7 @@ async def avs_ia_talkback_start(
             udp_port=0,
             channel=req.channel,
             data_type=2,
-            stream_type=(1 if int(req.channel) == 1 else 0),
+            stream_type=0,
         )
     except TerminalNotConnectedError:
         db_fb = request.app.state.db
@@ -8732,7 +8732,7 @@ async def avs_ia_talkback_start(
                 "udp_port": 0,
                 "channel": req.channel,
                 "data_type": 2,
-                "stream_type": (1 if int(req.channel) == 1 else 0),
+                "stream_type": 0,
             },
             "status": "pending",
             "created_at": datetime.now(timezone.utc),
