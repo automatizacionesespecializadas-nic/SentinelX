@@ -50,6 +50,8 @@ export function AvsIaStreamView({
   const [err, setErr] = useState<string | null>(null);
   const [talkback, setTalkback] = useState<"idle" | "connecting" | "stopping" | "live" | "error">("idle");
   const [talkbackErr, setTalkbackErr] = useState<string | null>(null);
+  const [micDevices, setMicDevices] = useState<Array<{ deviceId: string; label: string }>>([]);
+  const [selectedMicId, setSelectedMicId] = useState("");
   const videoRef = React.useRef<any>(null);
   const hlsRef = React.useRef<any>(null);
   const flvRef = React.useRef<any>(null);
@@ -60,6 +62,37 @@ export function AvsIaStreamView({
   const tbAudioCtxRef = React.useRef<any>(null);
   const tbProcessorRef = React.useRef<any>(null);
   const tbSourceNodeRef = React.useRef<any>(null);
+
+  // Enumerar entradas de audio para evitar que el navegador capture un
+  // micrófono distinto al headset que usa el operador.
+  React.useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const mediaDevices = (navigator as any)?.mediaDevices;
+    if (!mediaDevices?.enumerateDevices) return;
+    let active = true;
+    const refreshMicrophones = async () => {
+      try {
+        const devices = await mediaDevices.enumerateDevices();
+        if (!active) return;
+        const inputs = devices
+          .filter((device: any) => device.kind === "audioinput")
+          .map((device: any, index: number) => ({
+            deviceId: String(device.deviceId || ""),
+            label: String(device.label || `Micrófono ${index + 1}`),
+          }))
+          .filter((device: any) => device.deviceId);
+        setMicDevices(inputs);
+      } catch (error) {
+        console.warn("[talkback-diag] no se pudieron enumerar micrófonos", error);
+      }
+    };
+    void refreshMicrophones();
+    mediaDevices.addEventListener?.("devicechange", refreshMicrophones);
+    return () => {
+      active = false;
+      mediaDevices.removeEventListener?.("devicechange", refreshMicrophones);
+    };
+  }, []);
 
   // ───── Modo "Escuchar" (audio one-way: cámara → operador) ─────
   // El DVR publica audio como stream SEPARADO en LKM (ej. PCMA) con
@@ -634,12 +667,15 @@ export function AvsIaStreamView({
       const w = window as any;
       const stream = await w.navigator.mediaDevices.getUserMedia({
         audio: {
+          ...(selectedMicId ? { deviceId: { exact: selectedMicId } } : {}),
           // En full-duplex el audio del DVR sale por los parlantes del PC.
           // EC/NS/AGC pueden cancelar o suprimir la voz del operador como
           // si fuera eco/ruido. El procesamiento de voz se deja al DVR.
           echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
+          // AGC/NS ayudan cuando el nivel bruto del dispositivo es muy bajo;
+          // mantenemos EC apagado para no cancelar la voz en full-duplex.
+          noiseSuppression: true,
+          autoGainControl: true,
           channelCount: 1,
         },
         video: false,
@@ -647,12 +683,26 @@ export function AvsIaStreamView({
       micStreamRef.current = stream;
       const micTrack = stream.getAudioTracks?.()[0];
       const micSettings = micTrack?.getSettings?.() || {};
+      try {
+        const devices = await w.navigator.mediaDevices.enumerateDevices();
+        const inputs = devices
+          .filter((device: any) => device.kind === "audioinput")
+          .map((device: any, index: number) => ({
+            deviceId: String(device.deviceId || ""),
+            label: String(device.label || `Micrófono ${index + 1}`),
+          }))
+          .filter((device: any) => device.deviceId);
+        setMicDevices(inputs);
+        if (micSettings.deviceId) setSelectedMicId(String(micSettings.deviceId));
+      } catch { /* el diagnóstico no debe interrumpir el audio */ }
       console.info("[talkback-diag] mic track", {
         readyState: micTrack?.readyState,
         enabled: micTrack?.enabled,
         muted: micTrack?.muted,
         sampleRate: micSettings.sampleRate,
         channelCount: micSettings.channelCount,
+        deviceId: micSettings.deviceId,
+        selectedDeviceId: selectedMicId,
         echoCancellation: micSettings.echoCancellation,
         noiseSuppression: micSettings.noiseSuppression,
         autoGainControl: micSettings.autoGainControl,
@@ -1311,6 +1361,34 @@ export function AvsIaStreamView({
             <Text style={styles.errTxt}>Recepción DVR → PC: {listenErr}</Text>
           )}
 
+          {Platform.OS === "web" && micDevices.length > 0 && React.createElement(
+            "select",
+            {
+              value: selectedMicId,
+              onChange: (event: any) => setSelectedMicId(String(event?.target?.value || "")),
+              disabled: talkback === "connecting" || talkback === "live" || talkback === "stopping",
+              "aria-label": "Micrófono para audio bidireccional",
+              style: {
+                width: "100%",
+                minHeight: 38,
+                marginBottom: 10,
+                padding: "8px 10px",
+                borderRadius: 8,
+                border: "1px solid #526273",
+                background: "#101d2b",
+                color: "#fff",
+                fontSize: 13,
+              },
+            },
+            ...micDevices.map((device, index) => React.createElement(
+              "option",
+              { key: device.deviceId, value: device.deviceId },
+              device.label || `Micrófono ${index + 1}`,
+            )),
+          )}
+          {Platform.OS === "web" && micDevices.length === 0 && (
+            <Text style={styles.hintTxt}>El navegador mostrará los micrófonos disponibles al conceder permiso de audio.</Text>
+          )}
           {/* ÚNICO control de audio: full-duplex */}
           <TouchableOpacity
             onPress={() => talkback === "live" ? stopTalkback() : startTalkback()}
