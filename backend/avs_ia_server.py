@@ -6609,6 +6609,7 @@ async def avs_ia_ftp_progress(
         raise HTTPException(status_code=400, detail="Ruta de progreso FTP inválida")
     tenant_id = _canonical_ftp_tenant_id(parts[0])
     terminal_id, alert_id = parts[2], parts[4]
+    from bson import ObjectId
     try:
         alert_oid = ObjectId(alert_id)
         received = max(0, int((payload or {}).get("bytes_received") or 0))
