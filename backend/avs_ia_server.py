@@ -9778,20 +9778,21 @@ async def send_media_file_upload_cmd(
     except OSError as exc:
         raise ValueError(f"Could not resolve FTP server host: {server_host}") from exc
     host_b = ftp_server_ip.encode("ascii")
-    # Streamax AD Plus consume USER, PASS y PATH como cadenas C.
-    # El NUL debe estar incluido en la longitud declarada de cada campo;
-    # sin él, el DVR concatena USER con el byte de longitud de PASS y PASS,
-    # produciendo el username de 53 caracteres observado en producción.
-    # Se conserva el UUID compacto de 32 hex y PASS <= 22 bytes.
+    # Streamax AD Plus requiere NUL al final de USER, pero fuera de su
+    # longitud declarada: USER len=32, seguido de 0x00. Si se cuenta el NUL
+    # dentro de len(USER), el firmware concatena el byte de longitud de PASS
+    # y PASS, y el Gateway recibe username_len=53 (32 + 1 + 20).
+    # PASS y PATH usan exclusivamente sus longitudes prefijadas, sin NUL.
     username_text = str(username).strip()
     try:
         import uuid as _uuid
         username_text = _uuid.UUID(username_text).hex
     except (ValueError, AttributeError):
         pass
-    user_b = username_text.encode("ascii") + b"\x00"
-    pass_b = str(password).encode("ascii") + b"\x00"
-    path_b = str(file_path).encode("ascii") + b"\x00"
+    user_b = username_text.encode("ascii")
+    user_field_b = user_b + b"\x00"
+    pass_b = str(password).encode("ascii")
+    path_b = str(file_path).encode("ascii")
     if len(pass_b) > 22:
         raise ValueError("Streamax AD Plus FTP password must be <=22 ASCII bytes")
     if any(len(v) > 255 for v in (host_b, user_b, pass_b, path_b)):
@@ -9804,7 +9805,7 @@ async def send_media_file_upload_cmd(
         raise ValueError("task_execution_condition must be a 3-bit mask (0..7)")
     body = (
         bytes([len(host_b)]) + host_b + struct.pack(">H", int(server_port))
-        + bytes([len(user_b)]) + user_b
+        + bytes([len(user_b)]) + user_field_b
         + bytes([len(pass_b)]) + pass_b
         + bytes([len(path_b)]) + path_b
         + bytes([int(channel)]) + start_bcd + end_bcd
