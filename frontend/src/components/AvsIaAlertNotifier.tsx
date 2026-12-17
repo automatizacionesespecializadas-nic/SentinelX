@@ -98,17 +98,8 @@ async function openAlertEvidence(alertId: string, kind: "photo" | "video") {
   // bloquee la URL firmada que llega después de consultar la API.
   const popup = Platform.OS === "web" ? window.open("about:blank", "_blank") : null;
   try {
-    // El botón del popup también inicia la recuperación bajo demanda.
-    // El endpoint es idempotente: si el MP4 ya está en Bucket responde already_available.
-    if (kind === "video") {
-      const requested = await api.post(
-        `/api/avs-ia/alerts/${encodeURIComponent(alertId)}/request-video`,
-        {},
-      );
-      if (!requested.ok) {
-        throw new Error(requested.error || "No se pudo solicitar el video");
-      }
-    }
+    // "Ver video" solo consulta una evidencia ya solicitada desde el panel.
+    // No debe generar otro 0x9206 ni duplicar una descarga en curso.
     let result: any = null;
     let lastError: any = null;
     for (let attempt = 0; attempt < 16; attempt += 1) {
