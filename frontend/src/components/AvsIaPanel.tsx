@@ -1979,15 +1979,20 @@ function AlertInlineDetail({
           <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "700" }}>Ver foto</Text>
         </TouchableOpacity>
         {(() => {
-          // Solo el MP4 completo almacenado habilita la reproducción.
+          // El operador puede solicitar el clip mientras no esté disponible.
+          // Cuando el DVR confirma FTP, verificamos la ingestión; al estar en Bucket, reproducimos.
           const videoReady = alert.video_status === "uploaded" && !!alert.video_completo_key;
           const stage = String(alert.video_status || "");
           const progress = videoReady ? 100 : 0;
-          const label = videoReady ? "Ver video" : "Generando video…";
-          // La generación es automática al crear el evento; no se solicita ni
-          // se confirma manualmente desde la tarjeta. El panel se refresca cada 8 s.
+          const label = videoReady
+            ? "Ver video"
+            : stage === "ftp_received"
+              ? (videoConfirmBusy ? "Verificando…" : "Verificar video")
+              : requestVideoBusy
+                ? "Solicitando…"
+                : "Solicitar video";
           const action = videoReady ? onViewVideo : (stage === "ftp_received" ? onConfirmVideo : onRequestVideo);
-          const disabled = !videoReady || requestVideoBusy || videoConfirmBusy;
+          const disabled = requestVideoBusy || videoConfirmBusy;
           return (
             <TouchableOpacity
               onPress={action}
