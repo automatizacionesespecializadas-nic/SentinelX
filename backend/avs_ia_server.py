@@ -850,21 +850,115 @@ def _event_evidence_channel(*, event_category: Any = None, alarm_type: Any = Non
     return 2
 
 
-async def _queue_event_evidence(db, terminal_id: str, alert_id: str, event_time_value: Any, now: datetime, channel: int = 2) -> None:
-    """Queue mandatory CH2 photo + historical video retrieval for a newly-created AI event."""
+def _event_time_utc(value: Any) -> Optional[datetime]:
+    if value is None or value == "":
+        return None
+    try:
+        parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _event_clip_window(
+    event_start_value: Any,
+    event_end_value: Any = None,
+    default_duration_seconds: int = 6,
+) -> Optional[dict]:
+    """Build the evidence window: 2 s pre-roll + event duration + 2 s post-roll."""
+    event_start = _event_time_utc(event_start_value)
+    if not event_start:
+        return None
+    event_end = _event_time_utc(event_end_value)
+    if not event_end or event_end <= event_start:
+        event_end = event_start + timedelta(seconds=max(1, int(default_duration_seconds)))
+    duration = max(1.0, (event_end - event_start).total_seconds())
+    return {
+        "event_start": event_start,
+        "event_end": event_end,
+        "duration_seconds": round(duration, 3),
+        "clip_start": event_start - timedelta(seconds=2),
+        "clip_end": event_end + timedelta(seconds=2),
+    }
+
+
+async def _queue_event_video_query(
+    db, terminal_id: str, alert_id: str, event_start_value: Any,
+    event_end_value: Any = None, now: Optional[datetime] = None,
+    channel: int = 2, default_duration_seconds: int = 6,
+    created_by: str = "avs_ia_event_auto_recovery",
+) -> Optional[dict]:
     from bson import ObjectId
 
-    event_time = event_time_value
-    if not isinstance(event_time, datetime):
-        try:
-            event_time = datetime.fromisoformat(str(event_time).replace("Z", "+00:00"))
-        except Exception:
-            event_time = now
-    if event_time.tzinfo is None:
-        event_time = event_time.replace(tzinfo=timezone.utc)
-    else:
-        event_time = event_time.astimezone(timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    window = _event_clip_window(event_start_value, event_end_value, default_duration_seconds)
+    if not window:
+        logger.error("[avs-ia] cannot queue video: invalid event timestamp terminal=%s alert=%s", terminal_id, alert_id)
+        return None
+    terminal_scope = await db.avs_ia_terminals.find_one(
+        {"terminal_id": terminal_id},
+        {"_id": 0, "internal_device_id": 1},
+    ) or {}
+    media_uuid = terminal_scope.get("internal_device_id")
+    commands = db["avs_ia_commands_pending"]
+    existing = await commands.find_one({
+        "terminal_id": terminal_id,
+        "internal_device_id": media_uuid,
+        "cmd": "query_media",
+        "params.alert_id": str(alert_id),
+        "status": {"$in": ["pending", "sent", "completed"]},
+    })
+    await db.avs_ia_alertas.update_one({"_id": ObjectId(str(alert_id))}, {"$set": {
+        "video_status": "query_pending",
+        "video_pre_event_seconds": 2,
+        "video_post_event_seconds": 2,
+        "video_event_duration_seconds": window["duration_seconds"],
+        "video_event_start": window["event_start"],
+        "video_event_end": window["event_end"],
+        "video_requested_start": window["clip_start"],
+        "video_requested_end": window["clip_end"],
+        "video_query_requested_at": now,
+    }})
+    if existing:
+        logger.info("[avs-ia] event video query already queued alert=%s terminal=%s", alert_id, terminal_id)
+        return existing
+    command_params = {
+        "alert_id": str(alert_id),
+        "channel": int(channel),
+        "start_time": window["clip_start"].isoformat(),
+        "end_time": window["clip_end"].isoformat(),
+        "event_start": window["event_start"].isoformat(),
+        "event_end": window["event_end"].isoformat(),
+        "event_duration_seconds": window["duration_seconds"],
+        "pre_event_seconds": 2,
+        "post_event_seconds": 2,
+    }
+    await commands.insert_one({
+        "terminal_id": terminal_id,
+        "internal_device_id": media_uuid,
+        "cmd": "query_media",
+        "params": command_params,
+        "status": "pending",
+        "created_at": now,
+        "not_before": now + timedelta(seconds=3),
+        "created_by": created_by,
+    })
+    logger.info(
+        "[avs-ia] event clip queued alert=%s terminal=%s channel=%s event_duration=%.3fs clip=%s..%s total=%.3fs",
+        alert_id, terminal_id, channel, window["duration_seconds"],
+        window["clip_start"].isoformat(), window["clip_end"].isoformat(),
+        window["duration_seconds"] + 4,
+    )
+    return command_params
 
+
+async def _queue_event_evidence(db, terminal_id: str, alert_id: str, event_time_value: Any, now: datetime, channel: int = 2) -> None:
+    """Queue a photo and a default six-second clip for punctual 0x0200 alarms."""
+    from bson import ObjectId
+
+    event_time = _event_time_utc(event_time_value) or now
     terminal_scope = await db.avs_ia_terminals.find_one(
         {"terminal_id": terminal_id},
         {"_id": 0, "tenant_id": 1, "empresa_id": 1, "internal_device_id": 1},
@@ -878,9 +972,9 @@ async def _queue_event_evidence(db, terminal_id: str, alert_id: str, event_time_
             "evidence_required": True,
             "evidence_channel": int(channel),
             "photo_status": "capture_pending",
-            "video_status": "query_pending",
             "video_pre_event_seconds": 2,
             "video_post_event_seconds": 2,
+            "video_event_duration_seconds": 6,
         }},
     )
     await db["avs_ia_commands_pending"].insert_one({
@@ -893,21 +987,11 @@ async def _queue_event_evidence(db, terminal_id: str, alert_id: str, event_time_
         "not_before": now,
         "created_by": "avs_ia_event_auto_capture",
     })
-    await db["avs_ia_commands_pending"].insert_one({
-        "terminal_id": terminal_id,
-        "internal_device_id": terminal_scope.get("internal_device_id"),
-        "cmd": "query_media",
-        "params": {
-            "alert_id": str(alert_id), "channel": int(channel),
-            "start_time": (event_time - timedelta(minutes=2)).isoformat(),
-            "end_time": (event_time + timedelta(minutes=2)).isoformat(),
-        },
-        "status": "pending",
-        "created_at": now,
-        "not_before": now + timedelta(seconds=20),
-        "created_by": "avs_ia_event_auto_recovery",
-    })
-    logger.info("[avs-ia] mandatory photo+video queued alert=%s terminal=%s channel=%s",
+    await _queue_event_video_query(
+        db, terminal_id, alert_id, event_time, event_time + timedelta(seconds=6),
+        now=now, channel=channel, default_duration_seconds=6,
+    )
+    logger.info("[avs-ia] mandatory photo+dynamic video queued alert=%s terminal=%s channel=%s",
                 alert_id, terminal_id, channel)
 
 
