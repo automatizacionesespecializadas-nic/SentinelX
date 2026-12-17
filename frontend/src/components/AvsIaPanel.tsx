@@ -113,6 +113,8 @@ interface AvsIaAlert {
   evidence_content_type?: string | null;
   photo_key?: string | null;
   video_status?: string | null;
+  video_transfer_bytes?: number | null;
+  video_transfer_total_bytes?: number | null;
   video_completo_key?: string | null;
   video_antes_key?: string | null;
   video_despues_key?: string | null;
@@ -1006,7 +1008,7 @@ fallback.addEventListener('click',()=>window.location.href=src);
     // Evitar reenvíos mientras el flujo ya está en curso. El estado se conserva
     // en la alerta y se refresca con el polling normal del panel.
     const currentAlert = alerts.find((item) => String(item.id) === alertId);
-    if (["query_pending", "download_queued", "download_sent", "ftp_received"].includes(String(currentAlert?.video_status || ""))) return;
+    if (["query_pending", "download_queued", "download_sent", "ftp_transferring", "ftp_received"].includes(String(currentAlert?.video_status || ""))) return;
     setVideoRequestBusyId(alertId);
     try {
       const token = await getToken();
@@ -1987,26 +1989,35 @@ function AlertInlineDetail({
           // Cuando el DVR confirma FTP, verificamos la ingestión; al estar en Bucket, reproducimos.
           const videoReady = alert.video_status === "uploaded" && !!alert.video_completo_key;
           const stage = String(alert.video_status || "");
-          const inFlight = ["query_pending", "download_queued", "download_sent"].includes(stage);
+          const inFlight = ["query_pending", "download_queued", "download_sent", "ftp_transferring", "ftp_received"].includes(stage);
+          const receivedBytes = Math.max(0, Number(alert.video_transfer_bytes || 0));
+          const totalBytes = Math.max(0, Number(alert.video_transfer_total_bytes || 0));
+          // If the DVR announces a total, use the real byte ratio. Otherwise
+          // the bar advances monotonically with actual bytes received and
+          // stays below 95% until MyStorage confirms the final MP4.
+          const transferProgress = totalBytes > 0
+            ? Math.min(94, Math.round((receivedBytes / totalBytes) * 94))
+            : receivedBytes > 0
+              ? Math.min(90, Math.max(8, Math.round(8 + Math.log2(receivedBytes / 65536 + 1) * 8)))
+              : 6;
           const progress = videoReady ? 100
-            : stage === "ftp_received" ? 90
-            : stage === "download_sent" ? 55
-            : stage === "download_queued" ? 30
-            : stage === "query_pending" ? 15
-            : requestVideoBusy ? 12 : 0;
+            : stage === "ftp_received" ? 95
+            : stage === "ftp_transferring" ? transferProgress
+            : stage === "download_sent" ? 6
+            : stage === "download_queued" ? 4
+            : stage === "query_pending" ? 3
+            : requestVideoBusy ? 3 : 0;
           const label = videoReady
             ? "Ver video"
-            : stage === "ftp_received"
-              ? (videoConfirmBusy ? "Verificando…" : "Verificar video")
-              : inFlight
-                ? "Video solicitado"
-                : stage === "ftp_failed" || stage === "download_failed"
-                  ? "Reintentar video"
-                  : stage === "ftp_not_configured"
-                    ? "FTP no configurado"
-                    : requestVideoBusy
-                      ? "Solicitando…"
-                      : "Solicitar video";
+            : inFlight
+              ? "Video solicitado"
+              : stage === "ftp_failed" || stage === "download_failed"
+                ? "Reintentar video"
+                : stage === "ftp_not_configured"
+                  ? "FTP no configurado"
+                  : requestVideoBusy
+                    ? "Solicitando…"
+                    : "Solicitar Video";
           const action = videoReady ? onViewVideo : (stage === "ftp_received" ? onConfirmVideo : onRequestVideo);
           const disabled = requestVideoBusy || videoConfirmBusy || inFlight || stage === "ftp_not_configured";
           return (
