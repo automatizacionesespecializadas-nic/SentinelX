@@ -1994,9 +1994,9 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         alert_doc = await db.avs_ia_alertas.find_one({"_id": ObjectId(str(alert_id))})
                         terminal_doc = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id}) or {}
                         if alert_doc and terminal_doc.get("tenant_id") and terminal_doc.get("empresa_id"):
-                            # Use server receipt time as the canonical event instant.
-                            # DVR BCD clocks are local-time values and can be offset from UTC.
-                            raw_event_time = alert_doc.get("received_at") or alert_doc.get("device_time")
+                            # Preferir siempre el instante del evento del DVR ya normalizado a UTC.
+                            # received_at solo se usa cuando el terminal no entrega device_time.
+                            raw_event_time = alert_doc.get("device_time") or alert_doc.get("received_at")
                             if isinstance(raw_event_time, datetime):
                                 event_time = raw_event_time
                             else:
@@ -2005,8 +2005,6 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                 event_time = event_time.replace(tzinfo=timezone.utc)
                             else:
                                 event_time = event_time.astimezone(timezone.utc)
-                            # Clip estándar: 3 s antes + 5 s del evento + 3 s después =
-                            # 11 s totales, anclado al inicio del evento.
                             def _event_dt(value):
                                 if not value:
                                     return None
@@ -3025,10 +3023,13 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     bcd = body[23:29]
                     try:
                         bcd_str = "".join(f"{b:02X}" for b in bcd)
-                        alarm_doc["device_time"] = (
-                            f"20{bcd_str[0:2]}-{bcd_str[2:4]}-{bcd_str[4:6]}T"
-                            f"{bcd_str[6:8]}:{bcd_str[8:10]}:{bcd_str[10:12]}Z"
-                        )
+                        # El BCD del DVR representa hora local del equipo, no UTC.
+                        # Normalizarlo una sola vez a UTC para que todas las rutas
+                        # (consulta, descarga manual y almacenamiento) usen el evento real.
+                        offset_hours = int(os.environ.get("AVS_IA_DEVICE_TIMEZONE_OFFSET_HOURS", "-6"))
+                        device_tz = timezone(timedelta(hours=offset_hours))
+                        device_local = datetime.strptime(bcd_str, "%y%m%d%H%M%S").replace(tzinfo=device_tz)
+                        alarm_doc["device_time"] = device_local.astimezone(timezone.utc)
                     except Exception:
                         pass
         except Exception:
