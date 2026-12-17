@@ -2021,18 +2021,22 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                     return parsed_value.replace(tzinfo=timezone.utc)
                                 return parsed_value.astimezone(timezone.utc)
 
-                            event_start = _event_dt(alert_doc.get("started_at")) or event_time
-                            desired_start = event_start - timedelta(seconds=3)
-                            desired_end = event_start + timedelta(seconds=8)
+                            # Evidencia centrada en el timestamp del evento del DVR:
+                            # exactamente 2 s antes y 2 s después.
+                            desired_start = event_time - timedelta(seconds=2)
+                            desired_end = event_time + timedelta(seconds=2)
                             candidates = [
                                 r for r in resources
                                 if r.get("start_time") and r.get("end_time")
-                                and r["start_time"] <= event_time <= r["end_time"]
+                                and r["start_time"] <= desired_start
+                                and r["end_time"] >= desired_end
                             ]
                             if candidates:
                                 chosen = min(candidates, key=lambda r: (r["end_time"] - r["start_time"]).total_seconds())
-                                clip_start = max(desired_start, chosen["start_time"])
-                                clip_end = min(desired_end, chosen["end_time"])
+                                # No recortar silenciosamente la ventana solicitada:
+                                # el recurso debe cubrir los 4 segundos completos.
+                                clip_start = desired_start
+                                clip_end = desired_end
                                 safe_part = lambda v: re.sub(r"[^A-Za-z0-9_.-]+", "-", str(v or "x")).strip("-") or "x"
                                 date_part = event_time.strftime("%Y-%m-%d")
                                 # FTP account is jailed to the tenant root. The
@@ -2075,7 +2079,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                                   "video_requested_end": clip_end,
                                                   "video_ftp_path": ftp_path}},
                                     )
-                                    logger.info("[avs-ia] queued 11s FTP clip (3s before + 5s event + 3s after) terminal=%s alert=%s", terminal_id, alert_id)
+                                    logger.info("[avs-ia] queued 4s FTP clip (2s before + 2s after event timestamp) terminal=%s alert=%s", terminal_id, alert_id)
                             else:
                                 # Some Streamax firmware returns an empty 0x1205 inventory
                                 # even when it can fulfill a time-based 0x9206 request.
@@ -7923,10 +7927,10 @@ async def avs_ia_request_alert_video(
     if not event_time:
         raise HTTPException(status_code=409, detail="La alerta no tiene una fecha válida para recuperar el clip")
 
-    event_start = _as_utc(alert.get("started_at")) or event_time
-    # Contrato: 3 s antes + 5 s del evento + 3 s después = 11 s.
-    clip_start = event_start - timedelta(seconds=3)
-    clip_end = event_start + timedelta(seconds=8)
+    # Contrato único: timestamp del evento (device_time, con fallback
+    # received_at/created_at) ±2 s. La hora de solicitud nunca interviene.
+    clip_start = event_time - timedelta(seconds=2)
+    clip_end = event_time + timedelta(seconds=2)
     channel = int(alert.get("evidence_channel") or _event_evidence_channel(
         event_category=alert.get("event_category"),
         alarm_type=alert.get("alarm_type"),
