@@ -2113,7 +2113,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                             if candidates:
                                 chosen = min(candidates, key=lambda r: (r["end_time"] - r["start_time"]).total_seconds())
                                 # No recortar silenciosamente la ventana solicitada:
-                                # el recurso debe cubrir los 4 segundos completos.
+                                # el recurso debe cubrir el clip completo del evento.
                                 clip_start = desired_start
                                 clip_end = desired_end
                                 safe_part = lambda v: re.sub(r"[^A-Za-z0-9_.-]+", "-", str(v or "x")).strip("-") or "x"
@@ -2141,6 +2141,10 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                             "alert_id": str(alert_id), "channel": int(chosen["channel"]),
                                             "file_path": ftp_path, "start_time": clip_start.isoformat(),
                                             "end_time": clip_end.isoformat(),
+                                            "event_start": query_params.get("event_start"),
+                                            "event_end": query_params.get("event_end"),
+                                            "event_duration_seconds": query_params.get("event_duration_seconds"),
+                                            "pre_event_seconds": 2, "post_event_seconds": 2,
                                             # Preserve the exact media attributes advertised by
                                             # the DVR in its 0x1205 resource inventory.
                                             "resource_type": int(chosen.get("resource_type", 0)),
@@ -2190,6 +2194,10 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                             "alert_id": str(alert_id), "channel": fallback_channel,
                                             "file_path": ftp_path, "start_time": clip_start.isoformat(),
                                             "end_time": clip_end.isoformat(),
+                                            "event_start": fallback_params.get("event_start"),
+                                            "event_end": fallback_params.get("event_end"),
+                                            "event_duration_seconds": fallback_params.get("event_duration_seconds"),
+                                            "pre_event_seconds": 2, "post_event_seconds": 2,
                                             # Match the attributes used by the 0x9205 query.
                                             "resource_type": 2, "stream_type": 0,
                                             "storage_location": 0,
