@@ -1008,7 +1008,7 @@ fallback.addEventListener('click',()=>window.location.href=src);
     // Evitar reenvíos mientras el flujo ya está en curso. El estado se conserva
     // en la alerta y se refresca con el polling normal del panel.
     const currentAlert = alerts.find((item) => String(item.id) === alertId);
-    if (["waiting_event_end", "query_pending", "download_queued", "download_sent", "ftp_transferring", "ftp_received"].includes(String(currentAlert?.video_status || ""))) return;
+    if (["query_pending", "download_queued", "download_sent", "ftp_transferring", "ftp_received"].includes(String(currentAlert?.video_status || ""))) return;
     setVideoRequestBusyId(alertId);
     try {
       const token = await getToken();
@@ -1989,7 +1989,7 @@ function AlertInlineDetail({
           // Cuando el DVR confirma FTP, verificamos la ingestión; al estar en Bucket, reproducimos.
           const videoReady = alert.video_status === "uploaded" && !!alert.video_completo_key;
           const stage = String(alert.video_status || "");
-          const inFlight = ["waiting_event_end", "query_pending", "download_queued", "download_sent", "ftp_transferring", "ftp_received"].includes(stage);
+          const inFlight = ["query_pending", "download_queued", "download_sent", "ftp_transferring", "ftp_received"].includes(stage);
           const receivedBytes = Math.max(0, Number(alert.video_transfer_bytes || 0));
           const totalBytes = Math.max(0, Number(alert.video_transfer_total_bytes || 0));
           // If the DVR announces a total, use the real byte ratio. Otherwise
@@ -2010,7 +2010,7 @@ function AlertInlineDetail({
           const label = videoReady
             ? "Ver video"
             : stage === "waiting_event_end"
-              ? "Evento en curso"
+              ? "Solicitar evento"
               : inFlight
                 ? "Video solicitado"
               : stage === "ftp_failed" || stage === "download_failed"
