@@ -60,6 +60,7 @@ from mongo_config import (  # noqa: E402
 
 from avs_ia_server import (  # noqa: E402
     active_connections,
+    _streamax_ftp_path,
     send_stream_start_cmd,
     send_text_tts_cmd,
     send_media_resource_query_cmd,
@@ -148,10 +149,25 @@ async def _queue_stale_media_fallbacks(db) -> int:
         if not alert_id or not terminal_id or terminal_id not in active_connections:
             continue
 
+        terminal = await db["avs_ia_terminals"].find_one({
+            "terminal_id": terminal_id,
+            "assignment_status": "assigned",
+            "superseded_by": {"$exists": False},
+        })
+        media_uuid = str((terminal or {}).get("internal_device_id") or "").strip()
+        if not alert or not terminal or not media_uuid or not terminal.get("tenant_id") or not terminal.get("empresa_id"):
+            await commands.update_one(
+                {"_id": query["_id"]},
+                {"$set": {"fallback_queued_at": now, "fallback_skip_reason": "alert_or_assignment_identity_missing"}},
+            )
+            continue
+
         existing = await commands.find_one({
             "terminal_id": terminal_id,
+            "internal_device_id": media_uuid,
             "cmd": "download_video",
             "params.alert_id": alert_id,
+            "status": {"$in": ["pending", "sent", "completed"]},
         })
         if existing:
             await commands.update_one(
@@ -171,19 +187,7 @@ async def _queue_stale_media_fallbacks(db) -> int:
             continue
 
         alert = await db["avs_ia_alertas"].find_one({"_id": alert_oid})
-        terminal = await db["avs_ia_terminals"].find_one({
-            "terminal_id": terminal_id,
-            "assignment_status": "assigned",
-            "superseded_by": {"$exists": False},
-        })
-        if not alert or not terminal or not terminal.get("tenant_id") or not terminal.get("empresa_id"):
-            await commands.update_one(
-                {"_id": query["_id"]},
-                {"$set": {"fallback_queued_at": now, "fallback_skip_reason": "alert_or_assignment_missing"}},
-            )
-            continue
-
-        raw_event_time = alert.get("received_at") or alert.get("device_time") or now
+        raw_event_time = alert.get("device_time") or alert.get("received_at") or now
         if isinstance(raw_event_time, datetime):
             event_time = raw_event_time
         else:
@@ -209,17 +213,17 @@ async def _queue_stale_media_fallbacks(db) -> int:
             return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
 
         event_start = _as_utc(alert.get("started_at")) or event_time
-        event_end = _as_utc(alert.get("ended_at")) or event_time
         clip_start = event_start - timedelta(seconds=3)
-        clip_end = event_end + timedelta(seconds=3)
+        clip_end = event_start + timedelta(seconds=8)
         safe_part = lambda value: re.sub(r"[^A-Za-z0-9_.-]+", "-", str(value or "x")).strip("-") or "x"
-        ftp_path = (
-            f"/{safe_part(terminal['tenant_id'])}/{safe_part(terminal['empresa_id'])}/AVS_IA/"
-            f"{safe_part(terminal_id)}/{event_time.strftime('%Y-%m-%d')}/{safe_part(alert_id)}/video_completo/"
+        ftp_path = _streamax_ftp_path(
+            terminal["tenant_id"], terminal["empresa_id"], safe_part(terminal_id),
+            event_time.strftime("%Y-%m-%d"), safe_part(alert_id),
         )
 
         await commands.insert_one({
             "terminal_id": terminal_id,
+            "internal_device_id": media_uuid,
             "cmd": "download_video",
             "params": {
                 "alert_id": alert_id,
@@ -230,6 +234,7 @@ async def _queue_stale_media_fallbacks(db) -> int:
                 "resource_type": 2,
                 "stream_type": 0,
                 "storage_location": 0,
+                "task_execution_condition": 4,
             },
             "status": "pending",
             "created_at": now,
@@ -754,6 +759,20 @@ async def _process_pending_doc(coll, doc) -> None:
                 "jt_msg_id": "0x9206", "jt_seq": int(res["seq"]),
                 "ack_status": "pending", "ack_deadline_at": _utcnow(),
             }})
+            alert_id = str(params.get("alert_id") or "").strip()
+            if alert_id:
+                try:
+                    from bson import ObjectId
+                    await coll.database["avs_ia_alertas"].update_one(
+                        {"_id": ObjectId(alert_id), "terminal_id": tid},
+                        {"$set": {
+                            "video_status": "download_sent",
+                            "video_download_sent_at": _utcnow(),
+                            "video_download_seq": int(res["seq"]),
+                        }},
+                    )
+                except Exception:
+                    log.exception("Could not update alert download stage alert=%s", alert_id)
             log.info("JT1078 0x9206 sent terminal=%s alert_id=%s seq=%s",
                      tid, params.get("alert_id"), res.get("seq"))
         except TerminalNotConnectedError:
