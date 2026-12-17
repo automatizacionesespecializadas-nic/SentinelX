@@ -325,7 +325,7 @@ async def _queue_rejected_clip_retries(db) -> int:
             })
             continue
 
-        raw_event_time = alert.get("received_at") or alert.get("device_time") or now
+        raw_event_time = alert.get("device_time") or alert.get("received_at") or now
         if isinstance(raw_event_time, datetime):
             event_time = raw_event_time
         else:
