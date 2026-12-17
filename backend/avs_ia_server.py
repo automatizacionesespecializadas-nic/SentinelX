@@ -9590,20 +9590,19 @@ async def send_media_file_upload_cmd(
     except OSError as exc:
         raise ValueError(f"Could not resolve FTP server host: {server_host}") from exc
     host_b = ftp_server_ip.encode("ascii")
-    # Streamax AD Plus interpreta USER, PASS y PATH como cadenas C.
-    # El byte NUL debe formar parte de la longitud declarada; si se omite,
-    # el DVR concatena el siguiente campo y el Gateway recibe USER=53 bytes
-    # (32 del UUID compacto + longitud de PASS + 20 de contraseña).
-    # El UUID compacto conserva la identidad y respeta el límite de 32 chars.
+    # JT/T 1078 0x9206 usa campos de texto con longitud prefijada.
+    # NO agregar terminadores NUL: el firmware Streamax AD Plus los trata
+    # como bytes de los campos siguientes y concatena USER con PASS.
+    # Enviar el tenant UUID compacto (32 hex) evita el truncamiento a 32 chars.
     username_text = str(username).strip()
     try:
         import uuid as _uuid
         username_text = _uuid.UUID(username_text).hex
     except (ValueError, AttributeError):
         pass
-    user_b = username_text.encode("ascii") + b"\x00"
-    pass_b = str(password).encode("ascii") + b"\x00"
-    path_b = str(file_path).encode("ascii") + b"\x00"
+    user_b = username_text.encode("ascii")
+    pass_b = str(password).encode("ascii")
+    path_b = str(file_path).encode("ascii")
     if len(pass_b) > 22:
         raise ValueError("Streamax AD Plus FTP password must be <=22 ASCII bytes")
     if any(len(v) > 255 for v in (host_b, user_b, pass_b, path_b)):
