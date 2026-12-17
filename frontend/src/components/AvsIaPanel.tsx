@@ -1003,9 +1003,10 @@ fallback.addEventListener('click',()=>window.location.href=src);
   };
 
   const requestAlertVideo = async (alertId: string) => {
-    // Solicitar solo inicia la consulta/descarga en el DVR. No abrir el
-    // reproductor ni una pestaña de preparación hasta que el usuario pulse
-    // explícitamente "Ver video" cuando el archivo esté disponible.
+    // Evitar reenvíos mientras el flujo ya está en curso. El estado se conserva
+    // en la alerta y se refresca con el polling normal del panel.
+    const currentAlert = alerts.find((item) => String(item.id) === alertId);
+    if (["query_pending", "download_queued", "download_sent", "ftp_received"].includes(String(currentAlert?.video_status || ""))) return;
     setVideoRequestBusyId(alertId);
     try {
       const token = await getToken();
@@ -1014,11 +1015,14 @@ fallback.addEventListener('click',()=>window.location.href=src);
         token,
         {},
       );
+      const nextStatus = result?.already_available ? "uploaded" : String(result?.video_status || "download_queued");
+      setAlerts((current) => current.map((item) => String(item.id) === alertId
+        ? { ...item, video_status: nextStatus }
+        : item));
       if (result?.already_available) {
         pushDbg(`✓ El video del evento ${alertId} ya está en Bucket`);
       } else {
         pushDbg(`↻ Solicitud de video encolada para evento ${alertId} · DVR ${result?.terminal_id || "asociado"} · CH${result?.channel || "?"}`);
-        // La pestaña de preparación ya está abierta desde el primer clic.
       }
     } catch (e: any) {
       const message = e?.message || String(e);
@@ -1983,16 +1987,28 @@ function AlertInlineDetail({
           // Cuando el DVR confirma FTP, verificamos la ingestión; al estar en Bucket, reproducimos.
           const videoReady = alert.video_status === "uploaded" && !!alert.video_completo_key;
           const stage = String(alert.video_status || "");
-          const progress = videoReady ? 100 : 0;
+          const inFlight = ["query_pending", "download_queued", "download_sent"].includes(stage);
+          const progress = videoReady ? 100
+            : stage === "ftp_received" ? 90
+            : stage === "download_sent" ? 55
+            : stage === "download_queued" ? 30
+            : stage === "query_pending" ? 15
+            : requestVideoBusy ? 12 : 0;
           const label = videoReady
             ? "Ver video"
             : stage === "ftp_received"
               ? (videoConfirmBusy ? "Verificando…" : "Verificar video")
-              : requestVideoBusy
-                ? "Solicitando…"
-                : "Solicitar video";
+              : inFlight
+                ? "Video solicitado"
+                : stage === "ftp_failed" || stage === "download_failed"
+                  ? "Reintentar video"
+                  : stage === "ftp_not_configured"
+                    ? "FTP no configurado"
+                    : requestVideoBusy
+                      ? "Solicitando…"
+                      : "Solicitar video";
           const action = videoReady ? onViewVideo : (stage === "ftp_received" ? onConfirmVideo : onRequestVideo);
-          const disabled = requestVideoBusy || videoConfirmBusy;
+          const disabled = requestVideoBusy || videoConfirmBusy || inFlight || stage === "ftp_not_configured";
           return (
             <TouchableOpacity
               onPress={action}
