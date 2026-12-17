@@ -4,8 +4,9 @@ Módulo aislado del core de SentinelX para integración de cámaras AVS IA
 AD Plus y serie N9 (JT808-2013 / 2016). Nada acá importa de otros módulos
 del backend (atención: NO tocar las funciones existentes del core).
 """
+import os
 import struct
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 
 def unescape(data: bytes) -> bytes:
@@ -34,6 +35,18 @@ def build_packet(msg_id: int, terminal_id_bcd: bytes, seq_num: int, body: bytes)
     cs = calc_checksum(raw)
     escaped = escape(raw + bytes([cs]))
     return b'\x7e' + escaped + b'\x7e'
+
+
+def _jt808_bcd_time_to_utc(bcd_time: str) -> str:
+    """Interpret the DVR's JT808 BCD clock in its configured local timezone."""
+    try:
+        offset_hours = int(os.environ.get("AVS_IA_DEVICE_TIMEZONE_OFFSET_HOURS", "-6"))
+        device_tz = timezone(timedelta(hours=offset_hours))
+        local_time = datetime.strptime(bcd_time, "%y%m%d%H%M%S").replace(tzinfo=device_tz)
+        return local_time.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    except (TypeError, ValueError, OverflowError):
+        # Preserve the raw BCD clock for diagnostics if it is malformed.
+        return f"20{bcd_time[0:2]}-{bcd_time[2:4]}-{bcd_time[4:6]}T{bcd_time[6:8]}:{bcd_time[8:10]}:{bcd_time[10:12]}Z"
 
 
 def parse_packet(frame: bytes) -> dict | None:
@@ -83,7 +96,7 @@ def parse_packet(frame: bytes) -> dict | None:
             "lon": lon,
             "speed_kmh": speed_raw / 10.0,
             "direction": direction,
-            "timestamp": f"20{bcd_time[0:2]}-{bcd_time[2:4]}-{bcd_time[4:6]}T{bcd_time[6:8]}:{bcd_time[8:10]}:{bcd_time[10:12]}Z",
+            "timestamp": _jt808_bcd_time_to_utc(bcd_time),
             "alarm_flag": alarm
         }
         # JT/T 808 additional information starts after the fixed 28-byte body.
