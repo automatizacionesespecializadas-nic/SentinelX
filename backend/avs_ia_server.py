@@ -8011,6 +8011,9 @@ async def avs_ia_request_alert_video(
         "video_requested_end": clip_end,
         "video_channel": channel,
         "video_ftp_path": ftp_path,
+    }, "$unset": {
+        "video_transfer_bytes": "", "video_transfer_total_bytes": "",
+        "video_transfer_updated_at": "", "video_transfer_filename": "",
     }, "$inc": {"video_retry_count": 1}})
     logger.info(
         "[avs-ia] manual video retry queued alert=%s terminal=%s channel=%s command=%s start=%s end=%s",
