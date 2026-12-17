@@ -6607,9 +6607,17 @@ async def avs_ia_ftp_ingest(
     from bson import ObjectId
 
     parts = [p for p in str(remote_path or "").replace("\\", "/").split("/") if p]
-    if len(parts) != 7 or any(p in (".", "..") for p in parts) or parts[2] != "AVS_IA":
+    if len(parts) != 7 or any(p in (".", "..") for p in parts):
         raise HTTPException(status_code=400, detail="Ruta FTP inválida")
-    tenant_id, company_id, _, terminal_id, date_part, alert_id, filename = parts
+    canonical = parts[2] == "AVS_IA"
+    compact = parts[1] == "A" and parts[5] == "v"
+    if not (canonical or compact):
+        raise HTTPException(status_code=400, detail="Ruta FTP inválida")
+    if canonical:
+        tenant_id, company_id, _, terminal_id, date_part, alert_id, filename = parts
+    else:
+        tenant_id, _, terminal_id, date_part, alert_id, _, filename = parts
+        company_id = ""
     if not ftp_username or not secrets.compare_digest(str(ftp_username), tenant_id):
         raise HTTPException(status_code=403, detail="El usuario FTP no coincide con el tenant de la ruta")
     try:
@@ -6617,6 +6625,19 @@ async def avs_ia_ftp_ingest(
         alert_oid = ObjectId(alert_id)
     except Exception:
         raise HTTPException(status_code=400, detail="Fecha o alert_id inválido")
+
+    db = request.app.state.db
+    if compact:
+        # The DVR FTP account is tenant-scoped. Resolve the real company from
+        # the assigned terminal; never infer company_id from the compact "A" marker.
+        terminal_scope = await db.avs_ia_terminals.find_one({
+            "terminal_id": terminal_id, "tenant_id": tenant_id,
+            "assignment_status": "assigned", "superseded_by": {"$exists": False},
+            "deleted_at": None,
+        }, {"_id": 0, "empresa_id": 1})
+        company_id = str((terminal_scope or {}).get("empresa_id") or "").strip()
+        if not company_id:
+            raise HTTPException(status_code=409, detail="No se pudo resolver la empresa del terminal FTP")
 
     allowed = {
         "foto.jpg": ("image/jpeg", "photo"),
@@ -6643,7 +6664,6 @@ async def avs_ia_ftp_ingest(
     if slot != "photo" and b"ftyp" not in payload[:64]:
         raise HTTPException(status_code=415, detail="El archivo no parece ser MP4")
 
-    db = request.app.state.db
     terminal = await db.avs_ia_terminals.find_one({
         "terminal_id": terminal_id, "tenant_id": tenant_id, "empresa_id": company_id,
         "assignment_status": "assigned", "superseded_by": {"$exists": False},
