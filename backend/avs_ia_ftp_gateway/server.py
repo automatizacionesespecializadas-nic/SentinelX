@@ -141,9 +141,14 @@ class Handler(FTPHandler):
         # Streamax firmware treats FTP 550 on an existing directory as a
         # failed upload, so make MKD idempotent and return the success code.
         try:
-            existing = Path(self.fs.ftp2fs(path))
+            # pyftpdlib already converts the FTP argument to an absolute
+            # filesystem path before dispatching ftp_MKD. Calling ftp2fs()
+            # again prepends the FTP root a second time, so existing
+            # directories are never detected and Streamax receives 550.
+            existing = Path(path)
             if existing.is_dir():
                 safe_path = str(path).replace('"', '""')
+                log.info("FTP MKD idempotent: directory already exists path=%s", path)
                 return self.respond('257 "%s" directory already exists' % safe_path)
         except Exception:
             log.debug("Could not check existing FTP directory %s", path, exc_info=True)
