@@ -6531,6 +6531,17 @@ async def avs_ia_terminal_merge(
 
 
 
+def _canonical_ftp_tenant_id(value: Any) -> str:
+    """Resolve UUID compact/canonical FTP identities to the stored tenant UUID."""
+    raw = str(value or "").strip()
+    try:
+        if re.fullmatch(r"[0-9a-fA-F]{32}", raw):
+            return str(uuid.UUID(hex=raw))
+        return str(uuid.UUID(raw))
+    except (ValueError, AttributeError, TypeError):
+        return raw
+
+
 def _require_ftp_ingest_token(token: Optional[str]) -> None:
     expected = os.environ.get("AVS_IA_INGEST_TOKEN", "")
     if not expected:
@@ -6550,13 +6561,14 @@ async def avs_ia_ftp_auth(
         payload = await request.json()
     except Exception:
         payload = {}
-    # Some Streamax AD Plus firmware versions include the C-string NUL
-    # terminator in FTP USER/PASS command arguments. Remove only terminal NULs
-    # before tenant lookup and password verification; preserve other bytes.
+    # Streamax envía el UUID del tenant en formato compacto de 32 hex.
+    # La base conserva el UUID canónico de 36 caracteres. Normalizamos ambos
+    # formatos de forma determinista; nunca recortamos una cadena malformada.
     raw_username = str((payload or {}).get("username") or "")
     raw_password = str((payload or {}).get("password") or "")
-    username = raw_username.rstrip("\x00").strip()
+    username_wire = raw_username.rstrip("\x00").strip()
     password = raw_password.rstrip("\x00")
+    username = _canonical_ftp_tenant_id(username_wire)
     if not username or not password:
         raise HTTPException(status_code=401, detail="Credenciales FTP inválidas")
     db = request.app.state.db
@@ -6575,10 +6587,60 @@ async def avs_ia_ftp_auth(
         )
         raise HTTPException(status_code=401, detail="Credenciales FTP inválidas")
     logger.info(
-        "[avs-ia-ftp] auth accepted tenant=%s username_nul=%s password_nul=%s",
-        username, raw_username.endswith("\x00"), raw_password.endswith("\x00"),
+        "[avs-ia-ftp] auth accepted tenant=%s username_format=%s username_nul=%s password_nul=%s",
+        username, "compact" if len(username_wire) == 32 else "canonical",
+        raw_username.endswith("\x00"), raw_password.endswith("\x00"),
     )
     return {"ok": True, "tenant_id": username}
+
+@avs_ia_router.post("/ftp-progress")
+async def avs_ia_ftp_progress(
+    request: Request,
+    ingest_token: Optional[str] = Header(default=None, alias="X-AVS-IA-FTP-TOKEN"),
+):
+    """Registra bytes reales recibidos por el FTP Gateway durante un STOR."""
+    _require_ftp_ingest_token(ingest_token)
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    parts = [p for p in str((payload or {}).get("remote_path") or "").replace("\\", "/").split("/") if p]
+    if len(parts) != 7 or parts[1] != "A" or parts[5] != "v" or not parts[6].lower().endswith(".mp4"):
+        raise HTTPException(status_code=400, detail="Ruta de progreso FTP inválida")
+    tenant_id = _canonical_ftp_tenant_id(parts[0])
+    terminal_id, alert_id = parts[2], parts[4]
+    try:
+        alert_oid = ObjectId(alert_id)
+        received = max(0, int((payload or {}).get("bytes_received") or 0))
+        total = max(0, int((payload or {}).get("total_bytes") or 0))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Contadores de transferencia inválidos")
+    db = request.app.state.db
+    terminal = await db.avs_ia_terminals.find_one({
+        "terminal_id": terminal_id, "tenant_id": tenant_id,
+        "assignment_status": "assigned", "superseded_by": {"$exists": False},
+        "deleted_at": None,
+    }, {"_id": 0, "empresa_id": 1})
+    if not terminal:
+        raise HTTPException(status_code=404, detail="Terminal FTP no asignado")
+    alert = await db.avs_ia_alertas.find_one({
+        "_id": alert_oid, "terminal_id": terminal_id,
+        "tenant_id": tenant_id, "empresa_id": str(terminal.get("empresa_id") or ""),
+    }, {"_id": 0, "video_status": 1})
+    if not alert:
+        raise HTTPException(status_code=404, detail="Alerta FTP no encontrada")
+    if alert.get("video_status") == "uploaded":
+        return {"ok": True, "ignored": "already_uploaded"}
+    now = datetime.now(timezone.utc)
+    update = {
+        "$max": {"video_transfer_bytes": received},
+        "$set": {"video_status": "ftp_transferring", "video_transfer_updated_at": now,
+                 "video_transfer_filename": parts[6]},
+    }
+    if total > 0:
+        update["$max"]["video_transfer_total_bytes"] = total
+    await db.avs_ia_alertas.update_one({"_id": alert_oid}, update)
+    return {"ok": True, "bytes_received": received, "total_bytes": total}
 
 
 @avs_ia_router.post("/tenants/{tenant_id}/ftp-credentials")
@@ -6633,11 +6695,13 @@ async def avs_ia_ftp_ingest(
     if not (canonical or compact):
         raise HTTPException(status_code=400, detail="Ruta FTP inválida")
     if canonical:
-        tenant_id, company_id, _, terminal_id, date_part, alert_id, filename = parts
+        tenant_wire, company_id, _, terminal_id, date_part, alert_id, filename = parts
     else:
-        tenant_id, _, terminal_id, date_part, alert_id, _, filename = parts
+        tenant_wire, _, terminal_id, date_part, alert_id, _, filename = parts
         company_id = ""
-    if not ftp_username or not secrets.compare_digest(str(ftp_username), tenant_id):
+    tenant_id = _canonical_ftp_tenant_id(tenant_wire)
+    ftp_username_id = _canonical_ftp_tenant_id(ftp_username)
+    if not ftp_username_id or not secrets.compare_digest(ftp_username_id, tenant_id):
         raise HTTPException(status_code=403, detail="El usuario FTP no coincide con el tenant de la ruta")
     try:
         datetime.strptime(date_part, "%Y-%m-%d")
@@ -9520,23 +9584,20 @@ async def send_media_file_upload_cmd(
     except OSError as exc:
         raise ValueError(f"Could not resolve FTP server host: {server_host}") from exc
     host_b = ftp_server_ip.encode("ascii")
-    # JT/T 1078 0x9206 strings are length-prefixed. Do not append C NUL
-    # terminators: Streamax AD Plus interprets the following length byte as
-    # part of the FTP credential when an extra terminator is included.
-    # Streamax AD Plus mantiene internamente un campo de usuario FTP de 32
-    # caracteres aunque 0x9206 permita cadenas más largas. Enviar el UUID
-    # canónico (36 chars con guiones) provoca que el DVR lo trunque y rechace
-    # la orden antes de abrir la sesión FTP. Enviar UUID compacto (32 hex)
-    # conserva la identidad y coincide con el parser del FTP Gateway.
+    # Streamax AD Plus interpreta USER, PASS y PATH como cadenas C.
+    # El byte NUL debe formar parte de la longitud declarada; si se omite,
+    # el DVR concatena el siguiente campo y el Gateway recibe USER=53 bytes
+    # (32 del UUID compacto + longitud de PASS + 20 de contraseña).
+    # El UUID compacto conserva la identidad y respeta el límite de 32 chars.
     username_text = str(username).strip()
     try:
         import uuid as _uuid
         username_text = _uuid.UUID(username_text).hex
     except (ValueError, AttributeError):
         pass
-    user_b = username_text.encode("ascii")
-    pass_b = str(password).encode("ascii")
-    path_b = str(file_path).encode("ascii")
+    user_b = username_text.encode("ascii") + b"\x00"
+    pass_b = str(password).encode("ascii") + b"\x00"
+    path_b = str(file_path).encode("ascii") + b"\x00"
     if len(pass_b) > 22:
         raise ValueError("Streamax AD Plus FTP password must be <=22 ASCII bytes")
     if any(len(v) > 255 for v in (host_b, user_b, pass_b, path_b)):
