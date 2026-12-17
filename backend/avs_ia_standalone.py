@@ -327,18 +327,22 @@ async def _queue_rejected_clip_retries(db) -> int:
             })
             continue
 
-        raw_event_time = alert.get("device_time") or alert.get("received_at") or now
-        if isinstance(raw_event_time, datetime):
-            event_time = raw_event_time
-        else:
-            try:
-                event_time = datetime.fromisoformat(str(raw_event_time).replace("Z", "+00:00"))
-            except Exception:
-                event_time = now
-        if event_time.tzinfo is None:
-            event_time = event_time.replace(tzinfo=timezone.utc)
-        else:
-            event_time = event_time.astimezone(timezone.utc)
+        event_time = (
+            _event_time_utc(alert.get("device_time"))
+            or _event_time_utc(alert.get("started_at"))
+            or _event_time_utc(alert.get("received_at"))
+            or now
+        )
+        window = _event_clip_window(
+            alert.get("device_time") or alert.get("started_at"),
+            alert.get("ended_at"),
+            default_duration_seconds=6,
+        )
+        if not window:
+            await commands.update_one({"_id": failed["_id"]}, {
+                "$set": {"params.retry_inventory_queued": True, "retry_skip_reason": "invalid_event_window"}
+            })
+            continue
 
         channel = int(params.get("channel", alert.get("evidence_channel", 2)))
         await commands.insert_one({
@@ -347,8 +351,13 @@ async def _queue_rejected_clip_retries(db) -> int:
             "params": {
                 "alert_id": alert_id,
                 "channel": channel,
-                "start_time": (event_time - timedelta(minutes=2)).isoformat(),
-                "end_time": (event_time + timedelta(minutes=2)).isoformat(),
+                "start_time": window["clip_start"].isoformat(),
+                "end_time": window["clip_end"].isoformat(),
+                "event_start": window["event_start"].isoformat(),
+                "event_end": window["event_end"].isoformat(),
+                "event_duration_seconds": window["duration_seconds"],
+                "pre_event_seconds": 2,
+                "post_event_seconds": 2,
                 "retry_attempt": 1,
             },
             "status": "pending",
@@ -362,7 +371,12 @@ async def _queue_rejected_clip_retries(db) -> int:
         })
         await db["avs_ia_alertas"].update_one({"_id": ObjectId(alert_id)}, {
             "$set": {"video_status": "query_pending", "video_retry_count": 1,
-                     "video_retry_reason": "retry_inventory_after_9206_rejection"}
+                     "video_retry_reason": "retry_inventory_after_9206_rejection",
+                     "video_requested_start": window["clip_start"],
+                     "video_requested_end": window["clip_end"],
+                     "video_pre_event_seconds": 2,
+                     "video_post_event_seconds": 2,
+                     "video_event_duration_seconds": window["duration_seconds"]}
         })
         queued += 1
         log.warning("Re-querying known media inventory after rejected 0x9206 terminal=%s alert=%s",
