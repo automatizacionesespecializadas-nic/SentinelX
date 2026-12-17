@@ -6635,9 +6635,11 @@ async def avs_ia_ftp_progress(
     now = datetime.now(timezone.utc)
     update = {
         "$max": {"video_transfer_bytes": received},
-        "$set": {"video_status": "ftp_transferring", "video_transfer_updated_at": now,
-                 "video_transfer_filename": parts[6]},
+        "$set": {"video_transfer_updated_at": now, "video_transfer_filename": parts[6]},
     }
+    # FTP progress must never move a later server-confirmed state backwards.
+    if alert.get("video_status") not in ("ftp_received", "uploaded"):
+        update["$set"]["video_status"] = "ftp_transferring"
     if total > 0:
         update["$max"]["video_transfer_total_bytes"] = total
     await db.avs_ia_alertas.update_one({"_id": alert_oid}, update)
