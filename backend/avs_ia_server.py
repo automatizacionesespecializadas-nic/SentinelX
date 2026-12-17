@@ -9778,11 +9778,10 @@ async def send_media_file_upload_cmd(
     except OSError as exc:
         raise ValueError(f"Could not resolve FTP server host: {server_host}") from exc
     host_b = ftp_server_ip.encode("ascii")
-    # Streamax AD Plus consume USER como cadena C: el delimitador NUL
-    # debe seguir a los 32 hex del UUID compacto. La longitud 0x9206 cuenta
-    # solo los bytes útiles (32), NO el terminador.
-    # Sin NUL el DVR concatena USER + longitud PASS + PASS; el Gateway lo
-    # observa como username_len=53 (32 + 1 + 20) y rechaza el tenant.
+    # JT/T 1078 0x9206 usa campos de texto con longitud prefijada.
+    # No agregar terminadores NUL: Streamax AD Plus los interpreta como
+    # bytes de los campos siguientes y concatena USER con PASS.
+    # El UUID compacto (32 hex) respeta el límite de usuario del firmware.
     username_text = str(username).strip()
     try:
         import uuid as _uuid
@@ -9790,7 +9789,6 @@ async def send_media_file_upload_cmd(
     except (ValueError, AttributeError):
         pass
     user_b = username_text.encode("ascii")
-    user_field_b = user_b + b"\x00"
     pass_b = str(password).encode("ascii")
     path_b = str(file_path).encode("ascii")
     if len(pass_b) > 22:
@@ -9805,7 +9803,7 @@ async def send_media_file_upload_cmd(
         raise ValueError("task_execution_condition must be a 3-bit mask (0..7)")
     body = (
         bytes([len(host_b)]) + host_b + struct.pack(">H", int(server_port))
-        + bytes([len(user_b)]) + user_field_b
+        + bytes([len(user_b)]) + user_b
         + bytes([len(pass_b)]) + pass_b
         + bytes([len(path_b)]) + path_b
         + bytes([int(channel)]) + start_bcd + end_bcd
