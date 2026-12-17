@@ -903,13 +903,21 @@ async def _queue_event_video_query(
     ) or {}
     media_uuid = terminal_scope.get("internal_device_id")
     commands = db["avs_ia_commands_pending"]
-    existing = await commands.find_one({
+    existing_query = await commands.find_one({
         "terminal_id": terminal_id,
         "internal_device_id": media_uuid,
         "cmd": "query_media",
         "params.alert_id": str(alert_id),
+        "status": {"$in": ["pending", "sent"]},
+    })
+    existing_download = await commands.find_one({
+        "terminal_id": terminal_id,
+        "internal_device_id": media_uuid,
+        "cmd": "download_video",
+        "params.alert_id": str(alert_id),
         "status": {"$in": ["pending", "sent", "completed"]},
     })
+    existing = existing_query or existing_download
     await db.avs_ia_alertas.update_one({"_id": ObjectId(str(alert_id))}, {"$set": {
         "video_status": "query_pending",
         "video_pre_event_seconds": 2,
