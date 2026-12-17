@@ -2078,35 +2078,32 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         alert_doc = await db.avs_ia_alertas.find_one({"_id": ObjectId(str(alert_id))})
                         terminal_doc = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id}) or {}
                         if alert_doc and terminal_doc.get("tenant_id") and terminal_doc.get("empresa_id"):
-                            # Preferir siempre el instante del evento del DVR ya normalizado a UTC.
-                            # received_at solo se usa cuando el terminal no entrega device_time.
-                            raw_event_time = alert_doc.get("device_time") or alert_doc.get("received_at")
-                            if isinstance(raw_event_time, datetime):
-                                event_time = raw_event_time
-                            else:
-                                event_time = datetime.fromisoformat(str(raw_event_time).replace("Z", "+00:00"))
-                            if event_time.tzinfo is None:
-                                event_time = event_time.replace(tzinfo=timezone.utc)
-                            else:
-                                event_time = event_time.astimezone(timezone.utc)
-                            def _event_dt(value):
-                                if not value:
-                                    return None
-                                if isinstance(value, datetime):
-                                    parsed_value = value
-                                else:
-                                    try:
-                                        parsed_value = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-                                    except Exception:
-                                        return None
-                                if parsed_value.tzinfo is None:
-                                    return parsed_value.replace(tzinfo=timezone.utc)
-                                return parsed_value.astimezone(timezone.utc)
-
-                            # Evidencia centrada en el timestamp del evento del DVR:
-                            # exactamente 2 s antes y 2 s después.
-                            desired_start = event_time - timedelta(seconds=2)
-                            desired_end = event_time + timedelta(seconds=2)
+                            # El intervalo lo fija el evento: 2 s previos + duración real
+                            # START..END (o 6 s para eventos puntuales) + 2 s posteriores.
+                            event_time = (
+                                _event_time_utc(alert_doc.get("device_time"))
+                                or _event_time_utc(alert_doc.get("started_at"))
+                                or _event_time_utc(alert_doc.get("received_at"))
+                            )
+                            query_params = query.get("params") or {}
+                            desired_start = (
+                                _event_time_utc(query_params.get("start_time"))
+                                or _event_time_utc(alert_doc.get("video_requested_start"))
+                            )
+                            desired_end = (
+                                _event_time_utc(query_params.get("end_time"))
+                                or _event_time_utc(alert_doc.get("video_requested_end"))
+                            )
+                            if (not desired_start or not desired_end) and event_time:
+                                window = _event_clip_window(
+                                    alert_doc.get("device_time") or alert_doc.get("started_at"),
+                                    alert_doc.get("ended_at"),
+                                    default_duration_seconds=6,
+                                )
+                                if window:
+                                    desired_start, desired_end = window["clip_start"], window["clip_end"]
+                            if not event_time or not desired_start or not desired_end or desired_end <= desired_start:
+                                raise ValueError("Alerta sin ventana temporal de evento válida")
                             candidates = [
                                 r for r in resources
                                 if r.get("start_time") and r.get("end_time")
@@ -2161,7 +2158,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                                   "video_requested_end": clip_end,
                                                   "video_ftp_path": ftp_path}},
                                     )
-                                    logger.info("[avs-ia] queued 4s FTP clip (2s before + 2s after event timestamp) terminal=%s alert=%s", terminal_id, alert_id)
+                                    logger.info("[avs-ia] queued dynamic FTP clip alert=%s terminal=%s event_duration=%ss total_clip=%ss", alert_id, terminal_id, query_params.get("event_duration_seconds"), (clip_end - clip_start).total_seconds())
                             else:
                                 # Some Streamax firmware returns an empty 0x1205 inventory
                                 # even when it can fulfill a time-based 0x9206 request.
