@@ -370,7 +370,7 @@ export function AvsIaStreamView({
         setTalkback("stopping");
         await _cleanupTalkback();
         try {
-          await apiPost("/api/avs-ia/talkback/stop", { terminal_id: terminalId, channel });
+          await apiPost("/api/avs-ia/talkback/stop", { terminal_id: terminalId, channel: 2 });
           setTalkback("idle");
         } catch (e: any) {
           setTalkback("error");
@@ -670,7 +670,7 @@ export function AvsIaStreamView({
       //    wss://.../ws/v1/jt1078/talk?source={sim/ch}&format=pcm&codec=pcma.
       const r: any = await apiPost("/api/avs-ia/talkback/start", {
         terminal_id: terminalId,
-        channel,
+        channel: 2,
         data_type: 2,
         codec: "pcma",
       });
@@ -998,7 +998,7 @@ export function AvsIaStreamView({
     try {
       await apiPost("/api/avs-ia/talkback/stop", {
         terminal_id: terminalId,
-        channel,
+        channel: 2,
       });
       setTalkback("idle");
     } catch (e: any) {
