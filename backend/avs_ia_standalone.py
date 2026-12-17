@@ -787,6 +787,20 @@ async def _process_pending_doc(coll, doc) -> None:
             await coll.update_one({"_id": doc["_id"]}, {"$set": {
                 "status": "error", "error": str(e), "errored_at": _utcnow(),
             }})
+            alert_id = str(params.get("alert_id") or "").strip()
+            if alert_id:
+                try:
+                    from bson import ObjectId
+                    await coll.database["avs_ia_alertas"].update_one(
+                        {"_id": ObjectId(alert_id), "terminal_id": tid},
+                        {"$set": {
+                            "video_status": "download_failed",
+                            "video_download_error": str(e)[:500],
+                            "video_download_failed_at": _utcnow(),
+                        }},
+                    )
+                except Exception:
+                    log.exception("Could not update failed download stage alert=%s", alert_id)
             log.exception("Error sending JT1078 0x9206 to %s", tid)
         return
     if cmd == "query_media":
