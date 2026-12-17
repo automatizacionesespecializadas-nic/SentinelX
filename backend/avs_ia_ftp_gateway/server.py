@@ -67,7 +67,12 @@ def ingest_file(local_path):
                 p=canonical
             rel=p.relative_to(DATA).as_posix()
             parts=rel.split("/")
-        if len(parts)!=7 or parts[2]!="AVS_IA":
+        # Streamax receives a compact FTP path to stay below its 128-byte
+        # command buffer: tenant/A/terminal/date/event/v/filename.
+        # Canonical uploads from other clients remain tenant/company/AVS_IA/terminal/date/event/filename.
+        canonical = len(parts)==7 and parts[2]=="AVS_IA"
+        compact = len(parts)==7 and parts[1]=="A" and parts[5]=="v"
+        if not (canonical or compact) or any(x in ("", ".", "..") for x in parts):
             log.error("Ruta FTP no valida, archivo conservado: %s",rel); return
         tenant=parts[0]
         mime=mimetypes.guess_type(p.name)[0] or "application/octet-stream"
