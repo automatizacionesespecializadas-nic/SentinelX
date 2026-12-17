@@ -1,8 +1,9 @@
 import os, logging, threading, time, mimetypes, socket
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import requests
 from pyftpdlib.authorizers import DummyAuthorizer, AuthenticationFailed
-from pyftpdlib.handlers import FTPHandler
+from pyftpdlib.handlers import FTPHandler, DTPHandler
 from pyftpdlib.servers import FTPServer
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL","INFO"))
@@ -27,10 +28,45 @@ BACKEND=os.environ["BACKEND_URL"].rstrip("/")
 TOKEN=os.environ["AVS_IA_INGEST_TOKEN"]
 AUTH_URL=BACKEND+"/api/avs-ia/ftp-auth"
 INGEST_URL=BACKEND+"/api/avs-ia/ftp-ingest"
+PROGRESS_URL=BACKEND+"/api/avs-ia/ftp-progress"
 PASV_HOST=os.environ.get("FTP_PASV_ADDRESS","")
 PASV_PORT=int(os.getenv("FTP_PASV_EXTERNAL_PORT","30000"))
 UPLOADS=set()
 LOCK=threading.Lock()
+PROGRESS_EXECUTOR=ThreadPoolExecutor(max_workers=2)
+
+def _post_ftp_progress(remote_path, received, total=0):
+    try:
+        response=requests.post(
+            PROGRESS_URL,
+            json={"remote_path":"/"+str(remote_path).lstrip("/"),
+                  "bytes_received":int(received),"total_bytes":int(total or 0)},
+            headers={"X-AVS-IA-FTP-TOKEN":TOKEN},
+            timeout=4,
+        )
+        if not response.ok:
+            log.warning("FTP progress rejected status=%s path=%s",response.status_code,remote_path)
+    except Exception:
+        log.debug("FTP progress update unavailable path=%s",remote_path,exc_info=True)
+
+class ProgressDTPHandler(DTPHandler):
+    """Report real bytes received by the FTP data socket without blocking it."""
+    def handle_read(self):
+        before=getattr(self,"tot_bytes_received",0)
+        super().handle_read()
+        after=getattr(self,"tot_bytes_received",before)
+        channel=getattr(self,"cmd_channel",None)
+        rel=getattr(channel,"_avs_upload_rel_path",None) if channel else None
+        if not rel or after<=before:
+            return
+        now=time.monotonic()
+        last_bytes=getattr(channel,"_avs_last_progress_bytes",0)
+        last_at=getattr(channel,"_avs_last_progress_at",0.0)
+        if after-last_bytes>=262144 or now-last_at>=1.0:
+            channel._avs_last_progress_bytes=after
+            channel._avs_last_progress_at=now
+            total=getattr(channel,"_avs_expected_size",0)
+            PROGRESS_EXECUTOR.submit(_post_ftp_progress,rel,after,total)
 
 class TenantAuthorizer(DummyAuthorizer):
     def has_user(self, username): return bool(username)
@@ -99,7 +135,19 @@ def retry_loop():
 
 class Handler(FTPHandler):
     authorizer=TenantAuthorizer()
+    dtp_handler=ProgressDTPHandler
     passive_ports=range(30000,30001)
+    def ftp_STOR(self, file, mode="w"):
+        try:
+            local_path=Path(self.fs.ftp2fs(file)).resolve()
+            self._avs_upload_rel_path=local_path.relative_to(DATA).as_posix()
+            self._avs_last_progress_bytes=0
+            self._avs_last_progress_at=0.0
+            self._avs_expected_size=0
+        except Exception:
+            self._avs_upload_rel_path=None
+            log.debug("Could not resolve FTP STOR path for progress",exc_info=True)
+        return super().ftp_STOR(file,mode)
     timeout=900
     banner="SentinelX AVS-IA evidence receiver"
     def _pasv_address(self):
@@ -117,6 +165,14 @@ class Handler(FTPHandler):
         self.respond("522 Use PASV; passive data endpoint is on a separate Railway TCP proxy")
     def on_file_received(self, file):
         log.info("FTP file received: %s",file)
+        try:
+            local_path=Path(file).resolve()
+            rel=local_path.relative_to(DATA).as_posix()
+            size=local_path.stat().st_size
+            if rel.lower().endswith(".mp4"):
+                PROGRESS_EXECUTOR.submit(_post_ftp_progress,rel,size,size)
+        except Exception:
+            log.debug("Could not finalize FTP transfer progress",exc_info=True)
         key=str(file)
         with LOCK: UPLOADS.add(key)
         def run():
