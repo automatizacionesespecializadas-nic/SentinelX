@@ -196,13 +196,13 @@ async def _queue_stale_media_fallbacks(db) -> int:
             )
             continue
         event_time = (
-            _event_time_utc(alert.get("device_time"))
-            or _event_time_utc(alert.get("started_at"))
+            _event_time_utc(alert.get("started_at"))
+            or _event_time_utc(alert.get("device_time"))
             or _event_time_utc(alert.get("received_at"))
             or now
         )
         window = _event_clip_window(
-            alert.get("device_time") or alert.get("started_at"),
+            alert.get("started_at") or alert.get("device_time"),
             alert.get("ended_at"),
             default_duration_seconds=6,
         )
@@ -328,13 +328,13 @@ async def _queue_rejected_clip_retries(db) -> int:
             continue
 
         event_time = (
-            _event_time_utc(alert.get("device_time"))
-            or _event_time_utc(alert.get("started_at"))
+            _event_time_utc(alert.get("started_at"))
+            or _event_time_utc(alert.get("device_time"))
             or _event_time_utc(alert.get("received_at"))
             or now
         )
         window = _event_clip_window(
-            alert.get("device_time") or alert.get("started_at"),
+            alert.get("started_at") or alert.get("device_time"),
             alert.get("ended_at"),
             default_duration_seconds=6,
         )
