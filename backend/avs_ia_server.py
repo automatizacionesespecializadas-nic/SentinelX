@@ -2290,6 +2290,25 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                     "subiao_ack_received_at": ack_at,
                                 }},
                             )
+                    if ans_msg == 0x9206 and result != 0:
+                        download_cmd = await db["avs_ia_commands_pending"].find_one({
+                            "terminal_id": terminal_id,
+                            "internal_device_id": ack_uuid,
+                            "cmd": "download_video",
+                            "jt_msg_id": "0x9206",
+                            "jt_seq": ans_seq,
+                        }, sort=[("created_at", -1)])
+                        download_alert_id = (download_cmd or {}).get("params", {}).get("alert_id")
+                        if download_alert_id:
+                            from bson import ObjectId
+                            await db.avs_ia_alertas.update_one(
+                                {"_id": ObjectId(str(download_alert_id)), "terminal_id": terminal_id},
+                                {"$set": {
+                                    "video_status": "download_failed",
+                                    "video_download_error": f"DVR rechazó 0x9206: {result_text}",
+                                    "video_download_failed_at": ack_at,
+                                }},
+                            )
                     logger.info(
                         f"[avs-ia] ACK correlacionado terminal={terminal_id} "
                         f"msg=0x{ans_msg:04X} seq={ans_seq} result={result_text} "
