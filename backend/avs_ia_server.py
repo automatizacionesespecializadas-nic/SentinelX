@@ -2081,8 +2081,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                             # El intervalo lo fija el evento: 2 s previos + duración real
                             # START..END (o 6 s para eventos puntuales) + 2 s posteriores.
                             event_time = (
-                                _event_time_utc(alert_doc.get("device_time"))
-                                or _event_time_utc(alert_doc.get("started_at"))
+                                _event_time_utc(alert_doc.get("started_at"))
+                                or _event_time_utc(alert_doc.get("device_time"))
                                 or _event_time_utc(alert_doc.get("received_at"))
                             )
                             query_params = query.get("params") or {}
@@ -2096,7 +2096,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                             )
                             if (not desired_start or not desired_end) and event_time:
                                 window = _event_clip_window(
-                                    alert_doc.get("device_time") or alert_doc.get("started_at"),
+                                    alert_doc.get("started_at") or alert_doc.get("device_time"),
                                     alert_doc.get("ended_at"),
                                     default_duration_seconds=6,
                                 )
@@ -2588,7 +2588,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         )
                         closed = None
                         if active_event:
-                            event_start = _event_time_utc(active_event.get("device_time") or active_event.get("started_at")) or event_device_time
+                            event_start = _event_time_utc(active_event.get("started_at") or active_event.get("device_time")) or event_device_time
                             event_end = event_device_time
                             if event_end <= event_start:
                                 event_end = now if now > event_start else event_start + timedelta(seconds=6)
@@ -7999,8 +7999,8 @@ async def avs_ia_request_alert_video(
     if str(alert.get("event_status") or "").upper() == "START" and not alert.get("ended_at"):
         raise HTTPException(status_code=409, detail="El evento sigue activo; el video se solicitará al recibir END")
     event_time = (
-        _event_time_utc(alert.get("device_time"))
-        or _event_time_utc(alert.get("started_at"))
+        _event_time_utc(alert.get("started_at"))
+        or _event_time_utc(alert.get("device_time"))
         or _event_time_utc(alert.get("received_at"))
         or _event_time_utc(alert.get("created_at"))
     )
