@@ -103,11 +103,21 @@ def ingest_file(local_path):
                 p=canonical
             rel=p.relative_to(DATA).as_posix()
             parts=rel.split("/")
-        # Streamax receives a compact FTP path to stay below its 128-byte
-        # command buffer: tenant/A/terminal/date/event/v/filename.
+        # Streamax sends generated MP4 filenames inside the compact /v/ folder.
+        # The Backend accepts the canonical slot filename video_completo.mp4;
+        # normalize only after STOR has completed, before calling /ftp-ingest.
+        compact = len(parts)==7 and parts[1]=="A" and parts[5]=="v"
+        if compact and parts[6].lower().endswith(".mp4") and parts[6].lower() != "video_completo.mp4":
+            canonical_file=DATA.joinpath(*parts[:6],"video_completo.mp4")
+            canonical_file.parent.mkdir(parents=True,exist_ok=True)
+            if p != canonical_file:
+                p.replace(canonical_file)
+                p=canonical_file
+            rel=p.relative_to(DATA).as_posix()
+            parts=rel.split("/")
+            log.info("FTP compact MP4 normalized to video_completo.mp4 path=%s",rel)
         # Canonical uploads from other clients remain tenant/company/AVS_IA/terminal/date/event/filename.
         canonical = len(parts)==7 and parts[2]=="AVS_IA"
-        compact = len(parts)==7 and parts[1]=="A" and parts[5]=="v"
         if not (canonical or compact) or any(x in ("", ".", "..") for x in parts):
             log.error("Ruta FTP no valida, archivo conservado: %s",rel); return
         tenant=parts[0]
@@ -177,6 +187,7 @@ class Handler(FTPHandler):
         nums=ip.split(".")
         if len(nums)!=4: return self.respond("522 Network protocol not supported")
         p=PASV_PORT
+        log.info("FTP PASV advertised endpoint=%s:%s internal_listener=30000",ip,p)
         self.respond("227 Entering Passive Mode (%s,%s,%s)" % (",".join(nums),p//256,p%256))
     def ftp_EPSV(self, line):
         self.respond("522 Use PASV; passive data endpoint is on a separate Railway TCP proxy")
