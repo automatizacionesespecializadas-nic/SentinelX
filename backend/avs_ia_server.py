@@ -7995,35 +7995,22 @@ async def avs_ia_request_alert_video(
     if alert.get("video_completo_key"):
         return {"ok": True, "already_available": True, "video_status": "uploaded"}
 
-    def _as_utc(value: Any) -> Optional[datetime]:
-        if not value:
-            return None
-        if isinstance(value, datetime):
-            parsed = value
-        else:
-            try:
-                parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-            except Exception:
-                return None
-        if parsed.tzinfo is None:
-            return parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc)
-
-    # Debe usar exactamente la misma prioridad de fecha que /ftp-ingest:
-    # device_time primero y received_at como fallback. Si no coinciden los días,
-    # el Gateway recibe el MP4 pero el backend lo rechaza con HTTP 409.
+    # Un evento START no tiene duración final hasta que llega su END.
+    if str(alert.get("event_status") or "").upper() == "START" and not alert.get("ended_at"):
+        raise HTTPException(status_code=409, detail="El evento sigue activo; el video se solicitará al recibir END")
     event_time = (
-        _as_utc(alert.get("device_time"))
-        or _as_utc(alert.get("received_at"))
-        or _as_utc(alert.get("created_at"))
+        _event_time_utc(alert.get("device_time"))
+        or _event_time_utc(alert.get("started_at"))
+        or _event_time_utc(alert.get("received_at"))
+        or _event_time_utc(alert.get("created_at"))
     )
     if not event_time:
         raise HTTPException(status_code=409, detail="La alerta no tiene una fecha válida para recuperar el clip")
-
-    # Contrato único: timestamp del evento (device_time, con fallback
-    # received_at/created_at) ±2 s. La hora de solicitud nunca interviene.
-    clip_start = event_time - timedelta(seconds=2)
-    clip_end = event_time + timedelta(seconds=2)
+    clip_window = _event_clip_window(event_time, alert.get("ended_at"), default_duration_seconds=6)
+    if not clip_window:
+        raise HTTPException(status_code=409, detail="No se pudo calcular la ventana temporal del evento")
+    clip_start = clip_window["clip_start"]
+    clip_end = clip_window["clip_end"]
     channel = int(alert.get("evidence_channel") or _event_evidence_channel(
         event_category=alert.get("event_category"),
         alarm_type=alert.get("alarm_type"),
@@ -8087,6 +8074,11 @@ async def avs_ia_request_alert_video(
             "file_path": ftp_path,
             "start_time": clip_start.isoformat(),
             "end_time": clip_end.isoformat(),
+            "event_start": clip_window["event_start"].isoformat(),
+            "event_end": clip_window["event_end"].isoformat(),
+            "event_duration_seconds": clip_window["duration_seconds"],
+            "pre_event_seconds": 2,
+            "post_event_seconds": 2,
             # Mismos valores del fallback directo 0x9206 probado en el flujo automático.
             "resource_type": 2,
             "stream_type": 0,
@@ -8108,6 +8100,9 @@ async def avs_ia_request_alert_video(
         "video_requested_end": clip_end,
         "video_pre_event_seconds": 2,
         "video_post_event_seconds": 2,
+        "video_event_duration_seconds": clip_window["duration_seconds"],
+        "video_event_start": clip_window["event_start"],
+        "video_event_end": clip_window["event_end"],
         "video_channel": channel,
         "video_ftp_path": ftp_path,
     }, "$unset": {
