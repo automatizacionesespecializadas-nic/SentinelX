@@ -136,6 +136,18 @@ def retry_loop():
 class Handler(FTPHandler):
     authorizer=TenantAuthorizer()
     dtp_handler=ProgressDTPHandler
+    def ftp_MKD(self, path):
+        # The private preflight may already have created this directory.
+        # Streamax firmware treats FTP 550 on an existing directory as a
+        # failed upload, so make MKD idempotent and return the success code.
+        try:
+            existing = Path(self.fs.ftp2fs(path))
+            if existing.is_dir():
+                safe_path = str(path).replace('"', '""')
+                return self.respond('257 "%s" directory already exists' % safe_path)
+        except Exception:
+            log.debug("Could not check existing FTP directory %s", path, exc_info=True)
+        return super().ftp_MKD(path)
     passive_ports=range(30000,30001)
     def ftp_STOR(self, file, mode="w"):
         try:
