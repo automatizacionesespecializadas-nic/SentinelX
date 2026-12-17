@@ -9602,7 +9602,7 @@ async def send_media_file_upload_cmd(
     except (ValueError, AttributeError):
         pass
     user_b = username_text.encode("ascii")
-    user_field_b = user_b + b"\\x00"
+    user_field_b = user_b + b"\x00"
     pass_b = str(password).encode("ascii")
     path_b = str(file_path).encode("ascii")
     if len(pass_b) > 22:
