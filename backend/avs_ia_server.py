@@ -9816,8 +9816,8 @@ async def send_media_file_upload_cmd(
     server_seq = _next_server_seq(terminal_id)
     writer.write(build_packet(0x9206, term_bcd, server_seq, body))
     await writer.drain()
-    logger.info("[avs-ia] -> JT1078 0x9206 terminal=%s seq=%s channel=%s ftp_host_ip=%s start=%s end=%s ftp_path=%s task_condition=%s",
-                terminal_id, server_seq, channel, ftp_server_ip, start_time, end_time,
+    logger.info("[avs-ia] -> JT1078 0x9206 terminal=%s seq=%s channel=%s ftp_host_ip=%s ftp_port=%s start=%s end=%s ftp_path=%s task_condition=%s",
+                terminal_id, server_seq, channel, ftp_server_ip, int(server_port), start_time, end_time,
                 file_path, task_execution_condition)
     return {"ok": True, "seq": server_seq, "jt_msg_id": "0x9206",
             "channel": int(channel), "file_path": file_path}
