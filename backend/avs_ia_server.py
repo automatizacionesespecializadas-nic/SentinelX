@@ -879,8 +879,8 @@ async def _queue_event_evidence(db, terminal_id: str, alert_id: str, event_time_
             "evidence_channel": int(channel),
             "photo_status": "capture_pending",
             "video_status": "query_pending",
-            "video_pre_event_seconds": 3,
-            "video_post_event_seconds": 3,
+            "video_pre_event_seconds": 2,
+            "video_post_event_seconds": 2,
         }},
     )
     await db["avs_ia_commands_pending"].insert_one({
@@ -8014,6 +8014,8 @@ async def avs_ia_request_alert_video(
         "video_requested_at": now,
         "video_requested_start": clip_start,
         "video_requested_end": clip_end,
+        "video_pre_event_seconds": 2,
+        "video_post_event_seconds": 2,
         "video_channel": channel,
         "video_ftp_path": ftp_path,
     }, "$unset": {
