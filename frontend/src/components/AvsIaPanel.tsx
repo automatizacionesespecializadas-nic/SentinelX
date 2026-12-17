@@ -1019,7 +1019,7 @@ fallback.addEventListener('click',()=>window.location.href=src);
       );
       const nextStatus = result?.already_available ? "uploaded" : String(result?.video_status || "download_queued");
       setAlerts((current) => current.map((item) => String(item.id) === alertId
-        ? { ...item, video_status: nextStatus }
+        ? { ...item, video_status: nextStatus, video_transfer_bytes: 0, video_transfer_total_bytes: 0 }
         : item));
       if (result?.already_available) {
         pushDbg(`✓ El video del evento ${alertId} ya está en Bucket`);
