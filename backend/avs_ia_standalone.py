@@ -69,6 +69,8 @@ from avs_ia_server import (  # noqa: E402
     send_subiao_attachment_request,
     decrypt_ftp_password,
     encrypt_ftp_password,
+    _event_clip_window,
+    _event_time_utc,
     hash_secret,
     start_avs_ia_server,
     stop_avs_ia_server,
@@ -193,34 +195,24 @@ async def _queue_stale_media_fallbacks(db) -> int:
                 {"$set": {"fallback_queued_at": now, "fallback_skip_reason": "alert_missing"}},
             )
             continue
-        raw_event_time = alert.get("device_time") or alert.get("received_at") or now
-        if isinstance(raw_event_time, datetime):
-            event_time = raw_event_time
-        else:
-            try:
-                event_time = datetime.fromisoformat(str(raw_event_time).replace("Z", "+00:00"))
-            except Exception:
-                event_time = now
-        if event_time.tzinfo is None:
-            event_time = event_time.replace(tzinfo=timezone.utc)
-        else:
-            event_time = event_time.astimezone(timezone.utc)
-
-        def _as_utc(value):
-            if not value:
-                return None
-            if isinstance(value, datetime):
-                parsed = value
-            else:
-                try:
-                    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-                except Exception:
-                    return None
-            return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
-
-        # Mismo contrato que el endpoint manual: timestamp del evento ±2 s.
-        clip_start = event_time - timedelta(seconds=2)
-        clip_end = event_time + timedelta(seconds=2)
+        event_time = (
+            _event_time_utc(alert.get("device_time"))
+            or _event_time_utc(alert.get("started_at"))
+            or _event_time_utc(alert.get("received_at"))
+            or now
+        )
+        window = _event_clip_window(
+            alert.get("device_time") or alert.get("started_at"),
+            alert.get("ended_at"),
+            default_duration_seconds=6,
+        )
+        if not window:
+            await commands.update_one({"_id": query["_id"]}, {
+                "$set": {"fallback_queued_at": now, "fallback_skip_reason": "invalid_event_window"}
+            })
+            continue
+        clip_start = window["clip_start"]
+        clip_end = window["clip_end"]
         safe_part = lambda value: re.sub(r"[^A-Za-z0-9_.-]+", "-", str(value or "x")).strip("-") or "x"
         ftp_path = _streamax_ftp_path(
             terminal["tenant_id"], terminal["empresa_id"], safe_part(terminal_id),
@@ -237,6 +229,11 @@ async def _queue_stale_media_fallbacks(db) -> int:
                 "file_path": ftp_path,
                 "start_time": clip_start.isoformat(),
                 "end_time": clip_end.isoformat(),
+                "event_start": window["event_start"].isoformat(),
+                "event_end": window["event_end"].isoformat(),
+                "event_duration_seconds": window["duration_seconds"],
+                "pre_event_seconds": 2,
+                "post_event_seconds": 2,
                 "resource_type": 2,
                 "stream_type": 0,
                 "storage_location": 0,
@@ -253,6 +250,11 @@ async def _queue_stale_media_fallbacks(db) -> int:
                 "video_request_mode": "direct_after_inventory_timeout",
                 "video_requested_start": clip_start,
                 "video_requested_end": clip_end,
+                "video_pre_event_seconds": 2,
+                "video_post_event_seconds": 2,
+                "video_event_duration_seconds": window["duration_seconds"],
+                "video_event_start": window["event_start"],
+                "video_event_end": window["event_end"],
                 "video_ftp_path": ftp_path,
             }},
         )
