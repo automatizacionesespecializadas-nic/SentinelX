@@ -218,9 +218,9 @@ async def _queue_stale_media_fallbacks(db) -> int:
                     return None
             return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
 
-        event_start = _as_utc(alert.get("started_at")) or event_time
-        clip_start = event_start - timedelta(seconds=3)
-        clip_end = event_start + timedelta(seconds=8)
+        # Mismo contrato que el endpoint manual: timestamp del evento ±2 s.
+        clip_start = event_time - timedelta(seconds=2)
+        clip_end = event_time + timedelta(seconds=2)
         safe_part = lambda value: re.sub(r"[^A-Za-z0-9_.-]+", "-", str(value or "x")).strip("-") or "x"
         ftp_path = _streamax_ftp_path(
             terminal["tenant_id"], terminal["empresa_id"], safe_part(terminal_id),
