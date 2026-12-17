@@ -862,12 +862,18 @@ def _event_time_utc(value: Any) -> Optional[datetime]:
     return parsed.astimezone(timezone.utc)
 
 
+ALERT_CLIP_MAX_SECONDS = 15
+ALERT_CLIP_PRE_SECONDS = 2
+ALERT_CLIP_POST_SECONDS = 2
+ALERT_CLIP_EVENT_MAX_SECONDS = ALERT_CLIP_MAX_SECONDS - ALERT_CLIP_PRE_SECONDS - ALERT_CLIP_POST_SECONDS
+
+
 def _event_clip_window(
     event_start_value: Any,
     event_end_value: Any = None,
     default_duration_seconds: int = 6,
 ) -> Optional[dict]:
-    """Build the evidence window: 2 s pre-roll + event duration + 2 s post-roll."""
+    """Return an alert-evidence clip capped at 15 s: 2 s pre-roll, up to 11 s from event start, 2 s tail."""
     event_start = _event_time_utc(event_start_value)
     if not event_start:
         return None
@@ -875,12 +881,20 @@ def _event_clip_window(
     if not event_end or event_end <= event_start:
         event_end = event_start + timedelta(seconds=max(1, int(default_duration_seconds)))
     duration = max(1.0, (event_end - event_start).total_seconds())
+    captured_event_duration = min(duration, float(ALERT_CLIP_EVENT_MAX_SECONDS))
+    clip_event_end = event_start + timedelta(seconds=captured_event_duration)
+    clip_start = event_start - timedelta(seconds=ALERT_CLIP_PRE_SECONDS)
+    clip_end = clip_event_end + timedelta(seconds=ALERT_CLIP_POST_SECONDS)
+    clip_duration = (clip_end - clip_start).total_seconds()
     return {
         "event_start": event_start,
         "event_end": event_end,
         "duration_seconds": round(duration, 3),
-        "clip_start": event_start - timedelta(seconds=2),
-        "clip_end": event_end + timedelta(seconds=2),
+        "captured_event_duration_seconds": round(captured_event_duration, 3),
+        "clip_event_end": clip_event_end,
+        "clip_duration_seconds": round(clip_duration, 3),
+        "clip_start": clip_start,
+        "clip_end": clip_end,
     }
 
 
@@ -888,6 +902,7 @@ async def _queue_event_video_query(
     db, terminal_id: str, alert_id: str, event_start_value: Any,
     event_end_value: Any = None, now: Optional[datetime] = None,
     channel: int = 2, default_duration_seconds: int = 6,
+    not_before_delay_seconds: int = 3,
     created_by: str = "avs_ia_event_auto_recovery",
 ) -> Optional[dict]:
     from bson import ObjectId
@@ -903,6 +918,19 @@ async def _queue_event_video_query(
     ) or {}
     media_uuid = terminal_scope.get("internal_device_id")
     commands = db["avs_ia_commands_pending"]
+    command_params = {
+        "alert_id": str(alert_id),
+        "channel": int(channel),
+        "start_time": window["clip_start"].isoformat(),
+        "end_time": window["clip_end"].isoformat(),
+        "event_start": window["event_start"].isoformat(),
+        "event_end": window["event_end"].isoformat(),
+        "event_duration_seconds": window["duration_seconds"],
+        "captured_event_duration_seconds": window["captured_event_duration_seconds"],
+        "clip_duration_seconds": window["clip_duration_seconds"],
+        "pre_event_seconds": ALERT_CLIP_PRE_SECONDS,
+        "post_event_seconds": ALERT_CLIP_POST_SECONDS,
+    }
     existing_query = await commands.find_one({
         "terminal_id": terminal_id,
         "internal_device_id": media_uuid,
@@ -917,32 +945,51 @@ async def _queue_event_video_query(
         "params.alert_id": str(alert_id),
         "status": {"$in": ["pending", "sent", "completed"]},
     })
-    existing = existing_query or existing_download
     await db.avs_ia_alertas.update_one({"_id": ObjectId(str(alert_id))}, {"$set": {
         "video_status": "query_pending",
-        "video_pre_event_seconds": 2,
-        "video_post_event_seconds": 2,
+        "video_pre_event_seconds": ALERT_CLIP_PRE_SECONDS,
+        "video_post_event_seconds": ALERT_CLIP_POST_SECONDS,
         "video_event_duration_seconds": window["duration_seconds"],
+        "video_captured_event_duration_seconds": window["captured_event_duration_seconds"],
+        "video_clip_duration_seconds": window["clip_duration_seconds"],
         "video_event_start": window["event_start"],
         "video_event_end": window["event_end"],
         "video_requested_start": window["clip_start"],
         "video_requested_end": window["clip_end"],
         "video_query_requested_at": now,
     }})
-    if existing:
-        logger.info("[avs-ia] event video query already queued alert=%s terminal=%s", alert_id, terminal_id)
-        return existing
-    command_params = {
-        "alert_id": str(alert_id),
-        "channel": int(channel),
-        "start_time": window["clip_start"].isoformat(),
-        "end_time": window["clip_end"].isoformat(),
-        "event_start": window["event_start"].isoformat(),
-        "event_end": window["event_end"].isoformat(),
-        "event_duration_seconds": window["duration_seconds"],
-        "pre_event_seconds": 2,
-        "post_event_seconds": 2,
-    }
+    if existing_download:
+        if existing_download.get("status") == "pending":
+            await commands.update_one(
+                {"_id": existing_download["_id"], "status": "pending"},
+                {"$set": {
+                    "params.start_time": command_params["start_time"],
+                    "params.end_time": command_params["end_time"],
+                    "params.event_start": command_params["event_start"],
+                    "params.event_end": command_params["event_end"],
+                    "params.event_duration_seconds": command_params["event_duration_seconds"],
+                    "params.captured_event_duration_seconds": command_params["captured_event_duration_seconds"],
+                    "params.clip_duration_seconds": command_params["clip_duration_seconds"],
+                }},
+            )
+            logger.info("[avs-ia] adjusted pending 0x9206 to final alert window alert=%s clip=%.3fs", alert_id, window["clip_duration_seconds"])
+        else:
+            logger.info("[avs-ia] event video download already sent/completed alert=%s terminal=%s", alert_id, terminal_id)
+        return existing_download
+    not_before = now + timedelta(seconds=max(0, int(not_before_delay_seconds)))
+    if existing_query:
+        if existing_query.get("status") == "pending":
+            await commands.update_one(
+                {"_id": existing_query["_id"], "status": "pending"},
+                {"$set": {"params": command_params, "not_before": not_before, "updated_at": now}},
+            )
+            logger.info(
+                "[avs-ia] updated pending alert clip query alert=%s terminal=%s clip=%.3fs dispatch_in=%ss",
+                alert_id, terminal_id, window["clip_duration_seconds"], max(0, int(not_before_delay_seconds)),
+            )
+        else:
+            logger.info("[avs-ia] event video query already sent alert=%s terminal=%s", alert_id, terminal_id)
+        return existing_query
     await commands.insert_one({
         "terminal_id": terminal_id,
         "internal_device_id": media_uuid,
@@ -950,17 +997,17 @@ async def _queue_event_video_query(
         "params": command_params,
         "status": "pending",
         "created_at": now,
-        "not_before": now + timedelta(seconds=3),
+        "not_before": not_before,
         "created_by": created_by,
     })
     logger.info(
-        "[avs-ia] event clip queued alert=%s terminal=%s channel=%s event_duration=%.3fs clip=%s..%s total=%.3fs",
+        "[avs-ia] event clip queued alert=%s terminal=%s channel=%s event_duration=%.3fs captured_event=%.3fs clip=%.3fs range=%s..%s dispatch_in=%ss",
         alert_id, terminal_id, channel, window["duration_seconds"],
+        window["captured_event_duration_seconds"], window["clip_duration_seconds"],
         window["clip_start"].isoformat(), window["clip_end"].isoformat(),
-        window["duration_seconds"] + 4,
+        max(0, int(not_before_delay_seconds)),
     )
     return command_params
-
 
 async def _queue_event_evidence(db, terminal_id: str, alert_id: str, event_time_value: Any, now: datetime, channel: int = 2) -> None:
     """Queue a photo and a default six-second clip for punctual 0x0200 alarms."""
@@ -2597,7 +2644,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                 event_fields["device_time"] = event_device_time
                 try:
                     if flag_status == 0x02:
-                        # El video se solicita solo después de END para conocer la duración real.
+                        # END ajusta la consulta pendiente; nunca amplía el clip de alerta más allá de 15 s.
                         active_event = await db.avs_ia_alertas.find_one(
                             {**event_key, "estado": "activa"},
                             sort=[("received_at", -1), ("_id", -1)],
@@ -2626,7 +2673,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         logger.info("[avs-ia] DMS/DSC tlv=0x%02X alarm_id=%s flag=END tipo=%s terminal=%s closed=%s",
                                     tlv_id, alarm_id, event_name, terminal_id, bool(closed and closed.matched_count))
                     elif flag_status == 0x01:
-                        # START fija el instante real; la descarga espera el END.
+                        # START fija el instante real; programa un clip corto sin esperar indefinidamente END.
                         event_result = await db.avs_ia_alertas.insert_one({
                             **event_fields, "event_status": "START", "last_seen_at": now,
                             "received_at": now, "started_at": event_device_time,
@@ -2687,8 +2734,20 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                                 channel=int(event_fields["evidence_channel"]), default_duration_seconds=6,
                             )
                         else:
-                            logger.info("[avs-ia] video waits for END alert=%s terminal=%s event_start=%s",
-                                        event_alert_id, terminal_id, event_device_time.isoformat())
+                            request_at = event_device_time + timedelta(seconds=ALERT_CLIP_MAX_SECONDS - ALERT_CLIP_PRE_SECONDS)
+                            dispatch_delay = max(0, int((request_at - now).total_seconds()))
+                            await _queue_event_video_query(
+                                db, terminal_id, event_alert_id, event_device_time,
+                                event_device_time + timedelta(seconds=ALERT_CLIP_EVENT_MAX_SECONDS),
+                                now=now, channel=int(event_fields["evidence_channel"]),
+                                default_duration_seconds=ALERT_CLIP_EVENT_MAX_SECONDS,
+                                not_before_delay_seconds=dispatch_delay,
+                                created_by="avs_ia_event_start_15s_alert_clip",
+                            )
+                            logger.info(
+                                "[avs-ia] START scheduled capped alert clip alert=%s terminal=%s dispatch_in=%ss max_clip=%ss",
+                                event_alert_id, terminal_id, dispatch_delay, ALERT_CLIP_MAX_SECONDS,
+                            )
                     except Exception:
                         logger.exception("[avs-ia] Could not queue recording lookup for alarm_id=%s", alarm_id)
 
@@ -8011,9 +8070,19 @@ async def avs_ia_request_alert_video(
     if alert.get("video_completo_key"):
         return {"ok": True, "already_available": True, "video_status": "uploaded"}
 
-    # Un evento START no tiene duración final hasta que llega su END.
-    if str(alert.get("event_status") or "").upper() == "START" and not alert.get("ended_at"):
-        raise HTTPException(status_code=409, detail="El evento sigue activo; el video se solicitará al recibir END")
+    # Un START activo no debe bloquear indefinidamente la evidencia.
+    active_start = (
+        _event_time_utc(alert.get("started_at"))
+        or _event_time_utc(alert.get("device_time"))
+        or _event_time_utc(alert.get("received_at"))
+        or _event_time_utc(alert.get("created_at"))
+    )
+    event_is_active = str(alert.get("event_status") or "").upper() == "START" and not alert.get("ended_at")
+    now = datetime.now(timezone.utc)
+    if event_is_active and not active_start:
+        raise HTTPException(status_code=409, detail="La alerta activa no tiene una fecha de inicio válida")
+    if event_is_active and now < active_start + timedelta(seconds=ALERT_CLIP_MAX_SECONDS - ALERT_CLIP_PRE_SECONDS):
+        raise HTTPException(status_code=409, detail="La evidencia corta estará lista al completar la ventana máxima de 15 segundos")
     event_time = (
         _event_time_utc(alert.get("started_at"))
         or _event_time_utc(alert.get("device_time"))
@@ -8022,7 +8091,14 @@ async def avs_ia_request_alert_video(
     )
     if not event_time:
         raise HTTPException(status_code=409, detail="La alerta no tiene una fecha válida para recuperar el clip")
-    clip_window = _event_clip_window(event_time, alert.get("ended_at"), default_duration_seconds=6)
+    if event_is_active:
+        clip_window = _event_clip_window(
+            active_start,
+            active_start + timedelta(seconds=ALERT_CLIP_EVENT_MAX_SECONDS),
+            default_duration_seconds=ALERT_CLIP_EVENT_MAX_SECONDS,
+        )
+    else:
+        clip_window = _event_clip_window(event_time, alert.get("ended_at"), default_duration_seconds=6)
     if not clip_window:
         raise HTTPException(status_code=409, detail="No se pudo calcular la ventana temporal del evento")
     clip_start = clip_window["clip_start"]
@@ -8117,6 +8193,8 @@ async def avs_ia_request_alert_video(
         "video_pre_event_seconds": 2,
         "video_post_event_seconds": 2,
         "video_event_duration_seconds": clip_window["duration_seconds"],
+        "video_captured_event_duration_seconds": clip_window["captured_event_duration_seconds"],
+        "video_clip_duration_seconds": clip_window["clip_duration_seconds"],
         "video_event_start": clip_window["event_start"],
         "video_event_end": clip_window["event_end"],
         "video_channel": channel,
