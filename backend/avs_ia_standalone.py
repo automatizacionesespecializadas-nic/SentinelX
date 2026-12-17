@@ -155,10 +155,10 @@ async def _queue_stale_media_fallbacks(db) -> int:
             "superseded_by": {"$exists": False},
         })
         media_uuid = str((terminal or {}).get("internal_device_id") or "").strip()
-        if not alert or not terminal or not media_uuid or not terminal.get("tenant_id") or not terminal.get("empresa_id"):
+        if not terminal or not media_uuid or not terminal.get("tenant_id") or not terminal.get("empresa_id"):
             await commands.update_one(
                 {"_id": query["_id"]},
-                {"$set": {"fallback_queued_at": now, "fallback_skip_reason": "alert_or_assignment_identity_missing"}},
+                {"$set": {"fallback_queued_at": now, "fallback_skip_reason": "assignment_identity_missing"}},
             )
             continue
 
@@ -187,6 +187,12 @@ async def _queue_stale_media_fallbacks(db) -> int:
             continue
 
         alert = await db["avs_ia_alertas"].find_one({"_id": alert_oid})
+        if not alert:
+            await commands.update_one(
+                {"_id": query["_id"]},
+                {"$set": {"fallback_queued_at": now, "fallback_skip_reason": "alert_missing"}},
+            )
+            continue
         raw_event_time = alert.get("device_time") or alert.get("received_at") or now
         if isinstance(raw_event_time, datetime):
             event_time = raw_event_time
