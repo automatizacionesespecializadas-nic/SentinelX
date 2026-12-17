@@ -2580,52 +2580,66 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     "evidence_alarm_serial": event_tlv.get("evidence_alarm_serial"),
                 }
                 event_result = None
+                event_device_time = _event_time_utc(event_fields.get("device_time")) or now
+                event_fields["device_time"] = event_device_time
                 try:
                     if flag_status == 0x02:
-                        # END cierra solo la detección activa más reciente con este identificador.
+                        # El video se solicita solo después de END para conocer la duración real.
                         active_event = await db.avs_ia_alertas.find_one(
                             {**event_key, "estado": "activa"},
                             sort=[("received_at", -1), ("_id", -1)],
                         )
                         closed = None
                         if active_event:
+                            event_start = _event_time_utc(active_event.get("device_time") or active_event.get("started_at")) or event_device_time
+                            event_end = event_device_time
+                            if event_end <= event_start:
+                                event_end = now if now > event_start else event_start + timedelta(seconds=6)
+                            duration_seconds = max(1.0, (event_end - event_start).total_seconds())
                             closed = await db.avs_ia_alertas.update_one(
                                 {"_id": active_event["_id"]},
-                                {"$set": {"flag_status": 0x02, "event_status": "END", "ended_at": now,
-                                          "last_seen_at": now, "last_device_time": gps["timestamp"],
+                                {"$set": {"flag_status": 0x02, "event_status": "END", "ended_at": event_end,
+                                          "event_duration_seconds": round(duration_seconds, 3),
+                                          "last_seen_at": now, "last_device_time": event_device_time,
                                           "lat": gps["lat"], "lon": gps["lon"], "speed_kmh": gps["speed_kmh"],
                                           "estado": "finalizada"}},
                             )
+                            if closed.matched_count:
+                                await _queue_event_video_query(
+                                    db, terminal_id, str(active_event["_id"]), event_start, event_end,
+                                    now=now, channel=int(active_event.get("evidence_channel") or event_fields["evidence_channel"]),
+                                    default_duration_seconds=6,
+                                )
                         logger.info("[avs-ia] DMS/DSC tlv=0x%02X alarm_id=%s flag=END tipo=%s terminal=%s closed=%s",
-                                    tlv_id, alarm_id, event_name, terminal_id, bool(closed and closed.modified_count))
+                                    tlv_id, alarm_id, event_name, terminal_id, bool(closed and closed.matched_count))
                     elif flag_status == 0x01:
-                        # Cada START crea una alerta nueva, incluso si el DVR reutiliza alarm_id.
+                        # START fija el instante real; la descarga espera el END.
                         event_result = await db.avs_ia_alertas.insert_one({
                             **event_fields, "event_status": "START", "last_seen_at": now,
-                            "received_at": now, "started_at": now, "estado": "activa", "hits": 1,
+                            "received_at": now, "started_at": event_device_time,
+                            "event_duration_seconds": None, "estado": "activa", "hits": 1,
                         })
                         logger.info("[avs-ia] DMS/DSC tlv=0x%02X alarm_id=%s flag=START tipo=%s terminal=%s level=%s alert_id=%s",
                                     tlv_id, alarm_id, event_name, terminal_id, alarm_level, event_result.inserted_id)
                     else:
-                        # Las detecciones puntuales también crean su propio documento.
+                        # Evento puntual: duración base de 6 s, ajustable por tipo cuando exista END explícito.
+                        event_end = event_device_time + timedelta(seconds=6)
                         event_result = await db.avs_ia_alertas.insert_one({
                             **event_fields, "event_status": "PUNTUAL", "last_seen_at": now,
-                            "received_at": now, "estado": "activa", "hits": 1,
+                            "received_at": now, "started_at": event_device_time, "ended_at": event_end,
+                            "event_duration_seconds": 6, "estado": "activa", "hits": 1,
                         })
                         logger.info("[avs-ia] DMS/DSC tlv=0x%02X alarm_id=%s flag=PUNTUAL tipo=%s terminal=%s level=%s alert_id=%s",
                                     tlv_id, alarm_id, event_name, terminal_id, alarm_level, event_result.inserted_id)
                 except Exception:
                     logger.exception("No pude persistir evento TLV 0x%02X alarm_id=%s terminal=%s", tlv_id, alarm_id, terminal_id)
 
-                # Cada documento insertado recibe su propia captura y video de CH2.
+                # La foto se captura al detectar START/PUNTUAL. El video de eventos
+                # continuos se solicita tras END; los puntuales usan 6 s de duración base.
                 if flag_status in (0x00, 0x01) and event_result and event_result.inserted_id:
                     try:
                         from bson import ObjectId
                         event_alert_id = str(event_result.inserted_id)
-                        # This Streamax firmware rejected JT/T JSATL12 0x9208.
-                        # Do not keep retrying an unsupported attachment command.
-                        # Evidence recovery continues through the confirmed JT/T 1078
-                        # 0x9205 inventory + 0x9206 FTP path below.
                         await db.avs_ia_alertas.update_one(
                             {"_id": ObjectId(event_alert_id)},
                             {"$set": {"subiao_status": "rejected",
@@ -2633,11 +2647,6 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                         )
                         logger.warning("[avs-ia][subiao] 0x9208 disabled after DVR rejection; using JT1078/FTP terminal=%s alert=%s",
                                        terminal_id, event_alert_id)
-                        event_time = datetime.fromisoformat(str(gps["timestamp"]).replace("Z", "+00:00"))
-                        if event_time.tzinfo is None:
-                            event_time = event_time.replace(tzinfo=timezone.utc)
-                        start_time = (event_time - timedelta(minutes=2)).isoformat()
-                        end_time = (event_time + timedelta(minutes=2)).isoformat()
                         await db["avs_ia_commands_pending"].insert_one({
                             "terminal_id": terminal_id,
                             "internal_device_id": terminal_scope.get("internal_device_id"),
@@ -2648,23 +2657,25 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                             "not_before": now,
                             "created_by": "avs_ia_event_auto_capture",
                         })
-                        await db["avs_ia_commands_pending"].insert_one({
-                            "terminal_id": terminal_id,
-                            "internal_device_id": terminal_scope.get("internal_device_id"),
-                            "cmd": "query_media",
-                            "params": {"alert_id": event_alert_id, "channel": event_fields["evidence_channel"],
-                                       "start_time": start_time, "end_time": end_time},
-                            "status": "pending",
-                            "created_at": now,
-                            "not_before": now + timedelta(seconds=20),
-                            "created_by": "avs_ia_event_auto_recovery",
-                        })
                         await db.avs_ia_alertas.update_one(
                             {"_id": ObjectId(event_alert_id)},
-                            {"$set": {"video_status": "query_pending", "video_query_requested_at": now, "photo_status": "capture_pending"}},
+                            {"$set": {
+                                "photo_status": "capture_pending",
+                                "video_status": "waiting_event_end" if flag_status == 0x01 else "query_pending",
+                                "video_pre_event_seconds": 2,
+                                "video_post_event_seconds": 2,
+                                **({"video_event_duration_seconds": 6} if flag_status == 0x00 else {}),
+                            }},
                         )
-                        logger.info("[avs-ia] queued historical-media query alert=%s terminal=%s",
-                                    event_alert_id, terminal_id)
+                        if flag_status == 0x00:
+                            await _queue_event_video_query(
+                                db, terminal_id, event_alert_id, event_device_time,
+                                event_device_time + timedelta(seconds=6), now=now,
+                                channel=int(event_fields["evidence_channel"]), default_duration_seconds=6,
+                            )
+                        else:
+                            logger.info("[avs-ia] video waits for END alert=%s terminal=%s event_start=%s",
+                                        event_alert_id, terminal_id, event_device_time.isoformat())
                     except Exception:
                         logger.exception("[avs-ia] Could not queue recording lookup for alarm_id=%s", alarm_id)
 
