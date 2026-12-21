@@ -7860,6 +7860,66 @@ async def avs_ia_debug_backfill_unknown(
     }
 
 
+@avs_ia_router.get("/debug/raw-probe")
+async def avs_ia_debug_raw_probe(
+    request: Request,
+    limit: int = 50,
+    since_minutes: int = 180,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Lectura autenticada y acotada de muestras TCP crudas del probe N9.
+
+    Solo consulta avs_ia_raw_probe_10064; no escribe ni altera sesiones,
+    parser JT808, identidades, comandos o conexiones.
+    """
+    db = request.app.state.db
+    safe_limit = max(1, min(int(limit), 100))
+    safe_minutes = max(1, min(int(since_minutes), 1440))
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=safe_minutes)
+    projection = {
+        "_id": 0,
+        "peer_ip": 1,
+        "peer_port": 1,
+        "started_at": 1,
+        "ended_at": 1,
+        "duration_ms": 1,
+        "bytes_received": 1,
+        "chunks_received": 1,
+        "sample_bytes": 1,
+        "sample_hex": 1,
+        "sample_base64": 1,
+        "sample_truncated": 1,
+        "close_reason": 1,
+        "terminal_id_observed": 1,
+        "peer_source": 1,
+        "device_identity_confirmed": 1,
+    }
+    cursor = (
+        db["avs_ia_raw_probe_10064"]
+        .find({"started_at": {"$gte": cutoff}}, projection)
+        .sort("started_at", -1)
+        .limit(safe_limit)
+    )
+    items = []
+    async for doc in cursor:
+        for key in ("started_at", "ended_at"):
+            value = doc.get(key)
+            if isinstance(value, datetime):
+                if value.tzinfo is None:
+                    value = value.replace(tzinfo=timezone.utc)
+                doc[key] = value.isoformat()
+        items.append(doc)
+    return {
+        "ok": True,
+        "collection": "avs_ia_raw_probe_10064",
+        "read_only": True,
+        "since_minutes": safe_minutes,
+        "limit": safe_limit,
+        "count": len(items),
+        "items": items,
+    }
+
+
 @avs_ia_router.get("/debug/mongo-wiring")
 async def avs_ia_debug_mongo_wiring(
     request: Request,
