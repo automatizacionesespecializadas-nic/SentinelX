@@ -830,6 +830,34 @@ export function AvsIaPanel() {
     }
   };
 
+  const debugRawProbe = async () => {
+    pushDbg("🧬 Raw TCP → GET /api/avs-ia/debug/raw-probe …");
+    try {
+      const token = await getToken();
+      const r: any = await apiGet("/api/avs-ia/debug/raw-probe?since_minutes=180&limit=50", token);
+      const items: any[] = r?.items || [];
+      pushDbg(`✓ Raw probe: ${r?.count ?? items.length} sesiones · colección=${r?.collection}`);
+      items.slice(0, 15).forEach((s: any) => {
+        const at = s.started_at ? new Date(s.started_at).toLocaleTimeString() : "?";
+        const hex = String(s.sample_hex || "");
+        pushDbg(`   ${at} peer=${s.peer_ip}:${s.peer_port} bytes=${s.bytes_received} chunks=${s.chunks_received} reason=${s.close_reason}`);
+        if (hex) pushDbg(`      HEX ${hex.slice(0, 160)}${hex.length > 160 ? "…" : ""}`);
+      });
+      console.log("[AVS IA] raw-probe-10064:", JSON.stringify(r, null, 2));
+      const summary = items.slice(0, 10).map((s: any) =>
+        `${s.started_at || "?"} | ${s.peer_ip}:${s.peer_port} | ${s.bytes_received} bytes | ${s.close_reason}\n${s.sample_hex || "(sin payload)"}`
+      ).join("\n\n");
+      Alert.alert(
+        "Muestras TCP crudas",
+        items.length ? summary.slice(0, 3500) : "No hay sesiones capturadas en las últimas 3 horas.\n\nRevisa la consola para el resultado completo.",
+      );
+    } catch (e: any) {
+      const msg = e?.message || String(e);
+      pushDbg(`✗ Raw probe ERROR — ${msg}`);
+      Alert.alert("Error al leer raw probe", msg);
+    }
+  };
+
   async function _dumpLastFrame(msgId: string) {
     try {
       const token = await getToken();
@@ -1243,6 +1271,9 @@ fallback.addEventListener('click',()=>window.location.href=src);
           </TouchableOpacity>
           <TouchableOpacity onPress={kickAll} style={styles.btnGhost} testID="avs-ia-kick-all">
             <Text style={styles.btnGhostText}>🔌 Kick cámaras</Text>
+          </TouchableOpacity>
+          <TouchableOpacity onPress={debugRawProbe} style={styles.btnGhost} testID="avs-ia-raw-probe">
+            <Text style={styles.btnGhostText}>🧬 Muestras TCP crudas</Text>
           </TouchableOpacity>
           <TouchableOpacity onPress={mongoWiring} style={styles.btnGhost} testID="avs-ia-mongo-wiring">
             <Text style={styles.btnGhostText}>🧪 Diagnóstico Mongo</Text>
