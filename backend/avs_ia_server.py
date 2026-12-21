@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import ipaddress
 import logging
 import os
 import re
@@ -3295,7 +3296,19 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
     despacha a `_handle_frame`.
     """
     peer = writer.get_extra_info("peername")
+    peer_ip = str(peer[0]) if peer else ""
+    try:
+        probe_peer = ipaddress.ip_address(peer_ip) in ipaddress.ip_network("100.64.0.0/24")
+    except ValueError:
+        probe_peer = False
+    probe_started_at = datetime.now(timezone.utc)
+    probe_started_monotonic = asyncio.get_running_loop().time()
+    probe_sample = bytearray()
+    probe_bytes_total = 0
+    probe_chunks = 0
     print(f"[avs-ia] ✓ conexión de {peer}")
+    if probe_peer:
+        logger.info("[raw-probe-10064] session_start peer=%s", peer)
     buf = bytearray()
     terminal_id_for_cleanup: Optional[str] = None
     close_reason = "peer_eof"
@@ -3305,6 +3318,11 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
             if not chunk:
                 close_reason = "peer_eof"
                 break
+            if probe_peer:
+                probe_bytes_total += len(chunk)
+                probe_chunks += 1
+                if len(probe_sample) < 4096:
+                    probe_sample.extend(chunk[: 4096 - len(probe_sample)])
             buf.extend(chunk)
             # Extraer frames completos 0x7e ... 0x7e
             while True:
@@ -3512,6 +3530,33 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
         close_reason = f"error:{type(exc).__name__}"
         logger.exception(f"Error en conexión {peer}")
     finally:
+        if probe_peer:
+            probe_ended_at = datetime.now(timezone.utc)
+            try:
+                await db["avs_ia_n9_raw_probe"].insert_one({
+                    "probe_scope": "100.64.0.0/24",
+                    "peer_ip": peer_ip,
+                    "peer_port": int(peer[1]) if peer and len(peer) > 1 else None,
+                    "started_at": probe_started_at,
+                    "ended_at": probe_ended_at,
+                    "duration_ms": int((asyncio.get_running_loop().time() - probe_started_monotonic) * 1000),
+                    "bytes_received": probe_bytes_total,
+                    "chunks_received": probe_chunks,
+                    "sample_bytes": len(probe_sample),
+                    "sample_hex": bytes(probe_sample).hex(),
+                    "sample_base64": base64.b64encode(bytes(probe_sample)).decode("ascii"),
+                    "sample_truncated": probe_bytes_total > len(probe_sample),
+                    "close_reason": close_reason,
+                    "terminal_id_observed": getattr(writer, "_avs_ia_resolved_id", None) or terminal_id_for_cleanup,
+                    "captured_at": probe_ended_at,
+                })
+                logger.info(
+                    "[raw-probe-10064] session_end peer=%s duration_ms=%s bytes=%s chunks=%s sample_bytes=%s reason=%s",
+                    peer, int((asyncio.get_running_loop().time() - probe_started_monotonic) * 1000),
+                    probe_bytes_total, probe_chunks, len(probe_sample), close_reason,
+                )
+            except Exception:
+                logger.exception("[raw-probe-10064] No se pudo guardar la sesión peer=%s", peer)
         # El header JT808 de Streamax puede venir en ceros; limpiar usando
         # la identidad canónica asociada al writer, nunca el BCD crudo.
         cleanup_id = getattr(writer, "_avs_ia_resolved_id", None) or terminal_id_for_cleanup
@@ -3716,6 +3761,14 @@ async def start_avs_ia_server(app, db) -> None:
     es aceptable; si se vuelve problema movemos `active_connections` a
     Redis / IPC.
     """
+    # Captura forense acotada: solo peers observados en 100.64.0.0/24.
+    # Colección aislada y retención de 7 días; no interviene en el parser JT808.
+    try:
+        await db["avs_ia_n9_raw_probe"].create_index(
+            "captured_at", expireAfterSeconds=604800, name="captured_at_ttl_7d"
+        )
+    except Exception:
+        logger.exception("[raw-probe-10064] No pude crear índice TTL")
     # Backfill idempotente antes de aceptar conexiones JT808.
     # No reescribe terminal_id ni mueve alertas/telemetría históricas.
     await ensure_internal_device_ids(db)
