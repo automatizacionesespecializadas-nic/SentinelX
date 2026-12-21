@@ -3533,8 +3533,10 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
         if probe_peer:
             probe_ended_at = datetime.now(timezone.utc)
             try:
-                await db["avs_ia_n9_raw_probe"].insert_one({
+                await db["avs_ia_raw_probe_10064"].insert_one({
                     "probe_scope": "100.64.0.0/24",
+                    "peer_source": "tcp_socket_peer_as_seen_by_service",
+                    "device_identity_confirmed": False,
                     "peer_ip": peer_ip,
                     "peer_port": int(peer[1]) if peer and len(peer) > 1 else None,
                     "started_at": probe_started_at,
@@ -3764,7 +3766,7 @@ async def start_avs_ia_server(app, db) -> None:
     # Captura forense acotada: solo peers observados en 100.64.0.0/24.
     # Colección aislada y retención de 7 días; no interviene en el parser JT808.
     try:
-        await db["avs_ia_n9_raw_probe"].create_index(
+        await db["avs_ia_raw_probe_10064"].create_index(
             "captured_at", expireAfterSeconds=604800, name="captured_at_ttl_7d"
         )
     except Exception:
