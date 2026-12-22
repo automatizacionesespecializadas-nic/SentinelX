@@ -1,6 +1,6 @@
 """AVS IA — módulo aislado de SentinelX.
 
-Servidor TCP asíncrono JT/T 808-2013 para cámaras cámara IA y
+Servidor TCP asíncrono JT/T 808-2013/2019 para cámaras cámara IA y
 serie N9. NO toca nada del core de SentinelX; vive en su propia
 collection Mongo (`telemetry` y `avs_ia_alertas`) y su propio router
 FastAPI (`/api/avs-ia/*`).
@@ -1121,6 +1121,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         # el DVR lo usa como "su propia dirección". Con ICCID / ID de
         # 20 dígitos no podemos convertirlo a 6 bytes BCD.
         writer._avs_ia_header_bcd = term_bcd  # type: ignore[attr-defined]
+        writer._avs_ia_protocol = parsed.get("protocol") or "JT808-2013"  # type: ignore[attr-defined]
         active_connections[resolved_id] = writer
         # Cache peer_ip → canonical: imprescindible para que reconexiones
         # cortas con 0x0B12 (sin pasar por 0x0100) se asocien al mismo id.
@@ -1137,7 +1138,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             "peer_ip": peer[0] if peer else None,
             "manufacturer": register_info.get("manufacturer") or "Streamax",
             "model": register_info.get("model") or "AD Plus",
-            "protocol": "JT808-2013",
+            "protocol": parsed.get("protocol") or "JT808-2013",
             "connection_status": "online",
         }
         # Campos opcionales: solo escribir si vienen con valor
