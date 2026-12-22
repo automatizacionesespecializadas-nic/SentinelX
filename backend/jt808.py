@@ -43,7 +43,7 @@ def build_packet(msg_id: int, terminal_id_bcd: bytes, seq_num: int, body: bytes)
     raw = header + body
     cs = calc_checksum(raw)
     escaped = escape(raw + bytes([cs]))
-    return b'\\x7e' + escaped + b'\\x7e'
+    return b'\x7e' + escaped + b'\x7e'
 
 def _jt808_bcd_time_to_utc(bcd_time: str) -> str:
     """Interpret the DVR's JT808 BCD clock in its configured local timezone."""
