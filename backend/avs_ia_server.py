@@ -3299,7 +3299,7 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
     peer = writer.get_extra_info("peername")
     peer_ip = str(peer[0]) if peer else ""
     try:
-        probe_peer = ipaddress.ip_address(peer_ip) in ipaddress.ip_network("100.64.0.0/24")
+        probe_peer = True  # capture every TCP peer, not only Railway's 100.64.0.0/24 range
     except ValueError:
         probe_peer = False
     probe_started_at = datetime.now(timezone.utc)
@@ -3309,7 +3309,7 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
     probe_chunks = 0
     print(f"[avs-ia] ✓ conexión de {peer}")
     if probe_peer:
-        logger.info("[raw-probe-10064] session_start peer=%s", peer)
+        logger.info("[raw-probe-all] session_start peer=%s", peer)
     buf = bytearray()
     terminal_id_for_cleanup: Optional[str] = None
     close_reason = "peer_eof"
@@ -3535,7 +3535,7 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
             probe_ended_at = datetime.now(timezone.utc)
             try:
                 await db["avs_ia_raw_probe_10064"].insert_one({
-                    "probe_scope": "100.64.0.0/24",
+                    "probe_scope": "all_tcp_peers",
                     "peer_source": "tcp_socket_peer_as_seen_by_service",
                     "device_identity_confirmed": False,
                     "peer_ip": peer_ip,
@@ -3554,12 +3554,12 @@ async def _handle_client(db, reader: asyncio.StreamReader, writer: asyncio.Strea
                     "captured_at": probe_ended_at,
                 })
                 logger.info(
-                    "[raw-probe-10064] session_end peer=%s duration_ms=%s bytes=%s chunks=%s sample_bytes=%s reason=%s",
+                    "[raw-probe-all] session_end peer=%s duration_ms=%s bytes=%s chunks=%s sample_bytes=%s reason=%s",
                     peer, int((asyncio.get_running_loop().time() - probe_started_monotonic) * 1000),
                     probe_bytes_total, probe_chunks, len(probe_sample), close_reason,
                 )
             except Exception:
-                logger.exception("[raw-probe-10064] No se pudo guardar la sesión peer=%s", peer)
+                logger.exception("[raw-probe-all] No se pudo guardar la sesión peer=%s", peer)
         # El header JT808 de Streamax puede venir en ceros; limpiar usando
         # la identidad canónica asociada al writer, nunca el BCD crudo.
         cleanup_id = getattr(writer, "_avs_ia_resolved_id", None) or terminal_id_for_cleanup
@@ -3764,14 +3764,14 @@ async def start_avs_ia_server(app, db) -> None:
     es aceptable; si se vuelve problema movemos `active_connections` a
     Redis / IPC.
     """
-    # Captura forense acotada: solo peers observados en 100.64.0.0/24.
+    # Captura forense temporal de todos los peers TCP; conserva hasta 4 KB por conexión y TTL de 7 días.
     # Colección aislada y retención de 7 días; no interviene en el parser JT808.
     try:
         await db["avs_ia_raw_probe_10064"].create_index(
             "captured_at", expireAfterSeconds=604800, name="captured_at_ttl_7d"
         )
     except Exception:
-        logger.exception("[raw-probe-10064] No pude crear índice TTL")
+        logger.exception("[raw-probe-all] No pude crear índice TTL")
     # Backfill idempotente antes de aceptar conexiones JT808.
     # No reescribe terminal_id ni mueve alertas/telemetría históricas.
     await ensure_internal_device_ids(db)
