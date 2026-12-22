@@ -28,14 +28,22 @@ def calc_checksum(data: bytes) -> int:
 
 
 def build_packet(msg_id: int, terminal_id_bcd: bytes, seq_num: int, body: bytes) -> bytes:
-    """Construye un paquete JT808-2013 completo listo para enviar por TCP."""
+    """Construye JT/T 808-2013 o 2019 según el tamaño del ID recibido.
+
+    El ID de 6 bytes conserva exactamente el header 2013 usado por Streamax.
+    Un ID de 10 bytes activa el header versionado 2019.
+    """
     props = len(body) & 0x03FF
-    header = struct.pack('>HH6sH', msg_id, props, terminal_id_bcd, seq_num)
+    if len(terminal_id_bcd) == 6:
+        header = struct.pack('>HH6sH', msg_id, props, terminal_id_bcd, seq_num)
+    elif len(terminal_id_bcd) == 10:
+        header = struct.pack('>HHB10sH', msg_id, props | 0x4000, 1, terminal_id_bcd, seq_num)
+    else:
+        raise ValueError("terminal_id_bcd debe tener 6 bytes (2013) o 10 bytes (2019)")
     raw = header + body
     cs = calc_checksum(raw)
     escaped = escape(raw + bytes([cs]))
-    return b'\x7e' + escaped + b'\x7e'
-
+    return b'\\x7e' + escaped + b'\\x7e'
 
 def _jt808_bcd_time_to_utc(bcd_time: str) -> str:
     """Interpret the DVR's JT808 BCD clock in its configured local timezone."""
@@ -50,15 +58,33 @@ def _jt808_bcd_time_to_utc(bcd_time: str) -> str:
 
 
 def parse_packet(frame: bytes) -> dict | None:
-    """Decodifica una trama completa (sin los 0x7e de inicio y fin)."""
+    """Decodifica una trama JT/T 808-2013 o JT/T 808-2019 completa."""
     raw = unescape(frame)
     if len(raw) < 13:
         return None
     payload, received_cs = raw[:-1], raw[-1]
-    if calc_checksum(payload) != received_cs:
+    if calc_checksum(payload) != received_cs or len(payload) < 4:
         return None
-    msg_id, props, term_bcd, seq_num = struct.unpack('>HH6sH', payload[:12])
-    body = payload[12:]
+    msg_id, props = struct.unpack('>HH', payload[:4])
+    is_versioned = bool(props & 0x4000)
+    if is_versioned:
+        if len(payload) < 17:
+            return None
+        protocol_version = payload[4]
+        term_bcd = payload[5:15]
+        seq_num = struct.unpack('>H', payload[15:17])[0]
+        body = payload[17:]
+        header_length = 17
+        terminal_id = term_bcd.hex()
+    else:
+        if len(payload) < 12:
+            return None
+        term_bcd = payload[4:10]
+        seq_num = struct.unpack('>H', payload[10:12])[0]
+        body = payload[12:]
+        header_length = 12
+        protocol_version = None
+        terminal_id = term_bcd.hex()
     # JT/T 808 subpackaging: total packet count + current packet index precede the body.
     is_fragmented = bool(props & 0x2000)
     package_total = None
@@ -77,6 +103,9 @@ def parse_packet(frame: bytes) -> dict | None:
         "terminal_bcd": term_bcd,
         "seq_num": seq_num,
         "body": body,
+        "protocol_version": protocol_version,
+        "protocol": "JT808-2019" if is_versioned else "JT808-2013",
+        "header_length": header_length,
         "is_fragmented": is_fragmented,
         "package_total": package_total,
         "package_index": package_index,
