@@ -553,7 +553,21 @@ export function AvsIaStreamView({
       }, 12000);
       try {
         try { hlsRef.current?.destroy?.(); } catch { /* noop */ }
-        const hls = new w.Hls({
+        // H.265/N9 Pro uses HLS because flv.js cannot decode HEVC.
+        // Its server publishes 2-second TS segments; target a shorter live edge
+        // only for HEVC so Streamax's existing HLS fallback remains unchanged.
+        const isH265Live = ["H265", "HEVC"].includes(
+          String(streamData?.video_codec || "").toUpperCase(),
+        );
+        const hls = new w.Hls(isH265Live ? {
+          liveSyncDuration: 1.5,
+          liveMaxLatencyDuration: 4.5,
+          maxBufferLength: 3,
+          maxMaxBufferLength: 4,
+          maxLiveSyncPlaybackRate: 1.5,
+          lowLatencyMode: true,
+          backBufferLength: 0,
+        } : {
           liveSyncDuration: 3,
           liveMaxLatencyDuration: 9,
           maxBufferLength: 6,
