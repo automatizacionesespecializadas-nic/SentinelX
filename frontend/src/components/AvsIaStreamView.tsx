@@ -155,6 +155,7 @@ export function AvsIaStreamView({
   const [channel, setChannel] = useState(initialChannel === 2 ? 2 : 1);
   const [availableChannels, setAvailableChannels] = useState<number[]>([1, 2, 3, 4]);
   const [isN9Pro, setIsN9Pro] = useState(false);
+  const isN9ProRef = React.useRef(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -168,7 +169,9 @@ export function AvsIaStreamView({
               .filter((value: number) => Number.isInteger(value) && value >= 1 && value <= 64)
           : [];
         if (!cancelled) {
-          setIsN9Pro(result?.is_n9 === true || String(result?.model || "").toUpperCase().includes("N9"));
+          const detectedN9 = result?.is_n9 === true || String(result?.model || "").toUpperCase().includes("N9");
+          isN9ProRef.current = detectedN9;
+          setIsN9Pro(detectedN9);
         }
         if (!cancelled && channels.length) {
           setAvailableChannels(channels);
@@ -327,7 +330,7 @@ export function AvsIaStreamView({
           // Perfil de baja latencia exclusivo del N9 Pro: detectar la
           // publicación JT1078 con sondeos más cortos. Streamax conserva
           // exactamente sus intervalos originales.
-          const pollDelay = isN9Pro
+          const pollDelay = isN9ProRef.current
             ? (i <= 24 ? 180 : i <= 40 ? 350 : 800)
             : (i <= 8 ? 300 : i <= 18 ? 600 : 1000);
           await new Promise((res) => setTimeout(res, pollDelay));
@@ -381,7 +384,7 @@ export function AvsIaStreamView({
       setStarting(false);
       startInFlightRef.current = false;
     }
-  }, [terminalId, hiQuality, channel, sessionExpired, isN9Pro]);
+  }, [terminalId, hiQuality, channel, sessionExpired]);
 
   // Arranca el stream automáticamente al entrar a la página
   React.useEffect(() => {
