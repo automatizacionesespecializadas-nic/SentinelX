@@ -717,6 +717,21 @@ async def _process_pending_doc(coll, doc) -> None:
                     {"$set": {"enabled": True, "updated_at": _utcnow()}},
                 )
             ftp_password = decrypt_ftp_password(tenant_ftp["password_encrypted"])
+            ftp_username = tenant_id
+            model_text = str(terminal_doc.get("model") or "").strip().upper()
+            if "N9" in model_text:
+                # The N9 Pro FTP client truncates 32-character UUID usernames
+                # to 31 bytes. Use a stable 26-character alias, persisted on
+                # the tenant FTP record and resolved by /ftp-auth. The actual
+                # storage path and tenant/company isolation remain unchanged.
+                import hashlib
+                ftp_username = "N9" + hashlib.sha256(tenant_id.encode("utf-8")).hexdigest()[:24]
+                await ftp_coll.update_one(
+                    {"tenant_id": tenant_id},
+                    {"$set": {"ftp_username_alias": ftp_username, "updated_at": _utcnow()}},
+                )
+                log.info("[avs-ia] N9 FTP short login selected terminal=%s username_len=%s",
+                         tid, len(ftp_username))
             # Streamax AD Plus firmware accepts at most 22 ASCII bytes in
             # the FTP password field. Rotate legacy 43-char credentials in
             # the shared tenant collection so Gateway and DVR use one secret.
@@ -764,7 +779,7 @@ async def _process_pending_doc(coll, doc) -> None:
                 terminal_id=tid,
                 server_host=ftp_host,
                 server_port=ftp_port,
-                username=tenant_id,
+                username=ftp_username,
                 password=ftp_password,
                 file_path=remote_path,
                 channel=int(params.get("channel", 2)),
