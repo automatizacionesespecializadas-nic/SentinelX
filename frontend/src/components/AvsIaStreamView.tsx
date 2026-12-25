@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from "react";
+import React, { useState, useCallback, useEffect } from "react";
 import {
   View,
   Text,
@@ -152,6 +152,31 @@ export function AvsIaStreamView({
   // el modelo. Cambiar de canal re-envía el 0x9101 con channel=N para
   // que el DVR cambie la cámara que está publicando en LKM.
   const [channel, setChannel] = useState(initialChannel === 2 ? 2 : 1);
+  const [availableChannels, setAvailableChannels] = useState<number[]>([1, 2, 3, 4]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const result: any = await apiGet(
+          "/api/avs-ia/stream/channels?terminal_id=" + encodeURIComponent(terminalId),
+        );
+        const channels = Array.isArray(result?.channels)
+          ? result.channels.map((value: unknown) => Number(value))
+              .filter((value: number) => Number.isInteger(value) && value >= 1 && value <= 64)
+          : [];
+        if (!cancelled && channels.length) {
+          setAvailableChannels(channels);
+          if (!channels.includes(channel)) setChannel(channels[0]);
+        }
+      } catch {
+        // Fallback deliberado: conserva el selector existente para Streamax
+        // si el endpoint de capacidades no está disponible.
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [terminalId]);
+
 
   // Handler de cambio de canal: limpia el player INMEDIATAMENTE para
   // que no quede mostrando el canal viejo mientras el DVR cambia y
@@ -1350,7 +1375,7 @@ export function AvsIaStreamView({
         </View>
         <View style={styles.qualityRow}>
           <Text style={styles.qualityLabel}>Cámara</Text>
-          {[1, 2, 3, 4].map((ch) => (
+          {availableChannels.map((ch) => (
             <TouchableOpacity
               key={ch}
               onPress={() => changeChannel(ch)}
