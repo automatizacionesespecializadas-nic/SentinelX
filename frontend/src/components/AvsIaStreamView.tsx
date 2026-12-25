@@ -447,6 +447,8 @@ export function AvsIaStreamView({
     let flvPlaying = false;
     let activeTransport: "flv" | "hls" = "flv";
     let lastCatchUpSeekAt = 0;
+    let lastHlsCatchUpSeekAt = 0;
+    let hlsCatchUpHandler: (() => void) | null = null;
     const flvUrl = streamData?.flv_url;
     const hlsUrl = streamData?.hls_url;
     const video = videoRef.current;
@@ -560,11 +562,14 @@ export function AvsIaStreamView({
           String(streamData?.video_codec || "").toUpperCase(),
         );
         const hls = new w.Hls(isH265Live ? {
-          liveSyncDuration: 1.5,
-          liveMaxLatencyDuration: 4.5,
-          maxBufferLength: 3,
-          maxMaxBufferLength: 4,
+          liveSyncDuration: 1,
+          liveMaxLatencyDuration: 3,
+          maxBufferLength: 2,
+          maxMaxBufferLength: 3,
           maxLiveSyncPlaybackRate: 1.5,
+          maxBufferHole: 0.2,
+          maxFragLookUpTolerance: 0.1,
+          startFragPrefetch: true,
           lowLatencyMode: true,
           backBufferLength: 0,
         } : {
@@ -576,6 +581,27 @@ export function AvsIaStreamView({
           backBufferLength: 0,
         });
         hlsRef.current = hls;
+        if (isH265Live) {
+          // Standard HLS has no LL-HLS parts; enforce catch-up against the
+          // actual live-sync position so a late decoder cannot remain 5-6s behind.
+          hlsCatchUpHandler = () => {
+            if (cancelled || video.seeking) return;
+            const latency = Number(hls.latency);
+            const livePosition = Number(hls.liveSyncPosition);
+            const now = Date.now();
+            if (
+              Number.isFinite(latency) &&
+              latency > 2.5 &&
+              Number.isFinite(livePosition) &&
+              livePosition > 0 &&
+              now - lastHlsCatchUpSeekAt >= 1500
+            ) {
+              lastHlsCatchUpSeekAt = now;
+              try { video.currentTime = Math.max(0, livePosition - 0.15); } catch { /* live window moved */ }
+            }
+          };
+          video.addEventListener("timeupdate", hlsCatchUpHandler);
+        }
         hls.loadSource(hlsUrl);
         hls.attachMedia(video);
         hls.on(w.Hls.Events.MANIFEST_PARSED, () => {
@@ -710,6 +736,7 @@ export function AvsIaStreamView({
       video.removeEventListener("loadeddata", catchUpToLive);
       video.removeEventListener("canplay", catchUpToLive);
       video.removeEventListener("timeupdate", catchUpToLive);
+      if (hlsCatchUpHandler) video.removeEventListener("timeupdate", hlsCatchUpHandler);
       video.onplaying = null;
       video.onwaiting = null;
       video.onstalled = null;
