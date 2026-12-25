@@ -1268,19 +1268,19 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         except Exception:
             logger.exception(f"Error enviando 0x8107 a {resolved_id}")
 
-        # N9 Pro low-latency diagnosis: query ONLY JT/T 1078 per-channel
-        # video parameters (0x0077). Read-only; do not alter any setting here.
-        # This lets the 0x0104 response preserve every existing channel value
-        # before a narrowly-scoped GOP update is considered.
+        # N9 Pro low-latency tuning: query ONLY the specified JT808 parameter
+        # 0x0077 using 0x8106 (0x8104 has an empty body and is query-all).
+        # The 0x0104 response is used to preserve all channel values before
+        # a narrowly-scoped channel-2 GOP update is considered.
         if str(resolved_id).lstrip("0") == "88127000001" and not getattr(writer, "_avs_ia_n9_gop_query_sent", False):
             try:
                 q_seq = _next_server_seq(resolved_id)
                 q_body = bytes([1]) + struct.pack(">I", 0x00000077)
-                writer.write(build_packet(0x8104, term_bcd, q_seq, q_body))
+                writer.write(build_packet(0x8106, term_bcd, q_seq, q_body))
                 await writer.drain()
                 writer._avs_ia_n9_gop_query_sent = True  # type: ignore[attr-defined]
                 writer._avs_ia_n9_gop_query_seq = q_seq  # type: ignore[attr-defined]
-                logger.info("[avs-ia][n9-gop] read-only 0x8104 query 0x0077 sent terminal=%s seq=%s", resolved_id, q_seq)
+                logger.info("[avs-ia][n9-gop] read-only 0x8106 specified-parameter query 0x0077 sent terminal=%s seq=%s", resolved_id, q_seq)
             except Exception:
                 logger.exception("[avs-ia][n9-gop] failed sending 0x0077 parameter query terminal=%s", resolved_id)
         return
@@ -1316,8 +1316,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
 
         # Apply a channel-2-only GOP reduction on the verified N9 Pro.
         # JT/T 1078 table 6 defines 0x0077 as count + 21-byte entries;
-        # entry offsets: logical channel=0, mode=1, resolution=2,
-        # real-time keyframe interval WORD=3..4. Preserve every other byte.
+        # offsets: channel=0, mode=1, resolution=2, GOP WORD=3..4,
+        # real-time target FPS=5. Preserve every other byte. Target 0.5s GOP.
         expected_seq = getattr(writer, "_avs_ia_n9_gop_query_seq", None)
         response_seq = diagnostic.get("response_seq")
         if (str(getattr(writer, "_avs_ia_resolved_id", "")).lstrip("0") == "88127000001"
@@ -1338,18 +1338,23 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                 if channel_entry is None:
                     raise ValueError("0x0077 response contains no logical channel 2")
                 current_gop = int.from_bytes(value[channel_entry + 3:channel_entry + 5], "big")
-                if current_gop <= 25:
-                    logger.info("[avs-ia][n9-gop] channel2 GOP already <=25 frames; no write current=%s", current_gop)
+                target_fps = int(value[channel_entry + 5])
+                if not 1 <= target_fps <= 120:
+                    raise ValueError(f"invalid reported real-time FPS for channel 2: {target_fps}")
+                target_gop = max(1, target_fps // 2)  # approximately 0.5 second
+                if current_gop <= target_gop:
+                    logger.info("[avs-ia][n9-gop] channel2 GOP already <= half-second target; current=%s fps=%s target=%s",
+                                current_gop, target_fps, target_gop)
                 else:
-                    value[channel_entry + 3:channel_entry + 5] = (25).to_bytes(2, "big")
+                    value[channel_entry + 3:channel_entry + 5] = target_gop.to_bytes(2, "big")
                     param_body = bytes([1]) + struct.pack(">I", 0x00000077) + bytes([len(value)]) + bytes(value)
                     set_seq = _next_server_seq(getattr(writer, "_avs_ia_resolved_id", "88127000001"))
                     writer.write(build_packet(0x8103, term_bcd, set_seq, param_body))
                     await writer.drain()
                     writer._avs_ia_n9_gop_tune_sent = True  # type: ignore[attr-defined]
                     writer._avs_ia_n9_gop_tune_seq = set_seq  # type: ignore[attr-defined]
-                    logger.warning("[avs-ia][n9-gop] sent channel2-only 0x8103: GOP %s -> 25 frames (~1s at 25fps), preserved other 0x0077 fields seq=%s",
-                                   current_gop, set_seq)
+                    logger.warning("[avs-ia][n9-gop] sent channel2-only 0x8103: GOP %s -> %s frames (~0.5s at %sfps), preserved other 0x0077 fields seq=%s",
+                                   current_gop, target_gop, target_fps, set_seq)
             except Exception as tune_error:
                 logger.warning("[avs-ia][n9-gop] no parameter write; cannot safely preserve channel config: %s raw=%s",
                                tune_error, raw_hex)
