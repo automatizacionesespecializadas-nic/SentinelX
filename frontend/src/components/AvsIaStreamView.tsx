@@ -447,8 +447,6 @@ export function AvsIaStreamView({
     let flvPlaying = false;
     let activeTransport: "flv" | "hls" = "flv";
     let lastCatchUpSeekAt = 0;
-    let lastHlsCatchUpSeekAt = 0;
-    let hlsCatchUpHandler: (() => void) | null = null;
     const flvUrl = streamData?.flv_url;
     const hlsUrl = streamData?.hls_url;
     const video = videoRef.current;
@@ -554,27 +552,24 @@ export function AvsIaStreamView({
         if (!cancelled && attempt < 10) tryPlayHls(attempt + 1);
       }, 12000);
       try {
-        if (hlsCatchUpHandler) {
-          video.removeEventListener("timeupdate", hlsCatchUpHandler);
-          hlsCatchUpHandler = null;
-        }
+
         try { hlsRef.current?.destroy?.(); } catch { /* noop */ }
-        // H.265/N9 Pro uses HLS because flv.js cannot decode HEVC.
-        // Its server publishes 2-second TS segments; target a shorter live edge
-        // only for HEVC so Streamax's existing HLS fallback remains unchanged.
+        // H.265/N9 Pro uses standard HLS with ~2-second TS segments (not LL-HLS).
+        // Keep a segment-aligned live target and let hls.js catch up smoothly;
+        // never seek the video element repeatedly, which causes repeated/frozen frames.
         const isH265Live = ["H265", "HEVC"].includes(
           String(streamData?.video_codec || "").toUpperCase(),
         );
         const hls = new w.Hls(isH265Live ? {
-          liveSyncDuration: 1,
-          liveMaxLatencyDuration: 3,
-          maxBufferLength: 2,
-          maxMaxBufferLength: 3,
-          maxLiveSyncPlaybackRate: 1.5,
+          liveSyncDuration: 2.5,
+          liveMaxLatencyDuration: 7.5,
+          maxBufferLength: 4,
+          maxMaxBufferLength: 5,
+          maxLiveSyncPlaybackRate: 1.15,
           maxBufferHole: 0.2,
           maxFragLookUpTolerance: 0.1,
           startFragPrefetch: true,
-          lowLatencyMode: true,
+          lowLatencyMode: false,
           backBufferLength: 0,
         } : {
           liveSyncDuration: 3,
@@ -585,27 +580,6 @@ export function AvsIaStreamView({
           backBufferLength: 0,
         });
         hlsRef.current = hls;
-        if (isH265Live) {
-          // Standard HLS has no LL-HLS parts; enforce catch-up against the
-          // actual live-sync position so a late decoder cannot remain 5-6s behind.
-          hlsCatchUpHandler = () => {
-            if (cancelled || video.seeking) return;
-            const latency = Number(hls.latency);
-            const livePosition = Number(hls.liveSyncPosition);
-            const now = Date.now();
-            if (
-              Number.isFinite(latency) &&
-              latency > 2.5 &&
-              Number.isFinite(livePosition) &&
-              livePosition > 0 &&
-              now - lastHlsCatchUpSeekAt >= 1500
-            ) {
-              lastHlsCatchUpSeekAt = now;
-              try { video.currentTime = Math.max(0, livePosition - 0.15); } catch { /* live window moved */ }
-            }
-          };
-          video.addEventListener("timeupdate", hlsCatchUpHandler);
-        }
         hls.loadSource(hlsUrl);
         hls.attachMedia(video);
         hls.on(w.Hls.Events.MANIFEST_PARSED, () => {
