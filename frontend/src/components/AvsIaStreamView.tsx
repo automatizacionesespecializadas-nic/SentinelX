@@ -44,6 +44,7 @@ export function AvsIaStreamView({
     effective_terminal_id?: string | null;
     id_resolution?: string | null;
     command_id?: string | null;
+    video_codec?: string | null;
   } | null>(null);
   const [starting, setStarting] = useState(false);
   const [sessionExpired, setSessionExpired] = useState(false);
@@ -334,6 +335,7 @@ export function AvsIaStreamView({
               hls_url: rr?.hls_url ?? null,
               flv_url: rr.flv_url,
               stream_id: rr?.chosen_stream_path ?? prev?.stream_id ?? null,
+              video_codec: (rr?.chosen_tracks || []).find((track: string) => ["H264", "H265", "AVC", "HEVC"].includes(String(track).toUpperCase())) ?? null,
             }));
             const sp = String(rr?.chosen_stream_path || "");
             setStatus(`🎯 Stream encontrado: ${sp} (${rr?.matched_by}). Iniciando video de baja latencia…`);
@@ -346,6 +348,7 @@ export function AvsIaStreamView({
               hls_url: rr.hls_url,
               flv_url: rr?.flv_url ?? null,
               stream_id: rr?.chosen_stream_path ?? prev?.stream_id ?? null,
+              video_codec: (rr?.chosen_tracks || []).find((track: string) => ["H264", "H265", "AVC", "HEVC"].includes(String(track).toUpperCase())) ?? null,
             }));
             const sp = String(rr?.chosen_stream_path || "");
             setStatus(`🎯 Stream encontrado: ${sp} (${rr?.matched_by}). Cargando reproductor HLS…`);
@@ -648,8 +651,18 @@ export function AvsIaStreamView({
     hlsRef.current = null;
     try { flvRef.current?.destroy?.(); } catch { /* noop */ }
     flvRef.current = null;
-    if (flvUrl) startFlv();
-    else tryPlayHls(1);
+    const videoCodec = String(streamData?.video_codec || "").toUpperCase();
+    // flv.js 1.6.2 no decodifica HEVC/H.265. Para N9 Pro y cualquier
+    // terminal que publique H265, ir directo a HLS/MSE y evitar el intento
+    // FLV que termina en MediaError antes de activar el respaldo.
+    if (videoCodec === "H265" || videoCodec === "HEVC") {
+      setStatus("Códec H.265 detectado · iniciando HLS compatible…");
+      tryPlayHls(1);
+    } else if (flvUrl) {
+      startFlv();
+    } else {
+      tryPlayHls(1);
+    }
 
     return () => {
       cancelled = true;
