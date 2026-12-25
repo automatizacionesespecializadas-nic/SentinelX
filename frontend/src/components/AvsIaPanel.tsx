@@ -461,7 +461,7 @@ export function AvsIaPanel() {
       setDvrResolvedTerminal(result);
       setDvrLinkMessage({
         ok: true,
-        text: `DVR encontrado y validado: \${result.terminal_id}\${result.model ? " · " + result.model : ""}\${result.vehicle_plate ? " · Placa " + result.vehicle_plate : ""}\${digits.length === 6 ? " · SIM" : " · Terminal ID"}`,
+        text: `DVR encontrado y validado: ${result.terminal_id}${result.model ? " · " + result.model : ""}${result.vehicle_plate ? " · Placa " + result.vehicle_plate : ""}${digits.length === 6 ? " · SIM" : " · Terminal ID"}`,
       });
     } catch (e: any) {
       setDvrLinkMessage({ ok: false, text: (e?.message || String(e)).replace(/^HTTP \d+: /, "") });
