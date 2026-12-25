@@ -7245,10 +7245,6 @@ async def avs_ia_terminal_resolve_by_sim(
     company_id = str(user.empresa_id or "").strip()
     assigned_tenant = str(terminal.get("tenant_id") or terminal.get("empresa_id") or "").strip()
     released = bool(terminal.get("deleted_at") or terminal.get("assignment_status") in ("deleted", "released"))
-    if existing_dvr_id and not re.fullmatch(r"DVR-\d{6}", existing_dvr_id):
-        raise HTTPException(status_code=400, detail="existing_dvr_id debe ser un DVR_ID válido")
-    if existing_dvr_id and released:
-        raise HTTPException(status_code=409, detail="Un DVR dado de baja inicia un ciclo nuevo; no se puede reutilizar su identidad anterior.")
     if assigned_tenant and not released:
         if assigned_tenant != company_id and user.role != "super_admin":
             return {"ok": False, "status": "assigned_elsewhere", "message": "El DVR encontrado ya está vinculado a otra empresa. Contactá a un super administrador para reasignarlo."}
