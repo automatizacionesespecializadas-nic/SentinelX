@@ -6853,13 +6853,34 @@ async def avs_ia_ftp_auth(
     raw_password = str((payload or {}).get("password") or "")
     username_wire = raw_username.rstrip("\x00").strip()
     password = raw_password.rstrip("\x00")
-    username = _canonical_ftp_tenant_id(username_wire)
-    if not username or not password:
+    # N9 Pro firmware truncates the 32-hex tenant UUID to 31 bytes in
+    # the FTP USER field. Streamax keeps the existing canonical/compact UUID
+    # login unchanged; N9 receives a short, tenant-bound alias instead.
+    username = None
+    username_format = "invalid"
+    try:
+        username = str(uuid.UUID(username_wire))
+        username_format = "compact" if len(username_wire) == 32 else "canonical"
+    except (ValueError, AttributeError, TypeError):
+        if re.fullmatch(r"N9[0-9a-fA-F]{24}", username_wire):
+            username_format = "n9_alias"
+    if not password:
         raise HTTPException(status_code=401, detail="Credenciales FTP inválidas")
     db = request.app.state.db
-    tenant_ftp = await db["avs_ia_tenant_ftp"].find_one({"tenant_id": username, "enabled": True})
+    if username:
+        tenant_ftp = await db["avs_ia_tenant_ftp"].find_one(
+            {"tenant_id": username, "enabled": True}
+        )
+    elif username_format == "n9_alias":
+        tenant_ftp = await db["avs_ia_tenant_ftp"].find_one(
+            {"ftp_username_alias": username_wire, "enabled": True}
+        )
+        username = str((tenant_ftp or {}).get("tenant_id") or "")
+    else:
+        tenant_ftp = None
     password_ok = bool(
         tenant_ftp
+        and username
         and verify_secret(password, str(tenant_ftp.get("password_hash") or ""))
     )
     if not password_ok:
@@ -6873,7 +6894,7 @@ async def avs_ia_ftp_auth(
         raise HTTPException(status_code=401, detail="Credenciales FTP inválidas")
     logger.info(
         "[avs-ia-ftp] auth accepted tenant=%s username_format=%s username_nul=%s password_nul=%s",
-        username, "compact" if len(username_wire) == 32 else "canonical",
+        username, username_format,
         raw_username.endswith("\x00"), raw_password.endswith("\x00"),
     )
     return {"ok": True, "tenant_id": username}
