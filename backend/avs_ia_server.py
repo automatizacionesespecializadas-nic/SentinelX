@@ -5760,6 +5760,29 @@ async def _try_lkm_resolve(
         except Exception:
             logger.exception("[lkm-resolve] auto-temporal falló; continúo con needles")
 
+    # Resolver reservas manuales comparando identidad JT808 normalizada.
+    reserved_owner_by_sim: dict = {}
+    try:
+        async for m in db.avs_ia_jt1078_sim.find(
+            {
+                "terminal_id": {"$ne": terminal_id},
+                "source": "manual",
+                "deleted_at": {"$exists": False},
+            },
+            {"terminal_id": 1, "sim": 1, "_id": 0},
+        ):
+            sim_value = str(m.get("sim") or "")
+            owner_value = str(m.get("terminal_id") or "")
+            if sim_value:
+                reserved_owner_by_sim[sim_value] = owner_value
+    except Exception:
+        logger.exception("[lkm-resolve] no pude leer propietarios de SIM reservados")
+
+    def _same_jt808_identity(left: str, right: str) -> bool:
+        l = "".join(ch for ch in str(left) if ch.isdigit()).lstrip("0") or "0"
+        r = "".join(ch for ch in str(right) if ch.isdigit()).lstrip("0") or "0"
+        return bool(l and r and l == r)
+
     # ── Paso 3: NEEDLES (match clásico, ESTRICTO para evitar falsos positivos)
     if not chosen:
         for n in needles:
@@ -5776,8 +5799,15 @@ async def _try_lkm_resolve(
             for s in jt_streams:
                 sid = s["id"]
                 sim_part = sid.split("/", 1)[0]
-                if sim_part == n_str or n_str == sid:
-                    same_sim.append(s)
+                if sim_part != n_str and n_str != sid:
+                    continue
+                reserved_owner = reserved_owner_by_sim.get(sim_part)
+                if reserved_owner and not _same_jt808_identity(reserved_owner, terminal_id):
+                    logger.warning(
+                        f"[lkm-resolve] stream={sid} rechazado: reservado a terminal distinto={reserved_owner}"
+                    )
+                    continue
+                same_sim.append(s)
             if same_sim:
                 chosen = _prefer_channel(same_sim)
                 matched_by = f"needle:{n}"
@@ -5788,23 +5818,15 @@ async def _try_lkm_resolve(
     # reciente pero descartando SIMs reservados manualmente a otros
     # terminales.
     if not chosen:
-        reserved_sims: set = set()
-        try:
-            async for m in db.avs_ia_jt1078_sim.find(
-                {
-                    "terminal_id": {"$ne": terminal_id},
-                    "source": "manual",
-                    "deleted_at": {"$exists": False},
-                },
-                {"sim": 1, "_id": 0},
-            ):
-                if m.get("sim"):
-                    reserved_sims.add(str(m["sim"]))
-        except Exception:
-            logger.exception("[lkm-resolve] no pude leer reserved_sims")
         free_streams = [
             s for s in jt_streams
-            if s["id"].split("/", 1)[0] not in reserved_sims
+            if (
+                s["id"].split("/", 1)[0] not in reserved_owner_by_sim
+                or _same_jt808_identity(
+                    reserved_owner_by_sim[s["id"].split("/", 1)[0]],
+                    terminal_id,
+                )
+            )
         ]
         # CRÍTICO: si el usuario pidió un canal específico, filtrar ANTES
         # de elegir "único" o "más reciente". Si no hay stream para ese
@@ -5973,6 +5995,10 @@ async def _resolve_stream_impl(terminal_id: str, request: Request, desired_chann
         pass
 
     needles: list = [terminal_id]
+    # JT1078/LKM puede publicar el terminal sin el padding BCD inicial.
+    terminal_unpadded = str(terminal_id).lstrip("0") or "0"
+    if terminal_unpadded != str(terminal_id):
+        needles.append(terminal_unpadded)
     if header_bcd:
         needles.append(header_bcd)
     if len(terminal_id) >= 10:
