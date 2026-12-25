@@ -432,10 +432,10 @@ export function AvsIaPanel() {
   }, [load]);
 
   const validateDvrSimDigits = async () => {
-    const digits = dvrIdInput.replace(/\\D/g, "");
+    const digits = dvrIdInput.replace(/\D/g, "");
     setDvrResolvedTerminal(null);
     setDvrLinkMessage(null);
-    if (!/^\\d{6,20}$/.test(digits)) {
+    if (!/^\d{6,20}$/.test(digits)) {
       setDvrLinkMessage({ ok: false, text: "Ingresá un Terminal ID JT808 (6 a 20 dígitos) o los 6 dígitos del SIM." });
       return;
     }
@@ -461,10 +461,10 @@ export function AvsIaPanel() {
       setDvrResolvedTerminal(result);
       setDvrLinkMessage({
         ok: true,
-        text: `DVR encontrado y validado: ${result.terminal_id}${result.model ? " · " + result.model : ""}${result.vehicle_plate ? " · Placa " + result.vehicle_plate : ""}${result.identity_method === "terminal_id" ? " · Terminal ID" : " · SIM"}`,
+        text: \`DVR encontrado y validado: \${result.terminal_id}\${result.model ? " · " + result.model : ""}\${result.vehicle_plate ? " · Placa " + result.vehicle_plate : ""}\${result.identity_method === "terminal_id" ? " · Terminal ID" : " · SIM"}\`,
       });
     } catch (e: any) {
-      setDvrLinkMessage({ ok: false, text: (e?.message || String(e)).replace(/^HTTP \\d+: /, "") });
+      setDvrLinkMessage({ ok: false, text: (e?.message || String(e)).replace(/^HTTP \d+: /, "") });
     } finally {
       setDvrValidating(false);
     }
