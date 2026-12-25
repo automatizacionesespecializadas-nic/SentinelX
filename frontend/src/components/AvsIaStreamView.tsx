@@ -561,11 +561,11 @@ export function AvsIaStreamView({
           String(streamData?.video_codec || "").toUpperCase(),
         );
         const hls = new w.Hls(isH265Live ? {
-          liveSyncDuration: 1.5,
-          liveMaxLatencyDuration: 4.5,
-          maxBufferLength: 3,
-          maxMaxBufferLength: 4,
-          maxLiveSyncPlaybackRate: 1.15,
+          liveSyncDuration: 1,
+          liveMaxLatencyDuration: 3,
+          maxBufferLength: 2,
+          maxMaxBufferLength: 3,
+          maxLiveSyncPlaybackRate: 1.25,
           maxBufferHole: 0.2,
           maxFragLookUpTolerance: 0.1,
           startFragPrefetch: true,
