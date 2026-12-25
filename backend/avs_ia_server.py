@@ -812,9 +812,9 @@ def _parse_register_body(body: bytes) -> Dict[str, Any]:
 
     # Report model hints only when explicitly present in the payload.
     ascii_body = body.decode("ascii", "ignore")
-    model_match = re.search(r"(?i)(AD\\s*Plus(?:\\s*2\\.0)?|N9\\s*Pro|N6|N5)", ascii_body)
+    model_match = re.search(r"(?i)(AD\s*Plus(?:\s*2\.0)?|N9\s*Pro|N6|N5)", ascii_body)
     if model_match:
-        out["model"] = re.sub(r"\\s+", " ", model_match.group(0)).strip()
+        out["model"] = re.sub(r"\s+", " ", model_match.group(0)).strip()
     out["cand_2013_id"] = cand_2013_id
     out["cand_2013_model"] = cand_2013_model
     out["cand_2011_id"] = cand_2011_id
@@ -1336,7 +1336,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         new_id = property_terminal_id if _valid_terminal_identity(property_terminal_id) else None
         if not new_id and _valid_terminal_identity(old_id):
             new_id = old_id
-        if not new_id and re.fullmatch(r"\\d{18,22}", iccid) and iccid != "0" * len(iccid):
+        if not new_id and re.fullmatch(r"\d{18,22}", iccid) and iccid != "0" * len(iccid):
             new_id = iccid
         existing_terminal_identity = await db.avs_ia_terminals.find_one(
             {"terminal_id": old_id}, {"_id": 0, "internal_device_id": 1, "dvr_id": 1}
