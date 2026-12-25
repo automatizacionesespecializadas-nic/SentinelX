@@ -514,7 +514,7 @@ export function AvsIaStreamView({
       };
       if (!w.Hls) {
         const sc = w.document.createElement("script");
-        sc.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js";
+        sc.src = "https://cdn.jsdelivr.net/npm/hls.js@1.7.5/dist/hls.min.js";
         sc.onload = () => tryPlayHls(attempt);
         sc.onerror = () => {
           if (canNative) playNative();
