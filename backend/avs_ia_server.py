@@ -7318,7 +7318,7 @@ async def avs_ia_stream_channels(
         channels = [1, 2] if is_n9 else [1, 2, 3, 4]
     return {
         "ok": True, "terminal_id": terminal_id, "manufacturer": manufacturer,
-        "model": model, "channels": channels,
+        "model": model, "is_n9": is_n9, "channels": channels,
         "channel_source": "n9pro_profile" if is_n9 else ("device_config" if configured else "device_profile"),
     }
 
