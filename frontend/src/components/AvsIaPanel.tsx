@@ -445,7 +445,15 @@ export function AvsIaPanel() {
       const resolverPath = digits.length === 6
         ? "/api/avs-ia/terminals/resolve-by-sim?digits=" + encodeURIComponent(digits)
         : "/api/avs-ia/terminals/resolve-by-terminal-id?terminal_id=" + encodeURIComponent(digits);
-      const result: any = await apiGet(resolverPath, token);
+      let result: any = await apiGet(resolverPath, token);
+      // Un identificador JT808 de seis dígitos también es válido; si no
+      // coincide con un SIM, intentamos la búsqueda exacta como Terminal ID.
+      if (!result?.ok && result?.status === "not_found" && digits.length === 6) {
+        result = await apiGet(
+          "/api/avs-ia/terminals/resolve-by-terminal-id?terminal_id=" + encodeURIComponent(digits),
+          token,
+        );
+      }
       if (!result?.ok || result?.status !== "matched" || !result?.terminal_id) {
         setDvrLinkMessage({ ok: false, text: result?.message || "No se pudo validar el DVR." });
         return;
@@ -453,7 +461,7 @@ export function AvsIaPanel() {
       setDvrResolvedTerminal(result);
       setDvrLinkMessage({
         ok: true,
-        text: \`DVR encontrado y validado: \${result.terminal_id}\${result.model ? " · " + result.model : ""}\${result.vehicle_plate ? " · Placa " + result.vehicle_plate : ""}\${digits.length === 6 ? " · SIM" : " · Terminal ID"}\`,
+        text: `DVR encontrado y validado: \${result.terminal_id}\${result.model ? " · " + result.model : ""}\${result.vehicle_plate ? " · Placa " + result.vehicle_plate : ""}\${digits.length === 6 ? " · SIM" : " · Terminal ID"}`,
       });
     } catch (e: any) {
       setDvrLinkMessage({ ok: false, text: (e?.message || String(e)).replace(/^HTTP \d+: /, "") });
