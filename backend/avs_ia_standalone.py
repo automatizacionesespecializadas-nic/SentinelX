@@ -741,6 +741,27 @@ async def _process_pending_doc(coll, doc) -> None:
                 )
                 log.info("[avs-ia] N9 FTP short login selected terminal=%s username_len=%s",
                          tid, len(ftp_username))
+                # Retry each earlier N9 clip once now that its FTP login is
+                # compatible. Streamax and unrelated FTP failures are untouched.
+                retry_n9 = await coll.update_many(
+                    {
+                        "terminal_id": tid, "cmd": "download_video", "status": "error",
+                        "error": "DVR reported FTP upload failure",
+                        "n9_ftp_alias_retry_at": {"$exists": False},
+                    },
+                    {"$set": {
+                        "status": "pending",
+                        "n9_ftp_alias_retry_at": _utcnow(),
+                        "retried_at": _utcnow(),
+                    }, "$unset": {
+                        "error": "", "errored_at": "", "ftp_status": "",
+                        "ftp_result_code": "", "ftp_result_text": "",
+                        "ftp_result_received_at": "",
+                    }},
+                )
+                if retry_n9.modified_count:
+                    log.info("[avs-ia] N9 FTP alias fix requeued failed clips terminal=%s count=%s",
+                             tid, retry_n9.modified_count)
             # Streamax AD Plus firmware accepts at most 22 ASCII bytes in
             # the FTP password field. Rotate legacy 43-char credentials in
             # the shared tenant collection so Gateway and DVR use one secret.
