@@ -58,6 +58,9 @@ export function AvsIaStreamView({
   const videoRef = React.useRef<any>(null);
   const hlsRef = React.useRef<any>(null);
   const flvRef = React.useRef<any>(null);
+  const jessibucaRef = React.useRef<any>(null);
+  const jessibucaContainerRef = React.useRef<any>(null);
+  const [jessibucaFallback, setJessibucaFallback] = useState(false);
   const pcRef = React.useRef<any>(null);
   const micStreamRef = React.useRef<any>(null);
   // Refs específicos del talkback LKM-WS (PCM16 8k mono):
@@ -130,6 +133,10 @@ export function AvsIaStreamView({
       return false;
     }
   };
+
+  useEffect(() => {
+    setJessibucaFallback(false);
+  }, [streamData?.stream_id]);
 
   // ───── Calidad de video (sub stream vs. main stream) ─────
   // Default: BAJA (sub stream, menos bitrate, arranca más rápido por LTE).
@@ -445,6 +452,8 @@ export function AvsIaStreamView({
     let mediaRetries = 0;
     let hlsFallbackStarted = false;
     let flvPlaying = false;
+    let jessibucaPlaying = false;
+    let jessibucaFallbackStarted = false;
     let activeTransport: "flv" | "hls" = "flv";
     let lastCatchUpSeekAt = 0;
     const flvUrl = streamData?.flv_url;
@@ -634,6 +643,98 @@ export function AvsIaStreamView({
       tryPlayHls(1);
     };
 
+    const fallbackJessibucaToHls = (reason: string) => {
+      if (cancelled || jessibucaFallbackStarted) return;
+      jessibucaFallbackStarted = true;
+      if (watchdog) clearTimeout(watchdog);
+      const player = jessibucaRef.current;
+      jessibucaRef.current = null;
+      try { void player?.destroy?.(); } catch { /* noop */ }
+      setStatus(`WS-FLV N9 no disponible (${reason}); activando respaldo HLS…`);
+      setJessibucaFallback(true);
+    };
+
+    const startJessibuca = async () => {
+      const container = jessibucaContainerRef.current;
+      if (!flvUrl || !container) {
+        fallbackJessibucaToHls(!flvUrl ? "sin URL FLV" : "contenedor no disponible");
+        return;
+      }
+      setStatus("Conectando WS-FLV H.265 · búfer objetivo 250 ms…");
+      try {
+        if (typeof w.Jessibuca !== "function") {
+          await new Promise<void>((resolve, reject) => {
+            const existing = w.document.querySelector('script[data-sentinelx-jessibuca="1"]');
+            if (existing?.dataset?.loaded === "1" && typeof w.Jessibuca === "function") {
+              resolve();
+              return;
+            }
+            const script = existing || w.document.createElement("script");
+            if (!existing) {
+              script.src = "/jessibuca/jessibuca.js";
+              script.dataset.sentinelxJessibuca = "1";
+            }
+            script.onload = () => {
+              script.dataset.loaded = "1";
+              typeof w.Jessibuca === "function"
+                ? resolve()
+                : reject(new Error("Jessibuca no expuso su constructor"));
+            };
+            script.onerror = () => reject(new Error("No se pudo cargar Jessibuca"));
+            if (!existing) w.document.head.appendChild(script);
+            else {
+              script.addEventListener("load", () => {
+                typeof w.Jessibuca === "function"
+                  ? resolve()
+                  : reject(new Error("Jessibuca no expuso su constructor"));
+              }, { once: true });
+              script.addEventListener("error", () => reject(new Error("No se pudo cargar Jessibuca")), { once: true });
+            }
+          });
+        }
+        if (cancelled) return;
+        if (typeof w.Jessibuca !== "function") throw new Error("Constructor Jessibuca no disponible");
+        const player = new w.Jessibuca({
+          container,
+          decoder: "/jessibuca/decoder.js",
+          videoBuffer: 0.15,
+          videoBufferDelay: 0.1,
+          hasAudio: false,
+          isResize: true,
+          useMSE: false,
+          useWCS: false,
+          autoWasm: true,
+          timeout: 10,
+          heartTimeout: 8,
+          heartTimeoutReplay: false,
+          loadingTimeout: 10,
+          loadingTimeoutReplay: false,
+          controlAutoHide: true,
+          debug: false,
+          operateBtns: { fullscreen: false, screenshot: false, play: false, audio: false, record: false },
+        });
+        jessibucaRef.current = player;
+        player.on("start", () => {
+          jessibucaPlaying = true;
+          if (watchdog) clearTimeout(watchdog);
+          setStatus("🔴 N9 en vivo · WS-FLV H.265 · búfer 250 ms");
+        });
+        player.on("error", (error: any) => {
+          fallbackJessibucaToHls(String(error || "error de decodificación/transporte"));
+        });
+        player.on("timeout", (type: any) => {
+          fallbackJessibucaToHls(String(type || "timeout"));
+        });
+        const wsUrl = flvUrl.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:");
+        watchdog = setTimeout(() => {
+          if (!cancelled && !jessibucaPlaying) fallbackJessibucaToHls("sin primer fotograma en 15s");
+        }, 15000);
+        await player.play(wsUrl);
+      } catch (e: any) {
+        fallbackJessibucaToHls(e?.message || String(e));
+      }
+    };
+
     const startFlv = async () => {
       if (!flvUrl) { fallbackToHls("sin URL FLV"); return; }
       activeTransport = "flv";
@@ -690,11 +791,10 @@ export function AvsIaStreamView({
     try { flvRef.current?.destroy?.(); } catch { /* noop */ }
     flvRef.current = null;
     const videoCodec = String(streamData?.video_codec || "").toUpperCase();
-    // flv.js 1.6.2 no decodifica HEVC/H.265. Para N9 Pro y cualquier
-    // terminal que publique H265, ir directo a HLS/MSE y evitar el intento
-    // FLV que termina en MediaError antes de activar el respaldo.
-    if (videoCodec === "H265" || videoCodec === "HEVC") {
-      setStatus("Códec H.265 detectado · iniciando HLS compatible…");
+    if (isN9Pro && (videoCodec === "H265" || videoCodec === "HEVC") && !jessibucaFallback) {
+      startJessibuca();
+    } else if (videoCodec === "H265" || videoCodec === "HEVC") {
+      setStatus("Códec H.265 detectado · iniciando HLS de respaldo…");
       tryPlayHls(1);
     } else if (flvUrl) {
       startFlv();
@@ -710,6 +810,9 @@ export function AvsIaStreamView({
       hlsRef.current = null;
       try { flvRef.current?.destroy?.(); } catch { /* noop */ }
       flvRef.current = null;
+      const jessibuca = jessibucaRef.current;
+      jessibucaRef.current = null;
+      try { void jessibuca?.destroy?.(); } catch { /* noop */ }
       video.removeEventListener("progress", catchUpToLive);
       video.removeEventListener("loadeddata", catchUpToLive);
       video.removeEventListener("canplay", catchUpToLive);
@@ -720,7 +823,7 @@ export function AvsIaStreamView({
       video.onstalled = null;
       video.onerror = null;
     };
-  }, [streamData?.flv_url, streamData?.hls_url]);
+  }, [streamData?.flv_url, streamData?.hls_url, streamData?.video_codec, isN9Pro, jessibucaFallback]);
 
   // Precargar HLS.js mientras el N9 espera su primer publish JT1078.
   // Evita sumar la descarga del reproductor después de encontrar el stream.
@@ -1384,23 +1487,34 @@ export function AvsIaStreamView({
         {/* Player */}
         <View style={styles.playerBox}>
           {Platform.OS === "web" && (streamData?.flv_url || streamData?.hls_url) ? (
-            React.createElement("video", {
-              ref: videoRef,
-              // En un stream FLV en vivo, los timestamps del DVR pueden
-              // comenzar en un valor distinto de cero. Los controles nativos
-              // presentan ese origen como tiempo transcurrido/buffer recorrido,
-              // aunque el operador acaba de abrir la sesión. No mostrar una
-              // línea de tiempo de VOD para una fuente live.
-              controls: false,
-              autoPlay: true,
-              muted: true,
-              playsInline: true,
-              onDoubleClick: () => {
-                const video = videoRef.current;
-                if (video?.requestFullscreen) video.requestFullscreen().catch(() => {});
-              },
-              style: { width: "100%", maxHeight: 520, backgroundColor: "#000", cursor: "pointer" },
-            })
+            <View style={{ width: "100%", height: 260, backgroundColor: "#000" }}>
+              {isN9Pro && ["H265", "HEVC"].includes(String(streamData?.video_codec || "").toUpperCase()) && !jessibucaFallback
+                ? React.createElement("div", {
+                    ref: jessibucaContainerRef,
+                    style: { width: "100%", height: "100%", backgroundColor: "#000", overflow: "hidden" },
+                  })
+                : null}
+              {React.createElement("video", {
+                ref: videoRef,
+                // Mantener el video nativo para Streamax y como respaldo HLS del N9.
+                controls: false,
+                autoPlay: true,
+                muted: true,
+                playsInline: true,
+                onDoubleClick: () => {
+                  const video = videoRef.current;
+                  if (video?.requestFullscreen) video.requestFullscreen().catch(() => {});
+                },
+                style: {
+                  width: "100%",
+                  maxHeight: 520,
+                  height: "100%",
+                  backgroundColor: "#000",
+                  cursor: "pointer",
+                  display: isN9Pro && ["H265", "HEVC"].includes(String(streamData?.video_codec || "").toUpperCase()) && !jessibucaFallback ? "none" : "block",
+                },
+              })}
+            </View>
           ) : starting ? (
             <View style={styles.center}>
               <ActivityIndicator color={colors.tactical.telemetry} />
