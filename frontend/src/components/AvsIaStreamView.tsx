@@ -154,6 +154,7 @@ export function AvsIaStreamView({
   // que el DVR cambie la cámara que está publicando en LKM.
   const [channel, setChannel] = useState(initialChannel === 2 ? 2 : 1);
   const [availableChannels, setAvailableChannels] = useState<number[]>([1, 2, 3, 4]);
+  const [isN9Pro, setIsN9Pro] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -166,6 +167,9 @@ export function AvsIaStreamView({
           ? result.channels.map((value: unknown) => Number(value))
               .filter((value: number) => Number.isInteger(value) && value >= 1 && value <= 64)
           : [];
+        if (!cancelled) {
+          setIsN9Pro(result?.is_n9 === true || String(result?.model || "").toUpperCase().includes("N9"));
+        }
         if (!cancelled && channels.length) {
           setAvailableChannels(channels);
           if (!channels.includes(channel)) setChannel(channels[0]);
@@ -320,7 +324,12 @@ export function AvsIaStreamView({
         // Sondeo adaptativo: más frecuente al inicio para tomar el primer
         // publish apenas LKM lo registra, sin aumentar la carga durante esperas largas.
         if (i > 0) {
-          const pollDelay = i <= 8 ? 300 : i <= 18 ? 600 : 1000;
+          // Perfil de baja latencia exclusivo del N9 Pro: detectar la
+          // publicación JT1078 con sondeos más cortos. Streamax conserva
+          // exactamente sus intervalos originales.
+          const pollDelay = isN9Pro
+            ? (i <= 24 ? 180 : i <= 40 ? 350 : 800)
+            : (i <= 8 ? 300 : i <= 18 ? 600 : 1000);
           await new Promise((res) => setTimeout(res, pollDelay));
         }
         try {
@@ -372,7 +381,7 @@ export function AvsIaStreamView({
       setStarting(false);
       startInFlightRef.current = false;
     }
-  }, [terminalId, hiQuality, channel, sessionExpired]);
+  }, [terminalId, hiQuality, channel, sessionExpired, isN9Pro]);
 
   // Arranca el stream automáticamente al entrar a la página
   React.useEffect(() => {
@@ -513,14 +522,22 @@ export function AvsIaStreamView({
         setStatus("Cargando HLS nativo de respaldo…");
       };
       if (!w.Hls) {
-        const sc = w.document.createElement("script");
-        sc.src = "https://cdn.jsdelivr.net/npm/hls.js@1.7.5/dist/hls.min.js";
-        sc.onload = () => tryPlayHls(attempt);
+        const existing = w.document.querySelector('script[data-sentinelx-hlsjs="1"]');
+        if (existing?.dataset?.loaded === "1") {
+          tryPlayHls(attempt);
+          return;
+        }
+        const sc = existing || w.document.createElement("script");
+        if (!existing) {
+          sc.src = "https://cdn.jsdelivr.net/npm/hls.js@1.7.5/dist/hls.min.js";
+          sc.dataset.sentinelxHlsjs = "1";
+        }
+        sc.onload = () => { sc.dataset.loaded = "1"; tryPlayHls(attempt); };
         sc.onerror = () => {
           if (canNative) playNative();
           else setErr("No se pudo cargar hls.js como respaldo");
         };
-        w.document.head.appendChild(sc);
+        if (!existing) w.document.head.appendChild(sc);
         return;
       }
       if (!w.Hls.isSupported()) {
@@ -682,6 +699,21 @@ export function AvsIaStreamView({
       video.onerror = null;
     };
   }, [streamData?.flv_url, streamData?.hls_url]);
+
+  // Precargar HLS.js mientras el N9 espera su primer publish JT1078.
+  // Evita sumar la descarga del reproductor después de encontrar el stream.
+  // No se ejecuta para Streamax ni modifica su arranque.
+  useEffect(() => {
+    if (!isN9Pro || Platform.OS !== "web") return;
+    const w = window as any;
+    if (w.Hls || w.document.querySelector('script[data-sentinelx-hlsjs="1"]')) return;
+    const script = w.document.createElement("script");
+    script.src = "https://cdn.jsdelivr.net/npm/hls.js@1.7.5/dist/hls.min.js";
+    script.dataset.sentinelxHlsjs = "1";
+    script.onload = () => { script.dataset.loaded = "1"; };
+    script.onerror = () => { script.dataset.failed = "1"; };
+    w.document.head.appendChild(script);
+  }, [isN9Pro]);
 
   // ── Talkback LKM-WS ─────────────────────────────────────────────
   // Flujo: getUserMedia → AudioContext/AudioWorklet → downsample a
