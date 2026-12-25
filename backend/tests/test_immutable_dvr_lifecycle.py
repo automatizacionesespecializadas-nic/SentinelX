@@ -161,6 +161,51 @@ def test_assignment_delete_and_iccid_reuse_create_new_immutable_lifecycle():
     _run(scenario())
 
 
+def test_jt808_terminal_id_can_be_assigned_without_iccid():
+    async def scenario():
+        client, db = _new_db()
+        try:
+            await db.command("ping")
+            terminal_id = "088127000001"
+            internal_id = str(uuid.uuid4())
+            await db.empresas.insert_one({"id": "tenant-A", "deleted_at": None})
+            await db.avs_ia_terminals.insert_one({
+                "terminal_id": terminal_id,
+                "internal_device_id": internal_id,
+                "manufacturer": "ULTRAVISION",
+                "model": "N9 Pro",
+                "deleted_at": None,
+                "assignment_status": "unassigned",
+                "first_seen_at": datetime.now(timezone.utc),
+            })
+
+            result = await ENDPOINTS["avs_ia_terminal_assignment"](
+                terminal_id,
+                FakeRequest(db, {"alias": "N9 Pro de prueba"}),
+                _user(),
+            )
+            assert result["terminal_id"] == terminal_id
+            assert result["internal_device_id"] == internal_id
+            assert result["dvr_id"].startswith("DVR-")
+
+            assigned = await db.avs_ia_terminals.find_one({"terminal_id": terminal_id})
+            assert assigned["tenant_id"] == "tenant-A"
+            assert assigned["assignment_status"] == "assigned"
+            assert assigned["identity_method"] == "terminal_id"
+            assert assigned["iccid_claim_active"] is False
+            assert await db.avs_ia_iccid_claims.count_documents({}) == 0
+
+            device = await db.avs_ia_devices.find_one({"_id": internal_id})
+            assert device["active_terminal_id"] == terminal_id
+            assert device["tenant_id"] == "tenant-A"
+            assert "active_iccid" not in device
+            assert device["terminal_ids"] == [terminal_id]
+        finally:
+            await client.drop_database(db.name)
+            client.close()
+    _run(scenario())
+
+
 def test_new_sim_can_be_explicitly_linked_to_existing_physical_dvr():
     async def scenario():
         client, db = _new_db()
