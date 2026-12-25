@@ -7261,6 +7261,42 @@ async def avs_ia_terminal_resolve_by_sim(
     }
 
 
+@avs_ia_router.get("/stream/channels")
+async def avs_ia_stream_channels(
+    request: Request,
+    terminal_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Devuelve canales por familia de DVR; no modifica el flujo de comandos JT1078."""
+    db = request.app.state.db
+    identity = await _require_active_dvr_identity(db, terminal_id)
+    terminal = await db.avs_ia_terminals.find_one(
+        {"terminal_id": terminal_id},
+        {"_id": 0, "manufacturer": 1, "model": 1, "channel_count": 1, "channels": 1},
+    ) or {}
+    manufacturer = str(terminal.get("manufacturer") or "").strip().upper()
+    model = str(terminal.get("model") or "").strip().upper()
+    # El N9 Pro observado publica CH1 y CH2. Aplicar el límite solo a esta
+    # familia evita alterar la distribución ya establecida de Streamax.
+    is_n9 = "N9" in model or ("ULTRAVISION" in manufacturer and "N9" in model)
+    configured = terminal.get("channels")
+    if isinstance(configured, list):
+        channels = sorted({int(ch) for ch in configured if str(ch).isdigit() and 1 <= int(ch) <= 64})
+    elif is_n9:
+        channels = [1, 2]
+    else:
+        count = terminal.get("channel_count")
+        count = int(count) if isinstance(count, (int, float)) and 1 <= int(count) <= 64 else 4
+        channels = list(range(1, count + 1))
+    if not channels:
+        channels = [1, 2] if is_n9 else [1, 2, 3, 4]
+    return {
+        "ok": True, "terminal_id": terminal_id, "manufacturer": manufacturer,
+        "model": model, "channels": channels,
+        "channel_source": "n9pro_profile" if is_n9 else ("device_config" if configured else "device_profile"),
+    }
+
+
 @avs_ia_router.get("/terminals/resolve-by-terminal-id")
 async def avs_ia_terminal_resolve_by_terminal_id(
     request: Request,
