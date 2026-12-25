@@ -589,17 +589,26 @@ async def _process_pending_doc(coll, doc) -> None:
 
     if cmd == "capture_photo":
         try:
+            capture_terminal = await coll.database["avs_ia_terminals"].find_one(
+                {"terminal_id": tid}, {"_id": 0, "model": 1, "manufacturer": 1}
+            ) or {}
+            capture_model = str(capture_terminal.get("model") or "").strip().upper()
+            is_n9_capture = "N9" in capture_model
+            # N9 Pro stores the image first; 0x0805 returns its media ID and
+            # the receiver requests the file with 0x8805. Streamax keeps 0.
+            save_flag = 1 if is_n9_capture else 0
             res = await send_camera_capture_cmd(
                 terminal_id=tid,
                 channel=int(params.get("channel", 2)),
+                save_flag=save_flag,
             )
             await coll.update_one({"_id": doc["_id"]}, {"$set": {
                 "status": "sent", "sent_at": _utcnow(), "result": res,
                 "jt_msg_id": "0x8801", "jt_seq": int(res["seq"]),
                 "ack_status": "pending", "ack_deadline_at": _utcnow(),
             }})
-            log.info("JT808 0x8801 photo capture sent terminal=%s alert_id=%s seq=%s",
-                     tid, params.get("alert_id"), res.get("seq"))
+            log.info("JT808 0x8801 photo capture sent terminal=%s alert_id=%s seq=%s save_flag=%s model=%s",
+                     tid, params.get("alert_id"), res.get("seq"), save_flag, capture_model)
         except TerminalNotConnectedError:
             retry_at = _utcnow() + timedelta(seconds=30)
             await coll.update_one({"_id": doc["_id"]}, {"$set": {
