@@ -1267,6 +1267,22 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             logger.info(f"[avs-ia] → 0x8107 Query Terminal Property enviado a {resolved_id}")
         except Exception:
             logger.exception(f"Error enviando 0x8107 a {resolved_id}")
+
+        # N9 Pro low-latency diagnosis: query ONLY JT/T 1078 per-channel
+        # video parameters (0x0077). Read-only; do not alter any setting here.
+        # This lets the 0x0104 response preserve every existing channel value
+        # before a narrowly-scoped GOP update is considered.
+        if str(resolved_id).lstrip("0") == "88127000001" and not getattr(writer, "_avs_ia_n9_gop_query_sent", False):
+            try:
+                q_seq = _next_server_seq(resolved_id)
+                q_body = bytes([1]) + struct.pack(">I", 0x00000077)
+                writer.write(build_packet(0x8104, term_bcd, q_seq, q_body))
+                await writer.drain()
+                writer._avs_ia_n9_gop_query_sent = True  # type: ignore[attr-defined]
+                writer._avs_ia_n9_gop_query_seq = q_seq  # type: ignore[attr-defined]
+                logger.info("[avs-ia][n9-gop] read-only 0x8104 query 0x0077 sent terminal=%s seq=%s", resolved_id, q_seq)
+            except Exception:
+                logger.exception("[avs-ia][n9-gop] failed sending 0x0077 parameter query terminal=%s", resolved_id)
         return
 
     # ── Respuesta a Query Parameters (0x0104) ─────────────────────────
@@ -1297,6 +1313,46 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         logger.info("[avs-ia][identity-diag] 0x0104 iccid=%s response_seq=%s params=%s errors=%s raw=%s",
                     iccid or "unknown", diagnostic.get("response_seq"),
                     diagnostic.get("parsed_count"), diagnostic.get("parse_errors"), body.hex())
+
+        # Apply a channel-2-only GOP reduction on the verified N9 Pro.
+        # JT/T 1078 table 6 defines 0x0077 as count + 21-byte entries;
+        # entry offsets: logical channel=0, mode=1, resolution=2,
+        # real-time keyframe interval WORD=3..4. Preserve every other byte.
+        expected_seq = getattr(writer, "_avs_ia_n9_gop_query_seq", None)
+        response_seq = diagnostic.get("response_seq")
+        if (str(getattr(writer, "_avs_ia_resolved_id", "")).lstrip("0") == "88127000001"
+                and expected_seq is not None and response_seq == expected_seq
+                and not getattr(writer, "_avs_ia_n9_gop_tune_sent", False)):
+            param = next((p for p in diagnostic.get("parameters", []) if p.get("id") == 0x00000077), None)
+            raw_hex = str((param or {}).get("raw_hex") or "")
+            try:
+                value = bytearray.fromhex(raw_hex)
+                if not value or len(value) != 1 + int(value[0]) * 21:
+                    raise ValueError("0x0077 payload length does not match channel count")
+                channel_entry = None
+                for entry_index in range(int(value[0])):
+                    start = 1 + entry_index * 21
+                    if value[start] == 2:  # logical channel 2 only
+                        channel_entry = start
+                        break
+                if channel_entry is None:
+                    raise ValueError("0x0077 response contains no logical channel 2")
+                current_gop = int.from_bytes(value[channel_entry + 3:channel_entry + 5], "big")
+                if current_gop <= 25:
+                    logger.info("[avs-ia][n9-gop] channel2 GOP already <=25 frames; no write current=%s", current_gop)
+                else:
+                    value[channel_entry + 3:channel_entry + 5] = (25).to_bytes(2, "big")
+                    param_body = bytes([1]) + struct.pack(">I", 0x00000077) + bytes([len(value)]) + bytes(value)
+                    set_seq = _next_server_seq(getattr(writer, "_avs_ia_resolved_id", "88127000001"))
+                    writer.write(build_packet(0x8103, term_bcd, set_seq, param_body))
+                    await writer.drain()
+                    writer._avs_ia_n9_gop_tune_sent = True  # type: ignore[attr-defined]
+                    writer._avs_ia_n9_gop_tune_seq = set_seq  # type: ignore[attr-defined]
+                    logger.warning("[avs-ia][n9-gop] sent channel2-only 0x8103: GOP %s -> 25 frames (~1s at 25fps), preserved other 0x0077 fields seq=%s",
+                                   current_gop, set_seq)
+            except Exception as tune_error:
+                logger.warning("[avs-ia][n9-gop] no parameter write; cannot safely preserve channel config: %s raw=%s",
+                               tune_error, raw_hex)
         return
 
     # ── Respuesta a Query Terminal Property (0x0107) ────────────────────
