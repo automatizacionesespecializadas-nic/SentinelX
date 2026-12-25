@@ -119,7 +119,7 @@ for _name in ("asyncio", "uvicorn.error"):
 # que afecta el flujo de resolución de identidad. Se publica en el
 # heartbeat y en /debug/identity-resolve-open para que pueda confirmarse
 # sin ambigüedades qué versión está corriendo en Railway.
-HANDLER_VERSION = "v4.15-immutable-dvr-identity"
+HANDLER_VERSION = "v4.16-universal-jt808-terminal-first"
 
 # terminal_id (12 dígitos BCD en hex str) → StreamWriter
 active_connections: Dict[str, asyncio.StreamWriter] = {}
@@ -742,71 +742,83 @@ def _ascii_clean(b: bytes) -> str:
 
 
 def _parse_register_body(body: bytes) -> Dict[str, Any]:
-    """Extrae `resolved_terminal_id`, `manufacturer`, `model`,
-    `vehicle_plate`, `serial_number`, `province`, `city` del body
-    del 0x0100 (Register).
+    """Parse standard JT808 register layouts plus vendor-neutral ASCII IDs.
 
-    Soporta dos layouts observados en el campo:
-      A) JT/T 808-2013 estándar:
-         [province:2][city:2][manufacturer:5][model:20][terminal_id:7]
-         [plate_color:1][plate_number:resto GBK]
-      B) JT/T 808-2011 compact (algunas Streamax / cámaras legadas):
-         [province:2][city:2][manufacturer:5][model:8][terminal_id:7]...
-
-    Heurística: priorizamos la variante cuyo campo `terminal_id` tenga
-    ≥ 3 chars ASCII imprimibles. Si ambas, 2013 por ser más estándar.
-    Devuelve dict con los campos no-vacíos encontrados y los candidatos
-    para diagnóstico.
+    Standard 2013/legacy offsets remain first priority for Streamax. Some
+    terminals (including the captured N9 Pro) append a 8..16 digit device ID
+    outside those fixed fields; scan only numeric runs and never mistake an
+    18..22 digit ICCID for the terminal ID.
     """
     out: Dict[str, Any] = {"raw_body_hex": body.hex()}
-    if len(body) < 25:
+    if len(body) < 4:
         return out
+
     try:
         out["province"] = struct.unpack(">H", body[0:2])[0]
         out["city"] = struct.unpack(">H", body[2:4])[0]
-        out["manufacturer"] = _ascii_clean(body[4:9])
     except Exception:
-        return out
+        pass
+
+    manufacturer = _ascii_clean(body[4:9]) if len(body) >= 9 else ""
+    if manufacturer and manufacturer.strip("0").strip():
+        out["manufacturer"] = manufacturer
 
     cand_2013_id = _ascii_clean(body[29:36]) if len(body) >= 36 else ""
     cand_2013_model = _ascii_clean(body[9:29]) if len(body) >= 29 else ""
     cand_2011_id = _ascii_clean(body[17:24]) if len(body) >= 24 else ""
     cand_2011_model = _ascii_clean(body[9:17]) if len(body) >= 17 else ""
 
+    def valid_vendor_id(value: str) -> bool:
+        value = str(value or "").strip()
+        return bool(3 <= len(value) <= 20 and re.fullmatch(r"[A-Za-z0-9_-]+", value)
+                    and value.strip("0") and not re.fullmatch(r"(?i)(unknown|pro|none|null)", value))
+
     chosen_id = ""
     chosen_model = ""
     layout = None
     plate_off = 0
-    if cand_2013_id and len(cand_2013_id) >= 3:
+    if valid_vendor_id(cand_2013_id):
         chosen_id, chosen_model, layout, plate_off = cand_2013_id, cand_2013_model, "2013", 36
-    elif cand_2011_id and len(cand_2011_id) >= 3:
+    elif valid_vendor_id(cand_2011_id):
         chosen_id, chosen_model, layout, plate_off = cand_2011_id, cand_2011_model, "2011", 24
-    else:
-        out["cand_2013_id"] = cand_2013_id
-        out["cand_2013_model"] = cand_2013_model
-        out["cand_2011_id"] = cand_2011_id
-        out["cand_2011_model"] = cand_2011_model
+
+    if chosen_id:
+        out["layout"] = layout
+        if chosen_model:
+            out["model"] = chosen_model
+        out["resolved_terminal_id"] = chosen_id
+        out["serial_number"] = chosen_id
+        try:
+            if len(body) > plate_off + 1:
+                out["plate_color"] = body[plate_off]
+                plate = body[plate_off + 1:].decode("gbk", "replace").rstrip("\x00").strip()
+                plate = "".join(c for c in plate if c.isprintable())
+                if plate:
+                    out["vehicle_plate"] = plate
+        except Exception:
+            pass
         return out
 
-    out["layout"] = layout
-    out["model"] = chosen_model
-    out["resolved_terminal_id"] = chosen_id
-    out["serial_number"] = chosen_id
+    # Vendor-neutral extension: a numeric terminal ID can appear after the
+    # standard register fields. ICCIDs (18..22 digits) are intentionally excluded.
+    numeric_runs = re.findall(rb"(?<![0-9])[0-9]{8,16}(?![0-9])", body)
+    numeric_candidates = [item.decode("ascii") for item in numeric_runs
+                          if item.strip(b"0") and len(item) <= 16]
+    if numeric_candidates:
+        chosen_id = numeric_candidates[-1]
+        out["layout"] = "vendor_ascii_scan"
+        out["resolved_terminal_id"] = chosen_id
+        out["serial_number"] = chosen_id
 
-    try:
-        if len(body) > plate_off + 1:
-            out["plate_color"] = body[plate_off]
-            plate_bytes = body[plate_off + 1 :]
-            try:
-                plate = plate_bytes.decode("gbk", "replace").rstrip("\x00").strip()
-            except Exception:
-                plate = _ascii_clean(plate_bytes)
-            plate = "".join(c for c in plate if c.isprintable())
-            if plate:
-                out["vehicle_plate"] = plate
-    except Exception:
-        pass
-
+    # Report model hints only when explicitly present in the payload.
+    ascii_body = body.decode("ascii", "ignore")
+    model_match = re.search(r"(?i)(AD\\s*Plus(?:\\s*2\\.0)?|N9\\s*Pro|N6|N5)", ascii_body)
+    if model_match:
+        out["model"] = re.sub(r"\\s+", " ", model_match.group(0)).strip()
+    out["cand_2013_id"] = cand_2013_id
+    out["cand_2013_model"] = cand_2013_model
+    out["cand_2011_id"] = cand_2011_id
+    out["cand_2011_model"] = cand_2011_model
     return out
 
 
@@ -1136,8 +1148,8 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
             "last_seen_at": datetime.now(timezone.utc),
             "last_peer": f"{peer[0]}:{peer[1]}" if peer else None,
             "peer_ip": peer[0] if peer else None,
-            "manufacturer": register_info.get("manufacturer") or "Streamax",
-            "model": register_info.get("model") or "AD Plus",
+            "manufacturer": register_info.get("manufacturer") or "Unknown",
+            "model": register_info.get("model") or "Unknown",
             "protocol": parsed.get("protocol") or "JT808-2013",
             "connection_status": "online",
         }
@@ -1307,14 +1319,25 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
         except Exception:
             logger.exception("No se pudo guardar diagnóstico JT808 0x0107")
 
-        iccid = prop.get("iccid", "").strip()
-        new_id = None
-        if iccid and iccid != "0" * len(iccid):
-            new_id = iccid  # lo usamos como identidad canónica
-
-        # Recuperamos el id actual (puede ser "unknown-..." si la cámara
-        # llegó con header BCD en ceros y body vacío en el 0x0100).
+        iccid = str(prop.get("iccid") or "").strip()
+        property_terminal_id = str(prop.get("terminal_id") or "").strip()
         old_id = getattr(writer, "_avs_ia_resolved_id", None)
+
+        def _valid_terminal_identity(value: Any) -> bool:
+            candidate = str(value or "").strip()
+            return bool(3 <= len(candidate) <= 20
+                        and re.fullmatch(r"[A-Za-z0-9_-]+", candidate)
+                        and candidate.strip("0")
+                        and not re.fullmatch(r"(?i)(unknown|pro|none|null)", candidate)
+                        and not candidate.startswith("unknown-"))
+
+        # Priority is device-supplied Terminal ID (0x0100/0x0107), then
+        # ICCID only when no usable terminal identifier exists.
+        new_id = property_terminal_id if _valid_terminal_identity(property_terminal_id) else None
+        if not new_id and _valid_terminal_identity(old_id):
+            new_id = old_id
+        if not new_id and re.fullmatch(r"\\d{18,22}", iccid) and iccid != "0" * len(iccid):
+            new_id = iccid
         existing_terminal_identity = await db.avs_ia_terminals.find_one(
             {"terminal_id": old_id}, {"_id": 0, "internal_device_id": 1, "dvr_id": 1}
         ) if old_id else None
@@ -1450,7 +1473,7 @@ async def _handle_frame(db, writer: asyncio.StreamWriter, frame: bytes, parsed_o
                     "$set": set_fields,
                     "$setOnInsert": {
                         "first_seen_at": datetime.now(timezone.utc),
-                        "protocol": "JT808-2013",
+                        "protocol": getattr(writer, "_avs_ia_protocol", parsed.get("protocol") or "JT808-2013"),
                     },
                 },
                 upsert=True,
