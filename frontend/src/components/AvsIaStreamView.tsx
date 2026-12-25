@@ -554,6 +554,10 @@ export function AvsIaStreamView({
         if (!cancelled && attempt < 10) tryPlayHls(attempt + 1);
       }, 12000);
       try {
+        if (hlsCatchUpHandler) {
+          video.removeEventListener("timeupdate", hlsCatchUpHandler);
+          hlsCatchUpHandler = null;
+        }
         try { hlsRef.current?.destroy?.(); } catch { /* noop */ }
         // H.265/N9 Pro uses HLS because flv.js cannot decode HEVC.
         // Its server publishes 2-second TS segments; target a shorter live edge
