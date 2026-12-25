@@ -7265,6 +7265,46 @@ async def avs_ia_terminal_resolve_by_sim(
     }
 
 
+@avs_ia_router.get("/terminals/resolve-by-terminal-id")
+async def avs_ia_terminal_resolve_by_terminal_id(
+    request: Request,
+    terminal_id: str,
+    user: CurrentUser = Depends(require_roles("admin_empresa", "super_admin")),
+):
+    """Resuelve un terminal JT808 por su identificador completo, sin exigir ICCID."""
+    needle = re.sub(r"\D", "", str(terminal_id or ""))
+    if not re.fullmatch(r"\d{6,20}", needle):
+        raise HTTPException(status_code=422, detail="Ingresá el Terminal ID JT808 completo (6 a 20 dígitos).")
+    db = request.app.state.db
+    terminal = await db.avs_ia_terminals.find_one(
+        {"terminal_id": needle, "superseded_by": {"$in": [None, ""]}},
+        {"_id": 0, "terminal_id": 1, "internal_device_id": 1, "alias": 1, "model": 1,
+         "manufacturer": 1, "vehicle_plate": 1, "tenant_id": 1, "empresa_id": 1,
+         "assignment_status": 1, "deleted_at": 1, "last_seen_at": 1, "last_register_at": 1},
+    )
+    if not terminal:
+        return {"ok": False, "status": "not_found",
+                "message": "Ese Terminal ID todavía no aparece conectado a AVS-IA. Verificá que el DVR esté encendido y conectado por JT808."}
+    company_id = str(user.empresa_id or "").strip()
+    assigned_tenant = str(terminal.get("tenant_id") or terminal.get("empresa_id") or "").strip()
+    released = bool(terminal.get("deleted_at") or terminal.get("assignment_status") in ("deleted", "released"))
+    if assigned_tenant and not released:
+        if assigned_tenant != company_id and user.role != "super_admin":
+            return {"ok": False, "status": "assigned_elsewhere",
+                    "message": "Este Terminal ID ya está vinculado a otra empresa. Contactá a un super administrador."}
+        return {"ok": False, "status": "already_assigned",
+                "message": "Este DVR ya está registrado en tu empresa."}
+    return {
+        "ok": True, "status": "matched", "terminal_id": terminal["terminal_id"],
+        "internal_device_id": terminal.get("internal_device_id"),
+        "alias": terminal.get("alias"), "model": terminal.get("model"),
+        "manufacturer": terminal.get("manufacturer"),
+        "vehicle_plate": terminal.get("vehicle_plate"),
+        "last_seen_at": terminal.get("last_seen_at") or terminal.get("last_register_at"),
+        "released_for_reassignment": released, "identity_method": "terminal_id",
+    }
+
+
 @avs_ia_router.put("/terminals/{terminal_id}/assignment")
 async def avs_ia_terminal_assignment(
     terminal_id: str,
@@ -7315,19 +7355,20 @@ async def avs_ia_terminal_assignment(
             raise HTTPException(status_code=409, detail="Este DVR ya está vinculado a otro tenant. Solicite la reasignación a un super administrador.")
         raise HTTPException(status_code=409, detail="Este DVR ya está registrado en tu empresa. Eliminá primero el registro existente para liberar su ID de SIM.")
     iccid = str(terminal.get("iccid") or "").strip()
-    if not re.fullmatch(r"\d{18,22}", iccid):
-        raise HTTPException(status_code=409, detail="El DVR todavía no tiene un ICCID verificado por JT808. No se puede asignar.")
-    iccid_conflict = await db.avs_ia_terminals.find_one(
-        {
-            "$or": [{"iccid": iccid}, {"terminal_id": iccid}],
-            "deleted_at": None,
-            "superseded_by": {"$exists": False},
-            "terminal_id": {"$ne": terminal_id},
-        },
-        {"_id": 0, "terminal_id": 1, "tenant_id": 1},
-    )
-    if iccid_conflict:
-        raise HTTPException(status_code=409, detail="Este ICCID ya está registrado en otro DVR activo. No se asignó para evitar mezclar historiales.")
+    has_iccid = bool(re.fullmatch(r"\d{18,22}", iccid))
+    # ICCID es preferente, pero no obligatorio: JT808 Terminal ID es suficiente.
+    if has_iccid:
+        iccid_conflict = await db.avs_ia_terminals.find_one(
+            {
+                "$or": [{"iccid": iccid}, {"terminal_id": iccid}],
+                "deleted_at": None,
+                "superseded_by": {"$exists": False},
+                "terminal_id": {"$ne": terminal_id},
+            },
+            {"_id": 0, "terminal_id": 1, "tenant_id": 1},
+        )
+        if iccid_conflict:
+            raise HTTPException(status_code=409, detail="Este ICCID ya está registrado en otro DVR activo. No se asignó para evitar mezclar historiales.")
     now = datetime.now(timezone.utc)
     # Reutilizar un ICCID liberado crea una identidad nueva. Archivamos el UUID
     # anterior y lo fijamos en los eventos históricos que aún no lo tenían.
@@ -7343,7 +7384,7 @@ async def avs_ia_terminal_assignment(
         history_snapshot = {
             "internal_device_id": old_internal_id,
             "terminal_id": terminal_id,
-            "iccid": iccid,
+            "iccid": iccid if has_iccid else None,
             "tenant_id": terminal.get("tenant_id"),
             "empresa_id": terminal.get("empresa_id"),
             "vehicle_plate": terminal.get("vehicle_plate"),
@@ -7392,7 +7433,8 @@ async def avs_ia_terminal_assignment(
     assignment_fields = {
         "dvr_id": dvr_id,
         "internal_device_id": next_internal_device_id,
-        "iccid_claim_active": True,
+        "iccid_claim_active": has_iccid,
+        "identity_method": "iccid" if has_iccid else "terminal_id",
         "tenant_id": tenant_id, "empresa_id": tenant_id, "cliente_id": None,
         "cliente_nombre": None, "assignment_status": "assigned",
         "assignment_updated_at": now, "assignment_updated_by": user.user_id,
@@ -7449,9 +7491,11 @@ async def avs_ia_terminal_assignment(
         )
         assignment_fields["first_assigned_at"] = now
 
-    claim_ok = await _claim_active_iccid(
-        db, iccid, next_internal_device_id, terminal_id, tenant_id, now,
-    )
+    claim_ok = True
+    if has_iccid:
+        claim_ok = await _claim_active_iccid(
+            db, iccid, next_internal_device_id, terminal_id, tenant_id, now,
+        )
     if not claim_ok:
         raise HTTPException(status_code=409, detail="El ICCID ya está reclamado por otro DVR. No se modificó la asignación.")
 
@@ -7459,7 +7503,8 @@ async def avs_ia_terminal_assignment(
     dvr_identity = await _get_or_create_dvr_identity(db, next_internal_device_id, now)
     dvr_id = str(dvr_identity.get("dvr_id") or "").strip()
     if not dvr_id:
-        await _release_iccid_claim(db, iccid, next_internal_device_id, now, "dvr_id_creation_failed")
+        if has_iccid:
+            await _release_iccid_claim(db, iccid, next_internal_device_id, now, "dvr_id_creation_failed")
         raise HTTPException(status_code=500, detail="No se pudo generar el DVR_ID permanente")
     assignment_fields["dvr_id"] = dvr_id
     assignment_update_query = {
@@ -7477,9 +7522,10 @@ async def avs_ia_terminal_assignment(
     )
     if not assignment_result.matched_count:
         if released:
-            await _release_iccid_claim(
-                db, iccid, next_internal_device_id, now, "assignment_compare_and_set_failed",
-            )
+            if has_iccid:
+                await _release_iccid_claim(
+                    db, iccid, next_internal_device_id, now, "assignment_compare_and_set_failed",
+                )
         raise HTTPException(status_code=409, detail="El DVR cambió mientras se procesaba la asignación. Actualizá la lista e intentá nuevamente.")
     # Bienvenida automática al vincular el DVR: idempotente por terminal y
     # fecha local. El dispatcher TCP la enviará cuando el equipo esté conectado.
@@ -7527,26 +7573,25 @@ async def avs_ia_terminal_assignment(
         for item in linked_sim_rows
         if re.fullmatch(r"\d{18,22}", str(item.get("iccid") or "").strip())
     ]
-    if not any(item.get("iccid") == iccid and item.get("terminal_id") == terminal_id
-               for item in iccid_history_entries):
+    if has_iccid and not any(item.get("iccid") == iccid and item.get("terminal_id") == terminal_id
+                             for item in iccid_history_entries):
         iccid_history_entries.append({
             "iccid": iccid, "terminal_id": terminal_id, "assigned_at": now,
         })
-    await db.avs_ia_devices.update_one(
-        {"_id": next_internal_device_id},
-        {"$set": {"tenant_id": tenant_id, "empresa_id": tenant_id, "alias": alias,
-                  "vehicle_plate": vehicle_plate or None, "vin": vehicle_vin or None,
-                  "driver_id": assignment_fields.get("driver_id"),
-                  "driver_name": assignment_fields.get("driver_name"),
-                  "driver_code": assignment_fields.get("driver_code"),
-                  "active_iccid": iccid, "active_terminal_id": terminal_id,
-                  "iccid_updated_at": now,
-                  "status": "active", "updated_at": now},
-         "$addToSet": {
-             "terminal_ids": terminal_id,
-             "iccid_history": {"$each": iccid_history_entries},
-         }},
-    )
+    device_set = {
+        "tenant_id": tenant_id, "empresa_id": tenant_id, "alias": alias,
+        "vehicle_plate": vehicle_plate or None, "vin": vehicle_vin or None,
+        "driver_id": assignment_fields.get("driver_id"),
+        "driver_name": assignment_fields.get("driver_name"),
+        "driver_code": assignment_fields.get("driver_code"),
+        "active_terminal_id": terminal_id, "status": "active", "updated_at": now,
+    }
+    if has_iccid:
+        device_set.update({"active_iccid": iccid, "iccid_updated_at": now})
+    device_update = {"$set": device_set, "$addToSet": {"terminal_ids": terminal_id}}
+    if iccid_history_entries:
+        device_update["$addToSet"]["iccid_history"] = {"$each": iccid_history_entries}
+    await db.avs_ia_devices.update_one({"_id": next_internal_device_id}, device_update)
     return {"ok": True, "message": "DVR vinculado correctamente a la empresa", "terminal_id": terminal_id,
             "dvr_id": dvr_id,
             "internal_device_id": next_internal_device_id,
