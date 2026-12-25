@@ -435,25 +435,19 @@ export function AvsIaPanel() {
     const digits = dvrIdInput.replace(/\D/g, "");
     setDvrResolvedTerminal(null);
     setDvrLinkMessage(null);
-    if (!/^\d{6,20}$/.test(digits)) {
-      setDvrLinkMessage({ ok: false, text: "Ingresá un Terminal ID JT808 (6 a 20 dígitos) o los 6 dígitos del SIM." });
+    if (!/^\d{6}$/.test(digits)) {
+      setDvrLinkMessage({ ok: false, text: "Ingresá exactamente los 6 dígitos del SIM." });
       return;
     }
     setDvrValidating(true);
     try {
       const token = await getToken();
-      // Primero se consulta el Terminal ID exacto. Si son 6 dígitos y no
-      // existe como Terminal ID, se intenta el método heredado por SIM.
-      let result: any = await apiGet(
-        "/api/avs-ia/terminals/resolve-by-terminal-id?terminal_id=" + encodeURIComponent(digits),
+      // Regla histórica SentinelX: los seis dígitos son terminal_id[-7:-1].
+      // El último dígito del Terminal ID completo se usa como ancla de coincidencia.
+      const result: any = await apiGet(
+        "/api/avs-ia/terminals/resolve-by-sim?digits=" + encodeURIComponent(digits),
         token,
       );
-      if (!result?.ok && result?.status === "not_found" && digits.length === 6) {
-        result = await apiGet(
-          "/api/avs-ia/terminals/resolve-by-sim?digits=" + encodeURIComponent(digits),
-          token,
-        );
-      }
       if (!result?.ok || result?.status !== "matched" || !result?.terminal_id) {
         setDvrLinkMessage({ ok: false, text: result?.message || "No se pudo validar el DVR." });
         return;
@@ -461,7 +455,7 @@ export function AvsIaPanel() {
       setDvrResolvedTerminal(result);
       setDvrLinkMessage({
         ok: true,
-        text: \`DVR encontrado y validado: \${result.terminal_id}\${result.model ? " · " + result.model : ""}\${result.vehicle_plate ? " · Placa " + result.vehicle_plate : ""}\${result.identity_method === "terminal_id" ? " · Terminal ID" : " · SIM"}\`,
+        text: `DVR encontrado y validado: ${result.terminal_id}${result.model ? " · " + result.model : ""}${result.vehicle_plate ? " · Placa " + result.vehicle_plate : ""} · SIM`,
       });
     } catch (e: any) {
       setDvrLinkMessage({ ok: false, text: (e?.message || String(e)).replace(/^HTTP \d+: /, "") });
@@ -1532,11 +1526,11 @@ fallback.addEventListener('click',()=>window.location.href=src);
                 testID="avs-ia-existing-dvr-select"
               />
               <Text style={[styles.metaTxt, { marginTop: 5 }]}>
-                Podés identificar el equipo con los 6 dígitos del SIM o con el Terminal ID JT808 completo. Si no hay ICCID, el Terminal ID será el identificador de registro; nunca se asociará automáticamente por placa.
+                Ingresá los seis dígitos derivados del Terminal ID JT808 (posiciones -7 a -2). SentinelX recuperará y validará el Terminal ID completo; nunca se asociará automáticamente por placa.
               </Text>
             </View>
             {[
-              { label: "SIM (6 dígitos) o Terminal ID JT808 (6–20 dígitos)", value: dvrIdInput, setter: (value: string) => { setDvrIdInput(value.replace(/\D/g, "").slice(0, 20)); setDvrResolvedTerminal(null); setDvrLinkMessage(null); }, placeholder: "Ej. 123456 o 088127000001", required: true, autoCap: "none" as const },
+              { label: "SIM (6 dígitos)", value: dvrIdInput, setter: (value: string) => { setDvrIdInput(value.replace(/\D/g, "").slice(0, 6)); setDvrResolvedTerminal(null); setDvrLinkMessage(null); }, placeholder: "Ej. 123456 o 088127000001", required: true, autoCap: "none" as const },
               { label: "Marca y modelo del vehículo", value: dvrNameInput, setter: setDvrNameInput, placeholder: "Ej. Suzuki Dzire", required: true, autoCap: "words" as const },
               { label: "Placa del vehículo", value: dvrPlateInput, setter: setDvrPlateInput, placeholder: "Ej. M 123456", required: false, autoCap: "characters" as const },
               { label: "VIN del vehículo", value: dvrVinInput, setter: setDvrVinInput, placeholder: "Número de chasis / VIN", required: false, autoCap: "characters" as const },
