@@ -9953,23 +9953,36 @@ async def send_subiao_attachment_request(
     return {"ok": True, "seq": server_seq, "jt_msg_id": "0x9208", "alarm_id": alarm,
             "server_host": host, "server_port": port}
 
-async def send_camera_capture_cmd(*, terminal_id: str, channel: int = 2) -> dict:
-    """Send JT/T 808 0x8801 for one immediate photo, real-time upload."""
+async def send_camera_capture_cmd(
+    *, terminal_id: str, channel: int = 2, save_flag: int = 0
+) -> dict:
+    """Send JT/T 808 0x8801 for one immediate photo."""
     writer = active_connections.get(terminal_id)
     if not writer:
         raise TerminalNotConnectedError(terminal_id)
     if not 1 <= int(channel) <= 255:
         raise ValueError("channel must be between 1 and 255")
+    if int(save_flag) not in (0, 1):
+        raise ValueError("save_flag must be 0 (real-time) or 1 (store then retrieve)")
     term_bcd = getattr(writer, "_avs_ia_header_bcd", None)
     if term_bcd is None:
         raise ValueError("Original terminal BCD header is unavailable")
-    # channel, photo count=1, interval=0, save=0 (upload now), max resolution, quality=1.
-    body = bytes([int(channel)]) + struct.pack(">HHBBBBBBB", 1, 0, 0, 0xFF, 1, 128, 64, 64, 128)
+    # For stored captures, 0x0805 returns the media ID and the platform
+    # retrieves it with 0x8805. N9 Pro uses this reliable stored-media path.
+    body = bytes([int(channel)]) + struct.pack(
+        ">HHBBBBBBB", 1, 0, int(save_flag), 0xFF, 1, 128, 64, 64, 128
+    )
     server_seq = _next_server_seq(terminal_id)
     writer.write(build_packet(0x8801, term_bcd, server_seq, body))
     await writer.drain()
-    logger.info("[avs-ia] -> JT808 0x8801 photo capture terminal=%s seq=%s channel=%s", terminal_id, server_seq, channel)
-    return {"ok": True, "seq": server_seq, "jt_msg_id": "0x8801", "channel": int(channel)}
+    logger.info(
+        "[avs-ia] -> JT808 0x8801 photo capture terminal=%s seq=%s channel=%s save_flag=%s",
+        terminal_id, server_seq, channel, save_flag,
+    )
+    return {
+        "ok": True, "seq": server_seq, "jt_msg_id": "0x8801",
+        "channel": int(channel), "save_flag": int(save_flag),
+    }
 async def send_stored_media_upload_cmd(*, terminal_id: str, media_id: int, delete_flag: int = 0) -> dict:
     """Send JT/T 808-2019 0x8805 to upload one stored multimedia item."""
     writer = active_connections.get(terminal_id)
