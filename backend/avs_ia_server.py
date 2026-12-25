@@ -773,13 +773,21 @@ def _parse_register_body(body: bytes) -> Dict[str, Any]:
         return bool(3 <= len(value) <= 20 and re.fullmatch(r"[A-Za-z0-9_-]+", value)
                     and value.strip("0") and not re.fullmatch(r"(?i)(unknown|pro|none|null)", value))
 
+    def valid_fixed_id(value: str, start: int, end: int) -> bool:
+        if not valid_vendor_id(value) or end - start != 7:
+            return False
+        # Do not accept the first seven digits of a longer ICCID/serial run.
+        before = body[start - 1:start] if start else b""
+        after = body[end:end + 1]
+        return not (before and 48 <= before[0] <= 57) and not (after and 48 <= after[0] <= 57)
+
     chosen_id = ""
     chosen_model = ""
     layout = None
     plate_off = 0
-    if valid_vendor_id(cand_2013_id):
+    if valid_fixed_id(cand_2013_id, 29, 36):
         chosen_id, chosen_model, layout, plate_off = cand_2013_id, cand_2013_model, "2013", 36
-    elif valid_vendor_id(cand_2011_id):
+    elif valid_fixed_id(cand_2011_id, 17, 24):
         chosen_id, chosen_model, layout, plate_off = cand_2011_id, cand_2011_model, "2011", 24
 
     if chosen_id:
